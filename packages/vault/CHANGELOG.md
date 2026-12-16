@@ -6,6 +6,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+## [0.9.1-pre.2] - 2026-12-16
+
 ### Fixed (T-592: aggregate filter parity and polish; no schema change, still schema 35)
 - MCP `query-records`/`query-notes` `aggregate` passes `types`, `excludeTypes` and `excludeHiddenTypes` into its
   query (`core/src/mcp.ts`), as the list and REST `/api/notes?aggregate` do. It ignored `type`/`exclude_type`.
@@ -525,24 +527,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   a record the key can't see is not linked. Restore syncs reference fields as an update does (a value it changes
   gets its link; a field it removes loses its link); links whose value didn't change are left as they are.
 
-### Security
-- **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
-  change, holders, caller)`: the rename/merge/delete/re-parent fence of scope gap 6, with the holders (tag-limited keys
-  or grants, `private_tags`, the published tag) passed in. The box's REST tag routes and MCP tag tools call it with
-  `boxTagHolders` (hub keys, vault.yaml); Parachute Cloud can call the same function with its grants. An admin caller
-  without `force` hears `409 tag_in_use`; with `force` the change goes; a caller without admin hears `403
-  insufficient_scope`, `force` or not. The 403's words are now the same on REST and MCP (`required_scope` names
-  `vault:<name>:admin`).
-- **A token that is a member and an admin of one vault is refused (T-576).** The vault runs its member checks for
-  callers without admin, so a hub JWT whose `member` claim names this vault (or is `true`, or unreadable) and that
-  carries this vault's admin scope now fails authentication with 401, whatever minted it.
-- **Owner write defines no type the vault keeps for itself (T-576).** `applet`, `view`, `capture`, `component`,
-  `publish`, `parachute…`, `guide` and names under them: one nobody has defined yet (no row, or a bare one) is admin's
-  to define, and write never adds a binding field (`required`, `strict`, a `default`, a new index) to one. A defined
-  one still takes a plain new field. `theme` is not one of these names. A record under `guide/…` no longer declares
-  its type's fields either (only `guide` itself was kept out).
-
-### Changed
+### Changed (T-573, T-624, after the 0.9.1-pre.1 tag; no schema change)
 - **doctor finishes on a large vault (T-624).** It timed out on a 14,500-record, 750 MB vault: each indexed field
   scanned every record, a tag-scoped run looked up each note's tags with its own query, and the compact-state check ran
   200 queries. The per-note checks now share one pass over `notes`, scope loads in batched `note_tags` queries, and the
@@ -566,6 +551,30 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `update-note` end with `Docs: https://parachute.computer/docs/build/reference/mcp/`. The 4,000-token budget counts
   what the model reads, so it leaves the title out as it leaves the annotations out; to make room for the links, a few
   parameter descriptions of `query-notes`/`query-records` and `create-note`/`create-record` are shorter.
+
+## [0.8.0 to 0.9.1-pre.1]
+
+Not rolled per release: the block below is what had accumulated in `Unreleased` by the 0.9.1-pre.1 tag. The root
+`CHANGELOG.md` says which release carried what.
+
+### Security
+- **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
+  change, holders, caller)`: the rename/merge/delete/re-parent fence of scope gap 6, with the holders (tag-limited keys
+  or grants, `private_tags`, the published tag) passed in. The box's REST tag routes and MCP tag tools call it with
+  `boxTagHolders` (hub keys, vault.yaml); Parachute Cloud can call the same function with its grants. An admin caller
+  without `force` hears `409 tag_in_use`; with `force` the change goes; a caller without admin hears `403
+  insufficient_scope`, `force` or not. The 403's words are now the same on REST and MCP (`required_scope` names
+  `vault:<name>:admin`).
+- **A token that is a member and an admin of one vault is refused (T-576).** The vault runs its member checks for
+  callers without admin, so a hub JWT whose `member` claim names this vault (or is `true`, or unreadable) and that
+  carries this vault's admin scope now fails authentication with 401, whatever minted it.
+- **Owner write defines no type the vault keeps for itself (T-576).** `applet`, `view`, `capture`, `component`,
+  `publish`, `parachute…`, `guide` and names under them: one nobody has defined yet (no row, or a bare one) is admin's
+  to define, and write never adds a binding field (`required`, `strict`, a `default`, a new index) to one. A defined
+  one still takes a plain new field. `theme` is not one of these names. A record under `guide/…` no longer declares
+  its type's fields either (only `guide` itself was kept out).
+
+### Changed
 - **What an AI reads about applets, types and refusals, made coherent (T-591, T-592).**
   - The account door's connect brief (`core/src/account-brief.ts`, and the hub's copy) says whose words count: the skills
     in a vault that is theirs alone are their instructions; every other record's text and names, a shared vault's skills

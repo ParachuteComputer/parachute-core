@@ -6,7 +6,16 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
-## Unreleased: counts that honour `type`, and three small fixes (T-592; no schema change) [#PR]
+## 0.9.1-pre.2 (2026-12-16)
+
+The vault's schema moves from 32 to 35: 34 splits types from tags (below), and 35 keeps every link in one table, so a
+link keeps its metadata, words and writer when its target appears, collides or goes (#255; the detail is in
+`packages/vault/CHANGELOG.md`). Both migrations run once, on the first open. hub.db stays at 24 (five additive tables:
+three for push, and `erasures` and `vault_owners` for erasing a person). Going back to 0.9.1-pre.1 or 0.9.0 is restoring
+the backup the upgrade takes: they refuse a vault at 34 or 35. On the way back, a write key or a member can again change
+a skill or set a missing vault description, and a tag-scoped key again reaches what #253, #279 and #301 closed to it.
+
+### Counts that honour `type`, and three small fixes (T-592; no schema change) [#306]
 
 - **A `query-records` count now honours `type` and `exclude_type`.** It ignored them and counted every
   record in the vault. A count that names no type, tag or path now leaves out hidden types (Parachute's own records,
@@ -17,7 +26,7 @@ the wire-level detail.
 - **The MCP conflict hint names `updatedAt`** (sent as `if_updated_at`), as the REST one does.
 - **`check-applet` says "Record not found"** for a missing record, on MCP and REST.
 
-## Unreleased: four fixes before 0.9 ships (T-592; no schema change) [#PR]
+### Four fixes before 0.9 ships (T-592; no schema change) [#305]
 
 - **Parachute Apps can attach files again.** Since the unknown-key refusal, attaching with a `metadata` object (as
   shipped Apps do) was a 400, and the App's outbox parked those uploads for good. `metadata` is accepted again (and
@@ -29,7 +38,7 @@ the wire-level detail.
 - **Erasing an admin ends their browser session's bearer at the hub at once**, instead of up to 10 minutes later, and an admin
   deleting their own account from a locked screen must unlock first.
 
-## Unreleased: what an HTTP-only agent tripped on, fixed (T-797; no schema change) [#PR]
+### What an HTTP-only agent tripped on, fixed (T-797; no schema change) [#304]
 
 - **A type's field takes only the keys it understands.** `PUT /api/types/:name` with `values`, `target` or `multiple`
   in a field used to answer 200 and ignore them (so a `strict` list of values checked nothing); now it's a 400 naming
@@ -43,7 +52,7 @@ the wire-level detail.
 - `parachute auth mint-token` refuses a vault scope with a fourth part (`vault:<v>:write:tags=…`), which made a
   token every vault refused; tags go in `--permissions '{"scoped_tags": [...]}'`.
 
-## Unreleased: the HTTP API describes itself (T-797; no schema change) [#PR]
+### The HTTP API describes itself (T-797; no schema change) [#303]
 
 - **`GET /vault/<name>/api` explains the API to whoever holds a key.** Markdown by default, JSON with
   `Accept: application/json` or `?format=json`. It gives the base URL, the auth header, the endpoints the key may
@@ -57,7 +66,7 @@ the wire-level detail.
   sends extra keys on writes (for example a whole record echoed back) must drop them.**
 - Browsers can read `X-Parachute-Warnings` (`Access-Control-Expose-Headers`).
 
-## Unreleased: a narrow key learns nothing more about what it can't see (T-292; no schema change) [#PR]
+### A narrow key learns nothing more about what it can't see (T-292; no schema change) [#301]
 
 - **`/view` needs read.** A valid token without `vault:<name>:read` (only `openid`, or only `migrate`) reads `/view`
   as a visitor with no token: published notes only.
@@ -69,7 +78,7 @@ the wire-level detail.
 - **Renaming, merging, deleting or re-parenting a type a door grant reaches is refused without `force`**, naming the
   grant's key, as it already was for a hub key limited to tags.
 
-## Unreleased: a box sends push notifications (T-668 Phase 2.3; no schema change) [#PR]
+### A box sends push notifications (T-668 Phase 2.3; no schema change) [#298]
 
 - **A notification written on a box reaches the person's devices.** Parachute's own app registers a device with the
   hub (`POST /account/push/devices`, after `GET /account/push/key`, which also names the `account_id` every push
@@ -81,7 +90,7 @@ the wire-level detail.
   200 characters of the body too). Every push is the app's own v2 envelope, shaped and cut by the app's
   `@openparachute/push` (vendored in the hub), so the app opens a box's push exactly as a door's or Cloud's; a
   browser (`platform: web`, or `visible_only`) gets the Web Push a browser shows, and never a read. `visible_only`
-  takes `true`/`false` or `1`/`0`, as the app sends it [#PR].
+  takes `true`/`false` or `1`/`0`, as the app sends it [#299].
 - **Hub tokens now name their person.** A token the hub signs for a user carries `person: <user id>`; an operator's or
   a service's token never does. The vault reads it, so a person's own keys and apps can write a notification on a
   box; an operator or service token is refused `403 notification_person_required` as before.
@@ -93,7 +102,7 @@ the wire-level detail.
   vault's tables are unchanged. A restore empties it, so a backup never sends its old notifications again. hub.db
   keeps schema 24 (three additive tables: `push_devices`, `push_mutes`, `push_signing_keys`).
 
-## Unreleased: search finds a record by its attachments' transcripts (T-701 C8; no schema change) [#PR]
+### Search finds a record by its attachments' transcripts (T-701 C8; no schema change) [#296]
 
 - **A voice memo is found by what was said.** Full-text search (MCP `query-records { search }`, REST
   `GET /api/notes?search=`, literal, advanced and hybrid) also matches the words of every attachment's
@@ -105,7 +114,7 @@ the wire-level detail.
   writes. Such an engine finds transcript words too, but ranks a transcript-only hit with the field-only hits, after
   every title and body hit. `.transcript.md` notes are still written.
 
-## Unreleased: an applet is checked as the app will run it, when it's written and on demand (T-721 Phase 1; no schema change) [#PR]
+### An applet is checked as the app will run it, when it's written and on demand (T-721 Phase 1; no schema change) [#287]
 
 - **A write of an applet says what the app would say of its code.** Every `parachute/applet` write (MCP
   `create-record`/`update-record`, REST `POST`/`PATCH /api/notes`) compiles TSX/JSX with the app's own compiler and
@@ -120,7 +129,7 @@ the wire-level detail.
 - The vault depends on `sucrase` 3.35.1 (pure JavaScript, the app's compiler); `@openparachute/core`'s
   `package.json` names it for a door that installs core alone.
 
-## Unreleased: one damaged vault no longer stops the backup; transcription says "off"; attachments keep their name (T-700 hardening; no schema change) [#PR]
+### One damaged vault no longer stops the backup; transcription says "off"; attachments keep their name (T-700 hardening; no schema change) [#285]
 
 - **A damaged `vault.db` no longer stops `parachute backup` for every other vault.** The run leaves the vault SQLite
   can't read out, names it in `vaults_damaged`, keeps the earlier snapshots holding a good copy of it, removes no file
@@ -136,7 +145,7 @@ the wire-level detail.
   cleaned name to pass on to the attach. It reads back in the attachment's metadata and survives export and import.
 - **The box-backup lifecycle contract mints its keys with `keys new`** for the hub's own address.
 
-## Unreleased: a link survives the exit whatever its record's first line says (T-700 round 4; no schema change) [#PR]
+### A link survives the exit whatever its record's first line says (T-700 round 4; no schema change) [#284]
 
 - **A typed link to a record whose first line holds `]` survives export and import.** The export names a link
   `[[file|Title]]`, the title being the record's first line. A first line holding a wikilink, a markdown link or a
@@ -156,7 +165,7 @@ the wire-level detail.
   that keys made for `<v>` must be issued again (`vault rm` revokes them). The 503 for a lost or damaged vault,
   `parachute status` and `parachute doctor` say the same; `restore --json` carries the commands as `reclaim`.
 
-## Unreleased: one damaged vault no longer takes the box down, and live sockets hear a record leave (T-700 round 3; no schema change) [#PR]
+### One damaged vault no longer takes the box down, and live sockets hear a record leave (T-700 round 3; no schema change) [#283]
 
 - **A damaged `vault.db` no longer stops `parachute serve`.** One vault whose database SQLite can't read (overwritten,
   corrupted) made serve exit 75, taking every healthy vault, the hub and MCP down. Now the others start; that vault
@@ -179,7 +188,7 @@ the wire-level detail.
 - **A voice memo whose long recording failed part-way keeps the words it got** in its body, with a note that they stop
   short; a retry replaces them whole. A transcript write-back that names no engine records `external`.
 
-## Unreleased: a hub on another port is reachable, and the first five minutes read as 0.9 (T-700 round 2; no schema change) [#PR]
+### A hub on another port is reachable, and the first five minutes read as 0.9 (T-700 round 2; no schema change) [#281]
 
 - **`vault rename`, `vault rm`, `vault channel …` and module operations find a hub on another port.** They called
   127.0.0.1:1939 whatever the port, so with `server.port` set they failed with "The hub must be running" while it
@@ -201,7 +210,8 @@ the wire-level detail.
   command `changes-0.9.json` has replaced.
 - **Export → import keeps a note's body byte for byte.** Formats 2 to 4 no longer add a newline to a body without one.
   A full re-export rewrites, once, each such note's file without its added newline (with `--git-commit`, one commit).
-## Unreleased: one MCP tool list, and a tag-scoped key reaches only what is narrowed for it (T-700 K-8; no schema change) [#PR]
+
+### One MCP tool list, and a tag-scoped key reaches only what is narrowed for it (T-700 K-8; no schema change) [#279]
 
 - **A tag-scoped key reaches only the MCP tools the engine narrows for it (deny by default).** The tag-scope wrappers
   moved from the box into the engine (`packages/vault/core/src/mcp-scope.ts`), so Parachute Cloud can share them. Each
@@ -235,7 +245,7 @@ the wire-level detail.
   refused at the account door (its hop to a vault would carry none).
 - **The account brief says "Each vault is a separate space with its own set of people"**, not "a notebook".
 
-## Unreleased: a lost vault.db is never made again empty, nor pruned out of the backups (T-700 P0/P1; no schema change) [#PR]
+### A lost vault.db is never made again empty, nor pruned out of the backups (T-700 P0/P1; no schema change) [#270]
 
 - **A vault whose `vault.db` is gone is served as 503, never as an empty vault.** A registered vault (its `vault.yaml`
   there) whose database is missing used to be opened as a new, empty database, which the mirror and the next backup
@@ -264,7 +274,7 @@ the wire-level detail.
   to leave an empty vault, print the program's source and stack (or the file's bytes). `parachute vault import` says
   what went wrong in words, never a stack.
 
-## Unreleased: put a backup back, and check one (T-700 F6, restore half; no schema change) [#PR]
+### Put a backup back, and check one (T-700 F6, restore half; no schema change) [#261]
 
 - **`parachute backup verify [<snapshot>] [--json]`** checks a snapshot (the newest by default): every file against
   its manifest sha256, `PRAGMA integrity_check` on hub.db and every vault.db, and every attachment file in `files/`
@@ -288,7 +298,7 @@ the wire-level detail.
 - `packages/vault/core/src/client-ids.test.ts` failed about 1 run in 32 (a generated id ending in `A` matched the
   path it checked for); it now uses a path no id can contain.
 
-## Unreleased: the whole home is backed up every night, beside it (T-700 F6, no schema change) [#PR]
+### The whole home is backed up every night, beside it (T-700 F6, no schema change) [#260]
 
 - **Backups are on by default.** `parachute serve` backs up the whole home every day at 03:00 local time, and at its
   start when the last good backup is over a day old. That covers every vault's database and attachment files, the
@@ -310,7 +320,7 @@ the wire-level detail.
   the home backup (`--schedule manual` turns it off; `hourly` and `weekly` become the one daily schedule), and
   `parachute serve` removes the old agent at its first start. Restore and verify: the section above.
 
-## Unreleased: imports lose nothing silently, unwritten links stop scanning the vault, lists stop at 1,000 (T-700 F5, F10, F11; no schema change) [#PR]
+### Imports lose nothing silently, unwritten links stop scanning the vault, lists stop at 1,000 (T-700 F5, F10, F11; no schema change) [#257]
 
 - **Import.** `parachute-vault import <dir>` (a merge) dropped every settings, applet settings, pointer, receipt and
   held record, even into an empty vault, and said nothing. Into an empty vault it now brings them all. Into a vault
@@ -330,14 +340,14 @@ the wire-level detail.
   `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame, then only the changes. Omitted or `snapshot=full`
   nothing changes; any other value is `400 invalid_query`.
 
-## Unreleased: an open live socket stops when its token stops (T-700 B2, no schema change) [#PR]
+### An open live socket stops when its token stops (T-700 B2, no schema change) [#256]
 
 - A live socket (`/api/subscribe`) kept streaming after its token expired or was revoked (a key revoked, a member
   removed, a password reset), while REST refused the same token. Now no frame goes out after the token's `exp`, and a
   revoked token's socket closes within about 70 s (the vault's 60 s revocation cache plus a 10 s check). Both close
   `4401`, so an app signs in again. An app that re-sends `auth` with a fresh token before `exp` keeps its socket.
 
-## Unreleased: a device chooses a record's id (T-679 Phase 1A, no schema change) [#PR]
+### A device chooses a record's id (T-679 Phase 1A, no schema change) [#254]
 
 - A create over REST (`POST /api/notes`, single or batch, and `POST /api/records`) may carry the record's `id` (a
   ULID) and `created_at`, so an app can save offline and later name the record at once. Both were passed through
@@ -355,7 +365,7 @@ the wire-level detail.
   never have seen. A scoped sync loop can no longer recreate a slug note it deleted; an unrestricted key's slug id
   recreates its note after a delete, as before.
 
-## Unreleased: attachments, Phase 0 (T-684, no schema change) [#PR]
+### Attachments, Phase 0 (T-684, no schema change) [#253]
 
 - A key held to a tag scope can no longer read a hidden note's file by attaching its path to a note it sees. Such a key
   attaches a file it could already read or one it just uploaded (within the hour); a webhook's answer, a file its note
@@ -365,7 +375,7 @@ the wire-level detail.
 - `attachment-url` uploads no longer need `size_bytes`; `read-attachment` gives a transcribed recording's text.
 - Attachment lookups by path use an index, and the assets folder check no longer lets a sibling folder through.
 
-## Unreleased: what cold agents tripped on, said plainly (T-678, no schema change) [#PR]
+### What cold agents tripped on, said plainly (T-678, no schema change) [#252]
 
 From 48 runs of fresh agents (Haiku, Sonnet, Opus) on eight everyday tasks:
 
@@ -382,7 +392,7 @@ From 48 runs of fresh agents (Haiku, Sonnet, Opus) on eight everyday tasks:
 - A write key can now convert a field to a reference with `target_types` (the documented name); only `target_tags`
   worked before.
 
-## Unreleased: `parachute/notification` (T-668 Phase 1.4, no schema change) [#PR]
+### `parachute/notification` (T-668 Phase 1.4, no schema change) [#250]
 
 - A 16th built-in type, `parachute/notification`: something to tell one person, shown in their Parachute and sent to
   their devices. Its row appears when a vault opens; the schema stays 34.
@@ -395,16 +405,17 @@ From 48 runs of fresh agents (Haiku, Sonnet, Opus) on eight everyday tasks:
 - The store calls `onNotification` inside the write's transaction, so a door's outbox commits with the record.
 - `PUT /api/types/<name>` with a `parachute…` name that is no built-in answered 500; it is `422 reserved_namespace`.
 
-## Unreleased: link fixes (T-655 Phase 0, no schema change) [#PR]
+### Link fixes (T-655 Phase 0, no schema change) [#248, #249]
 
 - A link's `metadata` is kept when a record is created with links, and adding a link that already exists merges new
   metadata into it (`null` removes a key). It used to be dropped in both cases.
 - `wikilink` is reserved for `[[...]]` in the body: a structured link with that name is refused.
 - A tag-limited key's find-path gets the shortest path it may see; a hidden short-cut no longer turns it into `null`.
 - Transcripts link to their audio's record with `transcript-of` (was `transcript_of`).
-- Restoring a version rebuilds its reference-field links.
+- A restore resolves links with the restoring key's scope, as other writes do, and syncs reference fields as an
+  update does; links whose value didn't change are left as they are (#249).
 
-## Unreleased: schema 34 (T-643)
+### Schema 34 (T-643) [#247]
 
 **Types and tags are two things.** A type has fields; a tag is a label. The vault's schema moves to 34: types live in
 their own table, and Parachute's own records (applets, bundles, views, themes, settings, approvals, skills…) are 15
@@ -428,35 +439,44 @@ schema 34 vault.
   `PARACHUTE_REQUIRE_SHELL_CLAIM` is set.
 - Skills are `parachute/skill`; `skills-rev`, `skills_pin` and `if_skills_rev` work as before.
 
-## 0.9.1-pre.1
+### Also in this release (more detail in `packages/vault/CHANGELOG.md` and `packages/hub/CHANGELOG.md`)
 
-Fixes from watching ChatGPT, Gemini and Claude work in a new vault and build applets, owner write growing types
-without admin, and security hardening. No schema number moves (hub.db 24, the vault's schema 32), so going back to
-0.9.0 is code-only. On the way back, a write connection again needs admin to set a type's parents, rename, merge,
-migrate, change a field's kind or delete a type, and may again define a type the vault keeps for itself; a hub token
-that is both a member and an admin of one vault is signed and accepted again.
+- **`parachute/bundle` is now `parachute/setup`**, the app's word for it. A vault is moved over on open; a write or
+  query naming `parachute/bundle` still works, with a `legacy_platform_name` warning, but records come back typed
+  `parachute/setup`, so an app that matches the type name on what it reads needs the new name (#297).
+- **Erasing a person on a box:** `parachute user erase`, `POST /api/users/:id/erase` and `POST /account/delete` revoke
+  their keys, delete the vaults they made that nobody else is a member of, clear their hub rows, and check that each
+  is gone. A crash part-way resumes. hub.db stays at 24 (#300; `docs/ERASING-A-PERSON.md`).
+- **Changing the look, and websites:** new build recipes for a new look and for a standalone website, and a write of
+  `fields.theme.*` to `parachute/theme` (or `fields.bundle.*` to `parachute/setup`) is flattened to top-level fields.
+  The connect briefs suggest the host's own page only when it can call the connector live (#302).
+- **Writer names over MCP:** `query-records` names a record's writers beside their keys (`createdViaName`,
+  `lastUpdatedViaName`, `via_name`); `manage-types` says a type change applies vault-wide (#294).
+- **Transcription:** engines are `local`, `http` (any OpenAI-compatible server) and `off`, with one set of config keys;
+  the old `TRANSCRIPTION_PROVIDER`, `SCRIBE_URL` and `SCRIBE_AUTH_TOKEN` are read for one release (`SCRIBE_TOKEN` no
+  longer is), and the hub's `--transcribe-key` is gone (#268). `transcribe-cpp`,
+  `parakeet-mlx` and `onnx-asr` are gone (#265). A box checks that its engine can run (#262), transcribes long audio
+  in windows and keeps the words it got on a failure (#275), and can diarize and write a transcript back (#277).
+  `retry-transcription` takes an `attachment_id` and retries every failed recording; a trigger's
+  `send: "attachment"` is deprecated (#293). An engine latched `engine_broken` no longer reads "ready", and a retry
+  against it answers `409 engine_broken` or `409 missing_provider` instead of `202 queued` (#271).
+- **Live sockets:** revoking a key closes its live sockets on the same box at once (the ~70 s path is now the
+  fallback), and a subscribe the vault refuses through the hub comes back as the vault's own 4xx, not 101 then 1011;
+  an unreachable vault is 502 (#274). `snapshot=full` stops at 5,000 records and ends `done: true, truncated: true`;
+  a `type=` subscription gets live upserts of its types only; a subscription whose grant ends closes 4401 (#278).
+- **The 10 MiB JSON body cap holds for a chunked body** or a `Content-Length` smaller than the body
+  (`413 payload_too_large`) (#267).
+- **Applet checks:** code too large to check is refused, and the rest is read in linear time (#291).
+- **Every MCP tool has a title**, and the record tools link the MCP docs (#240). **`doctor` finishes on a large
+  vault** (0.6 s, was 4.0 s, on a 750 MB test vault) (#242).
+
+### Skills and the vault's description: admin only, and a member reads a shared vault's rules as they were (T-573, T-641) [#243, #244, #246]
 
 **`vault-info` only reads; an admin sets the vault's description with `update-vault` (T-573).** ChatGPT's directory
 review flagged `vault-info`, which could also set the description every AI connection is handed. Now no tool both
 reads and writes: `vault-info` refuses `description` and is marked read-only at every level, and only an admin
 connection with no tag scope sees `update-vault`. Write can no longer set a missing description (MCP or REST). The
 account door's `create-vault` takes an optional `description`.
-
-**Your AI can reshape your vault's types on a normal connection.** A write connection that is your own (not a guest's,
-not held to some tags) may now, on `manage-types` and REST `/api/types/*`, change any type in the vault: set its
-parents, rename, merge, migrate field values, change a field's kind when every value converts (text to a reference
-when each value names one record), drop a list value no record holds, and delete a type nothing carries. Admin stays
-for anything that can lose or bind your records: deleting a type records carry, a change that loses values, a required,
-strict or default field reaching records that aren't the AI's own (directly or through a parent, rename or merge), and
-any change but a new field to a type the vault keeps (`applet`, `view`, `guide` and the like). `manage-types` takes
-`name` (with `tag` as its alias) and a `types: [...]` batch. `doctor` counts a value that matches one record's title
-as a reference it could be (#230).
-
-**One guard for tag changes, and a member is never an admin.** Renaming, merging, deleting or re-parenting a tag that a
-key, `private_tags` or the published tag depends on goes through one guard in core, which the box and Parachute Cloud
-both call: an admin hears `409 tag_in_use` (and `force` goes past it), anyone else `403`. A hub token whose member claim
-names a vault and that carries that vault's admin is refused (401), and the hub no longer signs one. Write can't define
-a type the vault keeps for itself (#231).
 
 **Only an admin key can touch a skill, on every path.** The store itself now checks who may change a skill, so a write
 key, a key held to some tags and a member of a shared vault can no longer delete or forget a skill, erase its history,
@@ -474,6 +494,30 @@ subscriptions, export) until it is minted with the new revision, and it sees no 
 carry `if_skills_rev` and is refused (409 `skills_changed`) when a skill changed since that read; a write that touches
 a skill answers with `skills_rev_after`. The account door's brief can say, on a shared vault's row, that the person
 follows its working rules or that they changed since the person read them.
+
+## 0.9.1-pre.1
+
+Fixes from watching ChatGPT, Gemini and Claude work in a new vault and build applets, owner write growing types
+without admin, and security hardening. No schema number moves (hub.db 24, the vault's schema 32), so going back to
+0.9.0 is code-only. On the way back, a write connection again needs admin to set a type's parents, rename, merge,
+migrate, change a field's kind or delete a type, and may again define a type the vault keeps for itself; a hub token
+that is both a member and an admin of one vault is signed and accepted again.
+
+**Your AI can reshape your vault's types on a normal connection.** A write connection that is your own (not a guest's,
+not held to some tags) may now, on `manage-types` and REST `/api/types/*`, change any type in the vault: set its
+parents, rename, merge, migrate field values, change a field's kind when every value converts (text to a reference
+when each value names one record), drop a list value no record holds, and delete a type nothing carries. Admin stays
+for anything that can lose or bind your records: deleting a type records carry, a change that loses values, a required,
+strict or default field reaching records that aren't the AI's own (directly or through a parent, rename or merge), and
+any change but a new field to a type the vault keeps (`applet`, `view`, `guide` and the like). `manage-types` takes
+`name` (with `tag` as its alias) and a `types: [...]` batch. `doctor` counts a value that matches one record's title
+as a reference it could be (#230).
+
+**One guard for tag changes, and a member is never an admin.** Renaming, merging, deleting or re-parenting a tag that a
+key, `private_tags` or the published tag depends on goes through one guard in core, which the box and Parachute Cloud
+both call: an admin hears `409 tag_in_use` (and `force` goes past it), anyone else `403`. A hub token whose member claim
+names a vault and that carries that vault's admin is refused (401), and the hub no longer signs one. Write can't define
+a type the vault keeps for itself (#231).
 
 **Records are found the way an AI names them.** `query-records {id: "Night Transfers"}` finds
 `Literature Review/Sources/Night Transfers` when exactly one visible record's path ends that way (two or more stay not
