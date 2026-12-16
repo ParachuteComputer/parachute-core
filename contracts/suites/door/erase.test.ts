@@ -530,7 +530,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
   });
 
   // T-592: a made-up second admin, and its removal whatever happens (on a door kept between runs, a second admin left
-  // behind would break "the sole admin is refused" above).
+  // behind would break "the sole admin is refused" above). Clean-up is best effort and never hides a test's failure.
   async function secondAdmin(tag: string, prefix: string) {
     const name = `${prefix}_${tag}`;
     const pw = `${prefix}-final-pass-5678`;
@@ -540,19 +540,31 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
     const erase = () =>
       safeFetch(`${d.issuer}/api/users/${enc(id)}/erase`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ confirm: name }) });
     const cleanUp = async () => {
-      const res = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
-      const left = ((await res.json()) as { users: { id: string }[] }).users.some((u) => u.id === id);
-      if (left) expect((await erase()).status).toBe(200);
+      try {
+        const res = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
+        const users = res.ok ? ((await res.json()) as { users?: { id: string }[] }).users : undefined;
+        if (!users) return console.warn(`[erase] clean-up: could not list users (${res.status}); ${name} may be left`);
+        if (!users.some((u) => u.id === id)) return;
+        const gone = await erase();
+        if (gone.status !== 200) console.warn(`[erase] clean-up: erasing ${name} answered ${gone.status}`);
+      } catch (err) {
+        console.warn(`[erase] clean-up of ${name} failed: ${err}`);
+      }
     };
-    // An admin's vault access is unrestricted, so promotion wants no per-vault rows.
-    const cleared = await safeFetch(`${d.issuer}/api/users/${enc(id)}/vaults`, {
-      method: "PATCH",
-      headers: adminHeaders,
-      body: JSON.stringify({ assigned_vaults: [] }),
-    });
-    expect(cleared.status, await cleared.clone().text()).toBe(200);
-    const promoted = await safeFetch(`${d.issuer}/api/users/${enc(id)}/promote-hub-admin`, { method: "POST", headers: adminHeaders });
-    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    try {
+      // An admin's vault access is unrestricted, so promotion wants no per-vault rows.
+      const cleared = await safeFetch(`${d.issuer}/api/users/${enc(id)}/vaults`, {
+        method: "PATCH",
+        headers: adminHeaders,
+        body: JSON.stringify({ assigned_vaults: [] }),
+      });
+      expect(cleared.status, await cleared.clone().text()).toBe(200);
+      const promoted = await safeFetch(`${d.issuer}/api/users/${enc(id)}/promote-hub-admin`, { method: "POST", headers: adminHeaders });
+      expect(promoted.status, await promoted.clone().text()).toBe(200);
+    } catch (err) {
+      await cleanUp();
+      throw err;
+    }
     return { name, pw, id, session, erase, cleanUp };
   }
 
@@ -576,9 +588,10 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
 
   // T-592 S3-C2: an admin's browser session deleting its own account passes the admin screen-lock, as every other
   // admin act from the browser does. The owner's session sets a PIN; only the session that sets it is unlocked, so
-  // dave's session is locked. The owner's session removes the PIN again, checked, since the PIN is box-wide.
-  test("POST /account/delete from a locked admin session is refused 423 until the lock is gone", async () => {
-    const dave = await secondAdmin(runId("el").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "dave");
+  // dave's session is locked. The owner's session removes the PIN again (it is box-wide), so the owner must sign in
+  // with a session here.
+  test.skipIf(d.signIn.how !== "cookie")("POST /account/delete from a locked admin session is refused 423 until the lock is gone", async () => {
+    const PIN = "246810";
     const owner = d.signIn as { cookie: string; csrf: string };
     const lock = (path: string, body: Record<string, unknown>) =>
       safeFetch(`${d.issuer}/api/admin-lock${path}`, {
@@ -586,6 +599,14 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         headers: { "content-type": "application/json", origin: d.issuer, cookie: owner.cookie, "x-csrf-token": owner.csrf },
         body: JSON.stringify({ ...body, __csrf: owner.csrf }),
       });
+    // A run stopped between set and remove leaves this contract's PIN on a kept door: take it off first.
+    const status = await safeFetch(`${d.issuer}/api/admin-lock`, { headers: { cookie: owner.cookie } });
+    if (((await status.json()) as { configured?: boolean }).configured) {
+      const rm = await lock("/remove", { current_pin: PIN });
+      expect(rm.status, `a PIN this contract didn't set is on the door: ${await rm.clone().text()}`).toBe(200);
+    }
+
+    const dave = await secondAdmin(runId("el").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "dave");
     const deleteAsDave = () =>
       safeFetch(`${d.issuer}/account/delete`, {
         method: "POST",
@@ -593,16 +614,19 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         body: JSON.stringify({ confirm: dave.name, __csrf: dave.session.csrf }),
       });
     try {
-      const set = await lock("/set", { pin: "246810" });
+      const set = await lock("/set", { pin: PIN });
       expect(set.status, await set.clone().text()).toBe(201);
+      let lockedStatus: number;
+      let lockedError: unknown;
       try {
         const locked = await deleteAsDave();
-        expect(locked.status, await locked.clone().text()).toBe(423);
-        expect(((await locked.json()) as { error: string }).error).toBe("locked");
+        lockedStatus = locked.status;
+        lockedError = ((await locked.json()) as { error?: unknown }).error;
       } finally {
-        const rm = await lock("/remove", { current_pin: "246810" });
-        expect(rm.status, await rm.clone().text()).toBe(200);
+        const rm = await lock("/remove", { current_pin: PIN });
+        if (rm.status !== 200) console.warn(`[erase] removing the contract's PIN answered ${rm.status}: ${await rm.text()}`);
       }
+      expect({ status: lockedStatus, error: lockedError }).toEqual({ status: 423, error: "locked" });
       const gone = await deleteAsDave();
       expect(gone.status, await gone.clone().text()).toBe(200);
     } finally {
