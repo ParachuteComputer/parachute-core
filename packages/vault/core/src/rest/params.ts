@@ -9,7 +9,7 @@
  * Pure Web APIs + engine imports only — workerd-safe (`boundary.test.ts`).
  */
 
-import { closestParam } from "../mcp-short.js";
+import { closestParam, editDistance } from "../mcp-short.js";
 import type { QueryWarning } from "../query-warnings.js";
 import { json } from "./json.js";
 
@@ -296,6 +296,8 @@ export const RESTORE_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
   "import_ix",
   "if_updated_at",
   "if_skills_rev",
+  // Accepted and never a bypass: a restore over an existing record needs `if_updated_at`, `force` or not
+  // (src/vault-history-routes.test.ts P5 pins the 428).
   "force",
 ]);
 
@@ -395,6 +397,16 @@ export const BODY_ALIASES_RENAME_TAG: Readonly<Record<string, string>> = {
   newName: "new_name",
 };
 
+/**
+ * MCP's suggestion, kept only when the name is nearer than the key is long, so a one- or two-letter key isn't sent
+ * to an unrelated short name (`x` is not `id`). An alias always stands.
+ */
+function suggest(key: string, accepted: ReadonlySet<string>, aliases?: Readonly<Record<string, string>>): string | undefined {
+  const near = closestParam(key, accepted, aliases);
+  if (!near || aliases?.[key] === near) return near;
+  return editDistance(key, near) < key.length ? near : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Checkers
 // ---------------------------------------------------------------------------
@@ -433,7 +445,7 @@ export function collectUnknownQueryParamWarnings(
       suppressed++;
       continue;
     }
-    const suggestion = closestParam(param, accepted, opts?.aliases);
+    const suggestion = suggest(param, accepted, opts?.aliases);
     warnings.push({
       code: "unknown_parameter",
       param,
@@ -472,7 +484,7 @@ export function unknownBodyKeysRefusal(
   const prefix = opts.fieldPrefix ?? "";
   for (const key of Object.keys(body)) {
     if (accepted.has(key) || key.startsWith("_")) continue;
-    const near = closestParam(key, accepted, opts.aliases);
+    const near = suggest(key, accepted, opts.aliases);
     const acceptedList = (opts.displayAccepted ?? [...accepted]).join(", ");
     const fix = near ? ` Did you mean \`${near}\`?` : "";
     return json(

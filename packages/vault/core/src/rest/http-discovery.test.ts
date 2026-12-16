@@ -127,9 +127,10 @@ describe("GET /api — self-describing HTTP API brief (T-797)", () => {
       expect(md).toContain("PATCH /api/records/:id");
       expect(md).toContain("DELETE /api/records/:id");
       expect(md).toContain("PUT /api/types/:name");
-      // Admin-only routes omitted for write key
-      expect(md).not.toContain("POST /api/types/:name/rename");
-      expect(md).not.toContain("DELETE /api/types/:name");
+      // An unscoped write key may evolve types losslessly on /api/types (routing's typeWriteOnly), so it sees them.
+      expect(md).toContain("POST /api/types/:name/rename");
+      expect(md).toContain("DELETE /api/types/:name");
+      expect(md).toContain("PATCH /api/vault");
       expect(md).toContain("if_updated_at");
       expect(md).toContain("https://parachute.computer/docs/build/scripts/");
       expect(md).toContain("task");
@@ -194,6 +195,21 @@ describe("GET /api — self-describing HTTP API brief (T-797)", () => {
       expect(body.auth.level).toBe("read");
       expect(body.endpoints.every((e: any) => e.scope === "read")).toBe(true);
       expect(body.endpoints.some((e: any) => e.path === "/api/records" && e.method === "POST")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a key held to some tags isn't shown the routes that act on the whole vault", async () => {
+    const { ctx, cleanup } = makeCtx({ level: "write", scopedTags: ["work"] });
+    try {
+      const res = await handleApiBrief(new Request("https://my.parachute.computer/vault/trial/api?format=json"), ctx);
+      const routes = ((await res.json()) as any).endpoints.map((e: any) => `${e.method} ${e.path}`);
+      expect(routes).toContain("POST /api/records");
+      expect(routes).toContain("PATCH /api/records/:id");
+      expect(routes).not.toContain("PATCH /api/vault");
+      expect(routes).not.toContain("POST /api/types/:name/rename");
+      expect(routes).not.toContain("POST /api/types/merge");
     } finally {
       cleanup();
     }
@@ -317,6 +333,19 @@ describe("REST error responses carry canonical docs + hint (T-797)", () => {
 });
 
 describe("Unknown REST GET query parameters warn via X-Parachute-Warnings (T-797)", () => {
+  test("a one-letter unknown parameter is named without a far-fetched suggestion (`x` is not `id`)", async () => {
+    const { ctx, cleanup } = makeCtx({ level: "write" });
+    try {
+      const res = await callRecords(ctx, "GET", "/records?x=1");
+      expect(res.status).toBe(200);
+      const [w] = decodeWarnings(res);
+      expect(w).toMatchObject({ code: "unknown_parameter", param: "x" });
+      expect(w!.did_you_mean).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
   test("GET /api/records?typ=task succeeds 200 and suggests `type` in X-Parachute-Warnings", async () => {
     const { ctx, cleanup } = makeCtx({ level: "write" });
     try {

@@ -318,7 +318,7 @@
 {"key":"has/sign-in-keys-on-the-account-door","value":false}
 {"key":"has/writer-names","value":true}
 {"key":"history/deleted.shape","value":{"notes":[{"deleted_at":"string","extension":"string","id":"string","path":"string","versions":"number"}],"total":"number"}}
-{"key":"history/refusal.blind-restore","value":{"error":null,"hint":"79e7bdc75d3e19c1","keys":["docs","error_type","hint","message","note_id"],"status":428,"type":"precondition_required"}}
+{"key":"history/refusal.blind-restore","value":{"error":null,"hint":"3891270e24ff1fc3","keys":["docs","error_type","hint","message","note_id"],"status":428,"type":"precondition_required"}}
 {"key":"history/refusal.forget-without-admin","value":{"error":"Forbidden","hint":null,"keys":["docs","error","error_type","granted_scopes","message","required_scope"],"status":403,"type":"insufficient_scope"}}
 {"key":"history/restore.reply.shape","value":{"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","recreated":"boolean","restored_from":"number","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"history/version.shape","value":{"actor":"string","content":"string","content_hash":"string","content_len":"number","created_at":"string","encoding":"null","extension":"string","metadata":{},"note_id":"string","op":"string","path":"string","superseded_at":"string","version_ix":"number","via":"string","via_kind":"null"}}

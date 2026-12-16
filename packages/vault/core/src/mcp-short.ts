@@ -365,10 +365,7 @@ export function editDistance(a: string, b: string): number {
   return d[a.length]![b.length]!;
 }
 
-/**
- * Suggest the closest accepted parameter name for an unknown `key`: an alias first, else a name within edit distance 2
- * and shorter than the key itself, so a one- or two-letter key isn't matched to any short name (`x` is not `id`).
- */
+/** Suggest the closest accepted parameter name for an unknown `key` (aliases first, then Levenshtein distance <= 2). */
 export function closestParam(
   key: string,
   known: ReadonlySet<string>,
@@ -379,7 +376,7 @@ export function closestParam(
   return [...known]
     .map((k) => [k, editDistance(key, k)] as const)
     .sort((a, b) => a[1] - b[1])
-    .find(([, d]) => d <= 2 && d < key.length)?.[0];
+    .find(([, d]) => d <= 2)?.[0];
 }
 
 export interface ParamProblem {

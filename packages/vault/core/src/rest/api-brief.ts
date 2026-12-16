@@ -37,6 +37,8 @@ export interface ApiEndpointEntry {
   mcp_tool?: string;
   summary: string;
   params?: string[];
+  /** Acts on the whole vault: a key held to some tags is refused it, so its brief leaves it out. */
+  vaultWide?: true;
 }
 
 /**
@@ -182,7 +184,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     method: "POST",
     path: "/api/records/:id/restore",
     scope: "write",
-    summary: "Restore an earlier version (`{version_ix, if_updated_at?}`).",
+    summary: "Restore an earlier version (`{version_ix, if_updated_at}`; `if_updated_at` is the record's current `updatedAt`, needed while the record exists).",
   },
   {
     method: "PUT",
@@ -211,50 +213,59 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     scope: "write",
     mcp_tool: "update-vault",
     summary: "Update vault settings (`{config: {...}}`; changing `description` or `config.search` requires `admin`).",
+    vaultWide: true,
   },
   {
     method: "POST",
     path: "/api/types/:name/rename",
-    scope: "admin",
+    scope: "write",
     mcp_tool: "manage-types",
-    summary: "Rename a type vault-wide across all records (`{new_name}`).",
+    summary: "Rename a type vault-wide across all records (`{new_name}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
+    vaultWide: true,
   },
   {
     method: "POST",
     path: "/api/types/merge",
-    scope: "admin",
+    scope: "write",
     mcp_tool: "manage-types",
-    summary: "Merge types (`{sources, target}`) or link relationships (`{kind: \"relationship\", sources, target}`).",
+    summary: "Merge types (`{sources, target}`) or link relationships (`{kind: \"relationship\", sources, target}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
+    vaultWide: true,
   },
   {
     method: "POST",
     path: "/api/types/:name/migrate",
-    scope: "admin",
+    scope: "write",
     mcp_tool: "manage-types",
-    summary: "Migrate a field's values across all records of a type (`{field, transform, apply?}`).",
+    summary: "Migrate a field's values across all records of a type (`{field, transform, apply?}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
+    vaultWide: true,
   },
   {
     method: "POST",
     path: "/api/types/:name/promote",
-    scope: "admin",
+    scope: "write",
     mcp_tool: "manage-types",
-    summary: "Promote a plain tag to a schema-bearing type.",
+    summary: "Promote a plain tag to a schema-bearing type. A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
+    vaultWide: true,
   },
   {
     method: "DELETE",
     path: "/api/types/:name",
-    scope: "admin",
+    scope: "write",
     mcp_tool: "manage-types",
-    summary: "Delete a type (`?detach=true` if another type lists it as a parent).",
+    summary: "Delete a type (`?detach=true` if another type lists it as a parent). A write key may delete only a type no record uses; the rest needs admin.",
+    vaultWide: true,
   },
 ];
 
 const VERB_RANK: Record<McpToolVerb, number> = { read: 0, write: 1, admin: 2 };
 
-/** Return endpoints permitted for the caller's access level (`read` omits write/admin; `write` omits admin). */
-export function endpointsForLevel(level: McpToolVerb): ApiEndpointEntry[] {
+/**
+ * The endpoints a key may call: `read` omits write and admin, `write` omits admin, and a key held to some tags
+ * omits the routes that act on the whole vault (routing refuses them to it).
+ */
+export function endpointsForLevel(level: McpToolVerb, tagScoped = false): ApiEndpointEntry[] {
   const rank = VERB_RANK[level];
-  return API_ENDPOINTS.filter((ep) => VERB_RANK[ep.scope] <= rank);
+  return API_ENDPOINTS.filter((ep) => VERB_RANK[ep.scope] <= rank && !(tagScoped && ep.vaultWide));
 }
 
 /** Determine whether the caller explicitly asked for JSON (`?format=json` or `Accept: application/json`). */
@@ -382,7 +393,7 @@ export async function handleApiBrief(
     docs: docsCtx.origin ? { origin: docsCtx.origin, version: docsCtx.version } : null,
   });
 
-  const endpoints = endpointsForLevel(level);
+  const endpoints = endpointsForLevel(level, tagScope.raw !== null);
   const docsOrigin = docsCtx.origin ? docsCtx.origin.replace(/\/+$/, "") : null;
   const scriptsDocsUrl = docsOrigin ? `${docsOrigin}/docs/build/scripts/` : null;
   const llmsTxtUrl = docsOrigin ? `${docsOrigin}/llms.txt` : null;

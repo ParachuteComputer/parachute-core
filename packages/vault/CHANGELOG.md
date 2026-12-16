@@ -11,7 +11,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `Accept: application/json` or `?format=json` (`Vary: Accept`). Needs read; scope-filtered like MCP's tool list.
   Built in `core/src/rest/api-brief.ts` from the vault projection and `projectionToMarkdown`.
 - REST errors with an `error_type` gain `docs` (`withRestErrorDocs`, the same `REFUSAL_DOCS` map MCP uses), from the
-  docs context a door registers with `setRestDocs` (the box: `boxDocs()`). The 428 `precondition_required` gains a
+  docs context a door registers with `setRestDocs` (the box: `boxDocs()`). A restore's 428 `precondition_required` gains a
   `hint`.
 - Unknown query parameters on `GET` records/notes/types/tags/vault/find-path answer with an `unknown_parameter`
   warning in `X-Parachute-Warnings` (`did_you_mean`); unknown JSON body keys on record/note create and update,

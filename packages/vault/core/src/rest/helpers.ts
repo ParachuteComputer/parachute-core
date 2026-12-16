@@ -306,7 +306,7 @@ export function conflictResponse(e: any): Response | null {
         error_type: "precondition_required",
         note_id: e.note_id,
         message: e.message,
-        hint: "re-read the note and pass its `updatedAt` as `if_updated_at`, or pass `force: true`",
+        hint: "re-read the note and pass its `updatedAt` as `if_updated_at`",
       },
       428,
     );
