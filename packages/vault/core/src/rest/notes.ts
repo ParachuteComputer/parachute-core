@@ -22,7 +22,6 @@ import {
   parseHistorySelector,
   projectHistoryRow,
 } from "../history-import.js";
-import { projectHistoryProvenance } from "../history-visibility.js";
 import { headOf, withValidators } from "../http-validators.js";
 import { anyTermsQuery, anyWordFallbackQuery } from "../hybrid.js";
 import {
@@ -2263,6 +2262,19 @@ async function handleNotesInner(
       if (typeof body.path !== "string") {
         return json({ error: "path must be a string", error_type: "invalid_request", field: "path" }, 400);
       }
+      // T-685 P2: reject NUL bytes and C0/DEL control characters in attachment `path` (matching POST /api/records).
+      if (/[\u0000-\u001f\u007f]/.test(body.path)) {
+        const reason = body.path.includes("\0") ? "contains a NUL byte" : "contains a control character";
+        return json(
+          {
+            error: `Invalid path: ${reason}`,
+            error_type: "invalid_path",
+            field: "path",
+            reason,
+          },
+          400,
+        );
+      }
       if (body.original_name !== undefined && body.original_name !== null && typeof body.original_name !== "string") {
         return json(
           { error: "original_name must be a string", error_type: "invalid_request", field: "original_name", hint: "the file's name as uploaded, e.g. \"budget.pdf\"" },
@@ -2703,6 +2715,17 @@ async function handleNotesInner(
       if (sub === "/versions" && method === "GET") return json({ versions: [], total: 0 });
       if (method === "GET" || (sub === "/restore" && method === "POST")) return json({ error: "Not found", error_type: "not_found" }, 404);
     }
+    // T-685 P0: a tag-scoped key (a grant or a pin answered above) reads and restores no history. Versions don't record
+    // the tags they had then, so one saved before the record entered the key's scope (private, or untagged) would leak.
+    if (tagScope.allowed !== null && (method === "GET" || (sub === "/restore" && method === "POST"))) {
+      return json({
+        error: "Forbidden",
+        error_type: "tag_scope_violation",
+        message: "A tag-scoped key can't read or restore earlier versions: versions don't record the tags they had then.",
+        hint: "use a key without scoped_tags to read or restore history",
+        ...(tagScope.raw ? { scoped_tags: tagScope.raw } : {}),
+      }, 403);
+    }
     if (sub === "/versions") {
       if (method === "GET") {
         const parsedLimit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
@@ -2710,7 +2733,7 @@ async function handleNotesInner(
         const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0);
         const versions = await store.listNoteVersions(id, { limit, offset });
         const total = await store.countNoteVersions(id);
-        return json({ versions: versions.map(row => projectHistoryProvenance(projectHistoryRow(row), tagScope.allowed !== null)), total });
+        return json({ versions: versions.map(row => projectHistoryRow(row)), total });
       }
       if (method === "DELETE") {
         const result = await store.eraseNoteHistory(id, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
@@ -2721,7 +2744,7 @@ async function handleNotesInner(
       if (!/^\d+$/.test(importMatch[1]!) || !Number.isSafeInteger(index) || index < 0) return json({ error: "Invalid import_ix", error_type: "invalid_request" }, 400);
       try {
         const version = getImportedVersion(db, id, index);
-        return version ? json(projectHistoryProvenance(projectHistoryRow(version), tagScope.allowed !== null)) : json({ error: "Not found", error_type: "not_found", origin: "git-import", import_ix: index }, 404);
+        return version ? json(projectHistoryRow(version)) : json({ error: "Not found", error_type: "not_found", origin: "git-import", import_ix: index }, 404);
       } catch (e) {
         const response = conflictResponse(e);
         if (response) return response;
@@ -2732,7 +2755,7 @@ async function handleNotesInner(
       if (!/^\d+$/.test(verMatch[1]!) || !Number.isInteger(ix) || ix < 0) return json({ error: "Invalid version_ix", error_type: "invalid_request" }, 400);
       try {
         const version = await store.getNoteVersion(id, ix);
-        return version ? json(projectHistoryProvenance(version, tagScope.allowed !== null)) : json({ error: "Not found", error_type: "not_found" }, 404);
+        return version ? json(version) : json({ error: "Not found", error_type: "not_found" }, 404);
       } catch (e) {
         const response = conflictResponse(e);
         if (response) return response;

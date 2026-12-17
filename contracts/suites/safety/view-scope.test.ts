@@ -16,6 +16,14 @@ let scoped: string;
 let inScope: string;
 let outOfScope: string;
 
+/** MCP history for `ref`: the result, or the tool's refusal ({error_type, ...}), or what it threw. */
+async function history(c: Awaited<ReturnType<typeof mcp>>, ref: string): Promise<any> {
+  return c.call("query-notes", { versions: { note_id: ref } }).then(
+    (x) => x,
+    (e) => (e as { refusal?: unknown }).refusal ?? { error: (e as Error).message },
+  );
+}
+
 beforeAll(async () => {
   inScope = await note(`${R}/visible`, `a visible note ${R}`, [MINE]);
   outOfScope = await note(`${R}/hidden`, `a hidden note ${SECRET}`, [OTHER]);
@@ -167,9 +175,11 @@ describe("a hidden note changes nothing about how a reference resolves", () => {
     expect(r.status).toBe(201);
     const c = await mcp(`${services().vaultViaHub}/mcp`, scoped);
     try {
+      // A tag-scoped pass reads no history (T-685, history-scope.test.ts), so reaching the visible note shows as the
+      // scope refusal; a reference that matches nothing it can see answers not_found instead.
       for (const id of [inScope, ref]) {
-        const h = await c.call("query-notes", { versions: { note_id: id } });
-        expect(Array.isArray(h?.versions)).toBe(true);
+        const h = await history(c, id);
+        expect(h?.error_type).toBe("tag_scope_violation");
       }
     } finally {
       await c.close();
@@ -187,8 +197,8 @@ describe("a hidden note changes nothing about how a reference resolves", () => {
         must(v.status === 200 && v.text.includes(`the visible note titled ${ref}`), `/view: ${what} blocked the visible note titled "${ref}" (status ${v.status})`);
         const q = await c.call("query-notes", { id: ref }).then((x) => x, (e) => ({ error: (e as Error).message }));
         must(q?.id === visible, `MCP: ${what} blocked the visible note titled "${ref}": ${JSON.stringify(q).slice(0, 200)}`);
-        const h = await c.call("query-notes", { versions: { note_id: ref } }).then((x) => x, (e) => ({ error: (e as Error).message }));
-        must(h && !h.error && Array.isArray(h.versions), `MCP history: ${what} blocked the visible note titled "${ref}": ${JSON.stringify(h).slice(0, 200)}`);
+        const h = await history(c, ref);
+        must(h?.error_type === "tag_scope_violation", `MCP history: ${what} blocked the visible note titled "${ref}": ${JSON.stringify(h).slice(0, 200)}`);
       }
     } finally {
       await c.close();
@@ -259,8 +269,8 @@ describe("a hidden note at a case-variant path doesn't hide the visible note at 
         must(v.status === 200 && !v.text.includes(SECRET), `/view (${order}): a hidden case-variant note hid the visible ${ref} (status ${v.status})`);
         const q = await c.call("query-notes", { id: ref }).then((x) => x, (e) => ({ error: (e as Error).message }));
         must(q?.id === visible, `MCP (${order}): a hidden case-variant note hid the visible ${ref}: ${JSON.stringify(q).slice(0, 200)}`);
-        const h = await c.call("query-notes", { versions: { note_id: ref } }).then((x) => x, (e) => ({ error: (e as Error).message }));
-        must(h && !h.error && Array.isArray(h.versions), `MCP history (${order}): a hidden case-variant note hid the visible ${ref}: ${JSON.stringify(h).slice(0, 200)}`);
+        const h = await history(c, ref);
+        must(h?.error_type === "tag_scope_violation", `MCP history (${order}): a hidden case-variant note hid the visible ${ref}: ${JSON.stringify(h).slice(0, 200)}`);
       }
     } finally {
       await c.close();

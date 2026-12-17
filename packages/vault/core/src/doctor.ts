@@ -77,7 +77,7 @@ import { BUILTINS, builtinOf, validateBuiltinRecord } from "./builtin-types.js";
 import { historyTablesPresent, deletedHistoryStats, historyStorageStats, topNotesByHistoryBytes, readBlobContent, HistoryDeltaOrphanError } from "./history.js";
 import { readCompactStates, type CompactState } from "./history-compact-state.js";
 import { loadTagHierarchy, findHierarchyCycles, nearName } from "./tag-hierarchy.js";
-import { loadSchemaConfig } from "./schema-defaults.js";
+import { loadSchemaConfig, resolveNoteSchemas, validateNote, type ResolvedSchemas } from "./schema-defaults.js";
 import { listIndexedFields, findUnusedIndexedFields, pruneOrphanedIndexedFields, INDEXED_FIELD_LIMIT, type IndexedField } from "./indexed-fields.js";
 import { tagKinds, typeKindReport } from "./tag-kind.js";
 import { pathTitle } from "./paths.js";
@@ -153,7 +153,25 @@ export type DoctorFindingType =
   | "near_names"
   | "indexed_field_limit"
   | "record_fails_type"
-  | "frozen_links";
+  | "frozen_links"
+  | "schema_drift"
+  | "orphaned_asset";
+
+/** A file present on disk under a vault's `assets/` directory (provided by the door for deep scans). */
+export interface AssetFileEntry {
+  /** Canonical `/`-separated path relative to the vault's `assets/` root. */
+  relPath: string;
+  /** File size in bytes. */
+  size: number;
+  /** Last modification timestamp in milliseconds since Unix epoch. */
+  mtimeMs: number;
+}
+
+/** Default grace window for unreferenced files in `assets/` (1 hour, matching FRESH_UPLOAD_WINDOW_MS). */
+export const ORPHAN_ASSET_GRACE_MS = 60 * 60 * 1000;
+
+/** Bound on records validated for schema enum/strict drift per doctor scan. */
+const SCHEMA_DRIFT_SCAN_CAP = 50_000;
 
 export type DoctorSeverity = "error" | "warning" | "info";
 
@@ -204,6 +222,12 @@ export interface DoctorScanOpts {
   history_after?: string;
   history_max_blobs?: number;
   history_budget_ms?: number;
+  /** Door-supplied callback listing files under the vault's `assets/` folder (checked when `deep: true`). */
+  listAssetFiles?: () => AssetFileEntry[];
+  /** Grace window (ms) before flagging an unreferenced `assets/` file (default: 1 hour). */
+  orphanAssetGraceMs?: number;
+  /** Clock override (ms) for deterministic orphan-asset grace checks. */
+  nowMs?: number;
 }
 
 /** Cap on exemplar note IDs embedded in a finding's `detail` (vault#552 — keep report bodies bounded). */
@@ -237,6 +261,8 @@ interface TagSnapshot {
   /** Keys declared as an enum on ANY tag's schema (vault#570), vault-wide. */
   enumFieldKeys: Set<string>;
   declared: Map<string, DeclaredFieldInfo[]>;
+  /** Full resolved schema config loaded once for enum/strict drift checks. */
+  schemas: ResolvedSchemas;
 }
 
 function loadTagSnapshot(db: Database, allowedTags: Set<string> | null): TagSnapshot {
@@ -260,7 +286,7 @@ function loadTagSnapshot(db: Database, allowedTags: Set<string> | null): TagSnap
       if (Array.isArray(spec?.enum) && spec.enum.length > 0) enumFieldKeys.add(key);
     }
   }
-  return { allTags: new Set(kinds.keys()), allowedTypeNames, enumFieldKeys, declared: declaredFields(db, allowedTags) };
+  return { allTags: new Set(kinds.keys()), allowedTypeNames, enumFieldKeys, declared: declaredFields(db, allowedTags), schemas: loadSchemaConfig(db) };
 }
 
 /** Field name → [type, its declared data type, whether it declares an enum] for every type (in scope) that declares it. */
@@ -420,6 +446,7 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
     ...(allowedTags === null ? scanFrozenLinks(db) : []),
     ...(indexedCount !== null ? scanIndexedFieldLimit(db, indexedCount) : []),
     ...scanRecordFailsType(db, allowedTags),
+    ...buildSchemaDriftFindings(noteScan.schemaDrift, noteScan.schemaDriftCapped),
   ];
 
   const audit = opts?.deep ? auditHistoryBlobs(db, opts.history_after, opts.history_max_blobs, opts.history_budget_ms) : undefined;
@@ -427,6 +454,18 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
     subject: "history content audit page",
     detail: `Checked ${audit.checked} blob(s); ${audit.corrupt} corrupt. ${audit.complete ? "End of scan reached." : "Incomplete: continue with next_after."} Examples: ${audit.examples.join(", ") || "none"}.`,
     remedy: "Continue incomplete scans with history_after=next_after. For snapshot-level assurance, audit a consistent backup. Preserve backups and investigate corruption; this audit never repairs or erases history." });
+  // Asset files belong to the whole vault (their names carry upload names): only an unrestricted scan lists them.
+  // Only on the first page of a deep audit (no history_after), so paging through history doesn't walk assets/ again.
+  if (opts?.deep && opts.listAssetFiles && allowedTags === null && opts.history_after === undefined) {
+    findings.push(
+      ...scanOrphanedAssets(
+        db,
+        opts.listAssetFiles,
+        opts.orphanAssetGraceMs ?? ORPHAN_ASSET_GRACE_MS,
+        opts.nowMs ?? Date.now(),
+      ),
+    );
+  }
 
   const errors = findings.filter((f) => f.severity === "error").length;
   const warnings = findings.filter((f) => f.severity === "warning").length;
@@ -835,6 +874,15 @@ interface RefCandidateList {
   vals: (string | string[])[];
 }
 
+interface SchemaDriftBucket {
+  schema: string;
+  field: string;
+  count: number;
+  hasStrict: boolean;
+  reasons: Set<string>;
+  exemplars: string[];
+}
+
 interface NoteScanResult {
   indexedTrackers: IndexedFieldTracker[];
   deadMeta: Map<string, DeadMetaBucket>;
@@ -845,6 +893,10 @@ interface NoteScanResult {
   refCandidates: Map<string, RefCandidateList>;
   /** Undeclared key → (allowed type name → count of in-scope notes holding `key` and carrying that type). */
   undeclaredKeyTypeCounts: Map<string, Map<string, number>>;
+  /** User-type enum/strict drift aggregated per (schema, field). */
+  schemaDrift: Map<string, SchemaDriftBucket>;
+  /** True when more records had enum/strict rules than SCHEMA_DRIFT_SCAN_CAP: counts are a lower bound. */
+  schemaDriftCapped: boolean;
 }
 
 /**
@@ -894,6 +946,31 @@ function scanNotesSinglePass(
   const refCandidates = new Map<string, RefCandidateList>();
   const undeclaredKeyTypeCounts = new Map<string, Map<string, number>>();
   const minIdByJsonType = new Map<string, Map<string, string>>();
+  const schemaDrift = new Map<string, SchemaDriftBucket>();
+
+  // Precompute which user types (including via inheritance) have at least one `enum` or `strict` field
+  // so the per-note scan skips `validateNote` entirely for unconstrained types and vaults.
+  const constrainedTypes = new Set<string>();
+  const hasConstraint = (fields: Record<string, { strict?: boolean; enum?: string[] }>): boolean =>
+    Object.values(fields).some((f) => f.strict === true || (Array.isArray(f.enum) && f.enum.length > 0));
+  for (const typeName of tags.allowedTypeNames) {
+    if (builtinOf(typeName)) continue;
+    const resolved = resolveNoteSchemas(tags.schemas, { tags: [typeName] });
+    for (const [_, entry] of resolved.mergedFields) {
+      if (builtinOf(entry.sourceTag)) continue;
+      if (allowedTags && !allowedTags.has(entry.sourceTag)) continue;
+      if (entry.spec.strict === true || (Array.isArray(entry.spec.enum) && entry.spec.enum.length > 0)) {
+        constrainedTypes.add(typeName);
+        break;
+      }
+    }
+  }
+  const defaultFields = tags.schemas.tagToFields.get("_default");
+  const defaultHasConstraint =
+    Boolean(defaultFields && hasConstraint(defaultFields) && (!allowedTags || allowedTags.has("_default")));
+  const checkSchemaDrift = constrainedTypes.size > 0 || defaultHasConstraint;
+  let schemaDriftChecked = 0;
+  let schemaDriftCapped = false;
 
   // Keys that can never trigger `declared_reference_gap`.
   const skipRefKeys = new Set<string>();
@@ -915,6 +992,8 @@ function scanNotesSinglePass(
       byTitle,
       refCandidates,
       undeclaredKeyTypeCounts,
+      schemaDrift,
+      schemaDriftCapped: false,
     };
   }
 
@@ -967,9 +1046,52 @@ function scanNotesSinglePass(
       if (dt) addLookupKey(byTitle, dt.toLowerCase(), id);
     }
 
-    if (!parsed) continue;
-
     const nTypes = inShapes ? noteTypes.get(id) : undefined;
+
+    const driftCandidate = inShapes && checkSchemaDrift &&
+      (defaultHasConstraint || (nTypes !== undefined && nTypes.some((t) => constrainedTypes.has(t))));
+    if (driftCandidate && schemaDriftChecked >= SCHEMA_DRIFT_SCAN_CAP) schemaDriftCapped = true;
+    else if (driftCandidate) {
+      schemaDriftChecked++;
+      const status = validateNote(tags.schemas, {
+        path: row.path ?? null,
+        tags: nTypes ?? [],
+        metadata: parsed ?? {},
+      });
+      if (status && status.warnings.length > 0) {
+        const seenKeysForNote = new Set<string>();
+        for (const w of status.warnings) {
+          if (w.reason === "schema_conflict" || w.reason === "near_name") continue;
+          if (w.reason !== "enum_mismatch" && w.strict !== true) continue;
+          if (builtinOf(w.schema)) continue;
+          if (allowedTags && !allowedTags.has(w.schema)) continue;
+          const bKey = `${w.schema}\u0000${w.field}`;
+          let bucket = schemaDrift.get(bKey);
+          if (!bucket) {
+            bucket = {
+              schema: w.schema,
+              field: w.field,
+              count: 0,
+              hasStrict: false,
+              reasons: new Set(),
+              exemplars: [],
+            };
+            schemaDrift.set(bKey, bucket);
+          }
+          if (!seenKeysForNote.has(bKey)) {
+            seenKeysForNote.add(bKey);
+            bucket.count++;
+            if (bucket.exemplars.length < MAX_EXEMPLARS) {
+              bucket.exemplars.push(row.path ?? id);
+            }
+          }
+          if (w.strict === true) bucket.hasStrict = true;
+          bucket.reasons.add(w.reason);
+        }
+      }
+    }
+
+    if (!parsed) continue;
 
     for (const [key, value] of Object.entries(parsed)) {
       // 1. General-scope checks: mixed_type_indexed_field + dead_tag_metadata_reference
@@ -1077,7 +1199,90 @@ function scanNotesSinglePass(
     byTitle,
     refCandidates,
     undeclaredKeyTypeCounts,
+    schemaDrift,
+    schemaDriftCapped,
   };
+}
+
+function buildSchemaDriftFindings(schemaDrift: Map<string, SchemaDriftBucket>, capped: boolean): DoctorFinding[] {
+  if (schemaDrift.size === 0) return [];
+  const sorted = [...schemaDrift.values()].sort(
+    (a, b) => (a.schema < b.schema ? -1 : a.schema > b.schema ? 1 : a.field < b.field ? -1 : a.field > b.field ? 1 : 0),
+  );
+  return sorted.map((b) => {
+    const reasons = [...b.reasons].sort().join(", ");
+    const strictNote = b.hasStrict ? "; strict: true — writes will fail 422 until fixed" : "";
+    return {
+      type: "schema_drift" as const,
+      severity: "warning" as const,
+      subject: `${b.schema}.${b.field}`,
+      detail: `${plural(b.count, "record")} of type "${b.schema}" violate field "${b.field}" (${reasons}${strictNote}). Example record(s): ${b.exemplars.join(", ")}${b.count > b.exemplars.length ? ", …" : ""}.${capped ? ` The scan stopped after ${SCHEMA_DRIFT_SCAN_CAP} records, so this is a lower bound; conformance gives the full count.` : ""}`,
+      remedy: `Check full scope with POST /api/types/${encodeURIComponent(b.schema)}/conformance ({"fields": ...}), then fix records via update-record or POST /api/types/${encodeURIComponent(b.schema)}/migrate (manage-types {action: "migrate"}).`,
+    };
+  });
+}
+
+/** One spelling per file: `/`, no empty or `.` segments, `..` resolved (older or imported rows may write `a/./b.png`). */
+function normalizeAssetRelPath(raw: string): string {
+  const out: string[] = [];
+  for (const seg of raw.replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  return out.join("/");
+}
+
+function scanOrphanedAssets(
+  db: Database,
+  listAssetFiles: () => AssetFileEntry[],
+  graceMs: number,
+  nowMs: number,
+): DoctorFinding[] {
+  const rows = db.prepare("SELECT path, metadata FROM attachments").all() as {
+    path: string;
+    metadata: string | null;
+  }[];
+  const referenced = new Set<string>();
+  for (const row of rows) {
+    let released = false;
+    if (row.metadata) {
+      try {
+        released = JSON.parse(row.metadata)?.file_released === true;
+      } catch {}
+    }
+    if (released) continue;
+    // Lower-cased too: on a case-insensitive disk `A.PNG` in a row is the file `a.png`. Erring toward "referenced" is safe.
+    const key = normalizeAssetRelPath(row.path);
+    referenced.add(key);
+    referenced.add(key.toLowerCase());
+  }
+
+  const orphans: AssetFileEntry[] = [];
+  for (const entry of listAssetFiles()) {
+    const norm = normalizeAssetRelPath(entry.relPath);
+    if (!norm || referenced.has(norm) || referenced.has(norm.toLowerCase())) continue;
+    if (nowMs - entry.mtimeMs < graceMs) continue;
+    orphans.push({ ...entry, relPath: norm });
+  }
+  if (orphans.length === 0) return [];
+
+  orphans.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  const totalBytes = orphans.reduce((sum, f) => sum + f.size, 0);
+  const examples = orphans.slice(0, MAX_EXEMPLARS).map((f) => `${f.relPath} (${f.size} B)`);
+  const graceLabel =
+    graceMs >= 60 * 60 * 1000 && graceMs % (60 * 60 * 1000) === 0
+      ? `${graceMs / (60 * 60 * 1000)} hour(s)`
+      : `${Math.round(graceMs / 1000)}s`;
+  return [
+    {
+      type: "orphaned_asset",
+      severity: "warning",
+      subject: plural(orphans.length, "orphaned asset file"),
+      detail: `${plural(orphans.length, "unreferenced file")} in assets/ (${totalBytes} bytes) older than ${graceLabel} have no attachment row (e.g. left by an interrupted upload or crash): ${examples.join(", ")}${orphans.length > examples.length ? ", …" : ""}.`,
+      remedy: "No attachment row points to these files, but older notes may link one from their body (`/api/storage/<path>`): search the vault for a file's name before deleting it. To attach one to a record, upload it again.",
+    },
+  ];
 }
 
 // ---------------------------------------------------------------------------

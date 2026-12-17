@@ -85,8 +85,11 @@ async function observe(token: string, made: Made[], word: string, prefix: string
       for (const l of linkEdges(m.id, g.body.links)) if (l.targetId) linked.push(l.sourceId, l.targetId);
       tagLeak.push(...(g.body.tags ?? []));
     }
+    // Since T-685 a tag-scoped pass reads no history (403 tag_scope_violation, safety/history-scope.test.ts); the
+    // pinned code still lists it. Either way a note the pass can't see answers 404 and never shows its versions.
     const v = await api.get(`/notes/${m.id}/versions`);
-    expect([200, 404]).toContain(v.status);
+    expect([200, 403, 404]).toContain(v.status);
+    if (v.status === 403) expect(v.body.error_type).toBe("tag_scope_violation");
     if (v.status === 200 && v.body.total > 0) versions.push(m.id);
   }
   add("get", got);
@@ -121,7 +124,9 @@ describe("access with tag-scoped passes (today)", () => {
             for (const [path, ids] of Object.entries(seen)) {
               // Links may only ever name visible notes; the other paths must show exactly the visible ones.
               // Every note links to every other, so two visible notes means links were seen, and none were hidden.
-              if (path === "links") {
+              // History shows only visible notes, or none at all (a tag-scoped pass reads no history since T-685).
+              if (path === "versions") expect({ pass: sub, hidden: [...ids].filter((id) => !expected.includes(id)) }).toEqual({ pass: sub, hidden: [] });
+              else if (path === "links") {
                 expect([...ids].every((id) => expected.includes(id))).toBe(true);
                 if (expected.length >= 2) expect(ids.size).toBeGreaterThanOrEqual(2);
               }

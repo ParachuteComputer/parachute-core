@@ -6,6 +6,27 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Security (T-685 round 5b: tag-scoped keys read no history; no schema change)
+- REST `GET /notes|records/:id/versions`, `/versions/:ix`, `/imports/:ix` and `POST /restore` answer
+  `403 {error_type: "tag_scope_violation", message, hint, scoped_tags}` when `tagScope.allowed` is set and no grant or
+  skills pin applies (those keep `noHistory`: empty list, 404). MCP `query-notes`/`query-records` `{versions}` return
+  the same `tag_scope_violation` refusal. `note_versions` stores no per-version tags, so a version from before the
+  record entered the key's scope could otherwise be read or restored. Hidden records still answer 404.
+
+### Fixed (T-685 round 5b)
+- `GET /api` `shapes.paging`: stop when a page is empty or shorter than the limit applied (at most 1000, `limit_clamped`); `next_cursor` is a watermark, never null. The brief
+  lists `POST /api/types/:name/conformance` and a `migrate` write shape with every `transform.kind`.
+- Migrate: a missing/unknown `transform.kind` throws `MigrateRequestError` with the valid kinds in `hint` (REST 400).
+  `GET` on `/types/:name/migrate` and `/conformance`: 405 with `Allow: POST`.
+- `POST /notes/:id/attachments`: a `path` with C0 control characters or DEL is 400 `invalid_path`;
+  `confineAssetPath` refuses such paths too.
+- `doctor`: new `schema_drift` warning (user-type `enum`/`strict` violations, one finding per type and field, at most
+  50,000 records validated, only types that declare such a rule); with `deep: true` and an unrestricted session, new
+  `orphaned_asset` warning for `assets/` files older than one hour with no attachment row (the door supplies
+  `listAssetFiles`).
+- CLI: `EACCES`/`EPERM`/`EROFS` and SQLite can't-open errors in `vault new` (`create`), `vault export` and the legacy
+  layout migration print one line naming the path and exit 1.
+
 ### Changed (T-685: `parachute/applet` writes need admin; no schema change)
 - `parachute/applet` moves from the builder class to the admin class, as `parachute/skill`. Without unscoped admin
   (`skillAuthority` `caller-may` or `owner-below-door`), create, update, retype into or out of, delete, forget, tag,

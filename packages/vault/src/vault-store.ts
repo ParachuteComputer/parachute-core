@@ -7,7 +7,7 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  */
 
 import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
-import { releaseAssetIfUnheld } from "./asset-paths.ts";
+import { listAssetFiles, releaseAssetIfUnheld } from "./asset-paths.ts";
 import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -352,6 +352,8 @@ export function getVaultStore(name: string): SqliteStore {
         releaseAttachmentFile: (path) => {
           if (releaseAssetIfUnheld(db, assetsDir(name), path)) invalidateUsageCache(name);
         },
+        // T-685: let `doctor({ deep: true })` scan `assets/` for unreferenced orphan files.
+        listAssetFiles: () => listAssetFiles(assetsDir(name)),
         // T-668 Phase 2.3 (Gate G7): the outbox row is written on this connection inside the record's transaction,
         // then the drain is woken; its timer runs after the transaction has committed (or rolled back, leaving no row).
         onNotification: (event) => {

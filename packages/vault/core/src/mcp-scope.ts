@@ -37,7 +37,6 @@ import {
   tagVisibleInScope,
 } from "./rest/scope.js";
 import { queryAsksForSkills, skillsHiddenForPin } from "./skills-rev.js";
-import { projectHistoryProvenance } from "./history-visibility.js";
 import { getNoteTags, getVaultMap, getVaultStats, groupsByTypeName } from "./notes.js";
 import { narrowLinkWarningsForVisibility } from "./wikilinks.js";
 import { mergeTypesIntoTags, parseTypeListParam } from "./tag-kind.js";
@@ -343,6 +342,13 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
     return next;
   };
 
+  const forbidden = (msg: string): unknown => ({
+    error: "Forbidden",
+    error_type: "tag_scope_violation",
+    message: `${msg}${rawTags ? ` (token tag-allowlist: ${rawTags.join(", ")})` : ""}`,
+    ...(rawTags ? { scoped_tags: rawTags } : {}),
+  });
+
   const isAggregateRow = (r: unknown): boolean =>
     r !== null && typeof r === "object" && !Array.isArray(r)
     && "group" in r && "value" in r && !("id" in r) && !("tags" in r);
@@ -372,6 +378,14 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
         const v = (params as any).versions;
         if (v.version_ix !== undefined || v.import_ix !== undefined || v.origin !== undefined) return { error: "Version not found", error_type: "not_found", id: historyId };
         return { versions: [], total: 0 };
+      }
+      // T-685 P0: tag-scoped keys cannot read version history because revisions do not yet record historical tags.
+      // Let incompatible parameter combos (e.g. `{id, versions}`) reach core's loud `invalid_query` validation first.
+      const hasIncompatibleWithVersions = ["search", "near", "cursor", "aggregate", "semantic", "id"].some(
+        (k) => (params as any)[k] !== undefined,
+      );
+      if (allowed && !hasIncompatibleWithVersions) {
+        return forbidden("query-notes versions: version history is not available to tag-scoped keys because revisions do not yet record historical tags");
       }
     }
     // vault#738 review: scope before any note-dependent resolution/error
@@ -458,10 +472,7 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
         return { error: "Note not found", error_type: "not_found", id };
       }
       if (allowed) {
-        if ("versions" in result && Array.isArray(result.versions)) {
-          return { ...result, versions: result.versions.map(row => projectHistoryProvenance(row, true)) };
-        }
-        return projectHistoryProvenance(result, true);
+        return forbidden("query-notes versions: version history is not available to tag-scoped keys because revisions do not yet record historical tags");
       }
       return result;
     }
@@ -655,13 +666,6 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
   // operations (`update-tag`, `delete-tag`, `rename-tag`, `merge-tags`) gate
   // on the tag name(s) themselves; note operations gate on the prospective
   // tag set.
-
-  const forbidden = (msg: string): unknown => ({
-    error: "Forbidden",
-    error_type: "tag_scope_violation",
-    message: `${msg}${rawTags ? ` (token tag-allowlist: ${rawTags.join(", ")})` : ""}`,
-    ...(rawTags ? { scoped_tags: rawTags } : {}),
-  });
 
   // migrate (0.9.2) rewrites every record carrying the type, including ones
   // outside the allowlist, and its plan lists them: vault-wide, refused for tag-scoped sessions.

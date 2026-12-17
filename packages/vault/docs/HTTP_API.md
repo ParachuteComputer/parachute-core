@@ -1955,8 +1955,9 @@ note nor history (a deleted note is not refused for its types: those that fail a
 A `version_ix` is a stable bookmark **only within a lineage** (an erase
 restarts it at 0). Deleted-note history is readable only by an unscoped REST
 session using the note's id and is **not readable over MCP at all**. Scoped
-sessions get the ordinary 404 for deleted notes. A later tag grant exposes
-earlier versions too, just as it exposes the live note.
+sessions get the ordinary 404 for deleted notes. A tag-scoped session reads and restores no history of a live note
+either (T-685): versions, version and import reads and restore answer `403 tag_scope_violation`, because versions
+don't record the tags a note had then. A note it can't see still answers 404.
 
 Malformed version indices return 400 `invalid_request`; restore without
 `version_ix` returns 400 `missing_required_field`. Insufficient permission

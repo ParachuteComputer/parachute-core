@@ -3974,7 +3974,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             ...(onStrictBypass ? { onStrictBypass } : {}),
           });
         } catch (e) {
-          if (e instanceof MigrateRequestError) throw structuredError(e.message, { error_type: "invalid_request", field: e.field });
+          if (e instanceof MigrateRequestError) throw structuredError(e.message, { error_type: "invalid_request", field: e.field, ...(e.hint ? { hint: e.hint } : {}) });
           throw e;
         }
       },

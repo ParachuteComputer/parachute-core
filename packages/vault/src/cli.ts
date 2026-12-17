@@ -184,9 +184,41 @@ if (args[0] === "vault") {
 // No-op when no legacy paths exist. Skipped for `help` and `version`, which
 // are expected to produce *only* their documented output — and because scripts
 // piping `parachute-vault --version` shouldn't get migration chatter on stderr.
+/** Format EACCES / EROFS / EPERM / read-only SQLite errors into a crisp one-line CLI refusal naming the path. */
+function formatFsWriteError(err: unknown, action: string, fallbackPath: string): string | null {
+  const e = err as { code?: string; path?: string; message?: string } | null;
+  const code = typeof e?.code === "string" ? e.code : "";
+  const msg = typeof e?.message === "string" ? e.message : "";
+  const target = typeof e?.path === "string" && e.path ? e.path : fallbackPath;
+  if (code === "EROFS") {
+    return `Cannot ${action}: "${target}" is on a read-only filesystem (EROFS).`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `Cannot ${action}: permission denied writing to "${target}" (${code}). Check directory permissions and try again.`;
+  }
+  if (
+    code === "SQLITE_CANTOPEN" ||
+    code === "SQLITE_READONLY" ||
+    code === "SQLITE_PERM" ||
+    /unable to open database file|readonly database/i.test(msg)
+  ) {
+    return `Cannot ${action}: "${target}" is not writable (${code || "EACCES"}). Check directory permissions and try again.`;
+  }
+  return null;
+}
+
 const SKIP_MIGRATION = new Set(["help", "--help", "-h", "version", "--version", "-v"]);
 if (!SKIP_MIGRATION.has(command)) {
-  migrateFromLegacyLayout();
+  try {
+    migrateFromLegacyLayout();
+  } catch (err) {
+    const fsMsg = formatFsWriteError(err, "migrate legacy vault layout", CONFIG_DIR);
+    if (fsMsg) {
+      console.error(fsMsg);
+      process.exit(1);
+    }
+    throw err;
+  }
 }
 
 switch (command) {
@@ -1091,21 +1123,24 @@ async function cmdCreate(args: string[]) {
     process.exit(1);
   }
 
-  ensureConfigDirSync();
-  const wasFirst = listVaults().length === 0;
-  const credential = await createVault(name, {
-    ...(noMirror ? { enableMirror: false } : {}),
-    ...(mintVerb ? { mintVerb } : {}),
-    ...(description !== undefined ? { description } : {}),
-  });
-
-  // `--token <bearer>` paste path: the operator supplied their own bearer
-  // instead of minting one. Surface it as the credential token so the
-  // downstream JSON / human / summary copy treats it the same as a minted one.
-  const effectiveToken = pastedToken ?? credential.token;
-  const effectiveGuidance = pastedToken
-    ? "Using the bearer you supplied via --token."
-    : credential.guidance;
+  let credential: Awaited<ReturnType<typeof createVault>>;
+  let wasFirst: boolean;
+  try {
+    ensureConfigDirSync();
+    wasFirst = listVaults().length === 0;
+    credential = await createVault(name, {
+      ...(noMirror ? { enableMirror: false } : {}),
+      ...(mintVerb ? { mintVerb } : {}),
+      ...(description !== undefined ? { description } : {}),
+    });
+  } catch (err) {
+    const fsMsg = formatFsWriteError(err, `create vault "${name}"`, vaultDir(name));
+    if (fsMsg) {
+      console.error(fsMsg);
+      process.exit(1);
+    }
+    throw err;
+  }
 
   // If this is the only vault now, make it the default so unscoped routes
   // (/mcp, /api/*, /oauth/*) target it. Avoids the "single vault named
@@ -1117,11 +1152,18 @@ async function cmdCreate(args: string[]) {
   let setAsDefault = false;
   if (needsDefault) {
     globalConfig.default_vault = name;
-    writeGlobalConfig(globalConfig);
-    setAsDefault = true;
-    defaultNote = wasFirst
-      ? `Set as default vault (unscoped routes will target "${name}")`
-      : `Set as default vault (previous default was missing)`;
+    try {
+      writeGlobalConfig(globalConfig);
+      setAsDefault = true;
+      defaultNote = wasFirst
+        ? `Set as default vault (unscoped routes will target "${name}")`
+        : `Set as default vault (previous default was missing)`;
+    } catch (err) {
+      // The vault exists; only the default couldn't be saved. Say so and carry on (T-685).
+      const fsMsg = formatFsWriteError(err, "save the default vault", CONFIG_DIR);
+      if (!fsMsg) throw err;
+      console.error(`Warning: vault "${name}" was created. ${fsMsg}`);
+    }
   }
 
   // Re-register in services.json so the hub well-known and paraclaw's
@@ -1133,11 +1175,25 @@ async function cmdCreate(args: string[]) {
   // manifest-sourced metadata (displayName, tagline, stripPrefix, installDir)
   // — same shape server boot writes. Warnings go to stderr to keep --json
   // stdout clean for the orchestrator.
-  selfRegister({
-    version: pkg.version,
-    warn: (msg) => console.error(`Warning: ${msg}`),
-    log: () => {}, // CLI create has its own status lines.
-  });
+  try {
+    selfRegister({
+      version: pkg.version,
+      warn: (msg) => console.error(`Warning: ${msg}`),
+      log: () => {}, // CLI create has its own status lines.
+    });
+  } catch (err) {
+    const fsMsg = formatFsWriteError(err, "register the vault with the hub", CONFIG_DIR);
+    if (!fsMsg) throw err;
+    console.error(`Warning: vault "${name}" was created. ${fsMsg}`);
+  }
+
+  // `--token <bearer>` paste path: the operator supplied their own bearer
+  // instead of minting one. Surface it as the credential token so the
+  // downstream JSON / human / summary copy treats it the same as a minted one.
+  const effectiveToken = pastedToken ?? credential.token;
+  const effectiveGuidance = pastedToken
+    ? "Using the bearer you supplied via --token."
+    : credential.guidance;
 
   const endpoint = chooseMcpUrl(name, globalConfig.port || DEFAULT_PORT).url;
 
@@ -3277,6 +3333,11 @@ async function cmdExport(args: string[]) {
         console.error(err.message);
         process.exit(1);
       }
+      const fsMsg = formatFsWriteError(err, `export vault "${vaultName}"`, fullPath);
+      if (fsMsg) {
+        console.error(fsMsg);
+        process.exit(1);
+      }
       throw err;
     }
     return;
@@ -3295,6 +3356,11 @@ async function cmdExport(args: string[]) {
         "collision is resolved in the vault. Re-export without --strict-case-collision to " +
         "auto-disambiguate instead.",
       );
+      process.exit(1);
+    }
+    const fsMsg = formatFsWriteError(err, `export vault "${vaultName}"`, fullPath);
+    if (fsMsg) {
+      console.error(fsMsg);
       process.exit(1);
     }
     throw err;

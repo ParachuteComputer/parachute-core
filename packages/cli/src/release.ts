@@ -107,14 +107,6 @@ export function readRelease(home: string): Release | undefined {
   return r && typeof r.version === "string" ? (r as Release) : undefined;
 }
 
-export function writeRelease(home: string, r: Release): void {
-  mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
-  const path = join(home, RELEASE_FILE);
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(r, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
-}
-
 export class Exit extends Error {
   constructor(
     readonly code: number,
@@ -125,16 +117,61 @@ export class Exit extends Error {
 }
 
 /**
+ * Turn EACCES / EROFS / EPERM / SQLite can't-open errors into a one-line Exit naming the path (T-685). `verb` is what
+ * failed: "write" where only writes happen, "open" where a read may fail too.
+ */
+function fsWriteExit(err: unknown, fallbackPath: string, verb: "write" | "open" = "write"): Exit | null {
+  const e = err as { code?: string; path?: string; message?: string } | null;
+  const code = typeof e?.code === "string" ? e.code : "";
+  const msg = typeof e?.message === "string" ? e.message : "";
+  const target = typeof e?.path === "string" && e.path ? e.path : fallbackPath;
+  if (code === "EROFS") {
+    return new Exit(EXIT.failed, `cannot ${verb} ${target}: read-only filesystem (EROFS)`);
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return new Exit(EXIT.failed, `cannot ${verb} ${target}: permission denied (${code})`);
+  }
+  if (
+    code === "SQLITE_CANTOPEN" ||
+    code === "SQLITE_READONLY" ||
+    code === "SQLITE_PERM" ||
+    /unable to open database file|readonly database/i.test(msg)
+  ) {
+    return new Exit(EXIT.failed, `cannot ${verb} ${target}: ${verb === "write" ? "not writable" : "not readable or not writable"} (${code || "EACCES"})`);
+  }
+  return null;
+}
+
+export function writeRelease(home: string, r: Release): void {
+  const runDir = join(home, "run");
+  const path = join(home, RELEASE_FILE);
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, `${JSON.stringify(r, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (err) {
+    const exit = fsWriteExit(err, path);
+    if (exit) throw exit;
+    throw err;
+  }
+}
+
+/**
  * Run `fn` holding the home's release lock. Every decision about run/release.json is re-read and made under it, so
  * two commands opening an older home at once take one backup, and a catch-up can't overwrite a rollback's state.
  */
 export function withReleaseLock<T>(home: string, fn: () => T, waitMs = 60_000, busy = "another parachute command is backing up or rolling back this home; run this again when it has finished"): T {
-  mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
+  const runDir = join(home, "run");
+  const lockPath = join(home, RELEASE_LOCK);
   let db: Database;
   try {
-    db = takeFileLock(join(home, RELEASE_LOCK), waitMs);
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    db = takeFileLock(lockPath, waitMs);
   } catch (err) {
     if (isLockBusy(err)) throw new Exit(EXIT.held, busy);
+    const exit = fsWriteExit(err, lockPath);
+    if (exit) throw exit;
     throw err;
   }
   try {
@@ -153,10 +190,19 @@ let sharedHold: Database | undefined;
  */
 function holdShared(home: string): void {
   if (sharedHold) return;
-  mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
-  const db = new Database(join(home, RELEASE_LOCK), { create: true });
+  const runDir = join(home, "run");
+  const lockPath = join(home, RELEASE_LOCK);
+  let db: Database;
   try {
-    chmodSync(join(home, RELEASE_LOCK), 0o600);
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    db = new Database(lockPath, { create: true });
+  } catch (err) {
+    const exit = fsWriteExit(err, runDir);
+    if (exit) throw exit;
+    throw err;
+  }
+  try {
+    chmodSync(lockPath, 0o600);
     db.exec("PRAGMA busy_timeout = 60000");
     db.exec("BEGIN");
     db.query("SELECT count(*) FROM sqlite_master").get(); // a read transaction left open: a SHARED lock
@@ -165,6 +211,8 @@ function holdShared(home: string): void {
     if (/locked|busy/i.test(String((err as Error)?.message))) {
       throw new Exit(EXIT.held, "another parachute command is backing up or rolling back this home; run this again when it has finished");
     }
+    const exit = fsWriteExit(err, lockPath);
+    if (exit) throw exit;
     throw err;
   }
   sharedHold = db;
@@ -511,6 +559,11 @@ export function beforeOpenOrExit(home: string, recheck: Recheck = () => null, fo
     if (err instanceof Exit) {
       if (err.message) console.error(`parachute: ${err.message}`);
       return err.code;
+    }
+    const exit = fsWriteExit(err, home, "open");
+    if (exit) {
+      console.error(`parachute: ${exit.message}`);
+      return exit.code;
     }
     throw err;
   }
