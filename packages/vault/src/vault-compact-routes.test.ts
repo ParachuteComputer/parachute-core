@@ -215,7 +215,7 @@ test("P21 boot synchronous bounded, cached and tolerant of throw", async () => {
   const config = readVaultConfig("compact")!;
   writeVaultConfig({ ...config, history: { compact_max_notes: 1, compact_budget_ms: 60000 } });
   clearVaultStoreCache();
-  const log = spyOn(console, "log").mockImplementation(() => { });
+  const log = spyOn(console, "error").mockImplementation(() => { });
   try {
     store = getVaultStore("compact");
     expect(history.historyStorageStats(store.db).delta_blobs).toBeGreaterThan(0);

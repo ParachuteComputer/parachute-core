@@ -249,7 +249,7 @@ export function unreachableNote(port: number): string {
 // ---------------------------------------------------------------------------
 
 export interface HubSelfProbe {
-  /** Stop the interval. */
+  /** Stop the interval and suppress any in-flight or later probe writes. */
   stop(): void;
   /** Run exactly one probe now (used for the immediate startup check + tests). */
   probeOnce(): Promise<SelfProbeStatus>;
@@ -312,12 +312,14 @@ export function armHubSelfProbe<H = ReturnType<typeof setInterval>>(
 
   let last: SelfProbeState | undefined;
   let inFlight = false;
+  let stopped = false;
 
   async function probeOnce(): Promise<SelfProbeStatus> {
-    if (inFlight) return last?.status ?? "ok";
+    if (stopped || inFlight) return last?.status ?? "ok";
     inFlight = true;
     try {
       const result = await probe(port);
+      if (stopped) return last?.status ?? "ok";
       const status = classifyLoopback(nonce, result);
       const state: SelfProbeState = { status, checkedAt: now().toISOString() };
       if (status === "hijacked") {
@@ -349,12 +351,14 @@ export function armHubSelfProbe<H = ReturnType<typeof setInterval>>(
   }
 
   const handle = setIntervalFn(() => {
-    void probeOnce();
+    void probeOnce().catch(() => {});
   }, intervalMs);
   (handle as { unref?: () => void }).unref?.();
 
   return {
     stop() {
+      if (stopped) return;
+      stopped = true;
       clearIntervalFn(handle);
     },
     probeOnce,

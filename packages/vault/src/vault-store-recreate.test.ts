@@ -37,9 +37,14 @@ describe("getVaultStore after the vault's files are replaced", () => {
     await old.createNote("made-up: the heron counted nine pebbles", { path: "a" });
     expect((await old.queryNotes({})).length).toBe(1);
 
-    // Deleted, then made again (the CLI's create): a new database file at the same path.
+    // Deleted, then made again (the CLI's create): a new database file at the same path, then its vault.yaml.
     rmSync(vaultDir("again"), { recursive: true, force: true });
     openVaultDb("again").close();
+    // T-601: the create writes vault.yaml last, so until it does the new database is still being made.
+    let caught: unknown;
+    try { getVaultStore("again"); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(VaultBeingMadeError);
+    writeVaultConfig({ name: "again", api_keys: [], created_at: new Date().toISOString() } as never);
     const fresh = getVaultStore("again");
     expect(fresh).not.toBe(old);
     expect((await fresh.queryNotes({})).length).toBe(0);

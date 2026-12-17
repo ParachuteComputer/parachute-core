@@ -898,7 +898,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       }
       for (const name of present) {
         if (known.has(name)) continue;
-        // Its vault.yaml written, its vault.db not yet (a `vault new` mid-way): set up at a later look, once it is.
+        // Its vault.yaml written, its vault.db not yet (a first boot mid-way): set up at a later look, once it is.
         if (vaultIdentity(name) === null) continue;
         dataMissing.delete(name);
         known.set(name, vaultIdentity(name));
@@ -1184,7 +1184,9 @@ export async function firstBootCreate(requestedName: string | undefined): Promis
       );
       // Touch the store so the vault's SQLite DB + schema are initialized.
       // New vaults start empty (T-476): no starter notes or tags are seeded by
-      // default; packs remain opt-in via `add-pack`. Mirrors createVault() in cli.ts.
+      // default; packs remain opt-in via `add-pack`. Unlike createVault() in cli.ts
+      // (database first, vault.yaml last, T-601), first boot writes vault.yaml first; vaultMadeHere covers
+      // the gap in this process.
       getVaultStore(vaultName);
       return true;
     } else if (firstBoot.source === "env-invalid") {

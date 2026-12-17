@@ -8,7 +8,7 @@
  * payload claims to have written.
  */
 
-import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 import { resolve } from "path";
 import {
@@ -22,6 +22,9 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { SCHEMA_VERSION } from "../core/src/schema.ts";
+import { startVault } from "./start-vault.ts";
+import { clearVaultStoreCache } from "./vault-store.ts";
 
 const CLI = resolve(import.meta.dir, "cli.ts");
 
@@ -607,4 +610,187 @@ describe("vault create — default internal live mirror", () => {
     expect(payload.description).toBe("--mint");
     expect(payload.token_guidance).toContain("No token minted"); // read as `--mint`, it would try to mint one
   });
+});
+
+/**
+ * Regression tests for T-601 (`POST /vaults` stdout race):
+ *   1. Schema migration diagnostics in `core/src/schema.ts` must never write
+ *      to stdout, so `parachute-vault create <name> --json` always emits a
+ *      single parseable JSON line even when `initSchema` runs migrations.
+ *   2. `createVault` must initialize `vault.db` before publishing `vault.yaml`,
+ *      so a running vault server's hot-vault watcher cannot open a half-created
+ *      DB concurrently and race `initSchema`.
+ */
+describe("vault create --json — stdout cleanliness & hot-vault race (T-601)", () => {
+  test("emits pure parseable JSON on stdout when initSchema runs migrateToV34 (logs go to stderr)", () => {
+    // Seed a pre-v34 vault.db (notes + tags without vault.yaml) so `create`
+    // opens it and triggers `initSchema` → `migrateToV14` / `migrateToV34`.
+    const dir = join(home, "vault", "data", "migrating");
+    mkdirSync(dir, { recursive: true });
+    const db = new Database(join(dir, "vault.db"));
+    try {
+      db.exec(`
+        CREATE TABLE notes (
+          id TEXT PRIMARY KEY,
+          path TEXT,
+          content TEXT NOT NULL,
+          metadata TEXT DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE tags (
+          name TEXT PRIMARY KEY,
+          description TEXT,
+          fields TEXT,
+          relationships TEXT,
+          parent_names TEXT,
+          kind TEXT DEFAULT 'tag',
+          created_at TEXT,
+          updated_at TEXT
+        );
+        CREATE TABLE note_tags (
+          note_id TEXT NOT NULL,
+          tag_name TEXT NOT NULL,
+          PRIMARY KEY (note_id, tag_name)
+        );
+      `);
+    } finally {
+      db.close();
+    }
+
+    const { exitCode, stdout, stderr } = runCli(
+      ["create", "migrating", "--no-mirror", "--json"],
+      { PARACHUTE_HOME: home },
+    );
+    expect(exitCode).toBe(0);
+
+    // stdout must contain ONLY the single JSON object — never migration logs.
+    const lines = stdout.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    const payload = JSON.parse(lines[0]!);
+    expect(payload.name).toBe("migrating");
+
+    // The v34 migration actually ran and wrote its diagnostic to stderr.
+    expect(stderr).toContain("[vault] migrated to schema v34");
+  });
+
+  test("vault.db is already initialized at SCHEMA_VERSION when vault.yaml first appears", async () => {
+    const name = "ordered";
+    const configPath = join(home, "vault", "data", name, "vault.yaml");
+    const dbPath = join(home, "vault", "data", name, "vault.db");
+
+    const baseEnv: Record<string, string | undefined> = { ...process.env };
+    delete baseEnv.PARACHUTE_HUB_ORIGIN;
+    const proc = Bun.spawn(["bun", CLI, "create", name, "--no-mirror", "--json"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...baseEnv, PARACHUTE_HOME: home },
+    });
+
+    // Tightly poll for vault.yaml appearing; the very first moment it exists,
+    // vault.db must already exist and carry the stamped SCHEMA_VERSION.
+    let observedYamlFirst = false;
+    let dbExistedAtYamlAppearance = false;
+    let schemaVersionAtYamlAppearance: number | null = null;
+    while (!existsSync(configPath)) {
+      if (proc.exitCode !== null) break;
+      await Bun.sleep(1);
+    }
+    if (existsSync(configPath)) {
+      observedYamlFirst = true;
+      dbExistedAtYamlAppearance = existsSync(dbPath);
+      if (dbExistedAtYamlAppearance) {
+        try {
+          const ro = new Database(dbPath, { readonly: true });
+          try {
+            const row = ro.query("SELECT MAX(version) AS v FROM schema_version").get() as { v: number | null } | null;
+            schemaVersionAtYamlAppearance = row?.v ?? null;
+          } finally {
+            ro.close();
+          }
+        } catch {
+          schemaVersionAtYamlAppearance = null;
+        }
+      }
+    }
+
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout.trim().split("\n")).toHaveLength(1);
+    expect(JSON.parse(stdout.trim()).name).toBe(name);
+    expect(observedYamlFirst).toBe(true);
+    expect(dbExistedAtYamlAppearance).toBe(true);
+    expect(schemaVersionAtYamlAppearance).toBe(SCHEMA_VERSION);
+  });
+
+  test("create --json stays clean while a live vault server handles continuous traffic", async () => {
+    // Provision an initial vault and start a real vault HTTP server against `home`.
+    const init = runCli(["create", "base", "--no-mirror", "--json"], { PARACHUTE_HOME: home });
+    expect(init.exitCode).toBe(0);
+
+    const prevHome = process.env.PARACHUTE_HOME;
+    process.env.PARACHUTE_HOME = home;
+    clearVaultStoreCache();
+    const server = await startVault({
+      port: 0,
+      hostname: "127.0.0.1",
+      selfRegister: false,
+      firstBoot: false,
+    });
+
+    // Continuously hit the running vault server (driving syncVaults on every
+    // request, matching the hot-vault contract sampler) while creating vaults.
+    let stop = false;
+    const poller = (async () => {
+      while (!stop) {
+        await fetch(`http://127.0.0.1:${server.port}/vault/base/api/health`).catch(() => {});
+        await Bun.sleep(5);
+      }
+    })();
+
+    const serverErrors: string[] = [];
+    const errSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      serverErrors.push(args.map(String).join(" "));
+    });
+
+    try {
+      for (let i = 0; i < 4; i++) {
+        const vName = `hotrace${i}`;
+        const baseEnv: Record<string, string | undefined> = { ...process.env };
+        delete baseEnv.PARACHUTE_HUB_ORIGIN;
+        const proc = Bun.spawn(["bun", CLI, "create", vName, "--no-mirror", "--json"], {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...baseEnv, PARACHUTE_HOME: home },
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        expect(exitCode).toBe(0);
+        expect(stderr).not.toContain("[vault] migrated to schema v34");
+        const lines = stdout.trim().split("\n");
+        expect(lines).toHaveLength(1);
+        const payload = JSON.parse(lines[0]!);
+        expect(payload.name).toBe(vName);
+      }
+      // Give the running server's hot-vault watcher a moment to finish booting the last vault.
+      await Bun.sleep(50);
+      expect(serverErrors.filter((line) => line.includes("setting up"))).toEqual([]);
+    } finally {
+      errSpy.mockRestore();
+      stop = true;
+      await poller;
+      await server.stop();
+      clearVaultStoreCache();
+      if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+      else process.env.PARACHUTE_HOME = prevHome;
+    }
+  }, 30_000);
 });

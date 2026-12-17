@@ -935,12 +935,13 @@ export async function serve(opts: ServeOpts = {}): Promise<{
     },
     stop: async (stopOpts: { deadline?: number } = {}) => {
       const stopBy = Date.now() + (stopOpts.deadline ?? 5_000);
+      // The self-probe first: a probe landing while children stop would log a bogus verdict and rewrite the file.
+      selfProbe?.stop();
       // Stop supervised children first so they get a clean SIGTERM
       // before the HTTP server (which they may depend on for hub-issued
       // tokens) goes away.
       // All at once: each child gets its own kill timeout, not the sum of everyone's (v0.8 PLAN §2.2).
       await Promise.all(supervisor.list().map((state) => supervisor.stop(state.short)));
-      selfProbe?.stop();
       reconciler?.stop();
       livenessTimer.stop();
       // Both sockets come down. Leaving the guard bound after a restart would
