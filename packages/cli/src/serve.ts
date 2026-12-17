@@ -133,16 +133,17 @@ class Coordinator {
       } catch {}
     }
     this.removeRunFiles();
-  }
-
-  /** run/ready.json, and hub-instance.json if this process wrote it. The hub's stop removes that file; this covers a
-   *  hub whose stop never finished, or never ran because a stop came while the hub was still starting. */
-  removeRunFiles(): void {
-    rmSync(join(this.home, "run", "ready.json"), { force: true });
+    // The hub's stop removes its instance file; this covers a hub whose stop never finished, or never ran because a
+    // stop came while the hub was still starting. Only on the way out: at start-up a file with our pid is another's.
     const instance = join(this.home, "hub-instance.json");
     try {
       if (JSON.parse(readFileSync(instance, "utf8")).pid === process.pid) rmSync(instance, { force: true });
     } catch {}
+  }
+
+  /** run/ready.json. */
+  removeRunFiles(): void {
+    rmSync(join(this.home, "run", "ready.json"), { force: true });
   }
 }
 
