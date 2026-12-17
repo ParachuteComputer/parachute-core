@@ -16,6 +16,18 @@ the wire-level detail.
   applets is unchanged. Packs and imports below the door still install applets. An AI at write level that is asked
   for an applet now has to say it needs admin; the applet recipe tells it so.
 
+## Unreleased: a read-only member can't grant write at consent; plainer sign-in and consent pages (T-685; no schema change) [#PR]
+
+- **The consent page offers only what the person can grant.** A member who holds `read` on a vault, asked by an app
+  for `write`, used to see a ticked write box and a live Approve, and the app then got nothing. Now that row has no box
+  and says why ("You have read-only access to handbook, so you can't grant write access here."), Approve is off when
+  nothing asked for can be granted, and a requested read keeps its box. A Parachute app on this hub no longer skips the
+  page for such an ask. The page decides with the same cap the hub applies when it mints.
+- **Sign-in and consent pages read plainly and pass WCAG AA** in light and dark. On the consent page the client ID and
+  raw scope strings move under "Technical details" below Approve and Deny, which stay in view on a phone; where the app
+  sends you back stays in plain view. On the page that asks the admin to approve a new app, the full redirect addresses
+  move under "Technical details" and their origins show as "Returns to".
+
 ## 0.9.1-pre.2 (2026-12-16)
 
 The vault's schema moves from 32 to 35: 34 splits types from tags (below), and 35 keeps every link in one table, so a
