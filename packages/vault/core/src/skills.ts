@@ -21,15 +21,15 @@
  * beside `Skills/brand`'s SKILL.md), so a skill's files are skill records too and the one type check covers them.
  */
 import type { Database } from "bun:sqlite";
-import { APPLET_TAG } from "./applet-record.js";
 import { getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 
 /** The built-in type that makes a record a skill (T-643 schema 34: `parachute/skill`).
  *  Its `description` field is what clients list and match a task against, and `name` may override the path slug. */
 export const SKILL_TYPE = "parachute/skill";
 
-/** The built-in type that makes a record an applet (T-643 schema 34; admin-only writes T-685): applet-record's `APPLET_TAG`. */
-export const APPLET_TYPE = APPLET_TAG;
+/** The built-in type that makes a record an applet (T-643 schema 34; admin-only writes T-685). The same string as
+ *  applet-record's `APPLET_TAG`, kept here as a literal so this light module doesn't load the applet checker. */
+export const APPLET_TYPE = "parachute/applet";
 
 /** Does this tag list make a record a skill? Any case and a leading `#` count, so `#Skill` can't slip past the rule. */
 export function hasSkillType(tags: readonly unknown[] | null | undefined): boolean {

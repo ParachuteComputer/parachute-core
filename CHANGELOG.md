@@ -10,7 +10,8 @@ the wire-level detail.
 
 - **Making, changing or deleting a `parachute/applet` now needs an admin key**, as a skill does. A write key, or a
   member of a shared vault at any level, is refused with `applet_needs_admin` (403 over REST, a refusal over MCP),
-  on single and batch writes, retyping, untyping, attachments and history. An applet is code that runs in the
+  on single and batch writes, retyping, untyping, attachments and history (restoring a deleted applet without
+  admin brings it back as a plain record). An applet is code that runs in the
   Parachute app, so a collaborator could otherwise change or plant one in someone else's vault. Reading and running
   applets is unchanged. Packs and imports below the door still install applets. An AI at write level that is asked
   for an applet now has to say it needs admin; the applet recipe tells it so.

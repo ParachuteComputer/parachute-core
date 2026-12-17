@@ -370,7 +370,7 @@ describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () =>
     }
   });
 
-  // The recipe is held to what it says: its own example, written as it says by a connection with write, is an applet
+  // The recipe is held to what it says: its own example, written as it says by a connection with admin, is an applet
   // record the door takes without a warning, and a change made the way it says lands. (That the Parachute app then
   // lists it, asks on its card and runs it is the app's end-to-end test, e2e/airecipe.spec.ts there.)
   test("the applet recipe's own example is a record an admin key makes and changes, with no warning", async () => {
