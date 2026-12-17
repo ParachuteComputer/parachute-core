@@ -178,12 +178,6 @@ if (args[0] === "vault") {
 // Commands
 // ---------------------------------------------------------------------------
 
-// Pre-0.3 installs kept vault state directly under ~/.parachute/. Run the
-// migration unconditionally so any command (including read-only ones like
-// `doctor` and `url`) picks up the relocated state on first post-upgrade run.
-// No-op when no legacy paths exist. Skipped for `help` and `version`, which
-// are expected to produce *only* their documented output — and because scripts
-// piping `parachute-vault --version` shouldn't get migration chatter on stderr.
 /** Format EACCES / EROFS / EPERM / read-only SQLite errors into a crisp one-line CLI refusal naming the path. */
 function formatFsWriteError(err: unknown, action: string, fallbackPath: string): string | null {
   const e = err as { code?: string; path?: string; message?: string } | null;
@@ -194,7 +188,7 @@ function formatFsWriteError(err: unknown, action: string, fallbackPath: string):
     return `Cannot ${action}: "${target}" is on a read-only filesystem (EROFS).`;
   }
   if (code === "EACCES" || code === "EPERM") {
-    return `Cannot ${action}: permission denied writing to "${target}" (${code}). Check directory permissions and try again.`;
+    return `Cannot ${action}: permission denied on "${target}" (${code}). Check its permissions and try again.`;
   }
   if (
     code === "SQLITE_CANTOPEN" ||
@@ -202,11 +196,17 @@ function formatFsWriteError(err: unknown, action: string, fallbackPath: string):
     code === "SQLITE_PERM" ||
     /unable to open database file|readonly database/i.test(msg)
   ) {
-    return `Cannot ${action}: "${target}" is not writable (${code || "EACCES"}). Check directory permissions and try again.`;
+    return `Cannot ${action}: "${target}" can't be opened (${code || "EACCES"}). Check its permissions and try again.`;
   }
   return null;
 }
 
+// Pre-0.3 installs kept vault state directly under ~/.parachute/. Run the
+// migration unconditionally so any command (including read-only ones like
+// `doctor` and `url`) picks up the relocated state on first post-upgrade run.
+// No-op when no legacy paths exist. Skipped for `help` and `version`, which
+// are expected to produce *only* their documented output — and because scripts
+// piping `parachute-vault --version` shouldn't get migration chatter on stderr.
 const SKIP_MIGRATION = new Set(["help", "--help", "-h", "version", "--version", "-v"]);
 if (!SKIP_MIGRATION.has(command)) {
   try {

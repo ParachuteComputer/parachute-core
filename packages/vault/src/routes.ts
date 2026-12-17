@@ -250,6 +250,7 @@ export async function handleDoctor(
   req: Request,
   store: Store,
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
+  opts: { assets?: boolean } = {},
 ): Promise<Response> {
   const q = new URL(req.url).searchParams;
   if (q.has("deep") && !["true", "false"].includes(q.get("deep")!)) return json({ error: "deep must be true or false" }, 400);
@@ -263,7 +264,7 @@ export async function handleDoctor(
       (maxBlobs !== undefined && (!Number.isInteger(maxBlobs) || maxBlobs < 1 || maxBlobs > 500)) ||
       (budgetMs !== undefined && (!Number.isInteger(budgetMs) || budgetMs < 1 || budgetMs > 1000))) return json({ error: "invalid history audit bounds or cursor" }, 400);
   const scope = doctorScopeWithSkillsPin(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
-  const report = await store.doctor({ allowedTags: scope?.allowedTags ?? null, ...(scope ? { noteTagsInScope: scope.noteTagsInScope } : {}), deep, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
+  const report = await store.doctor({ allowedTags: scope?.allowedTags ?? null, ...(scope ? { noteTagsInScope: scope.noteTagsInScope } : {}), deep, assets: opts.assets === true, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
   return json(report);
 }
 

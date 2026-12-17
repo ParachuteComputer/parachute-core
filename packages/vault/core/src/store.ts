@@ -252,7 +252,7 @@ export class BunSqliteStore implements Store {
   public releaseAttachmentFile?: (path: string) => void | Promise<void>;
 
   /** Door-supplied asset-file lister used by `doctor({ deep: true })` to flag unreferenced `assets/` files. */
-  public listAssetFiles?: () => AssetFileEntry[];
+  public listAssetFiles?: (max: number) => AssetFileEntry[];
 
   /**
    * Optional background-work registration hook (e.g. Cloudflare Durable Object `ctx.waitUntil`).
@@ -270,7 +270,7 @@ export class BunSqliteStore implements Store {
       embeddingDisabledReason?: string;
       onNotification?: NotificationOutbox;
       releaseAttachmentFile?: (path: string) => void | Promise<void>;
-      listAssetFiles?: () => AssetFileEntry[];
+      listAssetFiles?: (max: number) => AssetFileEntry[];
       afterResponse?: (p: Promise<unknown>) => void;
     },
   ) {
@@ -2524,7 +2524,7 @@ export class BunSqliteStore implements Store {
    */
   async doctor(opts?: DoctorScanOpts): Promise<DoctorReport> {
     const merged: DoctorScanOpts | undefined =
-      opts?.deep && !opts.listAssetFiles && this.listAssetFiles
+      opts?.deep && opts.assets && !opts.listAssetFiles && this.listAssetFiles
         ? { ...opts, listAssetFiles: this.listAssetFiles }
         : opts;
     return runDoctorScan(this.db, merged);

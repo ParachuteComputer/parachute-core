@@ -246,8 +246,8 @@ describe("T-685 P1 — GET /api paging, migrate hints, and conformance discovery
   test("GET /api fixes shapes.paging, documents transform kinds and POST /api/types/:name/conformance", async () => {
     const jsonBrief = await api("?format=json", { verb: "write" });
     expect(jsonBrief.status).toBe(200);
-    expect(jsonBrief.body.shapes.paging).not.toContain("next_cursor is null");
-    expect(jsonBrief.body.shapes.paging).toContain("shorter than the limit applied");
+    expect(jsonBrief.body.shapes.paging).not.toMatch(/next_cursor`? is null/);
+    expect(jsonBrief.body.shapes.paging).toContain("Stop when a page comes back empty");
     expect(jsonBrief.body.shapes.paging).toMatch(/watermark/i);
 
     const validKinds = ["to_string", "to_int", "to_number", "to_boolean", "rename", "remap", "set_default"];
@@ -268,8 +268,8 @@ describe("T-685 P1 — GET /api paging, migrate hints, and conformance discovery
     // Markdown form also carries the fixed paging rule and migrate kinds.
     const mdBrief = await api("", { verb: "write" });
     expect(mdBrief.status).toBe(200);
-    expect(mdBrief.text).not.toContain("next_cursor is null");
-    expect(mdBrief.text).toContain("shorter than the limit applied");
+    expect(mdBrief.text).not.toMatch(/next_cursor`? is null/);
+    expect(mdBrief.text).toContain("Stop when a page comes back empty");
     expect(mdBrief.text).toContain("POST /api/types/:name/conformance");
     for (const kind of validKinds) {
       expect(mdBrief.text).toContain(kind);
@@ -329,12 +329,18 @@ describe("T-685 P1 — doctor orphan assets (deep) and schema enum/strict drift"
     writeFileSync(attachedPath, Buffer.from("attached-bytes"));
     utimesSync(attachedPath, twoHoursAgo, twoHoursAgo);
     const note = await store.createNote("has file", { tags: ["doc"] });
-    await store.addAttachment(note.id, attachedRel, "application/octet-stream");
+    await store.addAttachment(note.id, attachedRel, "application/octet-stream", undefined, { skillAuthority: "caller-may" });
     // An older or imported row may spell its file differently (`./` inside, other case): still the same file.
     const spelledPath = join(assetsRoot, "2026-01-01", "spelled.bin");
     writeFileSync(spelledPath, Buffer.from("spelled-bytes"));
     utimesSync(spelledPath, twoHoursAgo, twoHoursAgo);
-    await store.addAttachment(note.id, "/2026-01-01/./Spelled.bin", "application/octet-stream");
+    await store.addAttachment(note.id, "/2026-01-01/./Spelled.bin", "application/octet-stream", undefined, { skillAuthority: "caller-may" });
+
+    // A file an older client uploaded and linked from a record's body, with no attachment row, is in use.
+    const linkedPath = join(assetsRoot, "2026-01-01", "body-linked.bin");
+    writeFileSync(linkedPath, Buffer.from("linked-bytes"));
+    utimesSync(linkedPath, twoHoursAgo, twoHoursAgo);
+    await store.createNote("![](/api/storage/2026-01-01/body-linked.bin)", { tags: ["doc"] });
 
     // Shallow doctor does NOT flag orphaned assets.
     const shallow = await api("/doctor", { verb: "admin" });
@@ -346,11 +352,35 @@ describe("T-685 P1 — doctor orphan assets (deep) and schema enum/strict drift"
     expect(deep.status).toBe(200);
     const orphanFinding = deep.body.findings.find((f: any) => f.type === "orphaned_asset");
     expect(orphanFinding).toBeDefined();
-    expect(orphanFinding.severity).toBe("warning");
+    expect(orphanFinding.severity).toBe("info");
     expect(orphanFinding.detail).toContain("2026-01-01/stale-orphan.bin");
     expect(orphanFinding.detail).not.toContain("fresh-upload.bin");
     expect(orphanFinding.detail).not.toContain("attached.bin");
     expect(orphanFinding.detail).not.toContain("spelled.bin");
+    expect(orphanFinding.detail).not.toContain("body-linked.bin");
+    // MCP doctor: an unscoped admin gets the list, a read key never does.
+    const mcpAdmin: any = await mcpTool("doctor", null, "admin")({ deep: true });
+    expect(JSON.stringify(mcpAdmin)).toContain("stale-orphan.bin");
+    const mcpRead: any = await mcpTool("doctor", null, "read")({ deep: true });
+    expect(JSON.stringify(mcpRead)).not.toContain("stale-orphan.bin");
+    // A read key's deep doctor never lists file names.
+    const reader = await api("/doctor?deep=true", { verb: "read" });
+    expect(reader.status).toBe(200);
+    expect(reader.body.findings.some((f: any) => f.type === "orphaned_asset")).toBe(false);
+
+    // With ASSETS_DIR every vault shares one folder, so this vault's rows can't tell orphans: no scan.
+    clearVaultStoreCache();
+    process.env.ASSETS_DIR = assetsRoot;
+    try {
+      store = getVaultStore(VAULT);
+      const shared = await api("/doctor?deep=true", { verb: "admin" });
+      expect(shared.status).toBe(200);
+      expect(shared.body.findings.some((f: any) => f.type === "orphaned_asset")).toBe(false);
+    } finally {
+      delete process.env.ASSETS_DIR;
+      clearVaultStoreCache();
+      store = getVaultStore(VAULT);
+    }
   });
 
   test("GET /api/doctor surfaces schema enum and strict drift and respects tag scope", async () => {
@@ -379,6 +409,18 @@ describe("T-685 P1 — doctor orphan assets (deep) and schema enum/strict drift"
     });
     await store.upsertTagRecord("other", { kind: "type" });
     await store.createNote("other record", { path: "Other/A", tags: ["other"] });
+    await store.createNote("client", { path: "Clients/A", tags: ["client"], metadata: { address: { country: "XX" } } });
+    await store.upsertTagRecord("client", {
+      kind: "type",
+      fields: { address: { type: "object", fields: { country: { type: "string", enum: ["US", "CA"] } } } },
+    });
+    // An indexed, non-strict field's type mismatch belongs to mixed_type_indexed_field, never to schema_drift,
+    // even on a type that also has an enum field.
+    await store.createNote("metric", { path: "Metrics/A", tags: ["metric"], metadata: { n: "high", unit: "kg" } });
+    await store.upsertTagRecord("metric", {
+      kind: "type",
+      fields: { n: { type: "integer", indexed: true }, unit: { type: "string", enum: ["kg", "g"] } },
+    });
 
     // Unscoped doctor surfaces both enum drift (task.status) and strict drift (task.priority).
     const unscoped = await api("/doctor", { verb: "read" });
@@ -392,9 +434,12 @@ describe("T-685 P1 — doctor orphan assets (deep) and schema enum/strict drift"
     expect(statusDrift.remedy).toContain("/api/types/task/conformance");
     expect(priorityDrift).toBeDefined();
     expect(priorityDrift.detail).toContain("missing_required");
-    expect(priorityDrift.detail).toContain("strict: true");
+    expect(priorityDrift.detail).toContain("the field is strict");
     expect(priorityDrift.detail).toContain("Tasks/MissingPriority");
     expect(priorityDrift.detail).not.toContain("Tasks/Valid");
+    expect(drifts.some((f: any) => f.subject.startsWith("metric."))).toBe(false);
+    // An enum inside an object field is drift too.
+    expect(drifts.some((f: any) => f.subject === "client.address.country")).toBe(true);
 
     // Tag-scoped doctor for `other` sees ZERO `task` drift findings.
     const scoped = await api("/doctor", { verb: "read", scopedTags: ["other"] });

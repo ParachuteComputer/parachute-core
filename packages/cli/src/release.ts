@@ -197,7 +197,7 @@ function holdShared(home: string): void {
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
     db = new Database(lockPath, { create: true });
   } catch (err) {
-    const exit = fsWriteExit(err, runDir);
+    const exit = fsWriteExit(err, lockPath);
     if (exit) throw exit;
     throw err;
   }

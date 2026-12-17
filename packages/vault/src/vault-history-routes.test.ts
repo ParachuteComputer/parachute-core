@@ -336,7 +336,8 @@ test("P18 MCP protects the new object result from out-of-scope disclosure", asyn
       id: y.id,
       versions: { note_id: x.id },
     }).catch((e) => e);
-    expect(error).toMatchObject({
+    // A tag-scoped key is refused any history call before core validates it (T-685); unscoped gets the usual error.
+    expect(error).toMatchObject(tags ? { error_type: "tag_scope_violation" } : {
       error_type: "invalid_query",
       field: "versions",
       hint: "drop id when using versions",

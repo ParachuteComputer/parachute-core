@@ -15,8 +15,8 @@ the wire-level detail.
   `403 tag_scope_violation` to a tag-scoped key, and MCP `query-records`/`query-notes` `{versions}` refuse the same
   way. A record the key can't see still answers 404. Grants and skills pins keep their empty history. Use a key without
   `scoped_tags` for history.
-- `GET /api` no longer tells an agent to page "until `next_cursor` is null" (it never is): stop when a page is empty or
-  shorter than the limit applied (at most 1000). It now lists `POST /api/types/:name/conformance` and the migrate `transform` kinds, and a
+- `GET /api` no longer tells an agent to page "until `next_cursor` is null" (it never is): stop when a page comes back
+  empty (a `limit` above 1000 is cut to 1000). It now lists `POST /api/types/:name/conformance` and the migrate `transform` kinds, and a
   migrate with a missing or unknown `transform.kind` names the valid kinds in its `hint` instead of saying
   `unknown transform: undefined`. `GET` on `.../migrate` or `.../conformance` answers 405 with `Allow: POST`.
 - `parachute vault new` and `parachute vault export` on a folder they can't write say so in one line, naming the

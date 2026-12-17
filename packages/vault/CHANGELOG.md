@@ -11,19 +11,21 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `403 {error_type: "tag_scope_violation", message, hint, scoped_tags}` when `tagScope.allowed` is set and no grant or
   skills pin applies (those keep `noHistory`: empty list, 404). MCP `query-notes`/`query-records` `{versions}` return
   the same `tag_scope_violation` refusal. `note_versions` stores no per-version tags, so a version from before the
-  record entered the key's scope could otherwise be read or restored. Hidden records still answer 404.
+  record entered the key's scope could otherwise be read or restored. Hidden records still answer 404. The
+  provenance projection (`core/src/history-visibility.ts`) is no longer called here; the hosted door still imports it.
 
 ### Fixed (T-685 round 5b)
-- `GET /api` `shapes.paging`: stop when a page is empty or shorter than the limit applied (at most 1000, `limit_clamped`); `next_cursor` is a watermark, never null. The brief
+- `GET /api` `shapes.paging`: stop when a page comes back empty (a `limit` above 1000 is cut to 1000); `next_cursor` is a watermark, never null. The brief
   lists `POST /api/types/:name/conformance` and a `migrate` write shape with every `transform.kind`.
 - Migrate: a missing/unknown `transform.kind` throws `MigrateRequestError` with the valid kinds in `hint` (REST 400).
   `GET` on `/types/:name/migrate` and `/conformance`: 405 with `Allow: POST`.
-- `POST /notes/:id/attachments`: a `path` with C0 control characters or DEL is 400 `invalid_path`;
-  `confineAssetPath` refuses such paths too.
+- `POST /notes/:id/attachments`: a `path` with C0 control characters or DEL is 400 `invalid_path` (rows stored
+  earlier keep resolving).
 - `doctor`: new `schema_drift` warning (user-type `enum`/`strict` violations, one finding per type and field, at most
-  50,000 records validated, only types that declare such a rule); with `deep: true` and an unrestricted session, new
-  `orphaned_asset` warning for `assets/` files older than one hour with no attachment row (the door supplies
-  `listAssetFiles`).
+  50,000 records validated, only fields whose own spec is `strict` or has an `enum`, an info finding when the cap cut
+  the scan short); with `deep: true`, an unrestricted session and no history cursor, new `orphaned_asset` info finding for
+  `assets/` files older than one hour with no attachment row and no `/api/storage/<path>` link in a record body (unscoped admin only; at most 100,000 files listed; the door supplies
+  `listAssetFiles`, and doesn't when `ASSETS_DIR` makes every vault share one folder).
 - CLI: `EACCES`/`EPERM`/`EROFS` and SQLite can't-open errors in `vault new` (`create`), `vault export` and the legacy
   layout migration print one line naming the path and exit 1.
 

@@ -6,24 +6,10 @@ tagged into scope still held the secret in its earlier versions, and the session
 version lists, version and import reads and restore answer `403 tag_scope_violation`; MCP `{versions}` returns the
 same refusal. Grants and skills pins keep their empty history. This holds until versions record their tags.
 
-The rest of this page is the earlier rule, kept for the projection that unrestricted reads still share:
-tag-restricted sessions could read the versions of notes currently visible to them,
-but REST and scoped MCP omitted the top-level `actor` and `via` fields from both
-version lists and individual native/imported version reads.
+Hosted doors must refuse the same way. The earlier rule (2026-09-17) let a tag-restricted session read the
+versions of notes it can see, with the top-level `actor`, `via` and `via_kind` removed by
+`core/src/history-visibility.ts` `projectHistoryProvenance`. No door here calls it now; it stays only because the
+hosted door (parachute-cloud) still imports it, and goes once that door refuses as above. Stored provenance is unchanged, and unrestricted sessions,
+including administrators, read it in full. An empty tag list keeps its unrestricted meaning.
 
-This is a response projection, not a storage migration. Unrestricted sessions,
-including administrators, retain provenance. An administrator using a
-tag-restricted token still receives the restricted projection. An empty tag
-list retains its existing unrestricted meaning. Read/write/admin verb checks
-and note visibility checks remain unchanged.
-
-This does not anonymize user-authored content or metadata, nor change live-note
-attribution or restore permissions. Historical identities written into a note's
-body remain part of that note. Deleted-note and missing-version rules are unchanged.
-
-Hosted consumers must apply the same core `projectHistoryProvenance` projection
-after establishing note visibility. This change wires the self-hosted REST/MCP
-doors; it does not claim hosted history support is already implemented.
-
-Policy approved by Aaron on 2026-09-17; resolves the tag-scoped disclosure
-decision in vault#736.
+Policy approved by Aaron on 2026-09-17 (vault#736); reversed by T-685 round 5b, pending his sign-off.

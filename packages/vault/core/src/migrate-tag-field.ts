@@ -760,7 +760,8 @@ export async function runMigrateRequest(
       ...(opts.onStrictBypass ? { onStrictBypass: opts.onStrictBypass } : {}),
     });
   } catch (e) {
-    if (e instanceof TransformError) throw new MigrateRequestError(e.message, "transform", TRANSFORM_HINT);
+    // The kinds hint only when the kind itself is wrong, not when a record's value doesn't convert.
+    if (e instanceof TransformError) throw new MigrateRequestError(e.message, "transform", /transform(\.kind`| kind)/.test(e.message) ? TRANSFORM_HINT : undefined);
     throw e;
   }
   const { changed, ...rest } = result;

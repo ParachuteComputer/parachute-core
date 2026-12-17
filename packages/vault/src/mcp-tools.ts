@@ -414,6 +414,8 @@ export function generateScopedMcpTools(
     // T-412: delete-note's erase_history is admin-only, like DELETE /notes/:id/versions (vault#524). A scoped admin
     // erases only notes it can see; only an unscoped one may name a note already deleted.
     ...(auth && hasScopeForVault(auth.scopes, vaultName, "admin") ? { eraseHistory: scoped ? "visible" as const : "all" as const } : {}),
+    // T-685: doctor's orphaned-asset list names upload files: an unscoped admin with no grant or pin (or no auth: tests).
+    doctorAssets: !auth || (hasScopeForVault(auth.scopes, vaultName, "admin") && !scoped && !auth.grant && !skillsPin),
     attachmentTickets: {
       provider: getSharedAttachmentTicketProvider(),
       vaultName,

@@ -379,12 +379,9 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
         if (v.version_ix !== undefined || v.import_ix !== undefined || v.origin !== undefined) return { error: "Version not found", error_type: "not_found", id: historyId };
         return { versions: [], total: 0 };
       }
-      // T-685 P0: tag-scoped keys cannot read version history because revisions do not yet record historical tags.
-      // Let incompatible parameter combos (e.g. `{id, versions}`) reach core's loud `invalid_query` validation first.
-      const hasIncompatibleWithVersions = ["search", "near", "cursor", "aggregate", "semantic", "id"].some(
-        (k) => (params as any)[k] !== undefined,
-      );
-      if (allowed && !hasIncompatibleWithVersions) {
+      // T-685 P0: a tag-scoped key reads no history (versions don't record the tags they had then), whatever else the
+      // call carries: nothing of it reaches core.
+      if (allowed) {
         return forbidden("query-notes versions: version history is not available to tag-scoped keys because revisions do not yet record historical tags");
       }
     }

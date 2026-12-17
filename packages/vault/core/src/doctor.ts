@@ -167,6 +167,9 @@ export interface AssetFileEntry {
   mtimeMs: number;
 }
 
+/** Most files the orphan scan lists, so a deep doctor never walks an unbounded folder on the request thread. */
+export const ORPHAN_ASSET_SCAN_CAP = 100_000;
+
 /** Default grace window for unreferenced files in `assets/` (1 hour, matching FRESH_UPLOAD_WINDOW_MS). */
 export const ORPHAN_ASSET_GRACE_MS = 60 * 60 * 1000;
 
@@ -222,8 +225,11 @@ export interface DoctorScanOpts {
   history_after?: string;
   history_max_blobs?: number;
   history_budget_ms?: number;
-  /** Door-supplied callback listing files under the vault's `assets/` folder (checked when `deep: true`). */
-  listAssetFiles?: () => AssetFileEntry[];
+  /** List orphaned `assets/` files on a deep scan. Their names carry upload names, so the door sets this only for an
+   *  unscoped admin (store.doctor supplies `listAssetFiles` then). */
+  assets?: boolean;
+  /** Door-supplied callback listing files under the vault's `assets/` folder (checked when `deep` and `assets`). */
+  listAssetFiles?: (max: number) => AssetFileEntry[];
   /** Grace window (ms) before flagging an unreferenced `assets/` file (default: 1 hour). */
   orphanAssetGraceMs?: number;
   /** Clock override (ms) for deterministic orphan-asset grace checks. */
@@ -456,7 +462,7 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
     remedy: "Continue incomplete scans with history_after=next_after. For snapshot-level assurance, audit a consistent backup. Preserve backups and investigate corruption; this audit never repairs or erases history." });
   // Asset files belong to the whole vault (their names carry upload names): only an unrestricted scan lists them.
   // Only on the first page of a deep audit (no history_after), so paging through history doesn't walk assets/ again.
-  if (opts?.deep && opts.listAssetFiles && allowedTags === null && opts.history_after === undefined) {
+  if (opts?.deep && opts.assets && opts.listAssetFiles && allowedTags === null && opts.history_after === undefined) {
     findings.push(
       ...scanOrphanedAssets(
         db,
@@ -951,15 +957,19 @@ function scanNotesSinglePass(
   // Precompute which user types (including via inheritance) have at least one `enum` or `strict` field
   // so the per-note scan skips `validateNote` entirely for unconstrained types and vaults.
   const constrainedTypes = new Set<string>();
+  // An enum or strict rule anywhere in a spec, object sub-fields included.
+  const specConstrained = (f: { strict?: boolean; enum?: unknown; fields?: unknown } | undefined): boolean =>
+    !!f && (f.strict === true || (Array.isArray(f.enum) && f.enum.length > 0) ||
+      (!!f.fields && typeof f.fields === "object" && Object.values(f.fields as Record<string, any>).some(specConstrained)));
   const hasConstraint = (fields: Record<string, { strict?: boolean; enum?: string[] }>): boolean =>
-    Object.values(fields).some((f) => f.strict === true || (Array.isArray(f.enum) && f.enum.length > 0));
+    Object.values(fields).some((f) => specConstrained(f));
   for (const typeName of tags.allowedTypeNames) {
     if (builtinOf(typeName)) continue;
     const resolved = resolveNoteSchemas(tags.schemas, { tags: [typeName] });
     for (const [_, entry] of resolved.mergedFields) {
       if (builtinOf(entry.sourceTag)) continue;
       if (allowedTags && !allowedTags.has(entry.sourceTag)) continue;
-      if (entry.spec.strict === true || (Array.isArray(entry.spec.enum) && entry.spec.enum.length > 0)) {
+      if (specConstrained(entry.spec as any)) {
         constrainedTypes.add(typeName);
         break;
       }
@@ -1048,7 +1058,8 @@ function scanNotesSinglePass(
 
     const nTypes = inShapes ? noteTypes.get(id) : undefined;
 
-    const driftCandidate = inShapes && checkSchemaDrift &&
+    // Unreadable metadata isn't drift: it would read as every required field missing.
+    const driftCandidate = inShapes && checkSchemaDrift && !(row.metadata && !parsed) &&
       (defaultHasConstraint || (nTypes !== undefined && nTypes.some((t) => constrainedTypes.has(t))));
     if (driftCandidate && schemaDriftChecked >= SCHEMA_DRIFT_SCAN_CAP) schemaDriftCapped = true;
     else if (driftCandidate) {
@@ -1062,8 +1073,11 @@ function scanNotesSinglePass(
         const seenKeysForNote = new Set<string>();
         for (const w of status.warnings) {
           if (w.reason === "schema_conflict" || w.reason === "near_name") continue;
-          if (w.reason !== "enum_mismatch" && w.strict !== true) continue;
           if (builtinOf(w.schema)) continue;
+          if (w.reason !== "enum_mismatch" && w.strict !== true) continue;
+          // validateNote marks an indexed, non-strict field's type_mismatch strict; mixed_type_indexed_field reports it.
+          const top = w.field.includes(".") ? undefined : tags.schemas.tagToFields.get(w.schema)?.[w.field];
+          if (w.reason === "type_mismatch" && top?.indexed === true && top.strict !== true) continue;
           if (allowedTags && !allowedTags.has(w.schema)) continue;
           const bKey = `${w.schema}\u0000${w.field}`;
           let bucket = schemaDrift.get(bKey);
@@ -1205,37 +1219,53 @@ function scanNotesSinglePass(
 }
 
 function buildSchemaDriftFindings(schemaDrift: Map<string, SchemaDriftBucket>, capped: boolean): DoctorFinding[] {
-  if (schemaDrift.size === 0) return [];
+  const capNote = `The scan stopped after ${SCHEMA_DRIFT_SCAN_CAP} records, so counts are a lower bound.`;
   const sorted = [...schemaDrift.values()].sort(
     (a, b) => (a.schema < b.schema ? -1 : a.schema > b.schema ? 1 : a.field < b.field ? -1 : a.field > b.field ? 1 : 0),
   );
-  return sorted.map((b) => {
+  const findings: DoctorFinding[] = sorted.map((b) => {
     const reasons = [...b.reasons].sort().join(", ");
-    const strictNote = b.hasStrict ? "; strict: true — writes will fail 422 until fixed" : "";
+    const strictNote = b.hasStrict ? "; the field is strict, so writes to these records fail 422 until fixed" : "";
+    // `_default` applies to every record and has no conformance route of its own; a real type does.
+    const check = b.schema === "_default"
+      ? "Fix the listed records with update-record (PATCH /api/records/:id)."
+      : `See every record it affects with POST /api/types/${encodeURIComponent(b.schema)}/conformance ({"fields": ...}), then fix them with update-record or POST /api/types/${encodeURIComponent(b.schema)}/migrate (manage-types {action: "migrate"}).`;
     return {
       type: "schema_drift" as const,
       severity: "warning" as const,
       subject: `${b.schema}.${b.field}`,
-      detail: `${plural(b.count, "record")} of type "${b.schema}" violate field "${b.field}" (${reasons}${strictNote}). Example record(s): ${b.exemplars.join(", ")}${b.count > b.exemplars.length ? ", …" : ""}.${capped ? ` The scan stopped after ${SCHEMA_DRIFT_SCAN_CAP} records, so this is a lower bound; conformance gives the full count.` : ""}`,
-      remedy: `Check full scope with POST /api/types/${encodeURIComponent(b.schema)}/conformance ({"fields": ...}), then fix records via update-record or POST /api/types/${encodeURIComponent(b.schema)}/migrate (manage-types {action: "migrate"}).`,
+      detail: `${plural(b.count, "record")} break field "${b.field}" as "${b.schema}" declares it (${reasons}${strictNote}). Example record(s): ${b.exemplars.join(", ")}${b.count > b.exemplars.length ? ", …" : ""}.${capped ? ` ${capNote}` : ""}`,
+      remedy: check,
     };
   });
+  if (capped && findings.length === 0) {
+    findings.push({
+      type: "schema_drift",
+      severity: "info",
+      subject: "schema drift scan incomplete",
+      detail: `No enum or strict drift in the records checked. ${capNote}`,
+      remedy: "Check each type with an enum or strict field through POST /api/types/:name/conformance.",
+    });
+  }
+  return findings;
 }
 
 /** One spelling per file: `/`, no empty or `.` segments, `..` resolved (older or imported rows may write `a/./b.png`). */
-function normalizeAssetRelPath(raw: string): string {
+function normalizeAssetRelPath(raw: string): string | null {
   const out: string[] = [];
   for (const seg of raw.replace(/\\/g, "/").split("/")) {
     if (seg === "" || seg === ".") continue;
-    if (seg === "..") out.pop();
-    else out.push(seg);
+    if (seg === "..") {
+      if (out.length === 0) return null; // leaves the assets folder: names no file in it
+      out.pop();
+    } else out.push(seg);
   }
   return out.join("/");
 }
 
 function scanOrphanedAssets(
   db: Database,
-  listAssetFiles: () => AssetFileEntry[],
+  listAssetFiles: (max: number) => AssetFileEntry[],
   graceMs: number,
   nowMs: number,
 ): DoctorFinding[] {
@@ -1254,12 +1284,29 @@ function scanOrphanedAssets(
     if (released) continue;
     // Lower-cased too: on a case-insensitive disk `A.PNG` in a row is the file `a.png`. Erring toward "referenced" is safe.
     const key = normalizeAssetRelPath(row.path);
+    if (key === null) continue;
     referenced.add(key);
     referenced.add(key.toLowerCase());
   }
 
+  // Older clients upload with POST /api/storage/upload and link the file from a record's body, with no attachment
+  // row: a body link counts as a reference too.
+  const linked = db.prepare("SELECT content FROM notes WHERE content LIKE '%/api/storage/%'").all() as { content: string | null }[];
+  for (const { content } of linked) {
+    for (const m of (content ?? "").matchAll(/\/api\/storage\/([^\s)"'\]<>`?#]+)/g)) {
+      let raw = m[1]!;
+      try { raw = decodeURIComponent(raw); } catch {}
+      const key = normalizeAssetRelPath(raw);
+      if (key === null) continue;
+      referenced.add(key);
+      referenced.add(key.toLowerCase());
+    }
+  }
+
   const orphans: AssetFileEntry[] = [];
-  for (const entry of listAssetFiles()) {
+  const listed = listAssetFiles(ORPHAN_ASSET_SCAN_CAP + 1);
+  const partial = listed.length > ORPHAN_ASSET_SCAN_CAP;
+  for (const entry of listed.slice(0, ORPHAN_ASSET_SCAN_CAP)) {
     const norm = normalizeAssetRelPath(entry.relPath);
     if (!norm || referenced.has(norm) || referenced.has(norm.toLowerCase())) continue;
     if (nowMs - entry.mtimeMs < graceMs) continue;
@@ -1277,10 +1324,10 @@ function scanOrphanedAssets(
   return [
     {
       type: "orphaned_asset",
-      severity: "warning",
+      severity: "info",
       subject: plural(orphans.length, "orphaned asset file"),
-      detail: `${plural(orphans.length, "unreferenced file")} in assets/ (${totalBytes} bytes) older than ${graceLabel} have no attachment row (e.g. left by an interrupted upload or crash): ${examples.join(", ")}${orphans.length > examples.length ? ", …" : ""}.`,
-      remedy: "No attachment row points to these files, but older notes may link one from their body (`/api/storage/<path>`): search the vault for a file's name before deleting it. To attach one to a record, upload it again.",
+      detail: `${plural(orphans.length, "unreferenced file")} in assets/ (${totalBytes} bytes) older than ${graceLabel} have no attachment row (e.g. left by an interrupted upload or crash): ${examples.join(", ")}${orphans.length > examples.length ? ", …" : ""}.${partial ? ` Only the first ${ORPHAN_ASSET_SCAN_CAP} files were checked.` : ""}`,
+      remedy: "No attachment row and no live record body points to these files, but an earlier version or a deleted record may still link one, and restoring it would need the file. Doctor never deletes them; remove one only when you know nothing will restore it. To attach one to a record, upload it again.",
     },
   ];
 }

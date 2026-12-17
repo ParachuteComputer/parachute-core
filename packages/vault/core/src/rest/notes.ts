@@ -2706,7 +2706,7 @@ async function handleNotesInner(
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
     // Fail closed for a deleted note under a skills pin: with no live tags, nothing shows it wasn't a skill.
-    if (!note && (tagScope.raw !== null || Boolean(tagScope.skillsPin) || !isNoteIdShape(idOrPath) ||
+    if (!note && (tagScope.raw !== null || tagScope.allowed !== null || Boolean(tagScope.skillsPin) || !isNoteIdShape(idOrPath) ||
       !(await store.listNoteVersions(idOrPath, { limit: 1 })).length)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }

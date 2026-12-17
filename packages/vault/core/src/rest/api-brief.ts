@@ -402,7 +402,7 @@ export const REST_SHAPES = {
   sort:
     "`sort=asc` (oldest first, the default) or `sort=desc` (newest first); `order_by=<field>` orders by an indexed field.",
   paging:
-    "A list without `cursor` is a bare array of at most `limit` records. Pass `?cursor=` (empty) on the first page to get `{records, next_cursor}`, then `?cursor=<next_cursor>` for each next page. Stop when a page is empty or shorter than the limit applied (at most 1000: a larger `limit` is cut to 1000 with a `limit_clamped` warning). `next_cursor` is never null: it is a watermark you can keep and pass later to read what changed since.",
+    "A list without `cursor` is a bare array of at most `limit` records. Pass `?cursor=` (empty) on the first page to get `{records, next_cursor}`, then `?cursor=<next_cursor>` for each next page. Stop when a page comes back empty (a `limit` above 1000 is cut to 1000 with a `limit_clamped` warning, so don't stop on a short page). `next_cursor` is never null: it is a watermark you can keep and pass later to read what changed since.",
   slashes:
     "A type name or record path with a `/` goes in one path segment with the `/` sent as `%2F`: `GET /api/types/parachute%2Ftheme`, `GET /api/records/Clients%2FAlex-Rivera`. Or put it in the query: `GET /api/types?name=parachute/theme`, `GET /api/records?path=Clients/Alex-Rivera`.",
   warnings_header:

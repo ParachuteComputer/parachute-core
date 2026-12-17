@@ -1858,10 +1858,10 @@ History erasure removes retained content through the existing GC rules. Minimal 
 
 ### Version history
 
-Tag-restricted sessions receive version lists and native/imported version reads
-without top-level `actor`, `via` or `via_kind` (see [the write stamp](#the-write-stamp-via-and-by-091)). Stored provenance and unrestricted reads are
-unchanged. This does not anonymize note content or user-authored metadata; see
-[history privacy](history-privacy.md).
+Tag-restricted sessions read and restore no history (T-685): version lists, native/imported version reads and
+restore answer `403 tag_scope_violation`, and MCP `{versions}` refuses the same way, because versions don't record
+the tags a note had when they were saved. Grants and skills pins get an empty list. Unrestricted reads keep full
+provenance; see [history privacy](history-privacy.md).
 
 Self-hosted only in PR 1 of #524; the hosted door follows in PR 4. History
 begins at the v29 upgrade (**no backfill** — the git mirror repo is the only
@@ -3074,6 +3074,16 @@ the error table); unscoped runs only, since the count is vault-wide.
   0.9.2) every field still works, but no new one can be indexed and the
   vault can't move to cloud until it is back at 88. The remedy lists unused
   indexed fields.
+- `schema_drift` (`warning`; T-685) — records that break a field whose own
+  spec is `strict` or has an `enum` (one finding per type and field, up to 5
+  example records). At most 50,000 records are validated; past that the
+  detail says the counts are a lower bound, and an `info` finding says so when
+  nothing was found. The remedy points at `POST /api/types/:name/conformance`.
+- `orphaned_asset` (`info`; T-685) — with `deep=true`, no `history_after`,
+  and an unscoped admin: files in `assets/` older
+  than one hour that no attachment row and no `/api/storage/<path>` body link
+  points to. At most 100,000 files are listed. Not reported when `ASSETS_DIR`
+  makes every vault share one folder.
 
 The three 0.9.2 scans read every record's metadata (timed at about 0.6 s
 and 0.5 s at 94,000 records on a box). A scoped run counts only the records

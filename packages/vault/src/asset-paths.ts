@@ -25,12 +25,8 @@ const FUTURE_SKEW_MS = 5 * 60 * 1000;
  */
 const UPLOAD_PATH = /^\d{4}-\d{2}-\d{2}\/(\d{13})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[^/]*$/;
 
-/** Control characters (C0 + DEL, including NUL) are never valid in an attachment path. */
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-
 /** The absolute file for a stored attachment path, or null when it would land outside the assets folder. */
 export function confineAssetPath(assetsRoot: string, relPath: string): string | null {
-  if (typeof relPath !== "string" || relPath.length === 0 || CONTROL_CHAR_RE.test(relPath)) return null;
   const root = resolve(assetsRoot);
   // join, not resolve, for the stored path: a leading slash stays under the root, as every reader has treated it.
   const file = resolve(join(root, relPath));
@@ -151,7 +147,7 @@ function fileId(file: string): string | null {
  * byte size, and mtimeMs. Symlinks and unreadable entries are skipped. Used by `doctor({ deep: true })` to
  * detect orphaned asset files left behind by interrupted uploads or crashes.
  */
-export function listAssetFiles(assetsRoot: string): Array<{ relPath: string; size: number; mtimeMs: number }> {
+export function listAssetFiles(assetsRoot: string, max = Infinity): Array<{ relPath: string; size: number; mtimeMs: number }> {
   const root = resolve(assetsRoot);
   if (!existsSync(root)) return [];
   const out: Array<{ relPath: string; size: number; mtimeMs: number }> = [];
@@ -163,6 +159,7 @@ export function listAssetFiles(assetsRoot: string): Array<{ relPath: string; siz
       return;
     }
     for (const entry of entries) {
+      if (out.length >= max) return;
       if (entry.isSymbolicLink()) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
