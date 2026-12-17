@@ -16,7 +16,7 @@ the wire-level detail.
   applets is unchanged. Packs and imports below the door still install applets. An AI at write level that is asked
   for an applet now has to say it needs admin; the applet recipe tells it so.
 
-## Unreleased: a read-only member can't grant write at consent; plainer sign-in and consent pages (T-685; no schema change) [#PR]
+## Unreleased: a read-only member can't grant write at consent; plainer sign-in and consent pages (T-685; no schema change) [#318]
 
 - **The consent page offers only what the person can grant.** A member who holds `read` on a vault, asked by an app
   for `write`, used to see a ticked write box and a live Approve, and the app then got nothing. Now that row has no box
