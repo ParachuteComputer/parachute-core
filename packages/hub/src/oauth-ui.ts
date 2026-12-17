@@ -552,7 +552,7 @@ export function renderConsent(props: ConsentViewProps): string {
     allRequestedUngrantable && !cannotAuthorize && staleAssignedVault === undefined
       ? `<p class="role-cap-banner" role="status">
             <strong>You can't grant the access this app asked for.</strong>
-            Your current role doesn't allow these permissions. Click Deny to return to the app.
+            Each request below says why. Click Deny to return to the app.
           </p>`
       : "";
   // hub#314 — same-hub vs external trust marker. `sameHub === true` means the

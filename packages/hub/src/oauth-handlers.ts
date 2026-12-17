@@ -2018,7 +2018,11 @@ export function ungrantableRequestedScopes(
   if (opts.userIsAdmin) return {};
   // The decision is `capScopesToUserAuthority`'s, the same cap the mint choke-point runs, so the page and the
   // server can't disagree about what this person may grant. Only the words are worked out here.
-  const capDrops = (scope: string) => capScopesToUserAuthority(db, userId, [scope], { userIsAdmin: false }).length === 0;
+  // Dropped or narrowed (a per-vault account-door write the cap turns into read) both mean "not as asked".
+  const capDrops = (scope: string) => {
+    const kept = capScopesToUserAuthority(db, userId, [scope], { userIsAdmin: false });
+    return !(kept.length === 1 && kept[0] === scope);
+  };
   const out: Record<string, string> = {};
   for (const raw of opts.requestedScopes) {
     const displayed = canonicalConsentScope(raw, opts.displayVault);
