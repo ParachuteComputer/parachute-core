@@ -1075,3 +1075,166 @@ describe("CSS / styling guarantees", () => {
     );
   });
 });
+
+describe("NEW-5 + NEW-7: ungrantable scopes, WCAG AA contrast, plain words, and mobile fold", () => {
+  function relativeLuminance(hex: string): number {
+    const n = Number.parseInt(hex.slice(1), 16);
+    const channels = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
+  }
+
+  function contrastRatio(a: string, b: string): number {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+
+  test("renderConsent hides ungrantable write checkbox, disables Approve, and shows calm explanation", () => {
+    const html = renderConsent({
+      params: { ...PARAMS, scope: "vault:handbook:write" },
+      csrfToken: CSRF,
+      clientId: "c",
+      clientName: "Notes App",
+      scopes: ["vault:handbook:write"],
+      ungrantableScopes: {
+        "vault:handbook:write":
+          "You have read-only access to handbook, so you can't grant write access here.",
+      },
+    });
+    expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:handbook:write"/);
+    expect(html).toContain("You have read-only access to handbook, so you can&#39;t grant write access here.");
+    expect(html).toContain('value="yes" class="btn btn-primary" disabled');
+  });
+
+  test("renderConsent keeps Approve enabled when at least one requested scope is grantable", () => {
+    const html = renderConsent({
+      params: { ...PARAMS, scope: "vault:handbook:read vault:handbook:write" },
+      csrfToken: CSRF,
+      clientId: "c",
+      clientName: "Notes App",
+      scopes: ["vault:handbook:read", "vault:handbook:write"],
+      ungrantableScopes: {
+        "vault:handbook:write":
+          "You have read-only access to handbook, so you can't grant write access here.",
+      },
+    });
+    expect(html).toContain('<input type="checkbox" name="granted_scope" value="vault:handbook:read" checked />');
+    expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:handbook:write"/);
+    expect(html).not.toContain('value="yes" class="btn btn-primary" disabled');
+  });
+
+  test("renderConsent tucks client_id into collapsed technical details below Approve/Deny, not in card-header", () => {
+    const html = renderConsent({
+      params: { ...PARAMS, scope: "vault:work:read" },
+      csrfToken: CSRF,
+      clientId: "client-uuid-999",
+      clientName: "Notes App",
+      scopes: ["vault:work:read"],
+    });
+    const header = html.slice(html.indexOf('class="card-header"'), html.indexOf('class="auth-form consent-form"'));
+    expect(header).not.toContain("client-uuid-999");
+    expect(header).not.toContain("client_id");
+    // Still available in a collapsed <details> disclosure after the primary buttons.
+    const buttonsAt = html.indexOf('class="button-row"');
+    const detailsAt = html.indexOf('<details class="technical-details"');
+    expect(detailsAt).toBeGreaterThan(buttonsAt);
+    expect(html.slice(detailsAt)).toContain("client-uuid-999");
+    expect(html.slice(detailsAt)).not.toMatch(/<details class="technical-details"[^>]*\bopen\b/);
+  });
+
+  test("renderConsent replaces raw account:vaults WRITE header with plain-English wording", () => {
+    const html = renderConsent({
+      params: { ...PARAMS, scope: "account:vaults" },
+      csrfToken: CSRF,
+      clientId: "c",
+      clientName: "Notes App",
+      scopes: ["account:vaults"],
+      vaultLevels: [{ vault: "handbook", max: "read" }],
+    });
+    const scopesSection = html.slice(
+      html.indexOf('<section class="scopes"'),
+      html.indexOf("</section>", html.indexOf('<section class="scopes"')),
+    );
+    expect(scopesSection).not.toContain('<code class="scope-name">account:vaults</code>');
+    expect(scopesSection).not.toContain('class="badge badge-write"');
+    expect(scopesSection).toContain("Access to your vaults");
+  });
+
+  test("renderApprovePending replaces raw client_id / redirect_uris labels with plain rows + collapsed technical details", () => {
+    const html = renderApprovePending({
+      clientName: "Notes App",
+      clientId: "client-uuid-abc",
+      redirectUris: ["https://notes.example/oauth/callback"],
+      requestedScopes: ["vault:work:read"],
+      hubOrigin: "https://hub.example",
+    });
+    const metaStart = html.indexOf('<section class="approve-meta"');
+    const detailsStart = html.indexOf('<details class="technical-details', metaStart);
+    expect(detailsStart).toBeGreaterThan(metaStart);
+    const visibleMeta = html.slice(metaStart, detailsStart);
+    expect(visibleMeta).toContain("Notes App");
+    expect(visibleMeta).toContain("https://notes.example");
+    expect(visibleMeta).not.toContain("client_id");
+    expect(visibleMeta).not.toContain("redirect_uris");
+    expect(visibleMeta).not.toContain("client-uuid-abc");
+    const technicalMeta = html.slice(detailsStart, html.indexOf("</details>", detailsStart));
+    expect(technicalMeta).toContain("client-uuid-abc");
+    expect(technicalMeta).toContain("https://notes.example/oauth/callback");
+  });
+
+  test("muted and dim text colors in oauth-ui styles meet WCAG AA (>= 4.5:1) on light surfaces and control borders >= 3:1", () => {
+    const html = renderConsent({
+      params: PARAMS,
+      csrfToken: CSRF,
+      clientId: "c",
+      clientName: "App",
+      scopes: ["vault:work:read"],
+    });
+    const style = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
+    // The pre-fix low-contrast dim color (#9a9690 = 2.59:1 on #f3f0ea, 2.94:1 on #ffffff) must be gone.
+    expect(style.toLowerCase()).not.toContain("#9a9690");
+
+    // Extract colors used for muted/dim text selectors in the light stylesheet (before dark media query).
+    const lightCss = style.slice(0, style.indexOf("@media (prefers-color-scheme: dark)"));
+    const colorOf = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = lightCss.match(new RegExp(`${escaped}\\s*\\{[^}]*?\\bcolor:\\s*(#[0-9a-f]{6})`, "i"));
+      if (!m?.[1]) throw new Error(`missing color for ${selector}`);
+      return m[1].toLowerCase();
+    };
+    const borderOf = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = lightCss.match(new RegExp(`${escaped}\\s*\\{[^}]*?\\bborder(?:-color)?:\\s*(?:1px solid )?(#[0-9a-f]{6})`, "i"));
+      if (!m?.[1]) throw new Error(`missing border color for ${selector}`);
+      return m[1].toLowerCase();
+    };
+
+    const surfaces = ["#ffffff", "#faf8f4", "#f3f0ea"];
+    for (const sel of [
+      ".subtitle",
+      ".field-label",
+      ".scopes-title",
+      ".scope-label",
+      ".scope-vendor-note",
+      ".client-return-note",
+      ".approve-meta-label",
+      ".vault-locked-note",
+      ".scope-pending-note",
+    ]) {
+      const fg = colorOf(sel);
+      for (const bg of surfaces) {
+        expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    // Interactive form control borders must meet WCAG AA non-text contrast (>= 3:1).
+    for (const sel of ["input[type=text], input[type=password]", ".btn-secondary"]) {
+      const border = borderOf(sel);
+      expect(contrastRatio(border, "#ffffff")).toBeGreaterThanOrEqual(3.0);
+      expect(contrastRatio(border, "#faf8f4")).toBeGreaterThanOrEqual(3.0);
+    }
+  });
+});

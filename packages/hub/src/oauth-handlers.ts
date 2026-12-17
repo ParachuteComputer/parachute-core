@@ -1706,12 +1706,26 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
   // The grant is also recorded so subsequent flows with the same scopes
   // hit the standard skip-consent gate above. Logged so an operator
   // auditing "who did this" can trace it back to a same-hub DCR.
+  const consentDisplayVault =
+    !hasStaleAssignment && remainingValidVaults.length === 1
+      ? (remainingValidVaults[0] ?? null)
+      : null;
+  const ungrantableScopes = ungrantableRequestedScopes(db, session.userId, {
+    userIsAdmin,
+    requestedScopes,
+    assignedVaults,
+    validAssignedVaults: remainingValidVaults,
+    displayVault: consentDisplayVault,
+    staleBannerShown: hasStaleAssignment,
+  });
+  const hasUngrantableRequestedScope = Object.keys(ungrantableScopes).length > 0;
   const hasExplicitConsentScope = requestedScopes.some(forcesExplicitConsent);
   if (
     client.sameHub &&
     !hasExplicitConsentScope &&
     !hasUnnamedVault &&
     !hasStaleAssignment &&
+    !hasUngrantableRequestedScope &&
     userHasVaultPosture
   ) {
     console.log(
@@ -1747,6 +1761,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
           : undefined,
         resolveBoundOrigins(deps),
         url.searchParams.get("nothing_ticked") === "1",
+        ungrantableScopes,
       ),
     ),
     200,
@@ -1958,6 +1973,97 @@ function accountVaultsCombinedWithOtherScopes(scopes: readonly string[]): boolea
   const has = scopes.some((s) => isAccountVaultsConnectionScope(s) || parsePerVaultScope(s) !== null);
   if (!has) return false;
   return scopes.some((s) => !isAccountAudienceCompanion(s));
+}
+
+function describeUngrantableVaultScope(
+  vaultName: string,
+  verb: string,
+  held: readonly string[] | null,
+): string {
+  if (verb === "export") {
+    return "Only the hub owner can grant backup export access.";
+  }
+  if (held === null) {
+    return `You don't have access to ${vaultName}, so you can't grant ${verb} access here.`;
+  }
+  if (held.includes("read") && !held.includes("write")) {
+    return `You have read-only access to ${vaultName}, so you can't grant ${verb} access here.`;
+  }
+  if (verb === "admin") {
+    return `You don't have admin access to ${vaultName}, so you can't grant admin access here.`;
+  }
+  return `You don't have ${verb} access to ${vaultName}, so you can't grant ${verb} access here.`;
+}
+
+/**
+ * Map every requested scope the signed-in user cannot grant (keyed by its
+ * canonical consent display form) to a calm plain-English explanation.
+ * Mirrors `capScopesToUserAuthority` so the consent screen never presents a
+ * pre-checked box or an active Approve button for a write/admin elevation
+ * the server will refuse (NEW-5).
+ */
+export function ungrantableRequestedScopes(
+  db: Database,
+  userId: string,
+  opts: {
+    userIsAdmin: boolean;
+    requestedScopes: readonly string[];
+    assignedVaults: readonly string[];
+    validAssignedVaults: readonly string[];
+    displayVault: string | null;
+    /** Every assigned vault is gone and the page says so (`staleBanner`); a partly stale set has no banner. */
+    staleBannerShown: boolean;
+  },
+): Record<string, string> {
+  if (opts.userIsAdmin) return {};
+  // The decision is `capScopesToUserAuthority`'s, the same cap the mint choke-point runs, so the page and the
+  // server can't disagree about what this person may grant. Only the words are worked out here.
+  // Dropped or narrowed (a per-vault account-door write the cap turns into read) both mean "not as asked".
+  const capDrops = (scope: string) => {
+    const kept = capScopesToUserAuthority(db, userId, [scope], { userIsAdmin: false });
+    return !(kept.length === 1 && kept[0] === scope);
+  };
+  const out: Record<string, string> = {};
+  for (const raw of opts.requestedScopes) {
+    const displayed = canonicalConsentScope(raw, opts.displayVault);
+    const parts = displayed.split(":");
+    const isVaultVerb = parts.length === 3 && parts[0] === "vault" && !!parts[1] && !!parts[2];
+    if (isVaultVerb && parts[1] === "<TBD>") {
+      // Unnamed: the picker binds one of the person's vaults, so it is grantable if any of them allows the verb.
+      const verb = parts[2] as string;
+      if (opts.validAssignedVaults.length === 0 || !VAULT_VERBS.has(verb)) continue;
+      if (opts.validAssignedVaults.some((v) => !capDrops(`vault:${v}:${verb}`))) continue;
+      const allReadOnly = opts.validAssignedVaults.every((v) => {
+        const held = vaultVerbsForUserVault(db, userId, v) ?? [];
+        return held.includes("read") && !held.includes("write");
+      });
+      out[displayed] = allReadOnly
+        ? `You have read-only access to your vaults, so you can't grant ${verb} access here.`
+        : `You don't have ${verb} access to any of your vaults, so you can't grant ${verb} access here.`;
+      continue;
+    }
+    // A stale assigned vault is already explained by `staleBanner`, when the page draws it.
+    if (
+      opts.staleBannerShown &&
+      isVaultVerb &&
+      opts.assignedVaults.includes(parts[1] as string) &&
+      !opts.validAssignedVaults.includes(parts[1] as string)
+    ) {
+      continue;
+    }
+    if (capDrops(displayed)) out[displayed] = describeUngrantableScope(db, userId, displayed);
+  }
+  return out;
+}
+
+/** Plain words for why this person can't grant `scope` (one `capScopesToUserAuthority` drops). */
+function describeUngrantableScope(db: Database, userId: string, scope: string): string {
+  if (scope.toLowerCase().startsWith("account:")) return "Only the hub owner can grant account-wide access.";
+  const parts = scope.split(":");
+  if (parts.length === 3 && parts[0] === "vault" && parts[1] && parts[2]) {
+    return describeUngrantableVaultScope(parts[1], parts[2], vaultVerbsForUserVault(db, userId, parts[1]));
+  }
+  return "You can grant only the access you hold.";
 }
 
 export function capScopesToUserAuthority(
@@ -2213,7 +2319,7 @@ function issueAuthCodeRedirect(
     return oauthErrorRedirect(
       params.redirectUri,
       "invalid_scope",
-      "You can grant only the access you hold on this vault; an admin grant requires hub-owner authority.",
+      "You can grant only the access you hold on this vault.",
       params.state,
     );
   }
@@ -3978,6 +4084,8 @@ function consentProps(
   hubOrigins: readonly string[] = [],
   // Approve came with nothing ticked on a page that drew nothing ticked: the page says so (T-476 pre.3).
   nothingTicked = false,
+  // Requested scopes this user's vault role cannot grant (NEW-5).
+  ungrantableScopes: Readonly<Record<string, string>> = {},
 ) {
   const requestedScopes = params.scope.split(" ").filter((s) => s.length > 0);
   const parachuteApp = parachuteAppHome(client.clientName, client.redirectUris, hubOrigins);
@@ -4129,6 +4237,7 @@ function consentProps(
     // T-476: Parachute's own app says so instead of "Self-registered", and has no company its reads go to. Words only.
     ...(parachuteApp ? { parachuteApp } : {}),
     ...(nothingTicked ? { nothingTicked } : {}),
+    ...(Object.keys(ungrantableScopes).length > 0 ? { ungrantableScopes } : {}),
     grantableExtras,
     ...(vaultLevels ? { vaultLevels } : {}),
   };
