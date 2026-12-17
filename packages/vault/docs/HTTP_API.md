@@ -1048,11 +1048,18 @@ scopes and gates, in the words of the MCP record tools (`query-records`, `create
 
 A person's own field names are never renamed (a field called `content` stays `content` inside `fields`).
 
-- **Writes.** `types` names a record's types (`types: ["task"]`; on PATCH `types: {add, remove}`); `tags` takes plain
-  labels only. A type's name in `tags` is refused with the fix: `422 {error_type: "tag_kind", field: "tags", hint:
-  "types: [...]"}` (the error names the type), and nothing is written (the MCP record tools refuse it the same way). A body that names an old
-  word beside its new one (`body` and `content`) is refused: `400 {error_type: "invalid_query", field: "body"}`.
-  An old word alone is still taken.
+- **Writes.** `types` names a record's types (`types: ["task"]`; on PATCH `types: {add, remove}`); `tags` holds plain
+  labels. A user type passed in `tags` (create or patch, single or batch, on REST and on MCP `create-record`/
+  `update-record`) is auto-filed into `types` (preserving sibling plain tags and any existing `types`, and still
+  enforcing tag scope and strict schema validation) with a soft `type_in_tags` warning in the JSON `warnings` array
+  (a batch answered as an array carries each record's warnings on that record). On PATCH, a flat `tags` list holding
+  a type becomes `types: {add}` plus `tags: {add}` for the plain names beside it. A type's name in `tags` beside a
+  batch's `records` belongs to no record and is refused (`422 tag_kind`).
+  Reserved and built-in platform names (`parachute/*` built-ins, legacy `parachute-*`, reserved `parachute*`, and
+  absent old plain platform words like `applet`/`skill`) remain hard-refused (`422` with `tag_kind`,
+  `reserved_namespace`, or `old_platform_name`), and nothing is written. A body that names an old word beside its new
+  one (`body` and `content`) is refused: `400 {error_type: "invalid_query", field: "body"}`. An old word alone is
+  still taken.
 - **`GET /api/records?type=<name>`** — records of that type and its subtypes (`event` finds `event/meeting`); several
   types match any of them (`&tag_match=all`: all of them); with `?tag=`, records carrying all of them. A plain tag's name is refused with the fix
   (`422 tag_kind`, use `?tag=`). An empty `?type=` is no filter.

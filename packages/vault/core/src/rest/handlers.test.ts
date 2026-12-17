@@ -523,4 +523,130 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect((await list("limit=2&offset=2")).length).toBe(1);
     expect((await list("limit=100&sort=desc")).sort()).toEqual([...mine].sort());
   });
+
+  test("POST & PATCH /api/records auto-file user types in tags with type_in_tags warning while hard-refusing reserved/built-in types and keeping scope + strict schema checks (T-685)", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    await store.upsertTagRecord("meeting", { fields: { topic: { type: "string" } } });
+    await store.upsertTagRecord("invoice", { fields: { amount: { type: "number", required: true, strict: true } } });
+    const ctx = makeCtx(store);
+    const recordsListRoute = recordsRoute("/records")!;
+    const post = (body: unknown, c = ctx) =>
+      handleRecordsRest(
+        new Request("http://localhost/vault/demo/api/records", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        recordsListRoute,
+        "/vault/demo/api",
+        c,
+        (twin) => handleNotes(twin, "", c),
+      );
+    const patch = (id: string, body: unknown, c = ctx) =>
+      handleRecordsRest(
+        new Request(`http://localhost/vault/demo/api/records/${id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        recordsRoute(`/records/${id}`)!,
+        "/vault/demo/api",
+        c,
+        (twin) => handleNotes(twin, `/${id}`, c),
+      );
+
+    // 1. Single create: user type auto-filed, plain sibling tag intact, warning returned
+    const createdRes = await post({ path: "Journal/1", body: "morning", tags: ["journal", "morning"] });
+    expect(createdRes.status).toBe(201);
+    const created = (await createdRes.json()) as any;
+    expect(created.types).toEqual(["journal"]);
+    expect(created.tags).toEqual(["morning"]);
+    expect(created.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining('types: ["journal"]') }),
+    ]);
+
+    // 2. Patch update: add & remove user types via tags without clobbering existing types
+    const patchedRes = await patch(created.id, {
+      tags: { add: ["meeting", "draft"], remove: ["journal", "morning"] },
+      force: true,
+    });
+    expect(patchedRes.status).toBe(200);
+    const patched = (await patchedRes.json()) as any;
+    expect(patched.types).toEqual(["meeting"]);
+    expect(patched.tags).toEqual(["draft"]);
+    expect(patched.warnings.map((w: any) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+    expect(patched.warnings[0].message).toContain('types: {add: ["meeting"]}');
+    expect(patched.warnings[1].message).toContain('types: {remove: ["journal"]}');
+
+    // 3. Batch create (array and summary) with sibling-introduced type
+    const batchRes = await post({
+      records: [
+        { path: "Batch/a", body: "a", types: ["fresh-kind"] },
+        { path: "Batch/b", body: "b", tags: ["fresh-kind", "journal", "plain"] },
+      ],
+    });
+    expect(batchRes.status).toBe(201);
+    const batch = (await batchRes.json()) as any[];
+    expect(batch[0].types).toEqual(["fresh-kind"]);
+    expect(batch[0].warnings).toBeUndefined();
+    expect(batch[1].types.sort()).toEqual(["fresh-kind", "journal"]);
+    expect(batch[1].tags).toEqual(["plain"]);
+    expect(batch[1].warnings.map((w: any) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+
+    const summaryRes = await post({
+      summary: true,
+      records: [{ path: "Batch/c", body: "c", tags: ["journal"] }],
+    });
+    expect(summaryRes.status).toBe(201);
+    const summary = (await summaryRes.json()) as any;
+    expect(summary.created).toBe(1);
+    expect(summary.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // 4. Built-in / legacy / reserved names in tags stay hard-refused (422)
+    for (const [badTag, expectedType] of [
+      ["parachute/applet", "tag_kind"],
+      ["parachute/skill", "tag_kind"],
+      ["parachute-theme", "tag_kind"],
+      ["parachute-applet", "reserved_namespace"],
+      ["parachute/foo", "reserved_namespace"],
+    ] as const) {
+      const r = await post({ path: `Bad/${badTag.replace("/", "-")}`, body: "x", tags: [badTag] });
+      expect(r.status, badTag).toBe(422);
+      expect(((await r.json()) as any).error_type, badTag).toBe(expectedType);
+    }
+
+    // 5. Strict schema validation still fires on an auto-filed user type
+    const strictFail = await post({ path: "Inv/1", body: "missing amount", tags: ["invoice"] });
+    expect(strictFail.status).toBe(422);
+    expect(await store.getNote("Inv/1")).toBeNull();
+    const strictOk = await post({ path: "Inv/1", body: "has amount", tags: ["invoice"], fields: { amount: 42 } });
+    expect(strictOk.status).toBe(201);
+    const strictBody = (await strictOk.json()) as any;
+    expect(strictBody.types).toEqual(["invoice"]);
+    expect(strictBody.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // 6. Tag-scoped key: invisible user type stays blocked with zero leak; visible user type auto-files
+    await store.upsertTagRecord("work/note", { fields: { project: { type: "string" } } });
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const scopedCtx = makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } });
+
+    const scopedHiddenType = await post({ path: "Scoped/1", body: "x", tags: ["work", "journal"] }, scopedCtx);
+    const scopedHiddenTag = await post({ path: "Scoped/2", body: "x", tags: ["work", "other-plain"] }, scopedCtx);
+    expect(scopedHiddenType.status).toBe(403);
+    expect(scopedHiddenTag.status).toBe(403);
+    const hiddenTypeBody = (await scopedHiddenType.json()) as any;
+    const hiddenTagBody = (await scopedHiddenTag.json()) as any;
+    expect(hiddenTypeBody.error_type).toBe("tag_scope_violation");
+    expect(hiddenTypeBody.warnings).toBeUndefined();
+    expect(hiddenTypeBody.error_type).toBe(hiddenTagBody.error_type);
+
+    const scopedVisible = await post({ path: "Scoped/3", body: "x", tags: ["work", "work/note"] }, scopedCtx);
+    expect(scopedVisible.status).toBe(201);
+    const scopedVisibleBody = (await scopedVisible.json()) as any;
+    expect(scopedVisibleBody.types).toEqual(["work/note"]);
+    expect(scopedVisibleBody.tags).toEqual(["work"]);
+    expect(scopedVisibleBody.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+  });
 });

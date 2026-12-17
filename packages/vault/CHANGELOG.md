@@ -6,6 +6,17 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-685: auto-file user types in `tags` with `type_in_tags` warning; keep reserved names refused; no schema change)
+- `core/src/tag-kind.ts` replaces `refuseTypesInTags` with `resolveTypesInTags` and extends `attachNameWarnings` to
+  cover single records, batch summary envelopes, and per-item batch arrays.
+- On `POST /api/records`, `PATCH /api/records/:id`, and MCP `create-record` / `update-record`, non-system user types
+  passed in `tags` (including sibling-introduced types in a batch) are moved into `types` (preserving plain sibling
+  tags and any existing `types`) and emit a deduplicated `type_in_tags` warning in the JSON `warnings` array.
+- Built-in `parachute/*` types, legacy `parachute-*` names, reserved `parachute*` names, and absent old plain platform
+  words remain hard-refused (422 `tag_kind` / `reserved_namespace` / `old_platform_name`). Tag-scope visibility
+  guards (`visible`), `tag_scope_violation`, `member` checks, admin gates, and strict schema validation remain
+  enforced identically to passing the type in `types`.
+
 ### Changed (T-685: `parachute/applet` writes need admin; no schema change)
 - `parachute/applet` moves from the builder class to the admin class, as `parachute/skill`. Without unscoped admin
   (`skillAuthority` `caller-may` or `owner-below-door`), create, update, retype into or out of, delete, forget, tag,
