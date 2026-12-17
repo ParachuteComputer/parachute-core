@@ -6,6 +6,18 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: user types passed in `tags` auto-file into `types` with a warning (T-685; no schema change) [#PR]
+
+- **User types passed in `tags` now auto-file into `types` with a `type_in_tags` warning** across REST
+  (`POST /api/records`, `PATCH /api/records/:id`) and MCP (`create-record`, `update-record`), for single and batch
+  writes. Plain tags in a living vault graduate into types over time; auto-filing keeps existing Capture modes,
+  applets, and shortcuts working while still teaching callers the right field (`types: [...]` or
+  `types: {add/remove: [...]}`). Tag-scope enforcement, visibility guards (no existence leak for out-of-scope names),
+  and strict schema validation all apply to auto-filed types identically to passing them in `types`.
+- **Reserved and built-in platform names in `tags` stay hard-refused (422):** `parachute/*` built-ins
+  (`parachute/applet`, `parachute/skill`, etc.), legacy `parachute-*` names, reserved `parachute*` names, and absent
+  old plain platform words (`applet`, `skill`, `component`, `view`) still fail the write before anything lands.
+
 ## Unreleased: only an admin writes an applet (T-685; no schema change) [#PR]
 
 - **Making, changing or deleting a `parachute/applet` now needs an admin key**, as a skill does. A write key, or a

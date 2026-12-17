@@ -34,7 +34,7 @@ import {
   unknownParams,
   type ParamProblem,
 } from "./mcp-short.js";
-import { refuseTypesInTags } from "./tag-kind.js";
+import { attachNameWarnings, resolveTypesInTags } from "./tag-kind.js";
 import { stripTagHash } from "./tag-hierarchy.js";
 import {
   MEMBER_HINT,
@@ -155,12 +155,22 @@ export function listedTools<T extends { name: string; requiredVerb?: string }>(s
 export function shapeRecordSurface(tools: McpToolDef[], opts: RecordSurfaceOpts): McpToolDef[] {
   capVaultInfo(tools);
   nameQueryWriters(tools, opts.db);
-  // The record door's `tags` hold plain labels (SPEC §2.4): a type's name there is refused with the fix. A name a
-  // tag-scoped session can't see is left to the scope check, so its kind isn't told.
+  // The record door's `tags` hold plain labels (SPEC §2.4, T-685): reserved/built-in names are refused, while
+  // user types are auto-filed into `types` with a soft `type_in_tags` warning. A name a tag-scoped session can't
+  // see is left to the scope check, so its kind isn't told.
   const recordCheck = async (tool: string, call: Record<string, unknown>) => {
     if (tool !== "create-record" && tool !== "update-record") return;
     const visible = opts.tagVisible ? await opts.tagVisible() : undefined;
-    refuseTypesInTags(opts.db, call, tool === "create-record" ? "create" : "update", visible);
+    const { params, warnings } = resolveTypesInTags(opts.db, call, tool === "create-record" ? "create" : "update", visible);
+    return {
+      params,
+      after: warnings.length
+        ? (out: unknown) =>
+            out && typeof out === "object" && !Array.isArray(out) && "error_type" in out
+              ? out
+              : attachNameWarnings(out, warnings)
+        : undefined,
+    };
   };
   const surface = addRecordTools(applyElevenTools(tools, opts), opts.onUse, recordCheck);
   // T-476: Parachute's docs for this version, from the docs site, in place of the guides once seeded into each vault.

@@ -22,10 +22,12 @@ import {
 export type TagKind = "type" | "tag";
 
 export interface LegacyNameWarning {
-  code: "legacy_platform_name" | "vault_own_plain_name";
+  code: "legacy_platform_name" | "vault_own_plain_name" | "type_in_tags";
   name: string;
   replacement: string;
   message: string;
+  /** Optional 0-based batch item index for per-item warnings on array write responses. */
+  index?: number;
 }
 
 /** Every name in `types` ('type') and `tags` ('tag'). */
@@ -532,28 +534,60 @@ export function translateTagNames(
   return Array.isArray(top.notes) ? { ...top, notes: (top.notes as unknown[]).map(item) } : top;
 }
 
-/** Warnings from translateTagNames / prepareTypes, added to a write's reply (`warnings`). */
+/** Warnings from translateTagNames / prepareTypes / resolveTypesInTags, added to a write's reply (`warnings`). */
 export function attachNameWarnings<T>(out: T, warnings: LegacyNameWarning[]): T {
-  if (!warnings.length || !out || typeof out !== "object" || Array.isArray(out)) return out;
-  const o = out as Record<string, unknown>;
-  const prior = Array.isArray(o.warnings) ? (o.warnings as unknown[]) : [];
-  const seen = new Set<string>();
-  const add = warnings.filter((w) => (seen.has(w.message) ? false : (seen.add(w.message), true))).map((w) => ({ code: w.code, message: w.message }));
-  return { ...o, warnings: [...prior, ...add] } as T;
+  if (!warnings.length || !out || typeof out !== "object") return out;
+  const append = (o: Record<string, unknown>, list: LegacyNameWarning[]): Record<string, unknown> => {
+    if (!list.length) return o;
+    const prior = Array.isArray(o.warnings) ? (o.warnings as unknown[]) : [];
+    const seen = new Set<string>(
+      prior
+        .map((w) =>
+          w && typeof w === "object" && typeof (w as { message?: unknown }).message === "string"
+            ? (w as { message: string }).message
+            : "",
+        )
+        .filter(Boolean),
+    );
+    const add = list
+      .filter((w) => (seen.has(w.message) ? false : (seen.add(w.message), true)))
+      .map((w) => ({ code: w.code, message: w.message }));
+    return add.length ? { ...o, warnings: [...prior, ...add] } : o;
+  };
+  if (Array.isArray(out)) {
+    return out.map((el, i) => {
+      if (!el || typeof el !== "object" || Array.isArray(el)) return el;
+      // A batch answered as an array carries each item's own warnings (those with its index); others stay off, as before.
+      return append(el as Record<string, unknown>, warnings.filter((w) => w.index === i));
+    }) as T;
+  }
+  return append(out as Record<string, unknown>, warnings) as T;
+}
+
+export interface ResolvedTypesInTags {
+  params: Record<string, unknown>;
+  warnings: LegacyNameWarning[];
 }
 
 /**
- * The record door's `tags` hold plain labels only (§2.2, §5.1): a type's name or reserved `parachute*` name
- * there is refused with the fix.
+ * The record door's `tags` hold plain labels (§2.2, §5.1):
+ * - Reserved / system names (`parachute/*` built-ins, legacy `parachute-*`, reserved `parachute*`,
+ *   and absent old plain platform words) are hard-refused with the fix.
+ * - Existing user types (and new types introduced by a sibling item in the same batch) passed in `tags`
+ *   are auto-filed into `types` with a soft `type_in_tags` warning so callers learn the right field
+ *   without failing writes as plain tags graduate into types.
+ * - Visibility guard (`visible`): names a tag-scoped caller cannot see are never inspected, auto-filed,
+ *   or warned on — they pass through untouched to tag-scope enforcement with zero existence leak.
  */
-export function refuseTypesInTags(
+export function resolveTypesInTags(
   db: Database,
   params: Record<string, unknown>,
   mode: "create" | "update",
   visible?: (name: string) => boolean,
-): void {
+): ResolvedTypesInTags {
+  const isBatch = Array.isArray(params?.notes);
+  const items = isBatch ? (params.notes as unknown[]) : [];
   const named: [name: string, op: string, at: number][] = [];
-  const items = Array.isArray(params?.notes) ? (params.notes as unknown[]) : [];
   [params, ...items].forEach((item, i) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return;
     const tags = (item as Record<string, unknown>).tags;
@@ -573,9 +607,9 @@ export function refuseTypesInTags(
       }
     }
   });
-  if (!named.length) return;
+  if (!named.length) return { params, warnings: [] };
 
-  // Refuse reserved `parachute*` names in `tags` (including legacy `parachute-*` -> point to `types: ["parachute/..."]`)
+  // Refuse reserved `parachute*` names and built-in/legacy/old-plain platform names in `tags`.
   let ownKinds: Map<string, TagKind> | null = null;
   for (const [name, op] of named) {
     if (op !== "remove" && isOldPlainPlatformName(name) && !(ownKinds ??= tagKinds(db)).has(name)) {
@@ -627,15 +661,159 @@ export function refuseTypesInTags(
   let kinds: Map<string, TagKind> | null = null;
   const madeByAnother = (n: string, at: number) =>
     at >= 0 && items.some((x, j) => j !== at && typesOf(x).includes(n)) && (kinds ??= tagKinds(db)).get(n) !== "tag";
-  const hit = named.find(([n, , at]) => types.has(n) || madeByAnother(n, at));
-  if (!hit) return;
-  const [name, op] = hit;
-  const fix = op ? `types: {${op}: [...]}` : "types: [...]";
-  throw kindError(
-    `"${name}" is a type, and tags holds plain labels only: pass it as ${fix.replace("...", `"${name}"`)}.`,
-    "tags",
-    fix,
-  );
+  const isUserTypeAt = (n: string, at: number) => types.has(n) || madeByAnother(n, at);
+  if (!named.some(([n, , at]) => isUserTypeAt(n, at))) return { params, warnings: [] };
+  // `tags` beside a batch's `notes` belongs to no record, and `types` can't go there: a type's name is refused.
+  const besideNotes = isBatch ? named.find(([n, , at]) => at < 0 && types.has(n)) : undefined;
+  if (besideNotes) {
+    const [name] = besideNotes;
+    throw kindError(
+      `"${name}" is a type, and tags beside a batch's records belongs to no record: pass it inside each record as types: ["${name}"].`,
+      "tags",
+      "records: [{…, types: [...]}]",
+    );
+  }
+
+  const warnings: LegacyNameWarning[] = [];
+  const mergeNames = (existing: unknown, extra: string[]): unknown => {
+    if (!extra.length) return existing;
+    if (existing === undefined || existing === null) return [...extra];
+    if (typeof existing === "string") {
+      const base = stripTagHash(existing);
+      const out: string[] = [existing];
+      for (const n of extra) {
+        if (n !== base && !out.some((x) => stripTagHash(x) === n)) out.push(n);
+      }
+      return out;
+    }
+    if (Array.isArray(existing)) {
+      const seen = new Set(existing.filter((x): x is string => typeof x === "string").map(stripTagHash));
+      const out = [...existing];
+      for (const n of extra) {
+        if (!seen.has(n)) {
+          seen.add(n);
+          out.push(n);
+        }
+      }
+      return out;
+    }
+    return existing;
+  };
+
+  const transformItem = (rawItem: unknown, at: number): unknown => {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return rawItem;
+    const rec = rawItem as Record<string, unknown>;
+    const tags = rec.tags;
+    if (tags === undefined || tags === null) return rawItem;
+
+    const shouldMove = (raw: unknown): string | null => {
+      if (typeof raw !== "string") return null;
+      const name = stripTagHash(raw);
+      if (!name || (visible && !visible(name))) return null;
+      return isUserTypeAt(name, at) ? name : null;
+    };
+
+    const partitionArray = (v: unknown): { kept: unknown; moved: string[] } => {
+      if (!Array.isArray(v)) return { kept: v, moved: [] };
+      const kept: unknown[] = [];
+      const moved: string[] = [];
+      for (const el of v) {
+        const m = shouldMove(el);
+        if (m) {
+          if (!moved.includes(m)) moved.push(m);
+        } else {
+          kept.push(el);
+        }
+      }
+      return { kept, moved };
+    };
+
+    let nextTags: unknown = tags;
+    let movedAdd: string[] = [];
+    let movedRemove: string[] = [];
+    if (Array.isArray(tags)) {
+      const part = partitionArray(tags);
+      const kept = part.kept as unknown[];
+      // On an update the note door takes `types` only beside `tags: {add, remove}` (a list there is refused), so the
+      // names left behind go to tags.add, as update-record applies a list anyway.
+      nextTags = mode === "create" ? kept : kept.length ? { add: kept } : undefined;
+      movedAdd = part.moved;
+    } else if (mode === "update" && typeof tags === "object") {
+      const obj = tags as Record<string, unknown>;
+      const addPart = partitionArray(obj.add);
+      const remPart = partitionArray(obj.remove);
+      movedAdd = addPart.moved;
+      movedRemove = remPart.moved;
+      if (movedAdd.length || movedRemove.length) {
+        nextTags = {
+          ...obj,
+          ...(obj.add !== undefined ? { add: addPart.kept } : {}),
+          ...(obj.remove !== undefined ? { remove: remPart.kept } : {}),
+        };
+      }
+    }
+    if (!movedAdd.length && !movedRemove.length) return rawItem;
+
+    let nextTypes: unknown;
+    const existingTypes = rec.types;
+    if (mode === "create") {
+      if (existingTypes !== undefined && existingTypes !== null && !Array.isArray(existingTypes) && typeof existingTypes !== "string") {
+        // Leave invalid `types` shape untouched so downstream shape validation refuses it cleanly.
+        return rawItem;
+      }
+      nextTypes = mergeNames(existingTypes, movedAdd);
+    } else {
+      if (existingTypes === undefined || existingTypes === null) {
+        nextTypes = {
+          ...(movedAdd.length ? { add: movedAdd } : {}),
+          ...(movedRemove.length ? { remove: movedRemove } : {}),
+        };
+      } else if (Array.isArray(existingTypes) || typeof existingTypes === "string") {
+        nextTypes = movedRemove.length
+          ? { add: mergeNames(existingTypes, movedAdd), remove: movedRemove }
+          : mergeNames(existingTypes, movedAdd);
+      } else if (typeof existingTypes === "object") {
+        const tObj = existingTypes as Record<string, unknown>;
+        nextTypes = {
+          ...tObj,
+          ...(movedAdd.length ? { add: mergeNames(tObj.add, movedAdd) } : {}),
+          ...(movedRemove.length ? { remove: mergeNames(tObj.remove, movedRemove) } : {}),
+        };
+      } else {
+        return rawItem;
+      }
+    }
+
+    for (const name of movedAdd) {
+      const fix = mode === "create" ? `types: ["${name}"]` : `types: {add: ["${name}"]}`;
+      warnings.push({
+        code: "type_in_tags",
+        name,
+        replacement: name,
+        message: `"${name}" is a type, not a plain tag — filed under ${fix}. Pass it in types directly next time.`,
+        ...(at >= 0 ? { index: at } : {}),
+      });
+    }
+    for (const name of movedRemove) {
+      const fix = `types: {remove: ["${name}"]}`;
+      warnings.push({
+        code: "type_in_tags",
+        name,
+        replacement: name,
+        message: `"${name}" is a type, not a plain tag — filed under ${fix}. Pass it in types directly next time.`,
+        ...(at >= 0 ? { index: at } : {}),
+      });
+    }
+
+    const { tags: _old, ...rest } = rec;
+    return { ...rest, ...(nextTags !== undefined ? { tags: nextTags } : {}), types: nextTypes };
+  };
+
+  if (isBatch) {
+    const nextNotes = items.map((item, idx) => transformItem(item, idx));
+    return { params: { ...params, notes: nextNotes }, warnings };
+  }
+  return { params: transformItem(params, -1) as Record<string, unknown>, warnings };
 }
 
 /** `types` belongs to each note of a batch, never beside `notes`: refused before anything is checked or made. */
