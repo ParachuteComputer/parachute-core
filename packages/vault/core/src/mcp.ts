@@ -860,6 +860,9 @@ export interface GenerateMcpToolsOpts {
    * check a scope against).
    */
   eraseHistory?: "visible" | "all";
+  /** T-685: `doctor {deep}` may list orphaned `assets/` files (their names carry upload names): an unscoped admin.
+   *  Omitted → no asset scan. */
+  doctorAssets?: boolean;
   /** T-641 K2: caller's `permissions.skills_pin` — prevents leaking live `skillsRev` when skills are withheld. */
   skillsPin?: string | null;
   /**
@@ -3974,7 +3977,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             ...(onStrictBypass ? { onStrictBypass } : {}),
           });
         } catch (e) {
-          if (e instanceof MigrateRequestError) throw structuredError(e.message, { error_type: "invalid_request", field: e.field });
+          if (e instanceof MigrateRequestError) throw structuredError(e.message, { error_type: "invalid_request", field: e.field, ...(e.hint ? { hint: e.hint } : {}) });
           throw e;
         }
       },
@@ -3990,7 +3993,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         if (params.history_after !== undefined && typeof params.history_after !== "string") throw new Error("history_after must be a string");
         if (params.history_max_blobs !== undefined && typeof params.history_max_blobs !== "number") throw new Error("history_max_blobs must be a number");
         if (params.history_budget_ms !== undefined && typeof params.history_budget_ms !== "number") throw new Error("history_budget_ms must be a number");
-        return await store.doctor({ deep: params.deep, history_after: params.history_after, history_max_blobs: params.history_max_blobs, history_budget_ms: params.history_budget_ms });
+        // Orphaned asset names only for an unscoped admin (doctorAssets, T-685).
+        return await store.doctor({ deep: params.deep, assets: opts?.doctorAssets === true, history_after: params.history_after, history_max_blobs: params.history_max_blobs, history_budget_ms: params.history_budget_ms });
       },
     },
 

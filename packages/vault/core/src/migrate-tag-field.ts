@@ -638,6 +638,19 @@ function parseScalar(raw: string): unknown {
   return raw;
 }
 
+export const VALID_TRANSFORM_KINDS = [
+  "to_string",
+  "to_int",
+  "to_number",
+  "to_boolean",
+  "rename",
+  "remap",
+  "set_default",
+] as const;
+
+export const TRANSFORM_HINT =
+  'valid transform.kind values: to_string, to_int, to_number, to_boolean, rename ({"kind":"rename","to":"<new_field>"}), remap ({"kind":"remap","map":{"<old>":"<new>"}}), set_default ({"kind":"set_default","value":...})';
+
 /** Reject a structurally-invalid transform before any DB work. */
 function validateTransform(field: string, transform: FieldTransform): void {
   switch (transform.kind) {
@@ -661,8 +674,14 @@ function validateTransform(field: string, transform: FieldTransform): void {
     case "to_number":
     case "to_boolean":
       break;
-    default:
-      throw new TransformError(`unknown transform: ${(transform as { kind: string }).kind}`);
+    default: {
+      const rawKind = (transform as { kind?: unknown }).kind;
+      const desc =
+        rawKind === undefined
+          ? "missing `transform.kind`"
+          : `unknown transform kind ${JSON.stringify(rawKind)}`;
+      throw new TransformError(`${desc}; valid kinds: ${VALID_TRANSFORM_KINDS.join(", ")}`);
+    }
   }
 }
 
@@ -672,7 +691,11 @@ function validateTransform(field: string, transform: FieldTransform): void {
 
 /** A malformed migrate request (400 on REST, an error on MCP). */
 export class MigrateRequestError extends Error {
-  constructor(message: string, readonly field: string) {
+  constructor(
+    message: string,
+    readonly field: string,
+    readonly hint?: string,
+  ) {
     super(message);
   }
 }
@@ -717,6 +740,7 @@ export async function runMigrateRequest(
     throw new MigrateRequestError(
       'migrate needs `transform`: {kind: "to_string"|"to_int"|"to_number"|"to_boolean"|"rename"|"remap"|"set_default", ...}',
       "transform",
+      TRANSFORM_HINT,
     );
   }
   for (const k of ["apply", "continue_on_error"] as const) {
@@ -736,7 +760,8 @@ export async function runMigrateRequest(
       ...(opts.onStrictBypass ? { onStrictBypass: opts.onStrictBypass } : {}),
     });
   } catch (e) {
-    if (e instanceof TransformError) throw new MigrateRequestError(e.message, "transform");
+    // The kinds hint only when the kind itself is wrong, not when a record's value doesn't convert.
+    if (e instanceof TransformError) throw new MigrateRequestError(e.message, "transform", /transform(\.kind`| kind)/.test(e.message) ? TRANSFORM_HINT : undefined);
     throw e;
   }
   const { changed, ...rest } = result;

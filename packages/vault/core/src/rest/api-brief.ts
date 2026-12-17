@@ -86,6 +86,12 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     summary: "Read one type's full declaration (description, fields, parents, relationships) and counts.",
   },
   {
+    method: "POST",
+    path: "/api/types/:name/conformance",
+    scope: "read",
+    summary: "Read-only check of how many existing records of a type violate a proposed `fields` spec (`{\"fields\": {...}}`).",
+  },
+  {
     method: "GET",
     path: "/api/tags",
     scope: "read",
@@ -139,6 +145,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     mcp_tool: "query-records",
     summary: "List earlier saved versions of a record (`?limit=`, `?offset=`).",
     params: [...VERSIONS_QUERY_PARAMS],
+    vaultWide: true,
   },
   {
     method: "GET",
@@ -201,6 +208,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     path: "/api/records/:id/restore",
     scope: "write",
     summary: "Restore an earlier version (`{version_ix, if_updated_at}`; `if_updated_at` is the record's current `updatedAt`, needed while the record exists).",
+    vaultWide: true,
   },
   {
     method: "GET",
@@ -260,7 +268,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     path: "/api/types/:name/migrate",
     scope: "write",
     mcp_tool: "manage-types",
-    summary: "Migrate a field's values across all records of a type (`{field, transform, apply?}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
+    summary: "Migrate a field's values across all records of a type (`{field, transform: {kind: \"to_string\"|\"to_int\"|\"to_number\"|\"to_boolean\"|\"rename\"|\"remap\"|\"set_default\", ...}, apply?}`, see Write shapes). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
     vaultWide: true,
     typeChange: true,
   },
@@ -389,10 +397,12 @@ export const REST_SHAPES = {
     "`POST /api/records` `{\"path\": \"Clients/Alex\", \"body\": \"...\", \"types\": [\"client\"], \"tags\": [\"urgent\"], \"fields\": {...}, \"links\": [{\"target\": \"<id or path>\", \"relationship\": \"assigned\"}]}`. When the path is taken, `if_exists` decides: `error` (the default, 409), `ignore` (keep the record), `update` (merge into it) or `replace` (overwrite it); a record that existed answers with `existed: true`.",
   update:
     "`PATCH /api/records/:id` `{\"if_updated_at\": \"<its updatedAt>\", ...}`. `fields` merges into the record's fields; `types` and `tags` take `{\"add\": [...], \"remove\": [...]}`; `body` replaces the body, `append`/`prepend` add to it, and `body_edit` `[{\"old_text\": \"...\", \"new_text\": \"...\"}]` changes passages in place.",
+  migrate:
+    "`POST /api/types/:name/migrate` `{\"field\": \"<field>\", \"transform\": {\"kind\": \"...\"}, \"apply\": true}` (dry-run when `apply` is omitted or false). Valid `transform.kind` values: `to_string`, `to_int`, `to_number`, `to_boolean`, `rename` (`{\"kind\": \"rename\", \"to\": \"<new_field>\"}`), `remap` (`{\"kind\": \"remap\", \"map\": {\"<old>\": \"<new>\"}, \"default\"?: ...}`), `set_default` (`{\"kind\": \"set_default\", \"value\": ..., \"onlyInvalid\"?: true}`).",
   sort:
     "`sort=asc` (oldest first, the default) or `sort=desc` (newest first); `order_by=<field>` orders by an indexed field.",
   paging:
-    "A list without `cursor` is a bare array of at most `limit` records. Pass `?cursor=` (empty) on the first page to get `{records, next_cursor}`, then `?cursor=<next_cursor>` for each next page until `next_cursor` is null.",
+    "A list without `cursor` is a bare array of at most `limit` records. Pass `?cursor=` (empty) on the first page to get `{records, next_cursor}`, then `?cursor=<next_cursor>` for each next page. Stop when a page comes back empty (a `limit` above 1000 is cut to 1000 with a `limit_clamped` warning, so don't stop on a short page). `next_cursor` is never null: it is a watermark you can keep and pass later to read what changed since.",
   slashes:
     "A type name or record path with a `/` goes in one path segment with the `/` sent as `%2F`: `GET /api/types/parachute%2Ftheme`, `GET /api/records/Clients%2FAlex-Rivera`. Or put it in the query: `GET /api/types?name=parachute/theme`, `GET /api/records?path=Clients/Alex-Rivera`.",
   warnings_header:
@@ -613,6 +623,7 @@ export async function handleApiBrief(
     md.push(`- **Type fields:** ${REST_SHAPES.type_fields}`);
     md.push(`- **Create:** ${REST_SHAPES.create}`);
     md.push(`- **Update:** ${REST_SHAPES.update}`);
+    md.push(`- **Migrate field:** ${REST_SHAPES.migrate}`);
     md.push("");
   }
   md.push("## Query shapes");
