@@ -17,7 +17,7 @@ const GOOD = 'import { Page } from "parachute";\nimport { Shelf } from "./shelf"
 
 function door(resolveVisibility?: (n: Note) => boolean, linkTagVisible?: (tag: string) => boolean) {
   const store = new BunSqliteStore(new Database(":memory:"));
-  const tools = shapeRecordSurface(generateMcpTools(store, { ...(resolveVisibility ? { resolveVisibility } : {}), ...(linkTagVisible ? { linkTagVisible } : {}) }), { db: store.db, vaultName: "v" });
+  const tools = shapeRecordSurface(generateMcpTools(store, { maySkills: true, ...(resolveVisibility ? { resolveVisibility } : {}), ...(linkTagVisible ? { linkTagVisible } : {}) }), { db: store.db, vaultName: "v" });
   const call = (name: string, params: Record<string, unknown>) => tools.find((t) => t.name === name)!.execute(params) as Promise<any>;
   const refusal = (p: Promise<unknown>) => p.then(() => null, (e) => e as { error_type?: string; message: string; field?: string });
   const changes = () => (store.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;

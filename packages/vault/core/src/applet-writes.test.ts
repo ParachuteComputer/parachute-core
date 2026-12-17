@@ -18,7 +18,7 @@ const manifest = (slug: string) => ({ contract: 2, slug, name: "Seeds" });
 
 function door(visible?: (id: string) => boolean) {
   const store = new BunSqliteStore(new Database(":memory:"));
-  const tools = shapeRecordSurface(generateMcpTools(store, visible ? { ambiguityVisible: visible } : {}), { db: store.db, vaultName: "v" });
+  const tools = shapeRecordSurface(generateMcpTools(store, { maySkills: true, ...(visible ? { ambiguityVisible: visible } : {}) }), { db: store.db, vaultName: "v" });
   const call = (name: string, params: Record<string, unknown>) => tools.find((t) => t.name === name)!.execute(params) as Promise<any>;
   const rows = () => store.db.prepare("SELECT id, path, extension FROM notes ORDER BY rowid").all() as { id: string; path: string; extension: string }[];
   return { store, tools, call, rows };

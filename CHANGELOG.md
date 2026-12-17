@@ -6,6 +6,16 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: only an admin writes an applet (T-685; no schema change) [#PR]
+
+- **Making, changing or deleting a `parachute/applet` now needs an admin key**, as a skill does. A write key, or a
+  member of a shared vault at any level, is refused with `applet_needs_admin` (403 over REST, a refusal over MCP),
+  on single and batch writes, retyping, untyping, attachments and history (restoring a deleted applet without
+  admin brings it back as a plain record). An applet is code that runs in the
+  Parachute app, so a collaborator could otherwise change or plant one in someone else's vault. Reading and running
+  applets is unchanged. Packs and imports below the door still install applets. An AI at write level that is asked
+  for an applet now has to say it needs admin; the applet recipe tells it so.
+
 ## 0.9.1-pre.2 (2026-12-16)
 
 The vault's schema moves from 32 to 35: 34 splits types from tags (below), and 35 keeps every link in one table, so a

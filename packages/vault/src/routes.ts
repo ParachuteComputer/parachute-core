@@ -31,7 +31,7 @@ import {
   ATTACHMENT_MIME_TYPES,
   sanitizeOriginalName,
 } from "../core/src/attachment/policy.ts";
-import { isSkillTags, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
+import { hasAppletType, isSkillTags, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
 import { buildSkillsSnapshot, SKILLS_PIN_NONE } from "../core/src/skills-rev.ts";
 import {
   NO_TAG_SCOPE,
@@ -742,9 +742,9 @@ async function handleRetrySpecificAttachment(
 
   // Re-arm the stub BEFORE queuing: if it hits a double conflict, the row is still not pending, so the caller's
   // retry (as the 409 tells them) can succeed.
-  const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
+  const isProtectedBody = isSkillTags(note.tags, skillTypeNames(store.db)) || hasAppletType(note.tags);
   const segIdx = segmentIndexOf(currentMeta);
-  if (origin === "legacy" && !isSkill && noteHasTranscriptionMarker(note.content, segIdx)) {
+  if (origin === "legacy" && !isProtectedBody && noteHasTranscriptionMarker(note.content, segIdx)) {
     const stubErr = await restampTranscribeStub(store, note, skillAuthority);
     if (stubErr) return stubErr;
   }
@@ -1007,8 +1007,8 @@ async function handleRetryLegacyInBody(
   // Re-arm the stub once on the note when an in-body marker is present and the note is not a skill (T-641: a
   // skill's body never takes a transcript). Done BEFORE queuing, so a double-conflict 409 leaves the rows failed and
   // the caller's retry can succeed.
-  const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
-  if (shouldRestampStub && !isSkill) {
+  const isProtectedBody = isSkillTags(note.tags, skillTypeNames(store.db)) || hasAppletType(note.tags);
+  if (shouldRestampStub && !isProtectedBody) {
     const stubErr = await restampTranscribeStub(store, note, skillAuthority);
     if (stubErr) return stubErr;
   }

@@ -139,6 +139,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   insufficient_scope: "fix/needs-admin#what-the-refusal-says",
   unknown_tool: "fix/needs-admin#a-tool-it-cant-see",
   skill_needs_admin: "fix/needs-admin#skills",
+  applet_needs_admin: "fix/needs-admin#what-the-refusal-says",
   tag_scope_violation: "fix/needs-admin#a-key-limited-to-some-tags",
   tag_in_use_by_tokens: "fix/needs-admin#a-key-limited-to-some-tags",
   inline_too_large: "fix/file-too-large#in-a-chat-with-claude",
@@ -379,7 +380,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     title: "Needs admin (or write)",
     summary: "A connection reaches one vault at one level: read, write or admin. A refusal or a missing tool means this one is below what the act needs.",
     body:
-      "Every connection reaches a vault at one level. Read sees records; write also creates, changes and deletes them and may define types; admin also manages keys, the vault's description and skills. A tool above a connection's level isn't listed for it.\n\n" +
+      "Every connection reaches a vault at one level. Read sees records; write also creates, changes and deletes them and may define types; admin also manages keys, the vault's description, skills and applets. A tool above a connection's level isn't listed for it.\n\n" +
       "The fix is the person's, not the AI's: they remove this AI in their AI app and add it back, then choose the level on the Parachute approval page that opens (admin starts off, as an unticked box). A reconnect that shows no such page keeps the old level. A page that offers no admin choice (Parachute Cloud's page for a vault's own address, today) can't give that connection admin: say so plainly and don't send the person looking for a setting. On their own server they can also make a key with that level: `parachute keys new <name> --vault <vault> --can admin`. Don't try another way round the refusal; tell the person what you were trying and which level it needs.",
   },
   "fix/unknown-type": {
@@ -437,7 +438,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   },
   [BUILD_TOPICS.applet]: {
     title: "Make an applet and get it approved",
-    summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it, and the person allows it on its card.",
+    summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it with an admin connection, and the person allows it on its card.",
     body: APPLET_RECIPE,
   },
   // The applet recipe's companions (T-476; Aaron, 12-01): the kit's parts, copied from the app's own catalogue, and

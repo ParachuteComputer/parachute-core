@@ -271,8 +271,9 @@ afterEach(() => {
   else process.env.PARACHUTE_HOME = prevHome;
   if (existsSync(tmpHome)) rmSync(tmpHome, { recursive: true, force: true });
 });
-function tool(vaultName: string, name: string, scopedTags: string[] | null = null) {
-  const auth: AuthResult = { permission: "full", scopes: [`vault:${vaultName}:read`, `vault:${vaultName}:write`], legacyDerived: false, scoped_tags: scopedTags, vault_name: null, caller_jti: null, actor: "test-user", via: "api" };
+function tool(vaultName: string, name: string, scopedTags: string[] | null = null, admin = false) {
+  const scopes = [`vault:${vaultName}:read`, `vault:${vaultName}:write`, ...(admin ? [`vault:${vaultName}:admin`] : [])];
+  const auth: AuthResult = { permission: "full", scopes, legacyDerived: false, scoped_tags: scopedTags, vault_name: null, caller_jti: null, actor: "test-user", via: "api" };
   return generateScopedMcpTools(vaultName, auth).find((t) => t.name === name)!;
 }
 
@@ -282,8 +283,8 @@ describe("applet_manifest: a key limited to some tags", () => {
   test("isn't told about a `parachute/applet` type it can't see; a key that sees it, and an unscoped one, are", async () => {
     writeVaultConfig({ name: "v", api_keys: [], created_at: new Date().toISOString() });
     const store = getVaultStore("v");
-    const made = await store.createNote("Sow in March.", { path: "Seeds/Marigold", tags: ["task"], types: ["parachute/applet"], metadata: { contract: 2, slug: "marigold", name: "Marigold" } } as any);
-    // a tag-scoped key may not write a builder-class record (spec §6.2), so the write is refused; its read and its
+    const made = await store.createNote("Sow in March.", { path: "Seeds/Marigold", tags: ["task"], types: ["parachute/applet"], metadata: { contract: 2, slug: "marigold", name: "Marigold" }, skillAuthority: "caller-may" });
+    // a tag-scoped key may not write an admin-class applet record, so the write is refused; its read and its
     // refusal still never name the type it can't see
     const read: any = await tool("v", "query-notes", ["task"]).execute({ id: made.id });
     expect(read.tags).toEqual(["task"]);
@@ -294,7 +295,10 @@ describe("applet_manifest: a key limited to some tags", () => {
     // a key that sees the type is tag-scoped too: refused the same way (it was told the warning before schema 34)
     const sees = await (tool("v", "update-note", ["task", "parachute/applet"]).execute({ id: made.id, content: "Sow in May.", force: true }) as Promise<unknown>).then(() => null, (e) => e as { error_type?: string });
     expect(sees?.error_type).toBe("builtin_class_forbidden");
-    const open: any = await tool("v", "update-note").execute({ id: made.id, content: "Sow in June.", force: true });
+    // an unscoped write key without admin is refused with applet_needs_admin (T-685)
+    const nonAdmin = await (tool("v", "update-note").execute({ id: made.id, content: "Sow in May.", force: true }) as Promise<unknown>).then(() => null, (e) => e as { error_type?: string });
+    expect(nonAdmin?.error_type).toBe("applet_needs_admin");
+    const open: any = await tool("v", "update-note", null, true).execute({ id: made.id, content: "Sow in June.", force: true });
     expect(open.warnings).toEqual([expect.objectContaining({ code: "applet_manifest" })]);
   });
 });

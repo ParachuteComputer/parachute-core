@@ -57,10 +57,12 @@ afterEach(() => {
   }
   if (existsSync(tmpHome)) rmSync(tmpHome, { recursive: true, force: true });
 });
-function auth(vaultName: string, scopedTags: string[] | null = null): AuthResult {
-  return { permission: "full", scopes: [`vault:${vaultName}:read`, `vault:${vaultName}:write`], legacyDerived: false, scoped_tags: scopedTags, vault_name: null, caller_jti: null, actor: "test-user", via: "api" };
+function auth(vaultName: string, scopedTags: string[] | null = null, admin = false): AuthResult {
+  const scopes = [`vault:${vaultName}:read`, `vault:${vaultName}:write`, ...(admin ? [`vault:${vaultName}:admin`] : [])];
+  return { permission: "full", scopes, legacyDerived: false, scoped_tags: scopedTags, vault_name: null, caller_jti: null, actor: "test-user", via: "api" };
 }
-const tool = (vaultName: string, name: string, scopedTags: string[] | null = null) => generateScopedMcpTools(vaultName, auth(vaultName, scopedTags)).find((t) => t.name === name)!;
+const tool = (vaultName: string, name: string, scopedTags: string[] | null = null, admin = false) =>
+  generateScopedMcpTools(vaultName, auth(vaultName, scopedTags, admin)).find((t) => t.name === name)!;
 
 describe("a box with no web app falls back honestly", () => {
   test("a write's reply has no link, vault-info says there is no app, and the brief is as it was", async () => {
@@ -101,6 +103,7 @@ describe("a key limited to some tags learns nothing from a link", () => {
       tags: ["parachute/applet", "task"],
       extension: "tsx",
       metadata: { contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["read"] }] }], opens: [{ type: "seed", path: "Seeds/" }] },
+      skillAuthority: "caller-may",
     });
     const seed = await store.createNote("Sow in March.", { path: "Seeds/Marigold", tags: ["task", "seed"] });
 
@@ -118,8 +121,8 @@ describe("a key limited to some tags learns nothing from a link", () => {
     const t: any = await tool("v", "update-note", ["task", "seed"]).execute({ id: seed.id, append: "\ny" });
     expect(t).not.toHaveProperty("open_in");
 
-    // the owner's key: the applet's own link, and the applet that opens the seed
-    const open: any = await tool("v", "update-note").execute({ id: applet.id, append: "\n// y" });
+    // the owner's admin key: the applet's own link, and the applet that opens the seed
+    const open: any = await tool("v", "update-note", null, true).execute({ id: applet.id, append: "\n// y" });
     expect(open.link).toBe(`https://app.example/v/v/a/${applet.id}`);
     const full: any = await tool("v", "update-note").execute({ id: seed.id, append: "\nz" });
     expect(full.open_in).toEqual([{ applet: "Seeds", link: `https://app.example/v/v/a/${applet.id}?note=${seed.id}` }]);

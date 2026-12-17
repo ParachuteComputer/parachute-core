@@ -6,6 +6,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-685: `parachute/applet` writes need admin; no schema change)
+- `parachute/applet` moves from the builder class to the admin class, as `parachute/skill`. Without unscoped admin
+  (`skillAuthority` `caller-may` or `owner-below-door`), create, update, retype into or out of, delete, forget, tag,
+  attachment add/remove/metadata, history erase and live version restore on an applet throw `AppletWriteError`
+  (`APPLET_NEEDS_ADMIN`): REST `403 {error_type: "applet_needs_admin", message, hint}`, MCP refusal
+  `applet_needs_admin`. A tag-scoped key keeps the generic `builtin_class_forbidden`, which names no type. A write
+  key's creator-delete of its own applet is gone. Rename cascades, triggers and the transcription worker never
+  write into an applet's body without admin, as for skills. Restoring a deleted applet without admin brings it back
+  as a plain record, as for skills. Reads and `check-applet` are unchanged.
+
 ## [0.9.1-pre.2] - 2026-12-16
 
 ### Fixed (T-592: aggregate filter parity and polish; no schema change, still schema 35)

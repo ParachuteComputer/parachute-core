@@ -58,6 +58,7 @@ import {
 } from "./schema-defaults.js";
 import {
   BUILTIN_TYPES,
+  BuiltinRecordError,
   flattenLegacyThemeWrite,
   isBuiltinTypeName,
   validateBuiltinRecord,
@@ -105,7 +106,7 @@ import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline
 import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
 import { attachNameWarnings, attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds, translateTagNames, type LegacyNameWarning } from "./tag-kind.js";
-import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
+import { allowsSkillWrite, AppletWriteError, hasAppletType, isSkillTags, refuseAppletWrite, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { computeSkillsRev, isValidIfSkillsRev, SkillsConflictError, skillsHiddenForPin, withSerializedAsyncTxn } from "./skills-rev.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
 import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
@@ -1086,6 +1087,18 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
    */
   const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(opts?.maySkills);
 
+  const enforceAppletStanding = (tags?: readonly unknown[] | null, wasTags?: readonly unknown[] | null): void => {
+    if (opts?.maySkills === true) return;
+    if (!hasAppletType(tags ?? []) && !hasAppletType(wasTags)) return;
+    if (writeStanding.scoped) {
+      throw new BuiltinRecordError(
+        "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+        { error_type: "builtin_class_forbidden", status: 403 },
+      );
+    }
+    refuseAppletWrite({ tags, wasTags }, opts?.maySkills);
+  };
+
   const enforceStrict = (shape: {
     path?: string | null;
     tags?: string[];
@@ -1097,6 +1110,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     enforceStrictWrite(store, shape, {
       isVisible: expandVisibility,
       maySkills: opts?.maySkills === true,
+      ...(writeStanding.scoped ? { scoped: true } : {}),
       ...(opts?.mayChangePublished ? { mayChangePublished: opts.mayChangePublished() } : {}),
       bypass: strictBypass,
       onBypass: onStrictBypass
@@ -2222,6 +2236,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
 
           const projectedMetadata =
             updates.metadata ?? ((existingNote.metadata as Record<string, unknown>) ?? {});
+          // T-685: refuse non-admin applet writes before applet shape/id checks so callers never hit shape/id errors first.
+          enforceAppletStanding([...projectedTags], existingNote.tags);
           // An `access` already stored isn't this write's to refuse; one it writes (or a tag that makes it an applet) is.
           if ((isPlainObject(item.metadata) && "access" in item.metadata) || mode === "replace" || incomingTags.some((t) => stripTagHash(t) === APPLET_TAG)) {
             refuseInvalidAppletAccess([...projectedTags], projectedMetadata, index);
@@ -2357,6 +2373,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               item.metadata as Record<string, unknown> | undefined,
               { forMerge: false },
             );
+            enforceAppletStanding(item.tags as string[] | undefined);
             refuseInvalidAppletAccess(item.tags, createMeta, itemIndex);
             refuseTakenAppletId(item.tags, createMeta, item.path, item.extension, itemIndex);
             // Strict-schema gate (vault#299) — reject before any write so a
@@ -2788,6 +2805,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 // branch is still a create, so it enforces too. Tags come from
                 // createOpts (already normalized from the {add} dict / array).
                 const itemIndex = batch ? items.indexOf(item) : undefined;
+                enforceAppletStanding(createOpts.tags);
                 refuseInvalidAppletAccess(createOpts.tags, createOpts.metadata, itemIndex);
                 refuseTakenAppletId(createOpts.tags, createOpts.metadata, createOpts.path, createOpts.extension, itemIndex);
                 enforceStrict({
@@ -3066,6 +3084,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               const projectedMeta = stItem !== undefined
                 ? { ...baseMeta, [stItem.field as string]: stItem.to }
                 : baseMeta;
+              enforceAppletStanding([...projectedTags], note.tags);
               // T-476 (12-04): renaming an existing applet's path to `.tsx`/`.jsx`/`.html` with no explicit `extension`
               // strips the suffix and updates `extension` so a rename repairs a `.md` applet.
               if (item.path !== undefined && item.extension === undefined) {
@@ -3374,8 +3393,18 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         if (!allowsSkillWrite(callerSkillAuthority)) {
           const skillTypes = skillTypeNames(db);
           for (const id of targets) {
-            if (isSkillTags(noteOps.getNoteTags(db, id), skillTypes)) {
+            const targetTags = noteOps.getNoteTags(db, id);
+            if (isSkillTags(targetTags, skillTypes)) {
               throw new SkillWriteError("remove a skill");
+            }
+            if (hasAppletType(targetTags)) {
+              if (writeStanding.scoped) {
+                throw new BuiltinRecordError(
+                  "A tag-scoped key cannot delete or untype this record: it is a Parachute app record, and those need an unscoped key.",
+                  { error_type: "builtin_class_forbidden", status: 403 },
+                );
+              }
+              throw new AppletWriteError("remove an applet");
             }
           }
         }
@@ -4027,8 +4056,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // scope-gated tool in this file).
             throw structuredError(`Note not found: "${noteRef}"`, { error_type: "not_found", field: "note" });
           }
-          if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
-            throw new SkillWriteError("add an attachment to a skill");
+          if (!allowsSkillWrite(callerSkillAuthority)) {
+            if (isSkillTags(note.tags, skillTypeNames(db))) {
+              throw new SkillWriteError("add an attachment to a skill");
+            }
+            if (hasAppletType(note.tags)) {
+              if (writeStanding.scoped) {
+                throw new BuiltinRecordError(
+                  "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+                  { error_type: "builtin_class_forbidden", status: 403 },
+                );
+              }
+              throw new AppletWriteError("add an attachment to an applet");
+            }
           }
 
           const ext = sanitizeAttachmentExtension(filename);
@@ -4185,8 +4225,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         if (ticketSeam.noteVisible && !(await ticketSeam.noteVisible(note))) {
           throw structuredError(`Note not found: "${noteRef}"`, { error_type: "not_found", field: "record" });
         }
-        if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
-          throw new SkillWriteError("add an attachment to a skill");
+        if (!allowsSkillWrite(callerSkillAuthority)) {
+          if (isSkillTags(note.tags, skillTypeNames(db))) {
+            throw new SkillWriteError("add an attachment to a skill");
+          }
+          if (hasAppletType(note.tags)) {
+            if (writeStanding.scoped) {
+              throw new BuiltinRecordError(
+                "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+                { error_type: "builtin_class_forbidden", status: 403 },
+              );
+            }
+            throw new AppletWriteError("add an attachment to an applet");
+          }
         }
         const typed = file.mimeType.split(";")[0]!.trim().toLowerCase();
         // Active content is refused by its type as well as by its name: `text/html` named `a.txt` too.
@@ -4606,12 +4657,26 @@ export function enforceStrictWrite(
     isVisible?: (note: Note) => boolean;
     /** false: the write may not change `metadata.published` (a scoped pass without the published tag). */
     mayChangePublished?: boolean;
-    /** true: the caller may add, change or unmake a skill (an admin key, a pack install). Anything else refuses. */
+    /** true: the caller may add, change or unmake a skill or applet (an admin key, a pack install). Anything else refuses. */
     maySkills?: boolean;
+    /** true: the caller is tag-scoped; applet refusals stay generic `builtin_class_forbidden` so hidden types are never disclosed. */
+    scoped?: boolean;
   },
 ): ValidationWarning[] {
-  // T-476: before any other check, so a refused skill write says why in its own words.
-  if (opts?.maySkills !== true) refuseSkillWrite(shape, opts?.maySkills, skillTypeNames(store.db));
+  // T-476 / T-685: before any other check, so a refused skill/applet write says why in its own words.
+  if (opts?.maySkills !== true) {
+    refuseSkillWrite(shape, opts?.maySkills, skillTypeNames(store.db));
+    if (opts?.scoped) {
+      if (hasAppletType(shape.tags ?? []) || hasAppletType(shape.wasTags)) {
+        throw new BuiltinRecordError(
+          "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+          { error_type: "builtin_class_forbidden", status: 403 },
+        );
+      }
+    } else {
+      refuseAppletWrite(shape, opts?.maySkills);
+    }
+  }
   if (opts?.mayChangePublished === false) {
     // As it will be after the write: schema defaults fill fields the note
     // lacks (applySchemaDefaults, for `defaultTags`), so a default

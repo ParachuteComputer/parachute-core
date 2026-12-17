@@ -79,7 +79,7 @@ import {
 } from "../core/src/transcription/segments.ts";
 import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
 import { engineSupportsDiarize, normalizeTranscriptionEngine } from "./transcription/select.ts";
-import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import { hasAppletType, isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 import {
   emitAttachmentTranscribedEvent,
   markersFor,
@@ -341,7 +341,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       if (!note) return;
       // T-476: a skill's body is instructions every connected AI may follow, and only an admin key may change it. A
       // recording anyone attached never writes its words there; the transcript stays on the attachment.
-      if (isSkillTags(note.tags, skillTypeNames(store.db))) return;
+      if (isSkillTags(note.tags, skillTypeNames(store.db)) || hasAppletType(note.tags)) return;
       const update = transform(note);
       if (update === null) return;
 
@@ -362,7 +362,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       // write with the fresh precondition.
       const fresh = await store.getNote(noteId);
       if (!fresh) return;
-      if (isSkillTags(fresh.tags, skillTypeNames(store.db))) return; // it may have become a skill since the first read
+      if (isSkillTags(fresh.tags, skillTypeNames(store.db)) || hasAppletType(fresh.tags)) return; // it may have become a skill/applet since the first read
       const reUpdate = transform(fresh);
       if (reUpdate === null) return;
 
@@ -383,7 +383,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       // the latest content. Otherwise skip — don't clobber the user.
       const latest = await store.getNote(noteId);
       if (!latest) return;
-      if (isSkillTags(latest.tags, skillTypeNames(store.db))) return; // as above: never into a skill's body
+      if (isSkillTags(latest.tags, skillTypeNames(store.db)) || hasAppletType(latest.tags)) return; // as above: never into a skill/applet body
       if (!safeWithoutPrecondition(latest)) {
         logger.error(
           `[transcribe] ${op}: note ${noteId} kept changing under us (double conflict); skipping to avoid clobbering a concurrent edit`,
@@ -597,17 +597,22 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // below the door; an admin's retry re-arms it with the admin's standing.
     if (attSkillAuthority === "caller-may-not") {
       const owner = await store.getNote(fresh.noteId);
-      if (owner && isSkillTags(owner.tags, skillTypeNames(store.db))) {
-        const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
+      const ownerIsSkill = owner ? isSkillTags(owner.tags, skillTypeNames(store.db)) : false;
+      const ownerIsApplet = owner ? hasAppletType(owner.tags) : false;
+      if (owner && (ownerIsSkill || ownerIsApplet)) {
+        const why = ownerIsSkill
+          ? "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)"
+          : "this recording is on an applet; only an admin key may transcribe it (retry with an admin key)";
+        const code = ownerIsSkill ? "skill_needs_admin" : "applet_needs_admin";
         const skillFailMeta: PendingMeta = {
           ...meta,
           transcribe_status: "failed",
           transcribe_error: why,
-          transcribe_error_code: "skill_needs_admin",
+          transcribe_error_code: code,
         };
         await store.setAttachmentMetadata(attachment.id, skillFailMeta, { skillAuthority: "owner-below-door" });
         // As every auto failure: a failed transcript note, which is where a retry starts from (and keeps it auto).
-        if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, "skill_needs_admin", undefined, hasSavedPartial);
+        if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, code, undefined, hasSavedPartial);
         await emitAttachmentTranscribedEvent({
           store,
           vault,

@@ -2390,7 +2390,7 @@ describe("scope enforcement on /api/*", () => {
   test("POST /api/applets/check {id} reads the record and its own files; a tag-scoped key sees only its own", async () => {
     createVault("journal");
     const store = getVaultStore("journal");
-    await store.createNote(APPLET_OK, { path: "Applets/Board", extension: "tsx", tags: ["parachute/applet", "work"], metadata: APPLET_MANIFEST });
+    await store.createNote(APPLET_OK, { path: "Applets/Board", extension: "tsx", tags: ["parachute/applet", "work"], metadata: APPLET_MANIFEST, skillAuthority: "caller-may" });
     const admin = await createAdminToken("journal");
     const path = "/vault/journal/api/applets/check";
 

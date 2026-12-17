@@ -535,7 +535,7 @@ describe("cookbook: content state machine (vault#299)", () => {
 
 describe("built-in strict types report each violation once (T-592 F3)", () => {
   it("create-record on parachute/applet missing contract and slug reports 2 violations, not 4", async () => {
-    const createRecord = addRecordTools(generateMcpTools(store)).find((t) => t.name === "create-record")!;
+    const createRecord = addRecordTools(generateMcpTools(store, { maySkills: true })).find((t) => t.name === "create-record")!;
     let err: SchemaValidationError | null = null;
     try {
       await createRecord.execute({
@@ -567,7 +567,7 @@ describe("built-in strict types report each violation once (T-592 F3)", () => {
       enforceStrictWrite(store, {
         tags: ["parachute/applet", "parachute/applet"],
         metadata: { contract: "not-an-int", slug: "demo", name: "Demo" },
-      });
+      }, { maySkills: true });
     } catch (e) {
       appletErr = e as SchemaValidationError;
     }
