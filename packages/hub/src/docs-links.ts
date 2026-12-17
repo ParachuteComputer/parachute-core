@@ -36,6 +36,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   insufficient_scope: "fix/needs-admin#what-the-refusal-says",
   unknown_tool: "fix/needs-admin#a-tool-it-cant-see",
   skill_needs_admin: "fix/needs-admin#skills",
+  applet_needs_admin: "fix/needs-admin#what-the-refusal-says",
   tag_scope_violation: "fix/needs-admin#a-key-limited-to-some-tags",
   tag_in_use_by_tokens: "fix/needs-admin#a-key-limited-to-some-tags",
   inline_too_large: "fix/file-too-large#in-a-chat-with-claude",

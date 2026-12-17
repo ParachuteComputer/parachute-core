@@ -46,7 +46,7 @@ import { getVaultNameForStore } from "./vault-store.ts";
 import { assetsDir } from "./routes.ts";
 import { appendContextPart, fetchContextEntries, type ContextPayload } from "./context.ts";
 import { offlineFetchInit, outboundAllowed } from "./offline.ts";
-import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import { hasAppletType, isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 
 const DEFAULT_TIMEOUT = 60_000;
 
@@ -530,10 +530,10 @@ export function registerTriggers(
           return;
         }
 
-        // T-641 K0: a trigger has no skill standing (its webhook answers from outside the vault), so a skill record is never
-        // claimed, sent or written; the store would refuse each write anyway. Skipped quietly: not a failure.
-        if (note.tags?.length && isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined)) {
-          logger.info?.(`[trigger:${trigger.name}] skipped skill ${note.id}: a trigger never writes a skill`);
+        // T-641 K0 / T-685: a trigger has no admin standing (its webhook answers from outside the vault), so a skill or
+        // applet record is never claimed, sent or written; the store would refuse each write anyway. Skipped quietly: not a failure.
+        if (note.tags?.length && (isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined) || hasAppletType(note.tags))) {
+          logger.info?.(`[trigger:${trigger.name}] skipped admin-protected record ${note.id}: a trigger never writes a skill or applet`);
           return;
         }
 
@@ -693,8 +693,8 @@ export function registerTriggers(
             return;
           }
 
-          if (note.tags?.length && isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined)) {
-            logger.info?.(`[trigger:${trigger.name}] skipped skill ${note.id}: a trigger never writes a skill`);
+          if (note.tags?.length && (isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined) || hasAppletType(note.tags))) {
+            logger.info?.(`[trigger:${trigger.name}] skipped admin-protected record ${note.id}: a trigger never writes a skill or applet`);
             return;
           }
 

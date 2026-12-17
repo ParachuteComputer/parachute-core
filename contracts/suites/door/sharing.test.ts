@@ -209,6 +209,41 @@ describe.skipIf(lacks("share-a-vault") || !d.ownerKey)("a person in the list of 
       await tool(owner, "delete-record", { vault: d.vault, id: owned.body.id });
     }
 
+    // nor an applet (T-685: executable code in the Parachute app is admin/owner-only, matching skills)
+    const ownedApplet = await tool(owner, "create-record", {
+      vault: d.vault,
+      path: `Applets/${planted}-owned`,
+      extension: "tsx",
+      types: ["parachute/applet"],
+      fields: { contract: 2, slug: `${planted}-owned`, name: "Owned" },
+      body: 'export default function Owned() { return null; }\n',
+    });
+    expect(ownedApplet.ok, String(ownedApplet.body)).toBe(true);
+    try {
+      const plantedApplet = {
+        path: `Applets/${planted}-dee`,
+        extension: "tsx",
+        types: ["parachute/applet"],
+        fields: { contract: 2, slug: `${planted}-dee`, name: "Planted" },
+        body: 'export default function Planted() { return null; }\n',
+      };
+      const asApplet = await asDee("POST", "/api/records", plantedApplet);
+      expect(asApplet.status).toBe(403);
+      expect(((await asApplet.json()) as { error_type?: string }).error_type).toBe("applet_needs_admin");
+      expect((await tool(dee, "create-record", { vault: d.vault, ...plantedApplet })).ok).toBe(false);
+      const patchedApplet = await asDee("PATCH", `/api/records/${enc(ownedApplet.body.id)}`, { body: "export default () => 'HIJACKED';", force: true });
+      expect(patchedApplet.status).toBe(403);
+      expect(((await patchedApplet.json()) as { error_type?: string }).error_type).toBe("applet_needs_admin");
+      const deletedApplet = await safeFetch(`${d.issuer}/vault/${enc(d.vault)}/api/records/${enc(ownedApplet.body.id)}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${held.token}` },
+      });
+      expect(deletedApplet.status).toBe(403);
+      expect(((await deletedApplet.json()) as { error_type?: string }).error_type).toBe("applet_needs_admin");
+    } finally {
+      await tool(owner, "delete-record", { vault: d.vault, id: ownedApplet.body.id });
+    }
+
     // nor through the owner: a type with no fields yet declares, at the owner's next write, only what the owner's
     // own records carry, never the field names a member's record brought
     const trip = `trip${randomBytes(3).toString("hex")}`;

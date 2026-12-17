@@ -79,7 +79,18 @@ import { runDoctorScan, type DoctorReport, type DoctorScanOpts } from "./doctor.
 import { EmbeddingError, type EmbeddingProvider } from "./embedding/provider.js";
 import { normalize } from "./embedding/vector-codec.js";
 import { QueryError } from "./query-operators.js";
-import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
+import {
+  allowsSkillWrite,
+  APPLET_TYPE,
+  AppletWriteError,
+  hasAppletType,
+  isSkillTags,
+  refuseAppletWrite,
+  refuseSkillWrite,
+  skillTypeNames,
+  SkillWriteError,
+  type SkillAuthority,
+} from "./skills.js";
 import { declaresFromRecords, fieldsFromRecords, type DeclaredFields } from "./type-declare.js";
 import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
 import {
@@ -549,6 +560,48 @@ export class BunSqliteStore implements Store {
   }
 
   /**
+   * T-685: store-level applet-protection gate (mirrors `assertSkillAuthorityForNote`). Only unscoped admin
+   * (`"caller-may"`) or `"owner-below-door"` may mutate a `parachute/applet` record. Tag-scoped keys receive
+   * `builtin_class_forbidden` without naming the applet type so out-of-scope types are never disclosed.
+   */
+  private assertAppletAuthorityForNote(
+    noteId: string,
+    authority: SkillAuthority | undefined,
+    what: string,
+    standing?: BuiltinWriteStanding,
+    action: "write" | "remove" = "write",
+  ): void {
+    if (allowsSkillWrite(authority)) return;
+    if (hasAppletType(noteOps.getNoteTypes(this.db, noteId))) {
+      if (standing?.scoped) {
+        throw new BuiltinRecordError(
+          `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} this record: it is a Parachute app record, and those need an unscoped key.`,
+          { error_type: "builtin_class_forbidden", status: 403 },
+        );
+      }
+      throw new AppletWriteError(what);
+    }
+  }
+
+  /** Helper for tag/type mutations touching `parachute/applet` (case-insensitive, `#`-tolerant). */
+  private assertAppletTagTransition(
+    shape: { tags?: readonly unknown[] | null; wasTags?: readonly unknown[] | null },
+    authority: SkillAuthority | undefined,
+    standing?: BuiltinWriteStanding,
+    action: "write" | "remove" = "write",
+  ): void {
+    if (allowsSkillWrite(authority)) return;
+    if (!hasAppletType(shape.tags ?? []) && !hasAppletType(shape.wasTags)) return;
+    if (standing?.scoped) {
+      throw new BuiltinRecordError(
+        `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} this record: it is a Parachute app record, and those need an unscoped key.`,
+        { error_type: "builtin_class_forbidden", status: 403 },
+      );
+    }
+    refuseAppletWrite(shape, false);
+  }
+
+  /**
    * Store-level built-in write-class and shape enforcement (§6.2).
    * Runs below every route (REST, MCP, restore, field migration, triggers) so no path can bypass class or shape rules.
    * Bypassed only for explicit `"owner-below-door"` operations (imports, seed packs, CLI).
@@ -609,6 +662,19 @@ export class BunSqliteStore implements Store {
     const checkClass = (target: BuiltinDef, action: "write" | "remove"): void => {
       switch (target.cls) {
         case "admin":
+          if (target.type === APPLET_TYPE) {
+            if (isScoped) {
+              // No type name: the record may carry a type this key can't see, and the refusal must not reveal it.
+              throw new BuiltinRecordError(
+                `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} this record: it is a Parachute app record, and those need an unscoped key.`,
+                { error_type: "builtin_class_forbidden", status: 403 },
+              );
+            }
+            if (!allowsSkillWrite(params.skillAuthority)) {
+              throw new AppletWriteError(action === "remove" ? "remove an applet" : "write an applet");
+            }
+            return;
+          }
           if (!allowsSkillWrite(params.skillAuthority)) {
             throw new SkillWriteError(action === "remove" ? "remove a skill" : "write a skill");
           }
@@ -840,6 +906,7 @@ export class BunSqliteStore implements Store {
     const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
+      this.assertAppletTagTransition({ tags: allIncomingNames }, opts?.skillAuthority, opts?.standing, "write");
     }
     // Determine effective types vs plain tags for built-in store enforcement
     const incomingTypes = [...new Set([
@@ -1057,7 +1124,10 @@ export class BunSqliteStore implements Store {
     },
   ): Promise<Note> {
     const maySkills = allowsSkillWrite(updates?.skillAuthority);
-    if (!maySkills) this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
+    if (!maySkills) {
+      this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
+      this.assertAppletAuthorityForNote(id, updates?.skillAuthority, "change an applet", updates?.standing);
+    }
     const existingForGuard = noteOps.getNote(this.db, id);
     if (existingForGuard) {
       const projNames = updates.tagsForSchemaResolution ?? existingForGuard.tags ?? [];
@@ -1129,7 +1199,10 @@ export class BunSqliteStore implements Store {
     // they get their own post-commit `updated` dispatch below.
     const rewritten = new Set<string>();
     const note = this.transaction(() => {
-      if (!maySkills) this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
+      if (!maySkills) {
+        this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
+        this.assertAppletAuthorityForNote(id, updates?.skillAuthority, "change an applet", updates?.standing);
+      }
       if (willWriteNoteRow(updates)) {
         const prior = readPriorNoteRow(this.db, id);
         if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicy, next: { path: updates.path, extension: updates.extension } });
@@ -1270,9 +1343,10 @@ export class BunSqliteStore implements Store {
     let skillTypes: Set<string> | undefined;
 
     for (const [sourceId, targets] of plan) {
-      // T-476: the new path is the renamer's text; written into a skill's body it would be instructions only an admin
-      // may write. Without that, the skill keeps its link text as it was.
-      if (!maySkills && isSkillTags(noteOps.getNoteTags(this.db, sourceId), (skillTypes ??= skillTypeNames(this.db)))) continue;
+      // T-476 / T-685: the new path is the renamer's text; written into a skill's body or an applet's code it would
+      // mutate admin-only content without admin. Without that, the skill/applet keeps its link text as it was.
+      const sourceTags = noteOps.getNoteTags(this.db, sourceId);
+      if (!maySkills && (isSkillTags(sourceTags, (skillTypes ??= skillTypeNames(this.db))) || hasAppletType(sourceTags))) continue;
       const row = this.db.prepare("SELECT content FROM notes WHERE id = ?")
         .get(sourceId) as { content: string } | null;
       if (!row?.content) continue;
@@ -1350,7 +1424,7 @@ export class BunSqliteStore implements Store {
     for (const [sourceId, relationships] of fieldsBySource) {
       const source = noteOps.getNote(this.db, sourceId);
       if (!source?.metadata) continue;
-      if (!maySkills && isSkillTags(source.tags, (skillTypes ??= skillTypeNames(this.db)))) continue; // T-476: as cascadeRename above
+      if (!maySkills && (isSkillTags(source.tags, (skillTypes ??= skillTypeNames(this.db))) || hasAppletType(source.tags))) continue; // T-476 / T-685: as cascadeRename above
 
       const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: source.tags ?? [] });
       if (resolution.mergedFields.size === 0) continue;
@@ -1385,8 +1459,9 @@ export class BunSqliteStore implements Store {
 
   async listNoteVersions(id: string, opts?: { limit?: number; offset?: number }) { return listVersions(this.db, id, opts); }
   async getNoteVersion(id: string, versionIx: number) { return getVersion(this.db, id, versionIx); }
-  async eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority }) {
+  async eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }) {
     this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "erase a skill's history", { failClosedIfHistoryWithoutLiveNote: true });
+    this.assertAppletAuthorityForNote(id, opts?.skillAuthority, "erase an applet's history", opts?.standing, "remove");
     return eraseHistory(this.db, id);
   }
   sweepDeletedHistory() { return sweepDeletedHistory(this.db, this.historyPolicy); }
@@ -1398,6 +1473,7 @@ export class BunSqliteStore implements Store {
     const liveNote = noteOps.getNote(this.db, id);
     if (liveNote) {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
+      this.assertAppletAuthorityForNote(id, opts?.skillAuthority, "restore a version of an applet", opts?.standing);
       const v = getVersion(this.db, id, versionIx);
       if (!v) throw new HistoryNotFoundError(id, versionIx);
       if (v.encoding === "overflow") throw new HistoryUnrecoverableError(id, versionIx);
@@ -1431,9 +1507,11 @@ export class BunSqliteStore implements Store {
     // none to give). A name that is no longer a type stays off: restoring must not make a type someone deleted.
     // The door may have chosen less (opts.membership: types whose rules the old fields break, left off).
     const kept = opts.membership ?? restorableMembership(this.db, deletedMembership(this.db, id, tomb.version_ix));
-    // A skill type the caller may not write stays off: the record returns plain, as it did before types were kept.
+    // A skill or applet type the caller may not write stays off: the record returns plain, as it did before types were kept.
     const skillTypes = skillTypeNames(this.db);
-    const keptTypes = allowsSkillWrite(opts?.skillAuthority) ? kept.types : kept.types.filter((t) => !isSkillTags([t], skillTypes));
+    const keptTypes = allowsSkillWrite(opts?.skillAuthority)
+      ? kept.types
+      : kept.types.filter((t) => !isSkillTags([t], skillTypes) && !hasAppletType([t]));
     const shape = (types: string[]) => reshape({
       types,
       tags: kept.tags,
@@ -1495,6 +1573,7 @@ export class BunSqliteStore implements Store {
 
   async restoreNoteTimestamps(id: string, createdAt: string, updatedAt: string, opts: { skillAuthority: SkillAuthority }): Promise<void> {
     this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "change a skill");
+    this.assertAppletAuthorityForNote(id, opts?.skillAuthority, "change an applet");
     // Import-only: direct UPDATE so the importer can restore a note's
     // historical `created_at`/`updated_at` from the portable-md export
     // bytes. `updateNote` either bumps `updated_at` to wall-clock-now or
@@ -1524,6 +1603,7 @@ export class BunSqliteStore implements Store {
     const existing = noteOps.getNote(this.db, id);
     const erased = this.transaction(() => {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill", { failClosedIfHistoryWithoutLiveNote: true });
+      this.assertAppletAuthorityForNote(id, opts?.skillAuthority, "remove an applet", opts?.standing, "remove");
       if (existing) {
         this.assertBuiltinWriteRules({
           op: "delete",
@@ -1546,6 +1626,7 @@ export class BunSqliteStore implements Store {
     const existing = noteOps.getNote(this.db, id);
     this.transaction(() => {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill");
+      this.assertAppletAuthorityForNote(id, opts?.skillAuthority, "remove an applet", opts?.standing, "remove");
       if (existing) {
         this.assertBuiltinWriteRules({
           op: "delete",
@@ -2020,6 +2101,7 @@ export class BunSqliteStore implements Store {
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       const skillTypes = skillTypeNames(this.db);
       refuseSkillWrite({ wasTags, tags: [...wasTags, ...tags] }, false, skillTypes);
+      this.assertAppletTagTransition({ wasTags, tags: [...wasTags, ...tags] }, opts?.skillAuthority, opts?.standing, "write");
     }
     if (existing) {
       const stripped = tags.map(stripTagHash).filter(Boolean);
@@ -2046,6 +2128,7 @@ export class BunSqliteStore implements Store {
       const skillTypes = skillTypeNames(this.db);
       const nextTags = wasTags.filter((t) => !removing.has(stripTagHash(t).toLowerCase()));
       refuseSkillWrite({ wasTags, tags: nextTags }, false, skillTypes);
+      this.assertAppletTagTransition({ wasTags, tags: nextTags }, opts?.skillAuthority, opts?.standing, "remove");
     }
     if (existing) {
       const nextTypes = (existing.types ?? []).filter((t) => !removing.has(t.toLowerCase()));
@@ -2068,6 +2151,7 @@ export class BunSqliteStore implements Store {
     const wasTypes = existing?.types ?? noteOps.getNoteTypes(this.db, noteId);
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ wasTags: wasTypes, tags: [...wasTypes, ...types] }, false, skillTypeNames(this.db));
+      this.assertAppletTagTransition({ wasTags: wasTypes, tags: [...wasTypes, ...types] }, opts?.skillAuthority, opts?.standing, "write");
     }
     if (existing) {
       const nextTypes = [...new Set([...wasTypes, ...types.map(stripTagHash).filter(Boolean)])];
@@ -2091,6 +2175,7 @@ export class BunSqliteStore implements Store {
     const nextTypes = wasTypes.filter((t) => !removing.has(t.toLowerCase()));
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ wasTags: wasTypes, tags: nextTypes }, false, skillTypeNames(this.db));
+      this.assertAppletTagTransition({ wasTags: wasTypes, tags: nextTypes }, opts?.skillAuthority, opts?.standing, "remove");
     }
     if (existing) {
       this.assertBuiltinWriteRules({
@@ -2284,7 +2369,10 @@ export class BunSqliteStore implements Store {
   async createNotes(inputs: noteOps.BulkNoteInput[], opts: { skillAuthority: SkillAuthority }): Promise<Note[]> {
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       const skillTypes = skillTypeNames(this.db);
-      for (const input of inputs) refuseSkillWrite({ tags: input.tags }, false, skillTypes);
+      for (const input of inputs) {
+        refuseSkillWrite({ tags: input.tags }, false, skillTypes);
+        refuseAppletWrite({ tags: input.tags }, false);
+      }
     }
     // Same pre-write `date`-field normalization as singleton createNote
     // (vault#date-field-type) — this bulk path bypasses it otherwise.
@@ -2316,10 +2404,12 @@ export class BunSqliteStore implements Store {
     if (!allowsSkillWrite(opts?.skillAuthority) && noteIds.length > 0) {
       const skillTypes = skillTypeNames(this.db);
       refuseSkillWrite({ tags }, false, skillTypes);
+      refuseAppletWrite({ tags }, false);
       const tagsById = noteOps.getNoteTagsForNotes(this.db, noteIds);
       for (const noteId of noteIds) {
         const wasTags = tagsById.get(noteId) ?? [];
         refuseSkillWrite({ wasTags, tags: [...wasTags, ...tags] }, false, skillTypes);
+        refuseAppletWrite({ wasTags, tags: [...wasTags, ...tags] }, false);
       }
     }
     return noteOps.batchTag(this.db, noteIds, tags);
@@ -2334,6 +2424,7 @@ export class BunSqliteStore implements Store {
         const wasTags = tagsById.get(noteId) ?? [];
         const nextTags = wasTags.filter((t) => !removing.has(stripTagHash(t).toLowerCase()));
         refuseSkillWrite({ wasTags, tags: nextTags }, false, skillTypes);
+        refuseAppletWrite({ wasTags, tags: nextTags }, false);
       }
     }
     return noteOps.batchUntag(this.db, noteIds, tags);
@@ -2703,6 +2794,7 @@ export class BunSqliteStore implements Store {
   async createNoteRaw(content: string, opts: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; skillAuthority: SkillAuthority }): Promise<Note> {
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ tags: opts?.tags }, false, skillTypeNames(this.db));
+      refuseAppletWrite({ tags: opts?.tags }, false);
     }
     // Same pre-write `date`-field normalization as createNote
     // (vault#date-field-type) — the legacy Obsidian importer (obsidian.ts)
@@ -2769,8 +2861,9 @@ export class BunSqliteStore implements Store {
 
   // ---- Attachments ----
 
-  async addAttachment(noteId: string, filePath: string, mimeType: string, metadata: Record<string, unknown> | undefined, opts: { skillAuthority: SkillAuthority }): Promise<Attachment> {
+  async addAttachment(noteId: string, filePath: string, mimeType: string, metadata: Record<string, unknown> | undefined, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Attachment> {
     this.assertSkillAuthorityForNote(noteId, opts?.skillAuthority, "add an attachment to a skill");
+    this.assertAppletAuthorityForNote(noteId, opts?.skillAuthority, "add an attachment to an applet", opts?.standing);
     const id = noteOps.generateId();
     const now = new Date().toISOString();
     const metadataJson = metadata ? JSON.stringify(metadata) : "{}";
@@ -2807,9 +2900,10 @@ export class BunSqliteStore implements Store {
   async deleteAttachment(
     noteId: string,
     attachmentId: string,
-    opts: { skillAuthority: SkillAuthority },
+    opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding },
   ): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }> {
     this.assertSkillAuthorityForNote(noteId, opts?.skillAuthority, "remove an attachment from a skill");
+    this.assertAppletAuthorityForNote(noteId, opts?.skillAuthority, "remove an attachment from an applet", opts?.standing, "remove");
     // Scope by noteId so a token authorized for note A can't delete note B's attachments.
     const row = this.db.prepare(
       "SELECT path FROM attachments WHERE id = ? AND note_id = ?",
@@ -2900,10 +2994,13 @@ export class BunSqliteStore implements Store {
    * merged object — this is a set, not a patch, so partial-field updates
    * don't silently drop other keys.
    */
-  async setAttachmentMetadata(attachmentId: string, metadata: Record<string, unknown>, opts: { skillAuthority: SkillAuthority }): Promise<void> {
+  async setAttachmentMetadata(attachmentId: string, metadata: Record<string, unknown>, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       const owner = this.db.prepare("SELECT note_id FROM attachments WHERE id = ?").get(attachmentId) as { note_id: string } | null;
-      if (owner) this.assertSkillAuthorityForNote(owner.note_id, opts?.skillAuthority, "change a skill's attachment");
+      if (owner) {
+        this.assertSkillAuthorityForNote(owner.note_id, opts?.skillAuthority, "change a skill's attachment");
+        this.assertAppletAuthorityForNote(owner.note_id, opts?.skillAuthority, "change an applet's attachment", opts?.standing);
+      }
     }
     const json = JSON.stringify(metadata);
     this.db.prepare("UPDATE attachments SET metadata = ? WHERE id = ?").run(json, attachmentId);

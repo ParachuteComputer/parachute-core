@@ -93,7 +93,7 @@ import {
 } from "../query-warnings.js";
 import { loadSchemaConfig, resolveNoteSchemas, type SchemaField } from "../schema-defaults.js";
 import { buildLiteralSearchQuery, type SearchMode } from "../search-query.js";
-import { allowsSkillWrite, isSkillTags, skillAuthorityFromMay, skillTypeNames, SkillWriteError, type SkillAuthority } from "../skills.js";
+import { allowsSkillWrite, AppletWriteError, hasAppletType, isSkillTags, skillAuthorityFromMay, skillTypeNames, SkillWriteError, type SkillAuthority } from "../skills.js";
 import {
   computeSkillsRev,
   isValidIfSkillsRev,
@@ -639,6 +639,7 @@ async function handleNotesBase(
     if (
       e &&
       (e.code === "SKILL_NEEDS_ADMIN" ||
+        e.code === "APPLET_NEEDS_ADMIN" ||
         e.code === "SKILLS_CHANGED" ||
         e instanceof BuiltinTypeLockedError ||
         e instanceof BuiltinRecordError)
@@ -2090,9 +2091,12 @@ async function handleNotesInner(
         if (e && e.code === "SKILLS_CHANGED") return conflictResponse(e)!;
         const idRefusal = createFieldResponse(e);
         if (idRefusal) return idRefusal;
-        // T-476: a write key making a skill (core skills.ts) — the same 403 as an update's (conflictResponse).
+        // T-476 / T-685: a write key making a skill or applet (core skills.ts) — the same 403 as an update's (conflictResponse).
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+        }
+        if (e && e.code === "APPLET_NEEDS_ADMIN") {
+          return json({ error: "Forbidden", error_type: "applet_needs_admin", message: e.message, hint: e.hint }, 403);
         }
         // Duck-type for module-boundary robustness (matches the PATCH branch).
         if (e && e.code === "PATH_CONFLICT") {
@@ -2286,10 +2290,21 @@ async function handleNotesInner(
       // refusal says nothing about files it can't see. An unscoped key reads every file already (GET /api/storage),
       // so it keeps attaching any path, as old clients that attach long after uploading do.
       const attachRestricted = tagScope.raw !== null || Boolean(tagScope.skillsPin);
-      // A skill the caller may not change answers 403 skill_needs_admin, whatever the path (T-641 K0), and here, so
+      // A skill or applet the caller may not change answers 403, whatever the path (T-641 K0 / T-685), and here, so
       // the path check below is never skipped on the strength of a refusal that comes later.
-      if (attachRestricted && !allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
-        throw new SkillWriteError("add an attachment to a skill");
+      if (attachRestricted && !allowsSkillWrite(callerSkillAuthority)) {
+        if (isSkillTags(note.tags, skillTypeNames(db))) {
+          throw new SkillWriteError("add an attachment to a skill");
+        }
+        if (hasAppletType(note.tags)) {
+          if (tagScope.raw !== null) {
+            throw new BuiltinRecordError(
+              "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          throw new AppletWriteError("add an attachment to an applet");
+        }
       }
       if (attachRestricted) {
         const allowed = host.attachments?.mayAttachPath
@@ -2397,7 +2412,7 @@ async function handleNotesInner(
       if (attIfSkillsRev !== undefined && attHideSkills) return conflictResponse(new SkillsConflictError(attIfSkillsRev))!;
       const noteIsSkill = isSkillTags(note.tags, skillTypeNames(db));
       const { result: attachment, skills_rev_after: attRevAfter } = await withSkillsPrecondition(db, attIfSkillsRev, noteIsSkill, async () => {
-        const att = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
+        const att = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         if (decision.action === "enqueue" && decision.origin === "legacy") {
           const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
           if (noteMeta.transcribe_stub !== true) {
@@ -2487,7 +2502,7 @@ async function handleNotesInner(
       if (delAttIfSkillsRev !== undefined && delAttHideSkills) return conflictResponse(new SkillsConflictError(delAttIfSkillsRev))!;
       const delAttIsSkill = isSkillTags(note.tags, skillTypeNames(db));
       const { result, skills_rev_after: delAttRevAfter } = await withSkillsPrecondition(db, delAttIfSkillsRev, delAttIsSkill, async () =>
-        store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority }),
+        store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing }),
       );
       if (!result.deleted) return json({ error: "Not found", error_type: "not_found" }, 404);
       // The file goes with its last row: the store hands it to the vault's releaseAttachmentFile (T-684 0.2).
@@ -2510,8 +2525,19 @@ async function handleNotesInner(
     if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
-    if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
-      throw new SkillWriteError("update a transcript on a skill");
+    if (!allowsSkillWrite(callerSkillAuthority)) {
+      if (isSkillTags(note.tags, skillTypeNames(db))) {
+        throw new SkillWriteError("update a transcript on a skill");
+      }
+      if (hasAppletType(note.tags)) {
+        if (tagScope.raw !== null) {
+          throw new BuiltinRecordError(
+            "A tag-scoped key cannot write this record: it is a Parachute app record, and those need an unscoped key.",
+            { error_type: "builtin_class_forbidden", status: 403 },
+          );
+        }
+        throw new AppletWriteError("update a transcript on an applet");
+      }
     }
     const parsedBody = await parseJsonBody(req);
     if (!parsedBody.ok) return parsedBody.response;
@@ -2687,7 +2713,7 @@ async function handleNotesInner(
         return json({ versions: versions.map(row => projectHistoryProvenance(projectHistoryRow(row), tagScope.allowed !== null)), total });
       }
       if (method === "DELETE") {
-        const result = await store.eraseNoteHistory(id, { skillAuthority: callerSkillAuthority });
+        const result = await store.eraseNoteHistory(id, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         return json({ erased: true, id, versions_deleted: result.versionsDeleted, blobs_deleted: result.blobsDeleted });
       }
     } else if (importMatch && method === "GET") {
@@ -2746,7 +2772,7 @@ async function handleNotesInner(
         const restorePlain = note?.tags ?? keptMembership?.tags ?? [];
         if (keptMembership && writeCtx.maySkills !== true) {
           const skillTypes = skillTypeNames(db);
-          restoreTypes = restoreTypes.filter((t) => !isSkillTags([t], skillTypes));
+          restoreTypes = restoreTypes.filter((t) => !isSkillTags([t], skillTypes) && !hasAppletType([t]));
         }
         const shapeFor = (types: string[]) => reshape({
           path: restorePath ?? null,

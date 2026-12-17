@@ -310,6 +310,10 @@ export function appletRecipe(links: AppletLinks): string {
 \`create-record\` and change it with \`update-record\`. There is no build step: the app reads the record, shows the
 person a card with what it asks for, and runs it after they tap **Allow**. You can't allow it for them.
 
+Making, changing or deleting an applet needs a connection with **admin**: an applet is code that runs in the app.
+A connection at read or write is refused (\`applet_needs_admin\`); tell the person it needs admin (\`docs {topic:
+"fix/needs-admin"}\`) and don't try another way round. Using an applet needs no admin.
+
 **Vocabulary:** **theme** (tokens) → **parts** (the kit) → **components** (vault records) → **applets** (screens) →
 **setups** (which applets, where: the bar and its groups); styles use **theme tokens** and **your own CSS**.
 

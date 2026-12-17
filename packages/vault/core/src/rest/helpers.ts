@@ -99,7 +99,7 @@ export function gateStrictWrite(
 ): void {
   enforceStrictWrite(store, shape, {
     maySkills: writeCtx.maySkills === true,
-    ...(tagScope.raw !== null ? { mayChangePublished: mayPublish(host, tagScope) } : {}),
+    ...(tagScope.raw !== null ? { scoped: true, mayChangePublished: mayPublish(host, tagScope) } : {}),
     isVisible: buildNoteVisibility(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
     bypass: writeCtx.bypassStrict === true,
     onBypass: (violations: ValidationWarning[]) => {
@@ -244,6 +244,10 @@ export function conflictResponse(e: any): Response | null {
   // T-476: a skill is instructions every connected AI may follow; only an admin key adds or changes one.
   if (e && e.code === "SKILL_NEEDS_ADMIN") {
     return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+  }
+  // T-685: an applet is executable code that runs inside the Parachute app; only an admin key adds, changes or removes one.
+  if (e && e.code === "APPLET_NEEDS_ADMIN") {
+    return json({ error: "Forbidden", error_type: "applet_needs_admin", message: e.message, hint: e.hint }, 403);
   }
   // Schema 34 (T-643 §5.4): built-in type definition lock.
   if (e instanceof BuiltinTypeLockedError || (e && e.code === "builtin_type_locked")) {

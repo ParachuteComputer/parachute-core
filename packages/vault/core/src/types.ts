@@ -561,7 +561,7 @@ export interface Store {
   listNoteVersions(id: string, opts?: { limit?: number; offset?: number }): Promise<VersionRow[]>;
   getNoteVersion(id: string, versionIx: number): Promise<(VersionRow & { content: string | null }) | null>;
   restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; /** A deleted record's types and plain tags to bring back (T-797); default: what its delete kept. */ membership?: { types: string[]; tags: string[] } }): Promise<Note>;
-  eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority }): Promise<{ versionsDeleted: number; blobsDeleted: number }>;
+  eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<{ versionsDeleted: number; blobsDeleted: number }>;
   /**
    * Delete a note and erase every version of it, in one transaction, with no tombstone (T-412). An id whose note is
    * already deleted has its leftover history erased. `deleted` says whether a note was there to delete. Fires
@@ -851,7 +851,7 @@ export interface Store {
 
   // Attachments
   readonly hooks?: HookRegistry;
-  addAttachment(noteId: string, path: string, mimeType: string, metadata: Record<string, unknown> | undefined, opts: { skillAuthority: SkillAuthority }): Promise<Attachment>;
+  addAttachment(noteId: string, path: string, mimeType: string, metadata: Record<string, unknown> | undefined, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Attachment>;
   getAttachments(noteId: string): Promise<Attachment[]>;
   getAttachment(attachmentId: string): Promise<Attachment | null>;
   /**
@@ -862,7 +862,7 @@ export interface Store {
    * its owning note(s) for tag-scope enforcement.
    */
   getAttachmentsByPath(path: string): Promise<Attachment[]>;
-  setAttachmentMetadata(attachmentId: string, metadata: Record<string, unknown>, opts: { skillAuthority: SkillAuthority }): Promise<void>;
-  deleteAttachment(noteId: string, attachmentId: string, opts: { skillAuthority: SkillAuthority }): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }>;
+  setAttachmentMetadata(attachmentId: string, metadata: Record<string, unknown>, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
+  deleteAttachment(noteId: string, attachmentId: string, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }>;
   listAttachmentsByTranscribeStatus(status: "pending" | "failed" | "done", limit?: number): Promise<Attachment[]>;
 }

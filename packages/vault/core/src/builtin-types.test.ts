@@ -39,6 +39,7 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
     expect(builtinOf("parachute/view")?.cls).toBe("open");
     expect(builtinOf("parachute/notification")?.cls).toBe("open");
     expect(builtinOf("parachute/skill")?.cls).toBe("admin");
+    expect(builtinOf("parachute/applet")?.cls).toBe("admin");
     expect(builtinOf("parachute/settings")?.singleton).toBe(true);
     expect(builtinOf("parachute/keys")?.singleton).toBe(true);
     expect(isBuiltinType("parachute/applet")).toBe(true);

@@ -53,7 +53,7 @@ describe.skipIf(!is09)("check-applet: an applet checked as the app will run it",
   });
 
   test("a write of a guessed applet lands with the findings; check-applet {id} says the same until it is fixed", async () => {
-    const c = await mcp("write");
+    const c = await mcp("admin");
     const id = runId("seeds").toLowerCase().replace(/[^a-z0-9]+/g, "-");
     const made: string[] = [];
     try {
