@@ -15,7 +15,8 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BunSqliteStore } from "./store.ts";
-import { AppletWriteError } from "./skills.ts";
+import { APPLET_TYPE, AppletWriteError } from "./skills.ts";
+import { APPLET_TAG } from "./applet-record.ts";
 import { BuiltinRecordError, BuiltinTypeLockedError } from "./builtin-types.ts";
 import { exportVaultToDir, importPortableVault } from "./portable-md.ts";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -43,6 +44,10 @@ async function expectAppletError(p: Promise<unknown>): Promise<void> {
 }
 
 describe("Store-level parachute/applet admin enforcement (T-685)", () => {
+  test("the guard's applet type is the type the app runs", () => {
+    expect(APPLET_TYPE).toBe(APPLET_TAG);
+  });
+
   test("createNote / createNoteRaw / createNotes refuse parachute/applet for caller-may-not, allow caller-may & owner-below-door", async () => {
     const store = freshStore();
     await expect(store.upsertTagRecord("custom-applet", { parent_names: ["parachute/applet"] })).rejects.toThrow(BuiltinTypeLockedError);
