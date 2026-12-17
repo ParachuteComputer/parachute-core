@@ -455,6 +455,7 @@ describe("MCP query-records aggregate — 0.9 filter parity (T-592 B1)", () => {
       extension: "tsx",
       tags: ["parachute/applet"],
       metadata: { contract: 2, slug: "demo", name: "Demo" },
+      skillAuthority: "owner-below-door",
     });
     const queryRecords = recordTool("query-records");
 
