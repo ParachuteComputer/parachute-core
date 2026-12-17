@@ -671,7 +671,7 @@ function overrideVaultInfo(
       schema_version: SCHEMA_VERSION,
       description: servedDescription(config.name, config.description) ?? null,
       record: {
-        system: ["id", "path", "extension", "created_at", "updated_at", "created_by", "updated_by"],
+        system: ["id", "path", "extension", "createdAt", "updatedAt", "createdBy", "lastUpdatedBy"],
         built_in: ["types", "tags", "body", "links", "files"],
       },
       coordinates: {

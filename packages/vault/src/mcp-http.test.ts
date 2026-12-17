@@ -135,6 +135,20 @@ describe("refusalOfError — the one mapping from a thrown error to a refusal (T
     expect(refusalOfError(new Error("something broke"))).toBeNull();
   });
 
+  test("F-08: CONFLICT refusal hint names updatedAt (not stale updated_at)", () => {
+    const err = Object.assign(new Error("conflict"), {
+      code: "CONFLICT",
+      note_id: "n1",
+      note_path: "A/1",
+      current_updated_at: "2026-12-16T00:00:00.000Z",
+      expected_updated_at: "2026-12-15T00:00:00.000Z",
+    });
+    const r = refusalOfError(err);
+    expect(r?.error_type).toBe("conflict");
+    expect(String(r?.hint)).toContain("updatedAt");
+    expect(String(r?.hint)).not.toContain("current updated_at");
+  });
+
   test("a tool's reply that says `error` is a refusal; `error` becomes error_type and the other fields stay", () => {
     expect(refusalOfReply({ error: "Note not found", error_type: "not_found", id: "n1" })).toEqual({ error_type: "not_found", message: "Note not found", id: "n1" });
     expect(refusalOfReply({ action: "mint", ok: false, error: "invalid_request", message: "ttl too big" })).toEqual({

@@ -31,6 +31,7 @@ import {
   collectUnknownQueryParamWarnings,
   CREATE_RECORD_ITEM_BODY_KEYS,
   CREATE_RECORD_TOP_BODY_KEYS,
+  FIELDS_BRACKET_PARAM_RE,
   META_BRACKET_PARAM_RE,
   PATCH_RECORD_BODY_KEYS,
   QUERY_ALIASES_RECORDS,
@@ -98,7 +99,7 @@ export async function handleRecordsRest(
   if (req.method === "GET") {
     if (route.kind === "records" && route.twin === "/notes") {
       unknownQueryWarnings = collectUnknownQueryParamWarnings(url, RECORDS_COLLECTION_QUERY_PARAMS, {
-        patterns: [META_BRACKET_PARAM_RE],
+        patterns: [META_BRACKET_PARAM_RE, FIELDS_BRACKET_PARAM_RE],
         aliases: QUERY_ALIASES_RECORDS,
         ignore: REMOVED_DATE_QUERY_PARAMS,
       });
@@ -126,7 +127,7 @@ export async function handleRecordsRest(
       checkedQuery = true;
     }
   }
-  const query = recordsQueryIn(route.kind, url.searchParams);
+  const query = recordsQueryIn(route.kind, url.searchParams, route.kind === "records" && route.twin === "/notes");
   if (!(query instanceof URLSearchParams)) return refusal(query);
 
   // ?type= / ?exclude_type= on the list: validated via foldTypeFilter (matching ANY listed type, refusing plain tags

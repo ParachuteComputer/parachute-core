@@ -13,6 +13,9 @@
  */
 
 import { readFileSync, existsSync } from "fs";
+import { join } from "path";
+import { discoverRunningVaultUrl } from "./transcription-status.ts";
+import { DEFAULT_PORT } from "./config.ts";
 
 export type HealthStatus =
   | "healthy"         // port bound + /health 200
@@ -32,12 +35,14 @@ export interface HealthResult {
  * poll without hanging. Treats ECONNREFUSED as "not listening" explicitly so
  * the CLI can tell "daemon crashed" apart from "daemon running but wedged."
  */
-export async function checkHealth(port: number, timeoutMs = 2000): Promise<HealthResult> {
+/** `port` probes loopback; an origin (`http://host:port`) probes that address. */
+export async function checkHealth(port: number | string, timeoutMs = 2000): Promise<HealthResult> {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(`http://127.0.0.1:${port}/health`, {
+    const base = typeof port === "string" ? port.replace(/\/+$/, "") : `http://127.0.0.1:${port}`;
+    const resp = await fetch(`${base}/health`, {
       signal: controller.signal,
     });
     const latencyMs = Date.now() - start;
@@ -94,6 +99,31 @@ export async function waitForHealthy(
     await new Promise((r) => setTimeout(r, Math.min(intervalMs, remaining)));
   }
   return last;
+}
+
+/**
+ * Every origin where a vault daemon belonging to `home` could answer (F-05); empty when this `PARACHUTE_HOME` has
+ * no vault that could be running. The import guard probes each and refuses if any answers.
+ *
+ *   1. a live `<home>/run/ready.json` (`vault_listen`, while its `pid` is alive), at the address it names
+ *   2. non-embedded, as well: the `services.json` row (it may be stale) and the `port:` in `vault/config.yaml`
+ *      (`globalPort`), else the default port, where a standalone vault for this home listens
+ *
+ * An embedded `PARACHUTE_HOME` (`bootstrap --embedded`) omits `port:` and its vault never listens on the default
+ * port, so it never probes an unrelated daemon on `127.0.0.1:1940`.
+ */
+export function vaultOriginsForHome(home: string, globalPort?: number): string[] {
+  const out = new Set<string>();
+  const ready = discoverRunningVaultUrl({ homeDir: home, existsImpl: (p) => !p.endsWith("services.json") && existsSync(p) });
+  if (ready) out.add(ready);
+  // An embedded home publishes its running vault only in `run/ready.json`.
+  if (existsSync(join(home, "embedded.json"))) return [...out];
+  // A standalone home: also its registered row and its own port (a ready.json's pid may have been reused).
+  const registered = discoverRunningVaultUrl({ homeDir: home, existsImpl: (p) => !p.endsWith("ready.json") && existsSync(p) });
+  if (registered) out.add(registered);
+  const port = typeof globalPort === "number" && Number.isInteger(globalPort) && globalPort > 0 && globalPort <= 65535 ? globalPort : DEFAULT_PORT;
+  out.add(`http://127.0.0.1:${port}`);
+  return [...out];
 }
 
 /**

@@ -77,10 +77,17 @@ describe("the records door, called cold", () => {
     expect(taken.body.hint).toContain("if_exists");
   });
 
-  test("`fields[status]=` filters nothing and says to use `meta[status][eq]`", async () => {
-    const r = await api.get("/records?fields%5Bstatus%5D=active&limit=1");
-    expect(r.status).toBe(200);
-    expect(JSON.stringify(warnings(r.headers))).toContain("meta[status][eq]");
+  test("`fields[status]=` filters records (and aggregate), while `filter[status]=` warns with `fields[status][eq]`", async () => {
+    const base = runId("sim-fields");
+    expect((await api.post("/records", { path: `${base}/a`, body: "active one", fields: { status: "active" } })).status).toBe(201);
+    expect((await api.post("/records", { path: `${base}/b`, body: "paused one", fields: { status: "paused" } })).status).toBe(201);
+    const filtered = await api.get(`/records?pathPrefix=${enc(`${base}/`)}&fields%5Bstatus%5D=active`);
+    expect(filtered.status, JSON.stringify(filtered.body)).toBe(200);
+    expect(filtered.body.map((n: { path: string }) => n.path)).toEqual([`${base}/a`]);
+    expect(warnings(filtered.headers).filter((w) => w.code === "unknown_parameter")).toEqual([]);
+    const bad = await api.get("/records?filter%5Bstatus%5D=active&limit=1");
+    expect(bad.status).toBe(200);
+    expect(JSON.stringify(warnings(bad.headers))).toContain("fields[status][eq]");
   });
 
   test("a deleted record comes back with its types and plain tags", async () => {

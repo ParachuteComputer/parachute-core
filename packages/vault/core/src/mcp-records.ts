@@ -273,13 +273,29 @@ function labels(tags: unknown, types: unknown): unknown {
  */
 const OPAQUE = new Set(["metadata", "fields", "relationships", "validation_status"]);
 
+/** Error types whose `field` names a call parameter (not a user's schema field) and should translate to 0.9 record words. */
+const PARAM_ERROR_TYPES: ReadonlySet<string> = new Set([
+  "unknown_parameter",
+  "invalid_query",
+  "missing_required_field",
+  "content_edit_not_found",
+  "content_edit_ambiguous",
+  "content_edit_overlap",
+  "invalid_content_edit",
+  "invalid_lines",
+  "invalid_find",
+  "precondition_required",
+  "applet_id_taken",
+  "invalid_applet_access",
+]);
+
 function walkOut(tool: string, v: unknown): unknown {
   if (Array.isArray(v)) return v.map((x) => walkOut(tool, x));
   if (!v || typeof v !== "object") return v;
   const o = v as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  // Only a warning about the call's own parameters names a parameter in `field`.
-  const aboutParams = o.code === "unknown_parameter" || o.error_type === "unknown_parameter";
+  // Only a warning/error about the call's own parameters names a parameter in `field`.
+  const aboutParams = o.code === "unknown_parameter" || PARAM_ERROR_TYPES.has(String(o.error_type ?? ""));
   for (const [k, val] of Object.entries(o)) {
     const nk = KEYS_OUT[k] ?? k;
     if (OPAQUE.has(k)) out[nk] = val;
@@ -316,7 +332,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
     if (err instanceof Error) err.message = recordWords(err.message);
     for (const k of ["hint", "how_to"]) if (typeof e[k] === "string") e[k] = recordWords(e[k] as string);
     // Only an error about the call's parameters names a parameter; a schema or transition error names a person's field.
-    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required", "applet_id_taken", "invalid_applet_access"].includes(String(e.error_type));
+    const aboutParams = PARAM_ERROR_TYPES.has(String(e.error_type ?? ""));
     if (typeof e.field === "string" && aboutParams) e.field = fieldOut(tool, e.field);
   } catch {}
   return err;
