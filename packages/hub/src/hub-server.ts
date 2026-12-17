@@ -3466,6 +3466,65 @@ export function hubFetch(
         return new Response(res.body, { status: res.status, headers: merged });
       }
 
+      // GET /llms.txt and GET /vault/:v/llms.txt — public HTTP/MCP discovery for agents (F-07).
+      // Static, zero DB reads, never discloses vault names or existence; points HTTP agents cleanly to /vault/:v/api.
+      if (pathname === "/llms.txt" || /^\/vault\/([^/]+)\/llms\.txt$/.test(pathname)) {
+        const vaultMatch = /^\/vault\/([^/]+)\/llms\.txt$/.exec(pathname);
+        const vaultSeg = vaultMatch?.[1];
+        if (!vaultMatch || (vaultSeg && vaultSeg !== "admin" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(vaultSeg))) {
+          const headers = {
+            "content-type": "text/plain; charset=utf-8",
+            // no-store, as /.well-known/parachute.json: the URLs come from the issuer, which may follow the request's Host.
+            "cache-control": "no-store",
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": "GET, HEAD, OPTIONS",
+          };
+          if (req.method === "OPTIONS") return new Response(null, { status: 204, headers });
+          if (req.method !== "GET" && req.method !== "HEAD") return new Response("method not allowed\n", { status: 405, headers });
+          const base = oauthDeps(req).issuer.replace(/\/+$/, "");
+          const v = vaultSeg ? encodeURIComponent(vaultSeg) : "<vault>";
+          const apiBase = `${base}/vault/${v}/api`;
+          const mcpBase = `${base}/vault/${v}/mcp`;
+          const lines = [
+            vaultSeg ? `# Parachute — ${vaultSeg}` : "# Parachute",
+            "",
+            "Personal knowledge vault server with both an HTTP REST API and MCP.",
+            "",
+            "## Start here (HTTP / non-MCP agents)",
+            "",
+            `- Self-describing REST API brief (markdown by default; JSON with \`Accept: application/json\` or \`?format=json\`): \`GET ${apiBase}\``,
+            "- Auth header: `Authorization: Bearer <key>` (or `X-API-Key: <key>`)",
+            "",
+            "## Core REST endpoints",
+            "",
+            `- \`GET ${apiBase}/records\` — query, search, filter (\`?type=\`, \`?tag=\`, \`?search=\`, \`?path_prefix=\`, \`?fields[name]=val\`, \`?fields[name][op]=val\`, \`?sort=asc|desc\`, \`?cursor=\`, \`?aggregate[op]=count\`)`,
+            `- \`GET ${apiBase}/records/:id\` — read one record (encode \`/\` in paths as \`%2F\`; or \`GET ${apiBase}/records?path=...\`)`,
+            `- \`POST ${apiBase}/records\` — create one record (\`{path, body, types, tags, fields, links, if_exists}\`) or batch (\`{records: [...]}\`)`,
+            `- \`PATCH ${apiBase}/records/:id\` — update a record (\`if_updated_at\`, the record's \`updatedAt\`, or \`force: true\`; a lone \`append\`/\`prepend\` needs neither; \`body\`, \`append\`/\`prepend\`, \`body_edit\`, \`fields\`, \`types\`/\`tags\`)`,
+            `- \`DELETE ${apiBase}/records/:id\` — delete a record`,
+            `- \`GET ${apiBase}/types\` and \`PUT ${apiBase}/types/:name\` — inspect or define schema-bearing types`,
+            `- \`GET ${apiBase}/vault\` — vault description, map, capabilities, and optional stats (\`?include_stats=true\`)`,
+            `- \`POST ${apiBase}/applets/check\` — dry-run check an applet's code and manifest`,
+            "",
+            "## MCP endpoints",
+            "",
+            `- Vault MCP: \`${mcpBase}\``,
+            `- Account MCP (all vaults): \`${base}/mcp\``,
+            "",
+            "## Documentation",
+            "",
+            "- [Scripts and the REST API](https://parachute.computer/docs/build/scripts/)",
+            "- [Full Parachute docs index](https://parachute.computer/llms.txt)",
+            "",
+          ];
+          const body = lines.join("\n");
+          return new Response(req.method === "HEAD" ? null : body, {
+            status: 200,
+            headers: { ...headers, "content-length": String(Buffer.byteLength(body)) },
+          });
+        }
+      }
+
       // GET /.well-known/parachute-changes.json — what 0.9 renamed and what replaced it: the change map, the same
       // bytes `parachute changes --json` prints. Public, no auth, wildcard CORS, a short cache (it changes per release).
       if (pathname === "/.well-known/parachute-changes.json") {

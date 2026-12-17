@@ -28,6 +28,9 @@ export const CHECKED_BODY_REQUESTS = new WeakSet<Request>();
 /** Bracket-style metadata/date filter pattern (`meta[field]`, `meta[field][op]`, `meta[field][in][]`). */
 export const META_BRACKET_PARAM_RE = /^meta\[[^\]]+\](?:\[[^\]]+\](?:\[\])?)?$/;
 
+/** Bracket-style 0.9 field/date filter pattern (`fields[field]`, `fields[field][op]`, `fields[field][in][]`). */
+export const FIELDS_BRACKET_PARAM_RE = /^fields\[[^\]]+\](?:\[[^\]]+\](?:\[\])?)?$/;
+
 /** Flat date params removed in 0.6.4 — already reported via `collectRemovedParamWarnings` (`removed_param`). */
 export const REMOVED_DATE_QUERY_PARAMS: ReadonlySet<string> = new Set([
   "date_field",
@@ -100,6 +103,9 @@ export const RECORDS_COLLECTION_QUERY_PARAMS: ReadonlySet<string> = new Set([
   "include_fields",
   "body_offset",
   "body_length",
+  "fields",
+  "types",
+  "pathPrefix",
 ]);
 
 export const NOTE_SINGLE_QUERY_PARAMS: ReadonlySet<string> = new Set([
@@ -176,7 +182,6 @@ export const QUERY_ALIASES_NOTES: Readonly<Record<string, string>> = {
 
 export const QUERY_ALIASES_RECORDS: Readonly<Record<string, string>> = {
   ...QUERY_ALIASES_NOTES,
-  fields: "metadata",
   include_text: "include_body",
 };
 
@@ -226,16 +231,26 @@ export const CREATE_NOTE_TOP_BODY_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export const CREATE_RECORD_ITEM_BODY_KEYS: ReadonlySet<string> = new Set([
-  ...CREATE_NOTE_ITEM_BODY_KEYS,
   "body",
+  "path",
+  "extension",
+  "types",
+  "tags",
   "fields",
+  "links",
+  "id",
+  "createdAt",
+  "created_at",
+  "if_exists",
+  "if_skills_rev",
+  ...CREATE_NOTE_ITEM_BODY_KEYS,
 ]);
 
 export const CREATE_RECORD_TOP_BODY_KEYS: ReadonlySet<string> = new Set([
   ...CREATE_RECORD_ITEM_BODY_KEYS,
   "records",
-  "notes",
   "summary",
+  "notes",
 ]);
 
 export const PATCH_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
@@ -262,11 +277,27 @@ export const PATCH_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export const PATCH_RECORD_BODY_KEYS: ReadonlySet<string> = new Set([
-  ...PATCH_NOTE_BODY_KEYS,
   "body",
+  "append",
+  "prepend",
   "body_edit",
+  "path",
+  "extension",
   "fields",
+  "replace_fields",
+  "types",
+  "tags",
+  "links",
+  "createdAt",
+  "created_at",
+  "if_updated_at",
+  "if_body_rev",
+  "if_skills_rev",
+  "force",
+  "if_missing",
+  "state_transition",
   "include_body",
+  ...PATCH_NOTE_BODY_KEYS,
 ]);
 
 export const ATTACH_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
@@ -420,14 +451,16 @@ function suggest(key: string, accepted: ReadonlySet<string>, aliases?: Readonly<
 const META_BRACKET_ALIAS_RE = /^(?:fields?|metadata|filters?|where)\[([^\]]+)\](.*)$/;
 
 /**
- * On a route that filters by fields (it takes `metadata`), `fields[status]=active` or `fields[n][gte]=3` is the
- * bracket filter `meta[status][eq]` / `meta[n][gte]`: the suggestion keeps the field and the operator (`eq` when none).
+ * On a route that filters by fields (it takes `metadata`), `filter[status]=active` or `where[n][gte]=3` (and
+ * `fields[status]=active` on `/api/notes`) is the bracket filter `fields[status][eq]` (on `/api/records`) or
+ * `meta[status][eq]` (on `/api/notes`): the suggestion keeps the field and the operator (`eq` when none).
  */
 function metaBracketSuggestion(param: string, accepted: ReadonlySet<string>): string | undefined {
   if (!accepted.has("metadata")) return undefined;
   const m = META_BRACKET_ALIAS_RE.exec(param);
   if (!m) return undefined;
-  return `meta[${m[1]}]${m[2] && /^\[[^\]]+\]/.test(m[2]) ? m[2] : "[eq]"}`;
+  const prefix = accepted.has("fields") ? "fields" : "meta";
+  return `${prefix}[${m[1]}]${m[2] && /^\[[^\]]+\]/.test(m[2]) ? m[2] : "[eq]"}`;
 }
 
 /**

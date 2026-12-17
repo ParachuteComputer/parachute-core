@@ -50,6 +50,20 @@ describe("vault-info {help}", () => {
     expect(err.error_type).toBe("unknown_tool");
     expect(err.message).toBe('No tool named "no-such-tool". Tools: query-records, create-record.');
   });
+  test("F-08: vault-info {help: 'manage-types'} action schemas use `name` (not stale `tag`) matching top-level schema", async () => {
+    const tools = surface();
+    const help = (await call(tools, "vault-info", { help: "manage-types" })) as any;
+    expect(help.parameters.properties.name).toBeDefined();
+    for (const act of ["update", "promote", "delete", "migrate"]) {
+      const schema = help.actions[act].parameters;
+      expect(schema.properties.name, `action ${act} should document name`).toBeDefined();
+      expect(schema.properties.tag, `action ${act} should not list stale tag as primary`).toBeUndefined();
+      if (Array.isArray(schema.required)) {
+        expect(schema.required).not.toContain("tag");
+        expect(schema.required).toContain("name");
+      }
+    }
+  });
 });
 
 describe("manage-types ergonomics (T-581)", () => {

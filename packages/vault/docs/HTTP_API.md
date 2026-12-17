@@ -663,7 +663,9 @@ unless the field already holds that key with that value. A read key asking for a
 `/api/types/` that matches no route because a name holds a `/` answers `404` with `did_you_mean`, the `%2F` form.
 `sort` takes `asc` or `desc` (any case); another value sorts by the default with an `invalid_value` warning. `if_exists`
 takes `error`, `ignore`, `update`, `replace`; another value is `400 invalid_request` (`valid`, `did_you_mean`).
-`fields[x]=` on a record list warns with `did_you_mean: "meta[x][eq]"`.
+`fields[x]=` / `fields[x][op]=` (plus `fields=<json object>`, `types=` for `type=`, `pathPrefix=` for `path_prefix=`) work directly on `GET /api/records`
+(including `aggregate`), alongside legacy `meta[...]`; unknown bracket aliases like `filter[x]=` or `where[x]=` warn with
+`did_you_mean: "fields[x][eq]"`.
 
 ### MCP refusals: one shape (T-476)
 

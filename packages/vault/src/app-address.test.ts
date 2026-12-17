@@ -72,6 +72,8 @@ describe("a box with no web app falls back honestly", () => {
     const info: any = await tool("v", "vault-info").execute({});
     expect(info.coordinates.app).toBeNull();
     expect(info.coordinates).not.toHaveProperty("record_link");
+    // F-08: vault-info record.system uses 0.9 camelCase names (createdAt/updatedAt), not stale snake_case
+    expect(info.record.system).toEqual(["id", "path", "extension", "createdAt", "updatedAt", "createdBy", "lastUpdatedBy"]);
     // the connect-time words don't grow with this: the address is in vault-info, the link in a write's reply
     expect(await getServerInstruction("v", auth("v"))).not.toMatch(/app\.example|No web app/);
   });

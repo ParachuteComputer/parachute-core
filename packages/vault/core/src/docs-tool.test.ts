@@ -501,4 +501,16 @@ describe("versions", () => {
     expect(docsOrigin("off", "https://docs.example.org")).toBeNull();
     expect(docsOrigin("", undefined)).toBe("https://parachute.computer");
   });
+  test("F-07: offline build/scripts is a full REST guide, not a 1-sentence stub", async () => {
+    const down = (async () => { throw new Error("offline"); }) as unknown as typeof fetch;
+    const t = buildDocsTool({ origin: "https://docs.example", version: "0.9.1", fetch: down, cache: new Map() });
+    const res = (await t.execute({ topic: "build/scripts" })) as { markdown: string; note?: string };
+    expect(res.note).toContain("Offline copy");
+    expect(res.markdown).toContain("GET <origin>/vault/<vault>/api");
+    expect(res.markdown).toContain("Authorization: Bearer <key>");
+    expect(res.markdown).toContain("fields[status]=active");
+    expect(res.markdown).toContain("if_updated_at");
+    expect(res.markdown).toContain("X-Parachute-Warnings");
+    expect(res.markdown.length).toBeGreaterThan(400);
+  });
 });

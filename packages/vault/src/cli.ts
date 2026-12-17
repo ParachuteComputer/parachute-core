@@ -76,7 +76,7 @@ import {
 import { buildInitSummaryLines } from "./init-summary.ts";
 import { retireLaunchdBackupAgent } from "./backup-health.ts";
 import { installSystemdService, uninstallSystemdService, restartSystemdService, isSystemdAvailable, isServiceActive } from "./systemd.ts";
-import { checkHealth, waitForHealthy, tailFile } from "./health.ts";
+import { checkHealth, vaultOriginsForHome, waitForHealthy, tailFile } from "./health.ts";
 import type { HealthResult } from "./health.ts";
 import {
   WRAPPER_PATH,
@@ -2785,21 +2785,22 @@ async function cmdImport(args: string[]) {
     process.exit(1);
   }
 
-  // Daemon-busy guard (vault#323): the import opens its own bun:sqlite
-  // connection, but a running daemon already holds the writer lock. The
-  // first createNote then trips SQLITE_BUSY mid-stream and leaves a
-  // partially-replayed vault. Refuse with a clear error rather than
-  // attempt-and-fail. WAL/concurrent-writer is a separate follow-up.
+  // Daemon-busy guard (vault#323, F-05): the import opens its own bun:sqlite
+  // connection, but a running daemon for *this* PARACHUTE_HOME already holds
+  // the writer lock. Probe where this PARACHUTE_HOME's vault answers
+  // (`vaultOriginsForHome`): an embedded home never probes the default port 1940,
+  // which another home's daemon may hold.
   const globalConfig = readGlobalConfig();
-  const port = globalConfig.port || DEFAULT_PORT;
-  const health = await checkHealth(port);
-  if (health.status === "healthy" || health.status === "unhealthy") {
-    console.error(
-      `error: vault daemon is running on port ${port}; stop it first with:\n` +
-        `  parachute stop\n` +
-        `the import requires exclusive write access to the SQLite database.`,
-    );
-    process.exit(1);
+  for (const origin of vaultOriginsForHome(process.env.PARACHUTE_HOME || CONFIG_DIR, globalConfig.port)) {
+    const health = await checkHealth(origin);
+    if (health.status === "healthy" || health.status === "unhealthy") {
+      console.error(
+        `error: vault daemon is running on port ${new URL(origin).port || origin}; stop it first with:\n` +
+          `  parachute stop\n` +
+          `the import requires exclusive write access to the SQLite database.`,
+      );
+      process.exit(1);
+    }
   }
 
   // Autodetect: portable-md export → `.parachute/vault.yaml` present.

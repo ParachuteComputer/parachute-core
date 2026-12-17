@@ -27,6 +27,31 @@ const isAppletTagName = (t: string): boolean => t === APPLET_TAG;
 /** What an applet's code may be (the record's extension). */
 const CODE_EXTENSIONS = ["tsx", "jsx", "html"];
 /** The manifest's keys at contract 2. The app refuses the whole applet for one it doesn't know. */
+export const APPLET_MANIFEST_KEYS: ReadonlySet<string> = new Set([
+  "contract",
+  "slug",
+  "name",
+  "glyph",
+  "note",
+  "access",
+  "reach",
+  "search",
+  "screens",
+  "opens",
+  "app",
+  "services",
+  "embeds",
+  "signals",
+  "techne",
+  "settings",
+  "pick",
+  "needs",
+  "copied_from",
+  "offline",
+  "id", // the legacy blob's name for `slug` (APPLET_BLOB_KEYS)
+]);
+const ACCESS_ENTRY_KEYS: ReadonlySet<string> = new Set(["vault", "allow"]);
+const ACCESS_RULE_KEYS: ReadonlySet<string> = new Set(["path", "verbs", "type", "own"]);
 const VERBS = ["read", "create", "update"];
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const code = (s: unknown) => `\`${String(s).replace(/[`\r\n\t]+/g, " ").slice(0, 40)}\``;
@@ -116,7 +141,7 @@ export function appletProblems(r: AppletRecordLike): string[] {
     problems.push("`glyph` is one character (one code point) with nothing hidden in it: an emoji's variation selector (U+FE0F), a joiner (U+200D) or a skin tone makes it more than one, so send `🍽` rather than `🍽️`, or leave `glyph` out");
   }
   if (manifest.note !== undefined && !line(manifest.note, 120)) problems.push("`note` is one line, 120 characters at most, with nothing hidden in it");
-  if (manifest.access !== undefined) problems.push(...accessProblems(manifest.access));
+  if (manifest.access !== undefined) problems.push(...accessProblems(manifest.access, [manifest.name, manifest.slug]));
   return problems;
 }
 
@@ -448,8 +473,62 @@ function opensLinkOpenProblem(metadata: Record<string, unknown> | null | undefin
 /** The actionable shape hint for `fields.access` refusals (T-476, 12-04). */
 export const APPLET_ACCESS_HINT = '[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }] (or omit `access`)';
 
+/**
+ * Check a single `access[].allow[].path` against Tier-0/1/2 reserved path rules and traversal/shape guards (F-03).
+ * Returns an error string when forbidden/invalid, or `"needs_slash"` when a normal folder path lacks a trailing `/`,
+ * or `null` when allowed.
+ */
+function accessPathIssue(p: unknown, own: readonly unknown[] = []): { kind: "forbidden"; message: string } | { kind: "needs_slash" } | null {
+  if (typeof p !== "string" || p.length === 0) return { kind: "needs_slash" };
+  if (p.startsWith("/") || p.includes("\\") || /[\x00-\x1f\x7f]/.test(p) || p.includes("//")) {
+    return {
+      kind: "forbidden",
+      message: `\`access\` path ${code(p)} is invalid: use a relative folder path without leading \`/\`, \`//\`, or \`\\\``,
+    };
+  }
+  const rawSegs = p.replace(/\/$/, "").split("/");
+  if (rawSegs.some((s) => s === "." || s === "..")) {
+    return {
+      kind: "forbidden",
+      message: `\`access\` path ${code(p)} is forbidden: path traversal segments (\`.\` or \`..\`) are not allowed`,
+    };
+  }
+  const segs = rawSegs.map((s) => s.toLowerCase());
+  // Tier-0: hidden / dot-prefixed paths (e.g. `.parachute/`, `.git/`).
+  if (segs.some((s) => s.startsWith("."))) {
+    return {
+      kind: "forbidden",
+      message: `\`access\` path ${code(p)} is forbidden: hidden and \`.parachute/\` paths cannot be granted to an applet`,
+    };
+  }
+  // Tier-1: trust & approval records.
+  if (segs[0] === "parachute" && (segs[1] === "approvals" || segs[1] === "allowed" || segs[1] === "keys")) {
+    return {
+      kind: "forbidden",
+      message: `\`access\` path ${code(p)} is forbidden: trust paths (\`Parachute/Approvals/\`, \`Parachute/Allowed/\`, \`Parachute/Keys\`) cannot be granted to an applet`,
+    };
+  }
+  // Allowed single-record settings exception: the applet's own `Parachute/Settings/<Name>` (level 15, no trailing slash).
+  if (!p.endsWith("/") && segs.length === 3 && segs[0] === "parachute" && segs[1] === "settings") {
+    if (own.some((n) => typeof n === "string" && n.trim().toLowerCase() === segs[2])) return null;
+    return {
+      kind: "forbidden",
+      message: `\`access\` path ${code(p)} is forbidden: an applet may reach only its own settings record, \`Parachute/Settings/<its name>\``,
+    };
+  }
+  // Tier-2: platform system and code paths (`Parachute/`, `Applets/`, `Components/`).
+  if (segs[0] === "parachute" || segs[0] === "applets" || segs[0] === "components") {
+    return {
+      kind: "forbidden",
+      message: `\`access\` path ${code(p)} is forbidden: Parachute system and code paths (\`Parachute/\`, \`Applets/\`, \`Components/\`) cannot be granted to an applet (only an applet's own \`Parachute/Settings/<Name>\` record is allowed)`,
+    };
+  }
+  if (!p.endsWith("/")) return { kind: "needs_slash" };
+  return null;
+}
+
 /** `access` as the app reads it: a list (empty is fine) of at most one `{ vault: "here", allow: [{ path, verbs }] }`. */
-function accessProblems(access: unknown): string[] {
+function accessProblems(access: unknown, own: readonly unknown[] = []): string[] {
   const shape = '`access` is `[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }]` (each entry is `{vault, allow}`), or left out';
   if (!Array.isArray(access)) return [shape];
   if (access.length > 1) return ['`access` has one entry, for `"vault": "here"`: put every folder in its `allow`'];
@@ -462,7 +541,9 @@ function accessProblems(access: unknown): string[] {
     let folders = true;
     let verbsOk = true;
     for (const rule of a.allow as { path?: unknown; verbs?: unknown }[]) {
-      if (typeof rule.path !== "string" || !rule.path.endsWith("/")) folders = false;
+      // A folder, or the applet's own settings record. Reserved folders are named by appletAccessPathProblems (check-applet
+      // refuses them, a write warns); they don't change what app-links offers.
+      if (typeof rule.path !== "string" || (!rule.path.endsWith("/") && accessPathIssue(rule.path, own) !== null)) folders = false;
       const verbs = Array.isArray(rule.verbs) ? rule.verbs : null;
       if (!verbs || verbs.length === 0 || new Set(verbs).size !== verbs.length) verbsOk = false;
       for (const v of verbs ?? []) if (!VERBS.includes(v as string)) bad.add(String(v));
@@ -472,6 +553,61 @@ function accessProblems(access: unknown): string[] {
     else if (!verbsOk) out.push("each rule's `verbs` is a list of one or more of `read`, `create`, `update`, each once");
   }
   return out;
+}
+
+/**
+ * Access paths the app refuses (F-03): hidden and `.parachute/` paths, trust paths, system and code folders, another
+ * applet's settings record, traversal. `check-applet` refuses them and a write warns (`applet_manifest`); app-links
+ * still offers a stored applet that names one, as before.
+ */
+export function appletAccessPathProblems(metadata: unknown): string[] {
+  if (!plain(metadata) || !Array.isArray(metadata.access)) return [];
+  const out = new Set<string>();
+  for (const a of metadata.access) {
+    if (!plain(a) || !Array.isArray(a.allow)) continue;
+    for (const rule of a.allow) {
+      if (!plain(rule)) continue;
+      const issue = accessPathIssue(rule.path, [metadata.name, metadata.slug]);
+      if (issue?.kind === "forbidden") out.add(issue.message);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Unknown manifest keys that Parachute App refuses when loading an applet (F-03). Checked by `check-applet` (not on
+ * vault writes, where `parachute/applet` keeps `openTopLevel: true` so custom record fields stay stored).
+ */
+export function appletManifestKeyProblems(metadata: unknown): string[] {
+  if (!plain(metadata)) return [];
+  const problems: string[] = [];
+  const unknownTop = Object.keys(metadata).filter((k) => metadata[k] !== undefined && !APPLET_MANIFEST_KEYS.has(k));
+  if (unknownTop.length === 1) {
+    problems.push(`unknown manifest key ${code(unknownTop[0])}: the Parachute app refuses manifests with unrecognized keys`);
+  } else if (unknownTop.length > 1) {
+    problems.push(`unknown manifest keys ${unknownTop.slice(0, 6).map(code).join(", ")}: the Parachute app refuses manifests with unrecognized keys`);
+  }
+  if (Array.isArray(metadata.access)) {
+    for (let i = 0; i < metadata.access.length; i++) {
+      const entry = metadata.access[i];
+      if (!plain(entry)) continue;
+      const unknownEntry = Object.keys(entry).filter((k) => entry[k] !== undefined && !ACCESS_ENTRY_KEYS.has(k));
+      if (unknownEntry.length) {
+        problems.push(`\`access[${i}]\` has unknown ${unknownEntry.length === 1 ? "key" : "keys"} ${unknownEntry.slice(0, 4).map(code).join(", ")} (only \`vault\` and \`allow\` are allowed)`);
+      }
+      if (Array.isArray(entry.allow)) {
+        for (let j = 0; j < entry.allow.length; j++) {
+          const rule = entry.allow[j];
+          if (!plain(rule)) continue;
+          const unknownRule = Object.keys(rule).filter((k) => rule[k] !== undefined && !ACCESS_RULE_KEYS.has(k));
+          if (unknownRule.length) {
+            problems.push(`\`access[${i}].allow[${j}]\` has unknown ${unknownRule.length === 1 ? "key" : "keys"} ${unknownRule.slice(0, 4).map(code).join(", ")} (allowed: \`path\`, \`verbs\`, \`type\`, \`own\`)`);
+          }
+        }
+      }
+    }
+  }
+  return problems;
 }
 
 /**
@@ -532,7 +668,9 @@ export function checkAppletRecord(r: AppletRecordLike, opts: { manifest?: boolea
   const rec: AppletRecordLike = { ...r, tags };
   const all = appletProblems(rec);
   // without the manifest: only what is said of the record's code (its extension, its body)
-  const problems = opts.manifest === false ? all.filter((p) => p.startsWith("`extension`") || p.startsWith("the body")) : all;
+  const problems = opts.manifest === false
+    ? all.filter((p) => p.startsWith("`extension`") || p.startsWith("the body"))
+    : [...all, ...appletAccessPathProblems(rec.metadata), ...appletManifestKeyProblems(rec.metadata)];
   const code = appletCodeFindings(rec, opts.files);
   const errors = [...problems, ...code.errors];
   return {
@@ -550,7 +688,7 @@ export function checkAppletRecord(r: AppletRecordLike, opts: { manifest?: boolea
 export function appletWarning(r: AppletRecordLike): QueryWarning | null {
   const code = appletCodeFindings(r);
   // Code too large to check is a limit of the checker, not of the app: said as advice, not as "won't run".
-  const problems = [...appletProblems(r), ...code.errors.filter((e) => !isTooLargeToCheck(e))];
+  const problems = [...appletProblems(r), ...((r.tags ?? []).some(isAppletTagName) ? appletAccessPathProblems(r.metadata) : []), ...code.errors.filter((e) => !isTooLargeToCheck(e))];
   const advice = [...appletAdvice(r), ...code.errors.filter(isTooLargeToCheck), ...code.warnings];
   if (!problems.length && !advice.length) return null;
   const all = [...problems, ...advice];

@@ -97,4 +97,89 @@ describe("import daemon-busy guard (vault#323)", () => {
     );
     expect(res.stderr).not.toMatch(/vault daemon is running on port/);
   });
+
+  test("F-05: an embedded PARACHUTE_HOME (no port: in config.yaml) never probes the default port 1940", async () => {
+    const { vaultOriginsForHome } = await import("./health.ts");
+    const { Database } = await import("bun:sqlite");
+    const { initSchema } = await import("../core/src/schema.ts");
+    const db = new Database(join(home, "vault", "data", "default", "vault.db"));
+    initSchema(db);
+    db.close();
+
+    // A standalone home omitting `port:` listens on the default port, so that is the port to probe
+    mkdirSync(join(home, "vault"), { recursive: true });
+    writeFileSync(join(home, "vault", "config.yaml"), "host: 127.0.0.1\n");
+    expect(vaultOriginsForHome(home, undefined)).toEqual(["http://127.0.0.1:1940"]);
+    // A stale services.json row does not hide the configured port: both are probed
+    writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 1940 }] }));
+    expect(vaultOriginsForHome(home, 2040)).toEqual(["http://127.0.0.1:1940", "http://127.0.0.1:2040"]);
+    rmSync(join(home, "services.json"));
+    // A standalone home with a live ready.json probes it and its own ports (the pid may have been reused)
+    mkdirSync(join(home, "run"), { recursive: true });
+    writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ vault_listen: "127.0.0.1:2041", pid: process.pid }));
+    writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 2042 }] }));
+    expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041", "http://127.0.0.1:2042", "http://127.0.0.1:2043"]);
+    // ...an embedded one only its ready.json
+    writeFileSync(join(home, "embedded.json"), "{}");
+    expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041"]);
+    rmSync(join(home, "embedded.json"));
+    rmSync(join(home, "services.json"));
+    rmSync(join(home, "run"), { recursive: true });
+
+    // Embedded home (`bootstrap --embedded` writes embedded.json and omits port:) -> never probes services.json or 1940
+    writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
+    writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 1940 }] }));
+    expect(vaultOriginsForHome(home, 1940)).toEqual([]);
+
+    // And the real CLI import succeeds end-to-end without hitting any host daemon on port 1940
+    const res = await runCli(
+      ["import", srcDir, "--vault", "default", "--yes"],
+      { PARACHUTE_HOME: home },
+    );
+    expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+    expect(res.stderr).not.toMatch(/vault daemon is running on port/);
+  });
+
+  test("F-05: detects a live daemon for THIS PARACHUTE_HOME via run/ready.json and ignores stale ready.json with dead pid", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { initSchema } = await import("../core/src/schema.ts");
+    const db = new Database(join(home, "vault", "data", "default", "vault.db"));
+    initSchema(db);
+    db.close();
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response(JSON.stringify({ status: "ok" })),
+    });
+    try {
+      writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
+      mkdirSync(join(home, "run"), { recursive: true });
+      // Live pid (this test process) + server.port -> refuses import
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ vault_listen: `127.0.0.1:${server.port}`, pid: process.pid }),
+      );
+      const liveRes = await runCli(
+        ["import", srcDir, "--vault", "default", "--yes"],
+        { PARACHUTE_HOME: home },
+      );
+      expect(liveRes.exitCode).toBe(1);
+      expect(liveRes.stderr).toContain(`vault daemon is running on port ${server.port}`);
+
+      // Stale ready.json with dead pid -> ignored, import succeeds
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ vault_listen: `127.0.0.1:${server.port}`, pid: 99999999 }),
+      );
+      const staleRes = await runCli(
+        ["import", srcDir, "--vault", "default", "--yes"],
+        { PARACHUTE_HOME: home },
+      );
+      expect(staleRes.exitCode, `stderr: ${staleRes.stderr}`).toBe(0);
+      expect(staleRes.stderr).not.toMatch(/vault daemon is running on port/);
+    } finally {
+      server.stop(true);
+    }
+  });
 });

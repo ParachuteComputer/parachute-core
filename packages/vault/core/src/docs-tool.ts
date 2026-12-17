@@ -386,7 +386,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     title: "A type that isn't there",
     summary: "The type you named has no records and no definition. Check its name with list-types, or make it.",
     body:
-      "`list-types` lists every type this connection can see; check the spelling (types are lower-case, `book` not `Books`). If it really doesn't exist, make it: `manage-types {action: \"update\", tag: \"book\", kind: \"type\", fields: {…}}` (write access may define a type), or write a record with `types: [\"book\"]`, which defines it.\n\n" +
+      "`list-types` lists every type this connection can see; check the spelling (types are lower-case, `book` not `Books`). If it really doesn't exist, make it: `manage-types {action: \"update\", name: \"book\", kind: \"type\", fields: {…}}` (write access may define a type), or write a record with `types: [\"book\"]`, which defines it.\n\n" +
       "Ask the person before inventing a type for something they may already keep under another name.",
   },
   "fix/file-too-large": {
@@ -462,7 +462,37 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     summary: "Connect an independent web app or static site to a person's Parachute vault over OAuth 2.1 + PKCE and the REST API, with @openparachute/surface-client or plain fetch.",
     body: WEBSITE_RECIPE,
   },
-  "build/scripts": { title: "Scripts and the REST API", summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app." },
+  "build/scripts": {
+    title: "Scripts and the REST API",
+    summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app.",
+    body:
+      "Every vault has a self-describing HTTP REST API at `<origin>/vault/<vault>/api`.\n\n" +
+      "## Start here\n\n" +
+      "- Fetch `GET <origin>/vault/<vault>/api` with your API key (`Authorization: Bearer <key>` or `X-API-Key: <key>`). It returns a live markdown brief tailored to your key's scope, or JSON with `Accept: application/json` / `?format=json`.\n" +
+      "- Fetch `/llms.txt` (or `/vault/<vault>/llms.txt`) for unauthenticated server discovery.\n" +
+      "- Mint a key on a self-hosted box with `parachute keys new <name> --vault <vault> --can read|write|admin`.\n\n" +
+      "## Reading & filtering records\n\n" +
+      "- `GET /api/records` — list, filter, search, paginate, or aggregate:\n" +
+      "  - `?type=task` (or `?types=task,project`) — filter by type (includes subtypes); `?tag=urgent` — filter by plain tag.\n" +
+      "  - `?path_prefix=Work/` (or `?pathPrefix=Work/`) — filter by folder prefix.\n" +
+      "  - `?fields[status]=active` or `?fields[priority][gte]=3` — filter by field values (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `exists`, `in`, `not_in`; `meta[...]` also works). Works on both lists and `aggregate`.\n" +
+      "  - `?search=...` — full-text search; `?sort=asc|desc` and `?order_by=<indexed_field>` — ordering.\n" +
+      "  - `?cursor=` (empty on first page) — returns `{records, next_cursor}` for cursor pagination.\n" +
+      "  - `?aggregate[op]=count&aggregate[group_by]=type` — rollup counts/sums/averages.\n" +
+      "- `GET /api/records/:id` — read one record by ID or path. Encode `/` in paths as `%2F` (`GET /api/records/Work%2FT1`), or pass `GET /api/records?path=Work/T1`.\n\n" +
+      "## Writing records & types\n\n" +
+      "- `POST /api/records` — create one record (`{path?, body?, types?, tags?, fields?, links?, if_exists?}`) or a batch (`{records: [...]}`). `if_exists` is `error` (default), `ignore`, `update`, or `replace`.\n" +
+      "- `PATCH /api/records/:id` — update a record. Pass `if_updated_at` (the record's current `updatedAt`) or `force: true` (a lone `append`/`prepend` needs neither). Supports `body`, `append`/`prepend`, `body_edit: [{old_text, new_text}]`, `fields` (merge patch), `types`/`tags` (`{add, remove}`), and `links`.\n" +
+      "- `DELETE /api/records/:id` — delete a record.\n" +
+      "- `GET /api/types` / `PUT /api/types/:name` — inspect or declare types and field schemas (`type`, `enum`, `required`, `strict`, `indexed`, `default`, `cardinality`, `target_types`).\n" +
+      "- `GET /api/vault` — vault metadata, map, capabilities, and `?include_stats=true`.\n" +
+      "- `POST /api/applets/check` — dry-run check an applet's code and manifest (`{id}` or `{body, extension, fields}`).\n\n" +
+      "## Errors & warnings\n\n" +
+      "- `409 conflict` / `428 precondition_required` — re-read the record and retry with its current `updatedAt` as `if_updated_at`.\n" +
+      "- `422 schema_validation` — a strict field rule failed; check `violations`.\n" +
+      "- `400 unknown_parameter` — unknown write JSON key; check `field` and `hint`.\n" +
+      "- `X-Parachute-Warnings` header — percent-encoded JSON array of non-fatal query warnings (decode with `JSON.parse(decodeURIComponent(header))`).",
+  },
   "run/cloud": { title: "Parachute Cloud", summary: "We run the server; your vaults are yours to export. Sign up with an email." },
   "run/self-host": { title: "Run your own", summary: "One program, `parachute`, runs your vaults on a Mac or a Linux box. Install it, make a vault, sign in." },
 };

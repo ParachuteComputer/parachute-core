@@ -193,6 +193,25 @@ function capVaultInfo(tools: McpToolDef[]): void {
   };
 }
 
+/** Rewrite a folded manage-types action's schema so `tag` is presented under its 0.9 parameter name `name` (F-08). */
+function manageTypesActionSchema(action: string, schema: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!schema || !NAME_ALIAS_ACTIONS.has(action) || action === "rename") return schema;
+  const props = schema.properties && typeof schema.properties === "object" ? (schema.properties as Record<string, unknown>) : null;
+  if (!props || !("tag" in props)) return schema;
+  const nextProps: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "tag") {
+      const def = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+      const desc = typeof def.description === "string" ? `${def.description} (alias: \`tag\`)` : "Type or tag name (alias: `tag`)";
+      nextProps.name = { ...def, description: desc };
+    } else {
+      nextProps[k] = v;
+    }
+  }
+  const req = Array.isArray(schema.required) ? schema.required.map((r) => (r === "tag" ? "name" : r)) : undefined;
+  return { ...schema, properties: nextProps, ...(req ? { required: req } : {}) };
+}
+
 /**
  * `vault-info {help}` for a tool: its full reference (the long text and every parameter), which the short tools/list
  * descriptions point to. The new tools answer with each action's own reference. `toolNames` is what the refusal of
@@ -205,9 +224,12 @@ export function toolHelp(name: string, toolNames: readonly string[], doorTool?: 
       tool: name,
       description: spec.description,
       parameters: spec.inputSchema,
-      // Each action takes the parameters of the tool it replaces.
+      // Each action takes the parameters of the tool it replaces (in 0.9 parameter names for manage-types).
       actions: Object.fromEntries(
-        Object.entries(spec.folds).map(([action, old]) => [action, { replaces: old, parameters: MCP_TOOL_REFERENCE.find((e) => e.name === old)?.inputSchema }]),
+        Object.entries(spec.folds).map(([action, old]) => {
+          const rawSchema = MCP_TOOL_REFERENCE.find((e) => e.name === old)?.inputSchema as Record<string, unknown> | undefined;
+          return [action, { replaces: old, parameters: name === "manage-types" ? manageTypesActionSchema(action, rawSchema) : rawSchema }];
+        }),
       ),
     };
   }

@@ -7724,3 +7724,40 @@ describe("a loopback-only vault is not told apart from a missing one (0.9.3, adm
     expect(hidden).toEqual(missing);
   });
 });
+
+describe("F-07: /llms.txt and /vault/:v/llms.txt HTTP discovery", () => {
+  test("serves /llms.txt and /vault/:v/llms.txt without auth, pointing HTTP agents to /vault/:v/api", async () => {
+    const h = makeHarness();
+    try {
+      const handler = hubFetch(h.dir, { issuer: "https://box.example" });
+      const root = await handler(req("/llms.txt"));
+      expect(root.status).toBe(200);
+      expect(root.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(root.headers.get("access-control-allow-origin")).toBe("*");
+      const rootText = await root.text();
+      expect(rootText).toContain("GET https://box.example/vault/<vault>/api");
+      expect(rootText).toContain("Authorization: Bearer <key>");
+      expect(rootText).toContain("fields[name]");
+      expect(rootText).toContain("https://box.example/mcp");
+
+      const vault = await handler(req("/vault/notes/llms.txt"));
+      expect(vault.status).toBe(200);
+      const vaultText = await vault.text();
+      expect(vaultText).toContain("# Parachute — notes");
+      expect(vaultText).toContain("GET https://box.example/vault/notes/api");
+      expect(vaultText).toContain("https://box.example/vault/notes/mcp");
+
+      const head = await handler(req("/llms.txt", { method: "HEAD" }));
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe("");
+
+      const opt = await handler(req("/vault/notes/llms.txt", { method: "OPTIONS" }));
+      expect(opt.status).toBe(204);
+
+      const post = await handler(req("/llms.txt", { method: "POST" }));
+      expect(post.status).toBe(405);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
