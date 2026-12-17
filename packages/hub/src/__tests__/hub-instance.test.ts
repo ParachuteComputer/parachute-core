@@ -280,6 +280,134 @@ describe("armHubSelfProbe", () => {
       cleanup();
     }
   });
+
+  test("in-flight probe when stop() is called never writes state or logs unreachable", async () => {
+    const logs: string[] = [];
+    const states: SelfProbeState[] = [];
+    const deferred = Promise.withResolvers<LoopbackProbe>();
+    let probeCalls = 0;
+    const probe = armHubSelfProbe(
+      { port: 1939, nonce: "n1", record: record() },
+      {
+        probe: () => {
+          probeCalls++;
+          return deferred.promise;
+        },
+        writeState: (s) => states.push(s),
+        log: (l) => logs.push(l),
+        setIntervalFn: () => 0,
+      },
+    );
+
+    const pending = probe.probeOnce();
+    expect(probeCalls).toBe(1);
+
+    probe.stop();
+    deferred.resolve({ reachable: false });
+    const verdict = await pending;
+
+    expect(verdict).toBe("ok");
+    expect(states).toEqual([]);
+    expect(logs).toEqual([]);
+    expect(probe.getState()).toBeUndefined();
+  });
+
+  test("in-flight probe resolving after stop() + clearHubInstanceFile never recreates hub-instance.json", async () => {
+    const { configDir, cleanup } = makeDir();
+    try {
+      const rec = record();
+      const logs: string[] = [];
+      const deferred = Promise.withResolvers<LoopbackProbe>();
+      writeHubInstanceFile(rec, { configDir });
+      const probe = armHubSelfProbe(
+        { port: 1939, nonce: "n1", record: rec, configDir },
+        {
+          probe: () => deferred.promise,
+          log: (l) => logs.push(l),
+          setIntervalFn: () => 0,
+        },
+      );
+
+      const pending = probe.probeOnce();
+      // Graceful shutdown order in hub serve.ts: stop probe, close server, clear file.
+      probe.stop();
+      clearHubInstanceFile(configDir);
+      expect(readHubInstanceFile(configDir)).toBeNull();
+
+      deferred.resolve({ reachable: false });
+      await pending;
+
+      expect(readHubInstanceFile(configDir)).toBeNull();
+      expect(logs).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("calling probeOnce() after stop() is a no-op (never calls probe or writeState)", async () => {
+    const logs: string[] = [];
+    const states: SelfProbeState[] = [];
+    let probeCalls = 0;
+    const probe = armHubSelfProbe(
+      { port: 1939, nonce: "n1", record: record() },
+      {
+        probe: async () => {
+          probeCalls++;
+          return { reachable: false };
+        },
+        writeState: (s) => states.push(s),
+        log: (l) => logs.push(l),
+        setIntervalFn: () => 0,
+      },
+    );
+
+    probe.stop();
+    const verdict = await probe.probeOnce();
+
+    expect(verdict).toBe("ok");
+    expect(probeCalls).toBe(0);
+    expect(states).toEqual([]);
+    expect(logs).toEqual([]);
+    expect(probe.getState()).toBeUndefined();
+  });
+
+  test("stop() preserves a prior verdict across an in-flight probe and subsequent probeOnce() calls", async () => {
+    const logs: string[] = [];
+    const states: SelfProbeState[] = [];
+    const second = Promise.withResolvers<LoopbackProbe>();
+    let probeCalls = 0;
+    const probe = armHubSelfProbe(
+      { port: 1939, nonce: "n1", record: record() },
+      {
+        probe: () => {
+          probeCalls++;
+          if (probeCalls === 1) {
+            return Promise.resolve({ reachable: true, status: 200, instance: "rogue" });
+          }
+          return second.promise;
+        },
+        writeState: (s) => states.push(s),
+        log: (l) => logs.push(l),
+        setIntervalFn: () => 0,
+      },
+    );
+
+    expect(await probe.probeOnce()).toBe("hijacked");
+    expect(states.length).toBe(1);
+    expect(logs.length).toBe(1);
+
+    const pending = probe.probeOnce();
+    expect(probeCalls).toBe(2);
+    probe.stop();
+    second.resolve({ reachable: true, status: 200, instance: "n1" });
+
+    expect(await pending).toBe("hijacked");
+    expect(await probe.probeOnce()).toBe("hijacked");
+    expect(probeCalls).toBe(2);
+    expect(states.length).toBe(1);
+    expect(logs.length).toBe(1);
+    expect(probe.getState()?.status).toBe("hijacked");
+  });
 });
 
 describe("hijackAlertMessage", () => {
