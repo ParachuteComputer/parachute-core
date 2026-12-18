@@ -777,6 +777,14 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     });
     expect(duckLegacyCodeOnly?.status).toBe(403);
     expect(((await duckLegacyCodeOnly!.json()) as any).error_type).toBe("legacy_code");
+
+    const duckEmptyErrorType = conflictResponse({ name: "BuiltinRecordError", status: 403, code: "legacy_code", error_type: "", message: "Refused." });
+    expect(((await duckEmptyErrorType!.json()) as any).error_type).toBe("legacy_code");
+
+    // a BuiltinTypeLockedError from another bundle (not instanceof) carries the class's real code and error_type
+    const duckTypeLocked = conflictResponse({ code: "BUILTIN_TYPE_LOCKED", error_type: "builtin_type_locked", status: 403, message: "Locked." });
+    expect(duckTypeLocked?.status).toBe(403);
+    expect(((await duckTypeLocked!.json()) as any).error_type).toBe("builtin_type_locked");
   });
 
   test("REST routes return lowercase error_type builtin_class_forbidden when tag-scoped key writes or attaches to an applet", async () => {
