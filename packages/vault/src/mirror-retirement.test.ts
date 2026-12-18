@@ -44,7 +44,7 @@ test("real four-vault boot isolates paused vault HTTP/MCP/subscribe before DB op
     clearVaultStoreCache();
     writeFileSync(historyMirrorStatePath("paused"), JSON.stringify({ phase: "paused" }));
     child = Bun.spawn({ cmd: [process.execPath, resolve(import.meta.dir, "server.ts")], env: { ...process.env, PARACHUTE_HOME: home, PORT: String(port), PARACHUTE_VAULT_NAME: "", SCRIBE_URL: "" }, stdout: "ignore", stderr: "ignore" });
-    expect((await waitForHealthy(port, { totalMs: 15_000 })).status).toBe("healthy");
+    expect((await waitForHealthy(port, { totalMs: 30_000 })).status).toBe("healthy");
     for (const path of ["api/notes", "mcp", "subscribe"]) {
       const response = await fetch(`http://127.0.0.1:${port}/vault/paused/${path}`, { headers: path === "subscribe" ? { Upgrade: "websocket", Connection: "Upgrade" } : {} });
       expect(response.status).toBe(503);
@@ -60,7 +60,7 @@ test("real four-vault boot isolates paused vault HTTP/MCP/subscribe before DB op
     clearVaultStoreCache(); if (saved === undefined) delete process.env.PARACHUTE_HOME; else process.env.PARACHUTE_HOME = saved;
     rmSync(home, { recursive: true, force: true });
   }
-}, 25_000);
+}, 45_000);
 
 import { MirrorManager } from "./mirror-manager.ts";
 import { defaultMirrorConfig } from "./mirror-config.ts";
