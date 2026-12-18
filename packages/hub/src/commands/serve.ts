@@ -744,17 +744,23 @@ export async function serve(opts: ServeOpts = {}): Promise<{
   const dbPath = hubDbPath();
   // Self-heal-or-die DB holder (#594) + proactive ghost-fd watchdog (#610/#619).
   const { dbHolder, livenessTimer } = armServeDbWatchdog(dbPath, { log });
+  // A DB fault heals the handle (or exits), as the HTTP routes do through onDbError; a healed handle gets one retry.
+  const withDb = <T>(read: () => T): T => {
+    try {
+      return read();
+    } catch (err) {
+      if (dbHolder.healOrExit(err) === "healed") return read();
+      throw err;
+    }
+  };
   const inProcessAuth: InProcessHubAuth = {
-    readRevocations: () => {
-      const now = new Date();
-      return {
-        generated_at: now.toISOString(),
-        jtis: listActiveRevocations(dbHolder.get(), now),
-      };
-    },
-    readJwks: () => ({
-      keys: getAllPublicKeys(dbHolder.get()).map((k) => pemToJwk(k.publicKeyPem, k.kid)),
-    }),
+    readRevocations: () =>
+      withDb(() => {
+        const now = new Date();
+        return { generated_at: now.toISOString(), jtis: listActiveRevocations(dbHolder.get(), now) };
+      }),
+    readJwks: () =>
+      withDb(() => ({ keys: getAllPublicKeys(dbHolder.get()).map((k) => pemToJwk(k.publicKeyPem, k.kid)) })),
   };
   opts.onInProcessAuthReady?.(inProcessAuth);
   // Resolve the boot-time issuer AFTER the DB is open so the operator-set

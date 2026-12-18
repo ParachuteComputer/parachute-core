@@ -106,6 +106,8 @@ describe("SignInBanner — recovery poll", () => {
 // the recovery poll made it worse, because it tested the token MINT (which
 // worked fine) rather than the request that was failing: mint ok →
 // onRecovered() → parent reloads → 401 → banner → mint ok → … every 5s.
+// Since T-1003 the vault answers that case 503 (retryable), not 401; the banner
+// still has to be honest about any other server-side 401.
 // ---------------------------------------------------------------------------
 describe("SignInBanner — mint succeeds but the API still 401s (vault#642)", () => {
   beforeEach(() => {
