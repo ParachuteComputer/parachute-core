@@ -6,6 +6,31 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+## [0.9.1-pre.3] - 2026-12-18
+
+### Changed (T-888: the applet parts catalogue is Kit v2; no schema change)
+- `core/src/applet-parts.generated.ts` is synced from the app's `docs/PARTS.md` and `src/applet/kits/partLevel.ts` at
+  its merged Kit v2 commit (`APPLET_PARTS_FROM` `48603424`, ParachuteComputer/parachute #433): 50 parts, new
+  `Markdown`, `Icon`, `StatGrid`, `Switch`, `ChipGroup`, `Split` and `Mark`; the Kit v1 lines "Never a flex box of
+  your own" and "with no CSS of its own" are gone. `build/components` and `build/make-an-applet` read it.
+- `core/src/applet-code-check.ts`: `PARACHUTE_EXPORTS` gains the kit's new type exports from `applets/parachute.d.ts`
+  (`AggregateBucket`, `AggregateQuery`, `AggregateScalar`, `ChipOption`, `FieldItem`, `IconName`,
+  `MarkdownLinkRenderer`, `MarkdownToken`, `MarkdownTokenMatch`, `MarkdownTokenRenderer`, `StatItem`, `TabItem`,
+  `TableColumn`, `TableGroup`, `TableRow`, `Tone`, `WhenYmd`); the `lucide-react`, `react-icons` and
+  `@heroicons/react` import hints name `Icon`.
+- `scripts/sync-applet-parts.ts` takes `--sha <40-hex>` to stamp the app commit when the checkout's git metadata
+  can't be read, and `--check` no longer needs it (`APPLET_PARTS_FROM` is ignored there).
+
+### Fixed (T-685: REST names a built-in record refusal in lowercase; no schema change)
+- `core/src/rest/helpers.ts` `conflictResponse`: a `BuiltinRecordError` answers `error_type: e.error_type` (for
+  example `builtin_class_forbidden`, `multiple_builtin_types`, `singleton_conflict`), not the uppercase `e.code`
+  (`BUILTIN_CLASS_FORBIDDEN`). A duck-typed one from another bundle falls back to `code` when it has no
+  `error_type`. Its status 400 is `error: "Bad Request"`; it was `"Unprocessable Entity"`. Tests:
+  `core/src/rest/handlers.test.ts`, `src/applet-guard.test.ts`.
+- `core/src/rest/tags.ts`: `PUT` and `DELETE /api/tags/<a built-in type>` outside the types space answer
+  `error_type: "builtin_type_locked"`, as `/api/types` does; they said `BUILTIN_TYPE_LOCKED`. Test:
+  `src/notifications-routes.test.ts`.
+
 ### Fixed (T-1003: in `parachute serve` the vault reads its hub's keys and revocations in-process; an unreachable hub is 503, not 401)
 - In `parachute serve` (hub and vault in one process), the vault reads the hub's signing keys and revocation list
   straight from hub.db instead of over loopback HTTP to its own process. A long write could stall the event loop
@@ -18,6 +43,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   badly signed, wrong-issuer, wrong-audience or malformed token, or one without a `kid` against several keys, stays
   `401`.
 - Live subscribe sockets close with the new code `4503` (reconnect and retry) in the same case, instead of `4401`.
+
+### Changed (T-685: the applet recipe teaches layout; no schema change)
+- `core/src/build-recipes.ts`: `build/make-an-applet` replaces "no CSS at all / never a flex box of your own" with
+  seven craft rules and a layout cookbook on theme tokens (`Page aside` and a `Drawer` for the main action, a compact
+  figure strip, one "right now" block, a list-and-detail split that becomes a `Drawer` on a phone, the three bundled
+  fonts, Daylight-safe borders, 44px phone targets, flat `fields`). `build/applet-examples` leads with Practice Desk
+  and Rhythm Grid, then the plain task list; the projects dashboard and runs log are gone. `core/src/docs-tool.ts`
+  summarises the new examples. `core/src/build-recipes.test.ts` checks every example's record, not just its code.
 
 ### Fixed (T-668: FK-safe Schema 32 → 35 `migrateToV34` rebuild on Cloudflare DO SQLite; no schema change)
 - `core/src/schema.ts`: `migrateToV34` no longer relies on `PRAGMA foreign_keys = OFF` when rebuilding `tags` and
@@ -49,6 +82,24 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   key's creator-delete of its own applet is gone. Rename cascades, triggers and the transcription worker never
   write into an applet's body without admin, as for skills. Restoring a deleted applet without admin brings it back
   as a plain record, as for skills. Reads and `check-applet` are unchanged.
+
+### Fixed (T-685 round 4: what cold agents got an "ok" for; no schema change)
+- `check-applet` (MCP and `POST /api/applets/check`, `core/src/applet-record.ts`) refuses unknown manifest keys (top
+  level, access entries, access rules) and access paths the app refuses: hidden and `.parachute` paths,
+  `Parachute/Approvals`, `Parachute/Allowed`, `Parachute/Keys`, `Parachute/` itself, `Applets/`, `Components/` and
+  traversal. A write of such an applet warns. Only the applet's own `Parachute/Settings/<name or slug>` passes. What
+  app-links offers is unchanged.
+- `GET /api/records` (`core/src/rest-records.ts`, `core/src/rest/params.ts`) reads `fields[f]` and `fields[f][op]`
+  (lists and `aggregate`), `fields=<json object>`, `types=` and `pathPrefix=`. `meta[...]` still works; the same
+  field and operator under both names is refused, different operators compose. A non-JSON `fields=` on a list is a
+  400; on one record it stays a warning.
+- `parachute vault import` and history import (`src/cli.ts`, `src/history-import.ts`, `src/health.ts`) probe every
+  place this `PARACHUTE_HOME`'s vault may answer and refuse if any does: a live `run/ready.json` address and, for a
+  standalone home, its `services.json` row and its configured (or default) port. An embedded home probes only its
+  `ready.json`, so it no longer hits `127.0.0.1:1940`, which another home's daemon may hold.
+- 0.9 names: vault info's `record.system` says `createdAt`, `updatedAt`, `createdBy`, `lastUpdatedBy`; the conflict
+  hint names `updatedAt` and `if_updated_at`; `body_edit` errors in batch results name `body_edit`; `manage-types` help
+  shows `name`; a PATCH `unknown_parameter` lists the 0.9 keys first. The offline `build/scripts` page is a real page.
 
 ## [0.9.1-pre.2] - 2026-12-16
 

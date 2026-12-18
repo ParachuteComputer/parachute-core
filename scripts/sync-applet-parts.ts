@@ -4,7 +4,7 @@
 // itself (ParachuteComputer/parachute: src/kit/catalogue.ts -> docs/PARTS.md, held to src/applet/kits/partLevel.ts and
 // applets/parachute.d.ts by its tests); core never writes it by hand. Run after the kit gains or changes a part:
 //
-//   bun scripts/sync-applet-parts.ts <a checkout of ParachuteComputer/parachute>
+//   bun scripts/sync-applet-parts.ts <a checkout of ParachuteComputer/parachute> [--sha <40-hex>]
 //   bun scripts/sync-applet-parts.ts <checkout> --check   exits 1 when core's copy or checker exports differ
 //   bun scripts/sync-applet-parts.ts --self-check         verifies core's generated file and references without an app checkout
 import { execFileSync } from "node:child_process";
@@ -177,9 +177,42 @@ export function runSelfCheck(paths = { out: OUT, codeCheck: CODE_CHECK, buildRec
   return errors;
 }
 
+const SHA40 = /^[0-9a-f]{40}$/;
+
+/** Parse CLI arguments for `scripts/sync-applet-parts.ts`. Returns null when invalid. */
+export function parseCliArgs(args: readonly string[]):
+  | { mode: "self-check" }
+  | { mode: "sync" | "check"; app: string; sha?: string }
+  | null {
+  if (args.length === 1 && args[0] === "--self-check") return { mode: "self-check" };
+  let app: string | undefined;
+  let check = false;
+  let sha: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--check") {
+      if (check) return null;
+      check = true;
+    } else if (a === "--sha") {
+      const next = args[++i];
+      if (!next || !SHA40.test(next) || sha !== undefined) return null;
+      sha = next;
+    } else if (a.startsWith("-")) {
+      return null;
+    } else if (app === undefined) {
+      app = a;
+    } else {
+      return null;
+    }
+  }
+  if (!app) return null;
+  if (check && sha !== undefined) return null;
+  return { mode: check ? "check" : "sync", app, ...(sha ? { sha } : {}) };
+}
+
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  if (args.length === 1 && args[0] === "--self-check") {
+  const parsedArgs = parseCliArgs(process.argv.slice(2));
+  if (parsedArgs?.mode === "self-check") {
     const errors = runSelfCheck();
     if (errors.length) {
       for (const err of errors) console.error(`sync-applet-parts --self-check: ${err}`);
@@ -190,19 +223,36 @@ if (import.meta.main) {
     process.exit(0);
   }
 
-  const [app, flag] = args;
+  const app = parsedArgs?.app ?? "";
   const partsPath = app ? join(app, "docs", "PARTS.md") : "";
   const levelPath = app ? join(app, "src", "applet", "kits", "partLevel.ts") : "";
-  if (!app || (flag !== undefined && flag !== "--check") || !existsSync(partsPath) || !existsSync(levelPath)) {
+  if (!parsedArgs || !existsSync(partsPath) || !existsSync(levelPath)) {
     console.error(
-      "usage: bun scripts/sync-applet-parts.ts <a checkout of ParachuteComputer/parachute> [--check]\n" +
+      "usage: bun scripts/sync-applet-parts.ts <a checkout of ParachuteComputer/parachute> [--sha <40-hex>]\n" +
+        "       bun scripts/sync-applet-parts.ts <a checkout of ParachuteComputer/parachute> --check\n" +
         "       bun scripts/sync-applet-parts.ts --self-check\n" +
         "(expects docs/PARTS.md and src/applet/kits/partLevel.ts in the app checkout)",
     );
     process.exit(2);
   }
 
-  const sha = execFileSync("git", ["-C", app, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  let head: string | undefined;
+  try {
+    head = execFileSync("git", ["-C", app, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch {
+    head = undefined;
+  }
+  if (parsedArgs.sha && head && parsedArgs.sha !== head) {
+    // --sha is for a checkout whose git metadata can't be read, never to stamp another commit than the one copied
+    console.error(`sync-applet-parts: --sha ${parsedArgs.sha} is not the checkout's HEAD ${head}`);
+    process.exit(2);
+  }
+  // --check ignores APPLET_PARTS_FROM, so a sandboxed worktree or snapshot without reachable git metadata still checks cleanly
+  const sha = parsedArgs.sha ?? head ?? (parsedArgs.mode === "check" ? "0".repeat(40) : undefined);
+  if (!sha) {
+    console.error("sync-applet-parts: can't read the checkout's commit; pass --sha <40-hex>");
+    process.exit(2);
+  }
   const md = forCore(readFileSync(partsPath, "utf8"));
   const mdParts = partNamesFromMarkdown(md);
   const levelParts = partNamesFromPartLevel(readFileSync(levelPath, "utf8"));
@@ -216,7 +266,7 @@ if (import.meta.main) {
   }
 
   const text = renderGenerated(sha, mdParts, md);
-  if (flag === "--check") {
+  if (parsedArgs.mode === "check") {
     // the commit moves with every app change; what an AI reads is the text and part names
     const now = existsSync(OUT) ? readFileSync(OUT, "utf8") : "";
     const same = now.replace(/APPLET_PARTS_FROM = "[^"]*"/, "") === text.replace(/APPLET_PARTS_FROM = "[^"]*"/, "");

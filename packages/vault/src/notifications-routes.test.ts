@@ -140,6 +140,16 @@ describe("PUT /api/types/<parachute name> answers 4xx, never 500 (App #376)", ()
     const listed = await api("/api/types?builtin=true", admin);
     expect(await listed.text()).toContain(NT);
   });
+
+  test("the tags door names a built-in type refusal in lowercase, as the types door does", async () => {
+    const admin = await mintJwt(["read", "write", "admin"]);
+    const put = await api("/api/tags/parachute%2Fnotification", admin, { method: "PUT", body: JSON.stringify({ description: "mine" }) });
+    expect(put.status).toBe(403);
+    expect(((await put.json()) as any).error_type).toBe("builtin_type_locked");
+    const del = await api("/api/tags/parachute%2Fnotification", admin, { method: "DELETE" });
+    expect(del.status).toBe(403);
+    expect(((await del.json()) as any).error_type).toBe("builtin_type_locked");
+  });
 });
 
 describe("REST: a notification over the note door", () => {
