@@ -250,7 +250,7 @@ export function conflictResponse(e: any): Response | null {
     return json({ error: "Forbidden", error_type: "applet_needs_admin", message: e.message, hint: e.hint }, 403);
   }
   // Schema 34 (T-643 §5.4): built-in type definition lock.
-  if (e instanceof BuiltinTypeLockedError || (e && e.code === "builtin_type_locked")) {
+  if (e instanceof BuiltinTypeLockedError || (e && (e.error_type === "builtin_type_locked" || e.code === "BUILTIN_TYPE_LOCKED"))) {
     return json({ error: "Forbidden", error_type: "builtin_type_locked", message: e.message }, 403);
   }
   // Schema 34 (T-643 §6.2): store-level built-in record class / shape refusal.

@@ -8,7 +8,7 @@
 //   bun scripts/sync-applet-parts.ts <checkout> --check   exits 1 when core's copy or checker exports differ
 //   bun scripts/sync-applet-parts.ts --self-check         verifies core's generated file and references without an app checkout
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -236,9 +236,11 @@ if (import.meta.main) {
     process.exit(2);
   }
 
+  // the checkout's own commit; a folder without git metadata inside another repo has none (rev-parse would find the outer one)
   let head: string | undefined;
   try {
-    head = execFileSync("git", ["-C", app, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const git = (...a: string[]) => execFileSync("git", ["-C", app, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    if (realpathSync(git("rev-parse", "--show-toplevel")) === realpathSync(app)) head = git("rev-parse", "HEAD");
   } catch {
     head = undefined;
   }
