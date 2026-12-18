@@ -1135,8 +1135,7 @@ async function throughKeyDoor(
   const keyUse = db ? vaultBearerKey(db, req) : null;
   if (keyUse?.revoked) return revokedKeyResponse();
   const proxied = await proxy();
-  // 503 too (T-1003): the vault couldn't check the key (its hub's keys or revocation list unreachable), so it wasn't used.
-  if (proxied && keyUse && db && proxied.status !== 401 && proxied.status !== 403 && proxied.status !== 503) {
+  if (proxied && keyUse && db && proxied.status !== 401 && proxied.status !== 403) {
     await recordKeyUse(db, keyUse);
   }
   return proxied;
