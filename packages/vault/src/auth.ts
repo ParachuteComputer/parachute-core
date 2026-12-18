@@ -742,6 +742,47 @@ function parseGrantFromPermissions(permissions: Record<string, unknown> | undefi
 }
 
 /**
+ * Whether a `HubJwtError` represents a transient upstream availability failure
+ * (revocation list or JWKS unreachable / timed out / non-200 / malformed from
+ * the hub) rather than a credential or authorization failure.
+ *
+ * NOTE on `code === "jwks"`: `@openparachute/scope-guard` 0.5.0 buckets
+ * `JWKSMultipleMatchingKeys` (a client token missing its `kid` header against a
+ * multi-key JWKS) under `code: "jwks"` alongside genuine fetch/timeout/HTTP
+ * errors (`JWKSTimeout`, `TypeError`, non-200 `JOSEError`, `JWKSInvalid`).
+ * Exclude multiple-matching-keys so a missing-`kid` token stays 401.
+ */
+export function isTransientHubAuthError(err: HubJwtError): boolean {
+  if (err.code === "revocation_unavailable") return true;
+  if (err.code === "jwks") {
+    return !/multiple matching keys/i.test(err.message);
+  }
+  return false;
+}
+
+/**
+ * Fail-closed HTTP 503 response for transient hub auth-fetch failures
+ * (revocation list or JWKS unreachable/timed out). Logs the full diagnostic
+ * server-side and returns a sanitized, retryable 503 to the caller so valid
+ * clients retry rather than treating a transient hub hiccup as a bad token.
+ */
+export function transientHubAuthErrorResponse(err: HubJwtError): Response {
+  console.warn(`[auth] hub JWT validation unavailable: ${err.message}`);
+  const isRevocation = err.code === "revocation_unavailable";
+  return Response.json(
+    {
+      error: "Service Unavailable",
+      error_type: isRevocation ? "revocation_unavailable" : "jwks_unavailable",
+      retryable: true,
+      message: isRevocation
+        ? "token cannot be validated: revocation list unavailable"
+        : "token cannot be validated: signing keys unavailable",
+    },
+    { status: 503, headers: { "Retry-After": "1" } },
+  );
+}
+
+/**
  * Validate a JWT-shaped bearer and convert the result into an `AuthResult`.
  * The token's scope claim becomes the granted scopes; permission is derived
  * for back-compat with code paths that still branch on `permission` (MCP
@@ -973,17 +1014,8 @@ async function authenticateHubJwt(
           ),
         };
       }
-      if (err.code === "revocation_unavailable") {
-        console.warn(`[auth] hub JWT rejected: ${err.message}`);
-        return {
-          error: Response.json(
-            {
-              error: "Unauthorized",
-              message: "token cannot be validated: revocation list unavailable",
-            },
-            { status: 401 },
-          ),
-        };
+      if (isTransientHubAuthError(err)) {
+        return { error: transientHubAuthErrorResponse(err) };
       }
       return { error: Response.json({ error: "Unauthorized", message: err.message }, { status: 401 }) };
     }
@@ -1069,7 +1101,8 @@ export async function authenticateGlobalRequest(
  */
 export type VaultDerivation =
   | { vaultName: string }
-  | { error: "no_bearer" | "not_derivable" };
+  | { error: "no_bearer" | "not_derivable" }
+  | { error: "auth_unavailable"; response: Response };
 
 /**
  * Derive the target vault from a request's bearer token WITHOUT authorizing the
@@ -1107,8 +1140,13 @@ export async function deriveVaultFromToken(req: Request): Promise<VaultDerivatio
     // No `expectedAudience`: the per-vault trust kernel minus the aud pin
     // (which the re-dispatch re-applies). A bad signature / iss / expiry /
     // revoked jti throws here → not_derivable → the standard 401 challenge.
+    // Transient revocation/JWKS unavailability surfaces as 503 instead of a
+    // misleading 401 OAuth re-login challenge (T-1003).
     claims = await validateHubJwt(key, {});
-  } catch {
+  } catch (err) {
+    if (err instanceof HubJwtError && isTransientHubAuthError(err)) {
+      return { error: "auth_unavailable", response: transientHubAuthErrorResponse(err) };
+    }
     return { error: "not_derivable" };
   }
   const named = new Set<string>();

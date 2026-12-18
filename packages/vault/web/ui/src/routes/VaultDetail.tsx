@@ -62,9 +62,10 @@ export function VaultDetail({ vaultName }: { vaultName?: string } = {}) {
         if (err instanceof HttpError) {
           if (err.status === 401 || err.status === 403) {
             // Carry the server's message through. On a 401 whose real cause is
-            // server-side (vault#642 — e.g. "revocation list unavailable"),
-            // this string is the only written record of what went wrong, and
-            // the banner shows it rather than guessing "you're signed out".
+            // server-side (vault#642), this string is the only written record
+            // of what went wrong, and the banner shows it rather than guessing
+            // "you're signed out". Since T-1003 an unreachable revocation list
+            // or key set is a 503 and lands in the error state below instead.
             setState({ kind: "auth-required", status: err.status, message: err.message });
             return;
           }

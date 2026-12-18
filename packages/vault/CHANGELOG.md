@@ -6,6 +6,19 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-1003: in `parachute serve` the vault reads its hub's keys and revocations in-process; an unreachable hub is 503, not 401)
+- In `parachute serve` (hub and vault in one process), the vault reads the hub's signing keys and revocation list
+  straight from hub.db instead of over loopback HTTP to its own process. A long write could stall the event loop
+  past the fetch timeout and turn valid tokens into 401s. `PARACHUTE_HUB_JWKS_ORIGIN` no longer applies to that
+  vault. A standalone vault, and the vault child of `serve --embedded` or `hub serve`, still fetch over HTTP.
+- When the hub's revocation list or keys can't be read (timeout, connection refused, non-200, malformed key set),
+  REST, per-vault MCP, root `/mcp` and `/internal/revocations` answer `503 Service Unavailable` with `Retry-After: 1`
+  and `{error: "Service Unavailable", error_type: "revocation_unavailable" | "jwks_unavailable", retryable: true,
+  message}` instead of `401` (root `/mcp` sends no `WWW-Authenticate` for it). Still fail closed: a revoked, expired,
+  badly signed, wrong-issuer, wrong-audience or malformed token, or one without a `kid` against several keys, stays
+  `401`.
+- Live subscribe sockets close with the new code `4503` (reconnect and retry) in the same case, instead of `4401`.
+
 ### Fixed (T-668: FK-safe Schema 32 → 35 `migrateToV34` rebuild on Cloudflare DO SQLite; no schema change)
 - `core/src/schema.ts`: `migrateToV34` no longer relies on `PRAGMA foreign_keys = OFF` when rebuilding `tags` and
   `note_tags`. Instead of creating `_note_tags_v34` referencing the old `tags` table and dropping `tags` while child

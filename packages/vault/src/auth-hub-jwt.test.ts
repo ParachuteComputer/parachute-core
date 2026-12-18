@@ -12,7 +12,10 @@
  *   - JWT path rejected at the global (cross-vault) entrypoint
  *   - revoked jti rejected (revocation list integration; client-facing
  *     message is sanitized so the jti doesn't leak)
- *   - revocation list unavailable on cold start → fail-closed 401
+ *   - revocation list unavailable on cold start → fail-closed 503 (Retry-After)
+ *   - JWKS fetch failure (503 / ECONNREFUSED) → fail-closed 503 (Retry-After)
+ *   - credential/authorization failures (revoked, expired, bad sig, wrong iss/aud,
+ *     missing kid against multi-key JWKS) → still 401 fail-closed
  *
  * Each test owns a fresh `PARACHUTE_HOME` and a fake hub fixture that serves
  * BOTH `/.well-known/jwks.json` and `/.well-known/parachute-revocation.json`.
@@ -51,19 +54,28 @@ interface HubFixture {
   origin: string;
   /** Drive the revocation list contents; cleared by default. */
   setRevoked(jtis: string[]): void;
-  /** When true, the revocation endpoint returns 503 — exercises fail-closed. */
+  /** When true, the revocation endpoint returns 503 — exercises transient unavailability. */
   setRevocationFails(fails: boolean): void;
+  /** When true, the JWKS endpoint returns 503 — exercises transient unavailability. */
+  setJwksFails(fails: boolean): void;
+  /** Replace the keys advertised by /.well-known/jwks.json. */
+  setKeys(next: Keypair[]): void;
   stop: () => void;
 }
 
-function startHubFixture(keys: Keypair[]): HubFixture {
+function startHubFixture(initialKeys: Keypair[]): HubFixture {
+  let keys: Keypair[] = initialKeys;
   let revokedJtis: string[] = [];
   let revocationFails = false;
+  let jwksFails = false;
   const server = Bun.serve({
     port: 0,
     fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === "/.well-known/jwks.json") {
+        if (jwksFails) {
+          return new Response("hub jwks down", { status: 503 });
+        }
         return Response.json({ keys: keys.map((k) => k.publicJwk) });
       }
       if (url.pathname === "/.well-known/parachute-revocation.json") {
@@ -85,6 +97,12 @@ function startHubFixture(keys: Keypair[]): HubFixture {
     },
     setRevocationFails: (fails) => {
       revocationFails = fails;
+    },
+    setJwksFails: (fails) => {
+      jwksFails = fails;
+    },
+    setKeys: (next) => {
+      keys = next;
     },
     stop: () => server.stop(true),
   };
@@ -514,12 +532,14 @@ describe("authenticateVaultRequest — hub JWT integration", () => {
     }
   });
 
-  test("revocation list unreachable on cold start → fail-closed 401 sanitized; full diagnostic routed to console.warn", async () => {
+  test("revocation list unreachable on cold start → fail-closed 503 with Retry-After; full diagnostic routed to console.warn", async () => {
     seedVault("journal");
     // Hub is reachable for JWKS but the revocation endpoint 503s. Cold cache
     // + first-fetch-fail = "unknown" outcome, surfaced as
-    // HubJwtError(code: "revocation_unavailable"). Client gets a code-shaped
-    // sentence; the implementation-detail phrasing ("no last-good cache")
+    // HubJwtError(code: "revocation_unavailable"). Still fail-closed (request
+    // rejected), but mapped to HTTP 503 Service Unavailable with Retry-After so
+    // valid callers retry instead of treating a transient hub hiccup as a bad
+    // credential. The implementation-detail phrasing ("no last-good cache")
     // stays in the server-side audit log.
     fixture.setRevocationFails(true);
     const token = await signJwt(kp, {
@@ -528,15 +548,23 @@ describe("authenticateVaultRequest — hub JWT integration", () => {
       scope: "vault:journal:read",
     });
     const config = readVaultConfig("journal")!;
-    const store = getVaultStore("journal");
 
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const result = await authenticateVaultRequest(bearer(token), config);
       expect("error" in result).toBe(true);
       if ("error" in result) {
-        expect(result.error.status).toBe(401);
-        const body = (await result.error.json()) as { error: string; message: string };
+        expect(result.error.status).toBe(503);
+        expect(result.error.headers.get("retry-after")).toBe("1");
+        const body = (await result.error.json()) as {
+          error: string;
+          error_type: string;
+          retryable: boolean;
+          message: string;
+        };
+        expect(body.error).toBe("Service Unavailable");
+        expect(body.error_type).toBe("revocation_unavailable");
+        expect(body.retryable).toBe(true);
         // Client message: code-shaped, no internals.
         expect(body.message).toBe("token cannot be validated: revocation list unavailable");
         // The internal phrase "no last-good cache" is a scope-guard
@@ -551,6 +579,114 @@ describe("authenticateVaultRequest — hub JWT integration", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  test("JWKS endpoint 503 → fail-closed 503 with Retry-After (sanitized); audit log gets raw cause", async () => {
+    seedVault("journal");
+    fixture.setJwksFails(true);
+    const token = await signJwt(kp, {
+      iss: fixture.origin,
+      aud: "vault.journal",
+      scope: "vault:journal:read",
+    });
+    const config = readVaultConfig("journal")!;
+
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await authenticateVaultRequest(bearer(token), config);
+      expect("error" in result).toBe(true);
+      if ("error" in result) {
+        expect(result.error.status).toBe(503);
+        expect(result.error.headers.get("retry-after")).toBe("1");
+        const body = (await result.error.json()) as {
+          error: string;
+          error_type: string;
+          retryable: boolean;
+          message: string;
+        };
+        expect(body.error).toBe("Service Unavailable");
+        expect(body.error_type).toBe("jwks_unavailable");
+        expect(body.retryable).toBe(true);
+        expect(body.message).toBe("token cannot be validated: signing keys unavailable");
+      }
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("JWKS host unreachable (ECONNREFUSED) → fail-closed 503 with Retry-After", async () => {
+    seedVault("journal");
+    const closed = Bun.serve({ port: 0, fetch: () => new Response("") });
+    const deadOrigin = `http://127.0.0.1:${closed.port}`;
+    closed.stop(true);
+    process.env.PARACHUTE_HUB_JWKS_ORIGIN = deadOrigin;
+    resetJwksCache();
+    const token = await signJwt(kp, {
+      iss: fixture.origin,
+      aud: "vault.journal",
+      scope: "vault:journal:read",
+    });
+    const config = readVaultConfig("journal")!;
+
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await authenticateVaultRequest(bearer(token), config);
+      expect("error" in result).toBe(true);
+      if ("error" in result) {
+        expect(result.error.status).toBe(503);
+        expect(result.error.headers.get("retry-after")).toBe("1");
+        const body = (await result.error.json()) as { error_type: string; retryable: boolean };
+        expect(body.error_type).toBe("jwks_unavailable");
+        expect(body.retryable).toBe(true);
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("bad signature / wrong issuer / missing kid against multi-key JWKS → STILL 401 (never 503)", async () => {
+    seedVault("journal");
+    const config = readVaultConfig("journal")!;
+
+    // Bad signature (unpublished key with same kid)
+    const rogueKp = await makeKeypair("k1");
+    const badSig = await signJwt(rogueKp, {
+      iss: fixture.origin,
+      aud: "vault.journal",
+      scope: "vault:journal:read",
+    });
+    const rBadSig = await authenticateVaultRequest(bearer(badSig), config);
+    expect("error" in rBadSig).toBe(true);
+    if ("error" in rBadSig) expect(rBadSig.error.status).toBe(401);
+
+    // Wrong issuer
+    const wrongIss = await signJwt(kp, {
+      iss: "https://attacker.example",
+      aud: "vault.journal",
+      scope: "vault:journal:read",
+    });
+    const rWrongIss = await authenticateVaultRequest(bearer(wrongIss), config);
+    expect("error" in rWrongIss).toBe(true);
+    if ("error" in rWrongIss) expect(rWrongIss.error.status).toBe(401);
+
+    // Missing kid header with multiple keys in JWKS (JWKSMultipleMatchingKeys)
+    const kp2 = await makeKeypair("k2");
+    fixture.setKeys([kp, kp2]);
+    resetJwksCache();
+    const iat = Math.floor(Date.now() / 1000);
+    const noKidToken = await new SignJWT({ scope: "vault:journal:read", client_id: "test-client" })
+      .setProtectedHeader({ alg: "RS256" })
+      .setIssuer(fixture.origin)
+      .setSubject("user-1")
+      .setAudience("vault.journal")
+      .setIssuedAt(iat)
+      .setExpirationTime(iat + 60)
+      .setJti("jti-no-kid")
+      .sign(kp.privateKey);
+    const rNoKid = await authenticateVaultRequest(bearer(noKidToken), config);
+    expect("error" in rNoKid).toBe(true);
+    if ("error" in rNoKid) expect(rNoKid.error.status).toBe(401);
   });
 });
 
@@ -930,5 +1066,36 @@ describe("deriveVaultFromToken — root /mcp vault derivation (U1)", () => {
     fixture.setRevoked([jti]);
     resetRevocationCache();
     expect(await deriveVaultFromToken(bearer(token))).toEqual({ error: "not_derivable" });
+  });
+
+  test("transient revocation/JWKS unavailability → auth_unavailable with 503 Response (not 401 not_derivable)", async () => {
+    const token = await signJwt(kp, {
+      iss: fixture.origin,
+      aud: "vault.journal",
+      scope: "vault:journal:write",
+    });
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      fixture.setRevocationFails(true);
+      resetRevocationCache();
+      const rRev = await deriveVaultFromToken(bearer(token));
+      expect("error" in rRev && rRev.error).toBe("auth_unavailable");
+      if ("error" in rRev && rRev.error === "auth_unavailable") {
+        expect(rRev.response.status).toBe(503);
+        expect(rRev.response.headers.get("retry-after")).toBe("1");
+      }
+
+      fixture.setRevocationFails(false);
+      fixture.setJwksFails(true);
+      resetJwksCache();
+      const rJwks = await deriveVaultFromToken(bearer(token));
+      expect("error" in rJwks && rJwks.error).toBe("auth_unavailable");
+      if ("error" in rJwks && rJwks.error === "auth_unavailable") {
+        expect(rJwks.response.status).toBe(503);
+        expect(rJwks.response.headers.get("retry-after")).toBe("1");
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
