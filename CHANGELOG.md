@@ -13,7 +13,7 @@ back; no restore is needed. On the way back, a write key or a member can again w
 member is again shown a write box at consent (#318), `parachute serve` again checks tokens over HTTP to itself
 (#323), and a refused built-in write again says `BUILTIN_CLASS_FORBIDDEN` (uppercase) over REST.
 
-### The applet parts catalogue is Kit v2, and a refused built-in write names its error in lowercase (T-888, T-685; no schema change) [#PR]
+### The applet parts catalogue is Kit v2, and a refused built-in write names its error in lowercase (T-888, T-685; no schema change) [#324]
 
 - **`build/components` and `build/make-an-applet` list the 50 parts of the app's Kit v2**, copied from the app's
   `docs/PARTS.md` at its merged commit: new are `Markdown`, `Icon` (bundled icons), `StatGrid`, `Switch`,
