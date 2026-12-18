@@ -1849,7 +1849,8 @@ The first message is `{"type":"auth","token":"..."}`. Then:
   (delivered to subscribers whose scope and query filter cover the owning note whenever an attachment reaches terminal `done` or `failed`).
 
 `include_content=false` (or `include_body=false`) makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
-unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s.
+unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s,
+`4503` the token couldn't be checked right now (the hub's keys or revocation list unreachable; reconnect and retry).
 
 ### Imported git history references
 

@@ -6,6 +6,14 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: `parachute serve` checks tokens without calling itself; an unreachable hub is 503, not 401 (T-1003) [#PR]
+
+- **No more spurious 401s under load in `parachute serve`.** The vault in the same process now reads the hub's keys
+  and revocation list from hub.db directly. Before, it fetched them over HTTP from its own process, and a slow write
+  could stall that fetch until it timed out, so valid tokens got a 401 until the next try.
+- **A hub that can't be reached is `503` with `Retry-After: 1`, not `401`.** Clients retry rather than sign in again.
+  Revoked, expired and forged tokens still get `401`. Live subscribe sockets close `4503` (reconnect) in that case.
+
 ## Unreleased: the applet recipe teaches layout, with two new worked examples (T-685; no schema change) [#PR]
 
 - **`build/make-an-applet` drops "no CSS at all" for seven craft rules and a layout cookbook.** Kit parts still draw

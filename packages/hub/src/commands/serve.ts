@@ -47,6 +47,9 @@ import {
 import { type EmbeddedHubDeps, hubFetch } from "../hub-server.ts";
 import { getHubOrigin } from "../hub-settings.ts";
 import { writeHubFile } from "../hub.ts";
+import { type Jwk, pemToJwk } from "../jwks.ts";
+import { listActiveRevocations } from "../jwt-sign.ts";
+import { getAllPublicKeys } from "../signing-keys.ts";
 import { enrichedPath } from "../spawn-path.ts";
 import { Supervisor } from "../supervisor.ts";
 import {
@@ -219,6 +222,12 @@ export function armLoopbackGuardBind(args: {
   };
 }
 
+/** Direct in-process readers for hub.db's revocation list and JWKS (T-1003), wired by `packages/cli/src/serve.ts`. */
+export interface InProcessHubAuth {
+  readRevocations: () => { generated_at: string; jtis: string[] };
+  readJwks: () => { keys: Jwk[] };
+}
+
 export interface ServeOpts {
   /** Override PORT (test-only). Real callers thread env via process.env. */
   port?: number;
@@ -249,6 +258,8 @@ export interface ServeOpts {
   onTokensRevoked?: (jtis: readonly string[]) => void | Promise<void>;
   /** Port of the in-process vault handled by `onTokensRevoked`. */
   inProcessVaultPort?: () => number | undefined;
+  /** Called as soon as hub.db is open (before the HTTP listener binds) so an in-process vault reads revocations and JWKS without loopback HTTP (T-1003). */
+  onInProcessAuthReady?: (auth: InProcessHubAuth) => void;
 }
 
 export interface ServeResult {
@@ -673,6 +684,8 @@ export function armServeDbWatchdog<H = unknown>(
  */
 export async function serve(opts: ServeOpts = {}): Promise<{
   result: ServeResult;
+  /** Direct in-process readers for revocations and JWKS backed by this hub's live `dbHolder` (T-1003). */
+  inProcessAuth: InProcessHubAuth;
   /** `deadline` (ms, default 5000): how long the whole stop may take before open connections are closed. */
   stop: (stopOpts?: { deadline?: number }) => Promise<void>;
 }> {
@@ -731,6 +744,19 @@ export async function serve(opts: ServeOpts = {}): Promise<{
   const dbPath = hubDbPath();
   // Self-heal-or-die DB holder (#594) + proactive ghost-fd watchdog (#610/#619).
   const { dbHolder, livenessTimer } = armServeDbWatchdog(dbPath, { log });
+  const inProcessAuth: InProcessHubAuth = {
+    readRevocations: () => {
+      const now = new Date();
+      return {
+        generated_at: now.toISOString(),
+        jtis: listActiveRevocations(dbHolder.get(), now),
+      };
+    },
+    readJwks: () => ({
+      keys: getAllPublicKeys(dbHolder.get()).map((k) => pemToJwk(k.publicKeyPem, k.kid)),
+    }),
+  };
+  opts.onInProcessAuthReady?.(inProcessAuth);
   // Resolve the boot-time issuer AFTER the DB is open so the operator-set
   // `hub_settings.hub_origin` (tier-1 in `resolveIssuer`) seeds the value the
   // hub mints with AND the `PARACHUTE_HUB_ORIGINS` set injected into supervised
@@ -933,6 +959,7 @@ export async function serve(opts: ServeOpts = {}): Promise<{
       adminBootstrap,
       supervisor,
     },
+    inProcessAuth,
     stop: async (stopOpts: { deadline?: number } = {}) => {
       const stopBy = Date.now() + (stopOpts.deadline ?? 5_000);
       // The self-probe first: a probe landing while children stop would log a bogus verdict and rewrite the file.

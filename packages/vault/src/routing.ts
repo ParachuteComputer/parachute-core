@@ -658,6 +658,7 @@ export async function route(
   if (path === "/mcp" || path.startsWith("/mcp/")) {
     const derived = await deriveVaultFromToken(req);
     if ("error" in derived) {
+      if (derived.error === "auth_unavailable") return derived.response;
       return rootMcpChallenge(req);
     }
     const vaultConfig = readVaultConfig(derived.vaultName);

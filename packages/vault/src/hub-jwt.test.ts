@@ -17,11 +17,13 @@ import { generateKeyPair, exportJWK, SignJWT } from "jose";
 import {
   resetJwksCache,
   resetRevocationCache,
+  setHubValues,
   validateHubJwt,
   looksLikeJwt,
   getHubOrigin,
   getJwksOrigin,
   parseHubOrigins,
+  HubJwtError,
 } from "./hub-jwt.ts";
 
 interface Keypair {
@@ -481,5 +483,101 @@ describe("validateHubJwt — JWKS rotation", () => {
     const token = await signJwt(kp2, { iss: fixture.origin });
     const claims = await validateHubJwt(token);
     expect(claims.sub).toBe("user-1");
+  });
+});
+
+describe("validateHubJwt — in-process JWKS & revocation fetchers (T-1003)", () => {
+  test("setHubValues with in-process jwksFetcher + revocationFetcher verifies and enforces revocations with zero HTTP calls", async () => {
+    // Point HTTP env origins at the fixture marked unreachable (503) so any accidental loopback HTTP call fails.
+    fixture.setUnreachable(true);
+    let jwksCalls = 0;
+    let revocationCalls = 0;
+    let activeKeys: Keypair[] = [kp];
+    let revoked: string[] = [];
+
+    setHubValues({
+      hubOrigin: fixture.origin,
+      jwksFetcher: () => {
+        jwksCalls++;
+        return { keys: activeKeys.map((k) => k.publicJwk) };
+      },
+      revocationFetcher: async () => {
+        revocationCalls++;
+        return { generated_at: new Date().toISOString(), jtis: revoked };
+      },
+    });
+
+    try {
+      const token = await signJwt(kp, { iss: fixture.origin, jti: "inproc-jti-1" });
+      const claims = await validateHubJwt(token);
+      expect(claims.sub).toBe("user-1");
+      expect(jwksCalls).toBe(1);
+      expect(revocationCalls).toBe(1);
+
+      // Cached: second validation reuses both caches without extra reads.
+      await validateHubJwt(token);
+      expect(jwksCalls).toBe(1);
+      expect(revocationCalls).toBe(1);
+
+      // resetRevocationCache() clears only revocations and enforces newly revoked jti in-process.
+      revoked = ["inproc-jti-1"];
+      resetRevocationCache();
+      let caught: HubJwtError | undefined;
+      try {
+        await validateHubJwt(token);
+      } catch (err) {
+        caught = err as HubJwtError;
+      }
+      expect(caught).toBeInstanceOf(HubJwtError);
+      expect(caught?.code).toBe("revoked");
+      expect(revocationCalls).toBe(2);
+      expect(jwksCalls).toBe(1);
+
+      // resetJwksCache() clears cached in-process keys without dropping revocation cache.
+      const kp2 = await makeKeypair("k2-inproc");
+      activeKeys = [kp2];
+      resetJwksCache();
+      const token2 = await signJwt(kp2, { iss: fixture.origin, jti: "inproc-jti-2" });
+      const claims2 = await validateHubJwt(token2);
+      expect(claims2.sub).toBe("user-1");
+      expect(jwksCalls).toBe(2);
+      expect(revocationCalls).toBe(2);
+    } finally {
+      // Restoring empty HubValues returns cleanly to standalone HTTP mode.
+      setHubValues({});
+      fixture.setUnreachable(false);
+      resetJwksCache();
+      resetRevocationCache();
+    }
+
+    // Verify standalone HTTP mode still works after clearing in-process fetchers.
+    const standaloneTok = await signJwt(kp, { iss: fixture.origin, jti: "standalone-after-inproc" });
+    const standaloneClaims = await validateHubJwt(standaloneTok);
+    expect(standaloneClaims.sub).toBe("user-1");
+  });
+
+  test("throwing in-process jwksFetcher surfaces HubJwtError(code: 'jwks') rather than 'signature'", async () => {
+    setHubValues({
+      hubOrigin: fixture.origin,
+      jwksFetcher: () => {
+        throw new Error("hub.db busy");
+      },
+      revocationFetcher: async () => ({ generated_at: new Date().toISOString(), jtis: [] }),
+    });
+    try {
+      const token = await signJwt(kp, { iss: fixture.origin, jti: "inproc-jwks-err" });
+      let caught: HubJwtError | undefined;
+      try {
+        await validateHubJwt(token);
+      } catch (err) {
+        caught = err as HubJwtError;
+      }
+      expect(caught).toBeInstanceOf(HubJwtError);
+      expect(caught?.code).toBe("jwks");
+    } finally {
+      setHubValues({});
+      resetJwksCache();
+      resetRevocationCache();
+    }
   });
 });
