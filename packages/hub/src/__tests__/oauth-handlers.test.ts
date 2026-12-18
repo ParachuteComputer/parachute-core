@@ -3991,7 +3991,7 @@ describe("DCR approval gate (#74)", () => {
       expect(html).toContain(`/admin/approve-client/${encodeURIComponent(reg.client.clientId)}`);
       // No vault hint → no vault row in approve-meta. Single-vault hubs +
       // pre-vault-popover clients leave the section omitted (#244).
-      expect(html).not.toContain('approve-meta-label">vault');
+      expect(html).not.toContain('approve-meta-label">Vault');
     } finally {
       cleanup();
     }
@@ -4025,7 +4025,7 @@ describe("DCR approval gate (#74)", () => {
       const html = await res.text();
       expect(html).toContain("Sign in to your hub to continue");
       // The vault hint surfaces as a labeled row in the approve-meta block.
-      expect(html).toContain('approve-meta-label">vault');
+      expect(html).toContain('approve-meta-label">Vault');
       expect(html).toContain("boulder");
     } finally {
       cleanup();
@@ -4058,7 +4058,7 @@ describe("DCR approval gate (#74)", () => {
       expect(res.status).toBe(403);
       const html = await res.text();
       expect(html).toContain("Sign in to your hub to continue");
-      expect(html).not.toContain('approve-meta-label">vault');
+      expect(html).not.toContain('approve-meta-label">Vault');
     } finally {
       cleanup();
     }
@@ -13254,5 +13254,392 @@ describe("consent as a browser submits it: what is unticked is not granted (T-47
 
   test("SECURITY: everything unticked is a denial, never everything granted", async () => {
     expect(await consent("vault:work:read vault:work:write", ["vault:work:read", "vault:work:write"], MCP)).toEqual({ denied: "access_denied" });
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// Read-only collaborator OAuth scope cap (NEW-5).
+// A collaborator with role="read" on a vault must not see a pre-checked write
+// (or admin) checkbox or an enabled Approve button for a write-only ask, and
+// crafted POST approvals must fail closed without issuing a write token.
+// ───────────────────────────────────────────────────────────────────────────
+describe("read-only collaborator OAuth scope cap (NEW-5)", () => {
+  const TTL_S = Math.floor(SESSION_TTL_MS / 1000);
+  const REDIRECT = "https://app.example/cb";
+  const MANIFEST: ServicesManifest = {
+    services: [
+      {
+        name: "parachute-vault",
+        port: 1940,
+        paths: ["/vault/handbook", "/vault/notes"],
+        health: "/health",
+        version: "0.9.1",
+      },
+    ],
+  };
+  const deps = {
+    issuer: ISSUER,
+    loadServicesManifest: () => MANIFEST,
+    hubBoundOrigins: () => [ISSUER],
+  };
+  const cookie = (sid: string) => `${CSRF_COOKIE}; ${buildSessionCookie(sid, TTL_S)}`;
+
+  async function makeReadOnlyCollaborator(
+    db: Awaited<ReturnType<typeof makeDb>>["db"],
+    vaultName: string,
+    role: "read" | "member" = "read",
+  ) {
+    await createUser(db, "owner", "pw");
+    const collab = await createUser(db, "collab", "pw", { allowMulti: true });
+    db.prepare(
+      "INSERT INTO user_vaults (user_id, vault_name, role, created_at) VALUES (?, ?, ?, ?)",
+    ).run(collab.id, vaultName, role, new Date().toISOString());
+    const session = createSession(db, { userId: collab.id });
+    return { collab, session };
+  }
+
+  test("GET /oauth/authorize for vault:<v>:write as read-only collaborator: no checked write box, disabled Approve, plain explanation", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { session } = await makeReadOnlyCollaborator(db, "handbook", "read");
+      const reg = registerClient(db, {
+        redirectUris: [REDIRECT],
+        clientName: "Notes App",
+        status: "approved",
+      });
+      const pk = makePkce();
+      const res = handleAuthorizeGet(
+        db,
+        new Request(
+          authorizeUrl({
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+          }),
+          { headers: { cookie: cookie(session.id) } },
+        ),
+        deps,
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:handbook:write"/);
+      expect(html).not.toMatch(/value="vault:handbook:write"[^>]*checked/);
+      expect(html).toContain("You have read-only access to");
+      expect(html).toContain("handbook");
+      expect(html).toContain("can&#39;t grant write access here");
+      expect(html).toContain('value="yes" class="btn btn-primary" disabled');
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("GET /oauth/authorize for same_hub client requesting vault:<v>:write as read-only collaborator: shows consent explanation instead of silent bounce", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { session } = await makeReadOnlyCollaborator(db, "handbook", "read");
+      const reg = registerClient(db, {
+        redirectUris: [REDIRECT],
+        clientName: "Parachute Notes",
+        status: "approved",
+        sameHub: true,
+      });
+      const pk = makePkce();
+      const res = handleAuthorizeGet(
+        db,
+        new Request(
+          authorizeUrl({
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+          }),
+          { headers: { cookie: cookie(session.id) } },
+        ),
+        deps,
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:handbook:write"/);
+      expect(html).toContain('value="yes" class="btn btn-primary" disabled');
+      expect(html).toContain("read-only access");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("GET + POST for mixed vault:<v>:read vault:<v>:write as read-only collaborator: read stays grantable, write is blocked, minted token is read-only", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { collab, session } = await makeReadOnlyCollaborator(db, "handbook", "read");
+      const reg = registerClient(db, {
+        redirectUris: [REDIRECT],
+        clientName: "Editor App",
+        status: "approved",
+      });
+      const pk = makePkce();
+      const getRes = handleAuthorizeGet(
+        db,
+        new Request(
+          authorizeUrl({
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:read vault:handbook:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+          }),
+          { headers: { cookie: cookie(session.id) } },
+        ),
+        deps,
+      );
+      expect(getRes.status).toBe(200);
+      const html = await getRes.text();
+      // Read is offered checked; write has no checkbox and explains why.
+      expect(html).toContain('<input type="checkbox" name="granted_scope" value="vault:handbook:read" checked />');
+      expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:handbook:write"/);
+      expect(html).toContain("read-only access");
+      // Approve stays enabled so the user can still grant read access.
+      expect(html).not.toContain('value="yes" class="btn btn-primary" disabled');
+
+      // Submitting only the checked read box mints a read-only token.
+      const postRes = await handleAuthorizePost(
+        db,
+        new Request(`${ISSUER}/oauth/authorize`, {
+          method: "POST",
+          body: new URLSearchParams({
+            __action: "consent",
+            __csrf: TEST_CSRF,
+            approve: "yes",
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:read vault:handbook:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+            granted_scope_present: "1",
+            granted_scope: "vault:handbook:read",
+          }),
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: cookie(session.id),
+          },
+        }),
+        deps,
+      );
+      expect(postRes.status).toBe(302);
+      const code = new URL(postRes.headers.get("location") ?? "").searchParams.get("code");
+      expect(code).toBeString();
+      const tokenRes = await handleToken(
+        db,
+        new Request(`${ISSUER}/oauth/token`, {
+          method: "POST",
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: code!,
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            code_verifier: pk.verifier,
+          }),
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+        }),
+        deps,
+      );
+      expect(tokenRes.status).toBe(200);
+      const tok = (await tokenRes.json()) as { scope: string };
+      expect(tok.scope).toBe("vault:handbook:read");
+      expect(findGrant(db, collab.id, reg.client.clientId)?.scopes).toEqual(["vault:handbook:read"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("SECURITY: crafted POST approving vault:<v>:write as read-only collaborator fails closed with invalid_scope and mints no code/token", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { collab, session } = await makeReadOnlyCollaborator(db, "handbook", "read");
+      const reg = registerClient(db, {
+        redirectUris: [REDIRECT],
+        clientName: "Notes App",
+        status: "approved",
+      });
+      const pk = makePkce();
+      const postRes = await handleAuthorizePost(
+        db,
+        new Request(`${ISSUER}/oauth/authorize`, {
+          method: "POST",
+          body: new URLSearchParams({
+            __action: "consent",
+            __csrf: TEST_CSRF,
+            approve: "yes",
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+            state: "ro-craft",
+            granted_scope_present: "1",
+            granted_scope: "vault:handbook:write",
+          }),
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: cookie(session.id),
+          },
+        }),
+        deps,
+      );
+      expect(postRes.status).toBe(302);
+      const loc = new URL(postRes.headers.get("location") ?? "");
+      expect(loc.searchParams.get("error")).toBe("invalid_scope");
+      expect(loc.searchParams.get("code")).toBeNull();
+      expect(loc.searchParams.get("state")).toBe("ro-craft");
+      // Error description should reflect the user's actual read-only role, not claim it was an admin-only grant.
+      expect(loc.searchParams.get("error_description") ?? "").not.toContain("hub-owner authority");
+      expect(findGrant(db, collab.id, reg.client.clientId)).toBeNull();
+      const codes = db
+        .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM auth_codes WHERE client_id = ?")
+        .get(reg.client.clientId);
+      expect(codes?.n ?? 0).toBe(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("SECURITY: member-role collaborator requesting vault:<v>:admin sees no admin box and disabled Approve, and crafted POST fails closed", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { collab, session } = await makeReadOnlyCollaborator(db, "handbook", "member");
+      const reg = registerClient(db, {
+        redirectUris: [REDIRECT],
+        clientName: "Admin Tool",
+        status: "approved",
+      });
+      const pk = makePkce();
+      const getRes = handleAuthorizeGet(
+        db,
+        new Request(
+          authorizeUrl({
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:admin",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+          }),
+          { headers: { cookie: cookie(session.id) } },
+        ),
+        deps,
+      );
+      expect(getRes.status).toBe(200);
+      const html = await getRes.text();
+      expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:handbook:admin"/);
+      expect(html).toContain('value="yes" class="btn btn-primary" disabled');
+
+      const postRes = await handleAuthorizePost(
+        db,
+        new Request(`${ISSUER}/oauth/authorize`, {
+          method: "POST",
+          body: new URLSearchParams({
+            __action: "consent",
+            __csrf: TEST_CSRF,
+            approve: "yes",
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:handbook:admin",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+            granted_scope_present: "1",
+            granted_scope: "vault:handbook:admin",
+          }),
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: cookie(session.id),
+          },
+        }),
+        deps,
+      );
+      expect(postRes.status).toBe(302);
+      const loc = new URL(postRes.headers.get("location") ?? "");
+      expect(loc.searchParams.get("error")).toBe("invalid_scope");
+      expect(loc.searchParams.get("code")).toBeNull();
+      expect(findGrant(db, collab.id, reg.client.clientId)).toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("GET /oauth/authorize for vault:<gone>:write when only some assigned vaults are stale: no write box, disabled Approve", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { collab, session } = await makeReadOnlyCollaborator(db, "handbook", "read");
+      // A second assignment whose vault is no longer in the manifest: no stale banner is drawn for a partly stale set.
+      db.prepare(
+        "INSERT INTO user_vaults (user_id, vault_name, role, created_at) VALUES (?, ?, ?, ?)",
+      ).run(collab.id, "retired", "read", new Date().toISOString());
+      const reg = registerClient(db, { redirectUris: [REDIRECT], clientName: "Notes App", status: "approved" });
+      const pk = makePkce();
+      const res = handleAuthorizeGet(
+        db,
+        new Request(
+          authorizeUrl({
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:retired:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+          }),
+          { headers: { cookie: cookie(session.id) } },
+        ),
+        deps,
+      );
+      const html = await res.text();
+      expect(res.status).toBe(200);
+      expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:retired:write"/);
+      expect(html).toContain('value="yes" class="btn btn-primary" disabled');
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("GET /oauth/authorize for unnamed vault:write as single-vault read-only collaborator: no checked write box, disabled Approve", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const { session } = await makeReadOnlyCollaborator(db, "handbook", "read");
+      const reg = registerClient(db, {
+        redirectUris: [REDIRECT],
+        clientName: "Notes App",
+        status: "approved",
+      });
+      const pk = makePkce();
+      const getRes = handleAuthorizeGet(
+        db,
+        new Request(
+          authorizeUrl({
+            client_id: reg.client.clientId,
+            redirect_uri: REDIRECT,
+            response_type: "code",
+            scope: "vault:write",
+            code_challenge: pk.challenge,
+            code_challenge_method: "S256",
+          }),
+          { headers: { cookie: cookie(session.id) } },
+        ),
+        deps,
+      );
+      expect(getRes.status).toBe(200);
+      const html = await getRes.text();
+      expect(html).not.toMatch(/name="granted_scope"[^>]*value="vault:write"/);
+      expect(html).toContain("read-only access");
+      expect(html).toContain('value="yes" class="btn btn-primary" disabled');
+    } finally {
+      cleanup();
+    }
   });
 });

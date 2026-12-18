@@ -1216,7 +1216,8 @@ async function checkRun(d: Detected, kids: string[], from: string | undefined, l
   const { env, unread } = handOverEnv(from);
   if (from) log(`  with ${from}'s environment, as ${CORE_UNIT} will have it${unread.length ? ` (not read exactly, so left out here: ${unread.join(", ")})` : ""}`);
   // the old issuer, so tokens issued before carry it; keys and revocations from this check run's own hub, whatever
-  // the caller's shell says (a JWKS origin left over from the old box points where nothing listens now).
+  // the caller's shell says (a JWKS origin left over from the old box points where nothing listens now). The vault
+  // inside serve reads them in-process (T-1003); a vault child (the child build) still fetches them from this origin.
   Object.assign(env, { PARACHUTE_HOME: d.home, PARACHUTE_HUB_ORIGIN: d.issuer, PARACHUTE_HUB_JWKS_ORIGIN: hub, PARACHUTE_TAKEOVER_CHECK: "1" });
   for (const k of ["PORT", "PARACHUTE_BIND_HOST", "PARACHUTE_HUB_ORIGINS", "VAULT_BIND"]) delete env[k];
   const logPath = join(tmpdir(), `parachute-takeover-check-${process.pid}.log`);

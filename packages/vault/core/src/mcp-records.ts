@@ -273,13 +273,29 @@ function labels(tags: unknown, types: unknown): unknown {
  */
 const OPAQUE = new Set(["metadata", "fields", "relationships", "validation_status"]);
 
+/** Error types whose `field` names a call parameter (not a user's schema field) and should translate to 0.9 record words. */
+const PARAM_ERROR_TYPES: ReadonlySet<string> = new Set([
+  "unknown_parameter",
+  "invalid_query",
+  "missing_required_field",
+  "content_edit_not_found",
+  "content_edit_ambiguous",
+  "content_edit_overlap",
+  "invalid_content_edit",
+  "invalid_lines",
+  "invalid_find",
+  "precondition_required",
+  "applet_id_taken",
+  "invalid_applet_access",
+]);
+
 function walkOut(tool: string, v: unknown): unknown {
   if (Array.isArray(v)) return v.map((x) => walkOut(tool, x));
   if (!v || typeof v !== "object") return v;
   const o = v as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  // Only a warning about the call's own parameters names a parameter in `field`.
-  const aboutParams = o.code === "unknown_parameter" || o.error_type === "unknown_parameter";
+  // Only a warning/error about the call's own parameters names a parameter in `field`.
+  const aboutParams = o.code === "unknown_parameter" || PARAM_ERROR_TYPES.has(String(o.error_type ?? ""));
   for (const [k, val] of Object.entries(o)) {
     const nk = KEYS_OUT[k] ?? k;
     if (OPAQUE.has(k)) out[nk] = val;
@@ -316,7 +332,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
     if (err instanceof Error) err.message = recordWords(err.message);
     for (const k of ["hint", "how_to"]) if (typeof e[k] === "string") e[k] = recordWords(e[k] as string);
     // Only an error about the call's parameters names a parameter; a schema or transition error names a person's field.
-    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required", "applet_id_taken", "invalid_applet_access"].includes(String(e.error_type));
+    const aboutParams = PARAM_ERROR_TYPES.has(String(e.error_type ?? ""));
     if (typeof e.field === "string" && aboutParams) e.field = fieldOut(tool, e.field);
   } catch {}
   return err;
@@ -388,10 +404,19 @@ export function noteAliasSchema(schema: unknown): Record<string, unknown> {
 }
 
 /**
- * A check a record tool runs on its translated call before the note tool does (the runtime's: the record door's
- * `tags` refusing a type's name needs the vault and the caller's scope, tag-kind.ts refuseTypesInTags).
+ * A check/transform a record tool runs on its translated call before the note tool does (the runtime's: the record
+ * door's `tags` refusing reserved/built-in names and auto-filing user types into `types` with a warning needs the
+ * vault and the caller's scope, tag-kind.ts resolveTypesInTags).
  */
-export type RecordCheck = (tool: string, translated: Record<string, unknown>) => void | Promise<void>;
+export interface RecordCheckResult {
+  params?: Record<string, unknown>;
+  /** Optional post-transform over the record-worded result (e.g. attaching `type_in_tags` warnings). */
+  after?: (out: unknown) => unknown;
+}
+export type RecordCheck = (
+  tool: string,
+  translated: Record<string, unknown>,
+) => void | RecordCheckResult | Promise<void | RecordCheckResult>;
 
 /**
  * The five record tools, built over the note tools in `tools` (each a wrapper:
@@ -423,13 +448,16 @@ export function addRecordTools<T extends RecordToolDef>(tools: T[], onUse?: OnUs
             ? { ...renamed, _list_types: true }
             : renamed;
         let result: unknown;
+        let after: ((out: unknown) => unknown) | undefined;
         try {
-          await check?.(name, translated);
-          result = await execute(translated);
+          const checked = await check?.(name, translated);
+          after = checked?.after;
+          result = await execute(checked?.params ?? translated);
         } catch (err) {
           throw errorOut(err, name);
         }
-        return resultOut(name, result);
+        const out = resultOut(name, result);
+        return after ? after(out) : out;
       },
     });
     aliases.push({

@@ -12,16 +12,26 @@
  *
  * Vault#169 / hub-as-issuer Phase B2; vault#TBD / scope-guard adoption.
  */
+import { createRemoteJWKSet, customFetch, type JSONWebKeySet } from "jose";
 import {
   createScopeGuard,
   defaultRevocationFetcher,
   HubJwtError,
   type HubJwtClaims,
+  type JwksGetter,
   looksLikeJwt,
+  type RevocationFetcher,
+  type ScopeGuard,
   type ValidateHubJwtOptions,
 } from "@openparachute/scope-guard";
 
 const DEFAULT_HUB_LOOPBACK = "http://127.0.0.1:1939";
+
+/**
+ * In-process JWKS reader shape (T-1003): returns the hub's current JSON Web Key Set directly from hub.db
+ * without making a loopback HTTP request to `/.well-known/jwks.json`.
+ */
+export type JwksFetcher = () => JSONWebKeySet | Promise<JSONWebKeySet>;
 
 /**
  * The hub's values, when a host passes them in rather than through the environment: `parachute-core serve` runs the
@@ -35,6 +45,19 @@ export interface HubValues {
   hubOrigins?: string;
   jwksOrigin?: string;
   /**
+   * In-process revocation-list reader (T-1003): when `parachute serve` runs the hub and vault in one process, reads
+   * revocations directly from hub.db with zero loopback HTTP (avoids single-threaded self-deadlock under heavy write
+   * stalls). Unset → standalone HTTP fetch (`defaultRevocationFetcher(getJwksOrigin())`).
+   */
+  revocationFetcher?: RevocationFetcher;
+  /**
+   * In-process JWKS reader (T-1003): when `parachute serve` runs the hub and vault in one process, reads the hub's
+   * public keys directly from hub.db with zero loopback HTTP. Unset → standalone HTTP fetch via `jwksOrigin`. When
+   * set it wins over `jwksOrigin` (a vault/.env PARACHUTE_HUB_JWKS_ORIGIN included): the vault inside `parachute serve`
+   * verifies only the tokens of the hub it runs with.
+   */
+  jwksFetcher?: JwksFetcher;
+  /**
    * Schema 34 (T-643 §6.2): door switch telling the vault that its hub issues the `shell` claim and shell/trust
    * built-in records must now require it. Defaults to false (fallback: any write key, as before) until enabled via
    * `setHubValues({ requireShellClaim: true })` or `PARACHUTE_REQUIRE_SHELL_CLAIM=1`.
@@ -42,8 +65,52 @@ export interface HubValues {
   requireShellClaim?: boolean;
 }
 let passedIn: HubValues = {};
+let inProcessJwks: { getter: JwksGetter; reset: () => void } | null = null;
+let guard: ScopeGuard = buildGuard();
+
+function createInProcessJwksGetter(fetcher: JwksFetcher): { getter: JwksGetter; reset: () => void } {
+  const makeInner = (): JwksGetter =>
+    createRemoteJWKSet(new URL("http://in-process.invalid/.well-known/jwks.json"), {
+      cacheMaxAge: 5 * 60 * 1000,
+      cooldownDuration: 30 * 1000,
+      [customFetch]: async () => {
+        try {
+          const jwks = await fetcher();
+          return Response.json(jwks);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return Response.json({ error: `in-process jwks failed: ${msg}` }, { status: 503 });
+        }
+      },
+    });
+
+  let inner = makeInner();
+  const getter = ((protectedHeader, token) => inner(protectedHeader, token)) as JwksGetter;
+  Object.defineProperties(getter, {
+    coolingDown: { get: () => inner.coolingDown, enumerable: true },
+    fresh: { get: () => inner.fresh, enumerable: true },
+    reloading: { get: () => inner.reloading, enumerable: true },
+    reload: { value: () => inner.reload(), enumerable: true },
+    jwks: { value: () => inner.jwks(), enumerable: true },
+  });
+  return {
+    getter,
+    reset: () => {
+      inner = makeInner();
+    },
+  };
+}
+
 export function setHubValues(values: HubValues): void {
+  const prevJwksFetcher = passedIn.jwksFetcher;
+  const prevRevocationFetcher = passedIn.revocationFetcher;
   passedIn = { ...values };
+  if (passedIn.jwksFetcher !== prevJwksFetcher) {
+    inProcessJwks = passedIn.jwksFetcher ? createInProcessJwksGetter(passedIn.jwksFetcher) : null;
+    guard = buildGuard(inProcessJwks?.getter);
+  } else if (passedIn.revocationFetcher !== prevRevocationFetcher) {
+    guard.resetRevocationCache();
+  }
 }
 
 /** Whether this vault door requires the hub's `shell: true` claim on shell/trust built-in writes (§6.2). */
@@ -140,21 +207,24 @@ export function parseHubOrigins(raw: string | undefined): string[] {
 // the keys from the local hub (loopback by default, via
 // PARACHUTE_HUB_JWKS_ORIGIN). Co-located vault never egresses to read its own
 // hub's keys, so no tunnel hairpin.
-const guard = createScopeGuard({
-  hubOrigin: () => getHubOrigin(),
-  jwksOrigin: () => getJwksOrigin(),
-  // Multi-origin iss-set (hub#692): accept the hub's full legitimate-origin set
-  // (published via PARACHUTE_HUB_ORIGINS), not just the single PARACHUTE_HUB_ORIGIN.
-  // Re-evaluated per call so an operator widening the box's origins is picked up
-  // without a vault restart. When the env var is unset → `[]` → scope-guard
-  // collapses to the single canonical hubOrigin (byte-identical to before).
-  allowedIssuers: () => parseHubOrigins(passedIn.hubOrigins ?? process.env.PARACHUTE_HUB_ORIGINS),
-  // The revocation list comes from the same local hub as the keys (v0.8 PLAN §2.3, fix 1). scope-guard 0.5.0
-  // fetches it from the issuer origin, which in embedded mode is whatever PARACHUTE_HUB_ORIGIN the host chose and
-  // need not be where the hub listens; the list's cache stays keyed per issuer. 0.5.1 does the same by default
-  // (`revocationOrigin ?? jwksOrigin`).
-  revocationFetcher: () => defaultRevocationFetcher(getJwksOrigin()),
-});
+function buildGuard(jwksGetter?: JwksGetter): ScopeGuard {
+  return createScopeGuard({
+    hubOrigin: () => getHubOrigin(),
+    jwksOrigin: () => getJwksOrigin(),
+    // Multi-origin iss-set (hub#692): accept the hub's full legitimate-origin set
+    // (published via PARACHUTE_HUB_ORIGINS), not just the single PARACHUTE_HUB_ORIGIN.
+    // Re-evaluated per call so an operator widening the box's origins is picked up
+    // without a vault restart. When the env var is unset → `[]` → scope-guard
+    // collapses to the single canonical hubOrigin (byte-identical to before).
+    allowedIssuers: () => parseHubOrigins(passedIn.hubOrigins ?? process.env.PARACHUTE_HUB_ORIGINS),
+    ...(jwksGetter ? { jwksGetter } : {}),
+    // The revocation list comes from the in-process hub when wired (T-1003), otherwise from the same local hub as
+    // the keys over HTTP (v0.8 PLAN §2.3, fix 1). scope-guard 0.5.0 fetches it from the issuer origin, which in
+    // embedded mode is whatever PARACHUTE_HUB_ORIGIN the host chose and need not be where the hub listens; the
+    // list's cache stays keyed per issuer. 0.5.1 does the same by default (`revocationOrigin ?? jwksOrigin`).
+    revocationFetcher: (origin) => passedIn.revocationFetcher ? passedIn.revocationFetcher(origin) : defaultRevocationFetcher(getJwksOrigin()),
+  });
+}
 
 /**
  * Verify a presented JWT against the hub's JWKS. Throws `HubJwtError` on any
@@ -195,6 +265,7 @@ export async function validateHubJwt(
  */
 export function resetJwksCache(): void {
   guard.resetJwksCache();
+  inProcessJwks?.reset();
 }
 
 /**
@@ -207,4 +278,4 @@ export function resetRevocationCache(): void {
 }
 
 export { HubJwtError, looksLikeJwt };
-export type { HubJwtClaims, ValidateHubJwtOptions };
+export type { HubJwtClaims, RevocationFetcher, ValidateHubJwtOptions };

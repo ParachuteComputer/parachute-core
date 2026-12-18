@@ -31,7 +31,25 @@ export const RECORD_QUERY_RENAMES: Readonly<Record<string, string>> = {
   include_fields: "include_metadata",
   body_offset: "content_offset",
   body_length: "content_length",
+  fields: "metadata",
 };
+
+/** Spellings a 0.9 HTTP agent reaches for, read as the documented `type` / `path_prefix` (F-04). Not old names. */
+const RECORD_QUERY_ALIASES: Readonly<Record<string, string>> = {
+  types: "type",
+  pathPrefix: "path_prefix",
+};
+
+/** Bracket-style 0.9 field filter (`fields[name]`, `fields[name][op]`, `fields[name][in][]`) → twin `meta[...]`. */
+const FIELDS_BRACKET_RE = /^fields\[([^\]]+)\]((?:\[[^\]]+\](?:\[\])?)?)$/;
+const META_BRACKET_RE = /^meta\[([^\]]+)\]((?:\[[^\]]+\](?:\[\])?)?)$/;
+const DATE_FIELD_ALIASES: Readonly<Record<string, string>> = {
+  createdAt: "created_at",
+  updatedAt: "updated_at",
+};
+
+/** A bracket filter's operator for comparing `fields[...]` with `meta[...]`: `eq` when none, any case, `[]` dropped. */
+const opKey = (op: string | undefined): string => (op ? op.replace(/\[\]$/, "").toLowerCase() : "[eq]");
 
 /** `/api/types?name=` is list-types' `name`; the twin reads `tag`. */
 const TYPE_QUERY_RENAMES: Readonly<Record<string, string>> = { name: "tag" };
@@ -82,7 +100,7 @@ function refusalOf(err: unknown): RecordsRefusal {
  * The twin's query string. Record words become note words; an old word beside its new one is refused, as in a
  * body. `type` is left in place (only the records list takes it; the runtime folds it with the vault's types).
  */
-export function recordsQueryIn(kind: "records" | "types", search: URLSearchParams): URLSearchParams | RecordsRefusal {
+export function recordsQueryIn(kind: "records" | "types", search: URLSearchParams, list = kind === "records"): URLSearchParams | RecordsRefusal {
   const renames = kind === "records" ? RECORD_QUERY_RENAMES : TYPE_QUERY_RENAMES;
   const out = new URLSearchParams();
   for (const [fresh, old] of Object.entries(renames)) {
@@ -95,7 +113,67 @@ export function recordsQueryIn(kind: "records" | "types", search: URLSearchParam
       });
     }
   }
-  for (const [k, v] of search) out.append(renames[k] ?? k, v);
+  if (kind === "records") {
+    for (const [alias, name] of Object.entries(RECORD_QUERY_ALIASES)) {
+      if (search.has(alias) && search.has(name)) {
+        return refusalOf({
+          message: `pass \`${name}\` or \`${alias}\`, not both (they are one filter).`,
+          error_type: "invalid_query",
+          field: alias,
+          hint: `use ${name}`,
+        });
+      }
+    }
+    // `fields=` is the JSON form of the field filter; another value (a projection list, say) is refused in record words.
+    const fieldsJson = search.get("fields");
+    if (list && fieldsJson !== null && !fieldsJson.trim().startsWith("{")) {
+      return refusalOf({
+        message: '`fields=` is a JSON object filter, e.g. fields={"status":{"eq":"active"}}; or use fields[status]=active.',
+        error_type: "invalid_query",
+        field: "fields",
+        hint: "to choose what each record carries, use include_fields / include_body",
+      });
+    }
+    // The same field and operator as both `fields[...]` and `meta[...]` (its old name) is refused; different operators compose.
+    const metaKeys = new Set<string>();
+    for (const k of search.keys()) {
+      const mm = META_BRACKET_RE.exec(k);
+      if (mm) metaKeys.add(`${DATE_FIELD_ALIASES[mm[1]!] ?? mm[1]!}${opKey(mm[2])}`);
+    }
+    for (const k of search.keys()) {
+      const fm = FIELDS_BRACKET_RE.exec(k);
+      const f = fm ? DATE_FIELD_ALIASES[fm[1]!] ?? fm[1]! : null;
+      if (fm && f && metaKeys.has(`${f}${opKey(fm[2])}`)) {
+        return refusalOf({
+          message: `pass \`fields[${fm[1]}]${fm[2] ?? ""}\` or \`meta[${fm[1]}]${fm[2] ?? ""}\`, not both (\`meta[...]\` is its old name).`,
+          error_type: "invalid_query",
+          field: `fields[${fm[1]}]`,
+          hint: `use fields[${fm[1]}]`,
+        });
+      }
+    }
+  }
+  for (const [k, v] of search) {
+    if (kind === "records") {
+      // `fields=` filters only the list; on one record it passes on as it came (the twin warns about it).
+      if (k === "fields" && !list) {
+        out.append(k, v);
+        continue;
+      }
+      const alias = RECORD_QUERY_ALIASES[k];
+      if (alias) {
+        out.append(alias, v);
+        continue;
+      }
+      const fm = FIELDS_BRACKET_RE.exec(k);
+      if (fm) {
+        const mappedField = DATE_FIELD_ALIASES[fm[1]!] ?? fm[1]!;
+        out.append(`meta[${mappedField}]${fm[2] ?? ""}`, v);
+        continue;
+      }
+    }
+    out.append(renames[k] ?? k, v);
+  }
   return out;
 }
 

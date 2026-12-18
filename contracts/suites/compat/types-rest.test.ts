@@ -5,8 +5,9 @@
 //     both; a plain tag refused with the fix), `/api/types` (every type, as list-types; schema 34, T-643: types only and
 //     no `kind` column, plain tags at `/api/tags`) and
 //     `/api/types/<name>` (one in full, as list-types {name}; writing as manage-types: write may define a new type).
-//   - The record door's `tags` hold plain labels: a type's name there is refused with the fix, on REST as on MCP,
-//     and nothing is written. The note door keeps 0.8's behaviour.
+//   - The record door's `tags` hold plain labels: user types passed in `tags` auto-file into `types` with a soft
+//     `type_in_tags` warning (on REST and MCP, single and batch), while reserved/built-in `parachute/*` names remain
+//     hard-refused (422) and nothing is written. The note door keeps 0.8's behaviour.
 //   - A body naming an old word beside its new one is refused (400), after auth, and nothing is written.
 //   - Every /api/notes answer, success or error, carries `Deprecation` and a `Link` to its /api/records successor;
 //     /api/records never does. /api/notes routes are still counted as deprecated, /api/records ones as adopted.
@@ -158,52 +159,137 @@ describe("compat/types-rest: types", () => {
     }
   });
 
-  test("a type's name in tags is refused with the fix, on REST as on MCP, and nothing is written; the note door keeps 0.8's way", async () => {
+  test("user types in tags auto-file with a type_in_tags warning, while reserved/built-in names stay refused, on REST and MCP; the note door keeps 0.8's way", async () => {
     const path = `${R}/in-tags`;
+    // 1. Single REST create: user type in tags auto-files into types, sibling plain tag stays in tags, warning attached.
     const made = await writeApi.post("/records", { path, body: "x", tags: [type, "pinned"] });
-    expect(made.status).toBe(422);
-    expect(made.body.error_type).toBe("tag_kind");
-    expect(made.body.field).toBe("tags");
-    expect(made.body.hint).toBe("types: [...]");
-    expect(made.body.error).toContain(`types: ["${type}"]`);
-    expect((await readApi.get(`/records/${enc(path)}`)).status).toBe(404);
+    expect(made.status, JSON.stringify(made.body).slice(0, 200)).toBe(201);
+    expect(made.body.types).toEqual([type]);
+    expect(made.body.tags).toEqual(["pinned"]);
+    expect(made.body.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: ["${type}"]`) }),
+    ]);
 
-    const batch = await writeApi.post("/records", { records: [{ path: `${path}-1`, body: "x" }, { path: `${path}-2`, body: "y", tags: [type] }] });
-    expect(batch.status).toBe(422);
-    expect((await readApi.get(`/records/${enc(`${path}-1`)}`)).status).toBe(404);
+    // 2. Batch REST create: item with user type in tags auto-files with per-item warning; sibling item unaffected.
+    const batch = await writeApi.post("/records", {
+      records: [
+        { path: `${path}-1`, body: "x" },
+        { path: `${path}-2`, body: "y", tags: [type, "pinned"] },
+      ],
+    });
+    expect(batch.status, JSON.stringify(batch.body).slice(0, 200)).toBe(201);
+    expect(Array.isArray(batch.body)).toBe(true);
+    expect(batch.body[0].warnings).toBeUndefined();
+    expect(batch.body[1].types).toEqual([type]);
+    expect(batch.body[1].tags).toEqual(["pinned"]);
+    expect(batch.body[1].warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
 
-    // A name another record of the same batch makes a type is a type too.
+    // 3. A name another record of the same batch makes a type auto-files too, with a per-item warning.
     const fresh = `${R}-fresh-type`;
-    const same = await writeApi.post("/records", { records: [{ path: `${path}-3`, body: "x", types: [fresh] }, { path: `${path}-4`, body: "y", tags: [fresh] }] });
-    expect(same.status).toBe(422);
-    expect((await readApi.get(`/records/${enc(`${path}-3`)}`)).status).toBe(404);
+    const same = await writeApi.post("/records", {
+      records: [
+        { path: `${path}-3`, body: "x", types: [fresh] },
+        { path: `${path}-4`, body: "y", tags: [fresh, "pinned"] },
+      ],
+    });
+    expect(same.status, JSON.stringify(same.body).slice(0, 200)).toBe(201);
+    expect(same.body[0].types).toEqual([fresh]);
+    expect(same.body[0].warnings).toBeUndefined();
+    expect(same.body[1].types).toEqual([fresh]);
+    expect(same.body[1].tags).toEqual(["pinned"]);
+    expect(same.body[1].warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: ["${fresh}"]`) }),
+    ]);
+
     // A record that makes a new type in its own `types` and also lists it in `tags` isn't refused: it makes the type.
     const own = `${R}-own-type`;
     const both = await writeApi.post("/records", { path: `${path}-5`, body: "z", types: [own], tags: [own] });
     expect(both.status, JSON.stringify(both.body).slice(0, 200)).toBe(201);
     expect(both.body.types).toEqual([own]);
 
-    const ok = await writeApi.post("/records", { path, body: "x", tags: ["pinned"] });
+    // 4. REST PATCH update: add and remove user types via tags auto-file without clobbering existing types.
+    const ok = await writeApi.post("/records", { path: `${path}-patch`, body: "x", tags: ["pinned"] });
     expect(ok.status).toBe(201);
-    const patched = await writeApi.patch(`/records/${enc(path)}`, { tags: { add: [type] }, force: true });
-    expect(patched.status).toBe(422);
-    expect(patched.body.hint).toBe("types: {add: [...]}");
-    const fixed = await writeApi.patch(`/records/${enc(path)}`, { types: { add: [type] }, force: true });
-    expect(fixed.status).toBe(200);
-    expect(fixed.body.types).toEqual([type]);
-    expect(fixed.body.tags).toEqual(["pinned"]);
+    const patchedAdd = await writeApi.patch(`/records/${enc(`${path}-patch`)}`, { tags: { add: [type] }, force: true });
+    expect(patchedAdd.status, JSON.stringify(patchedAdd.body).slice(0, 200)).toBe(200);
+    expect(patchedAdd.body.types).toEqual([type]);
+    expect(patchedAdd.body.tags).toEqual(["pinned"]);
+    expect(patchedAdd.body.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: {add: ["${type}"]}`) }),
+    ]);
+    const patchedRemove = await writeApi.patch(`/records/${enc(`${path}-patch`)}`, {
+      types: { add: [sub] },
+      tags: { remove: [type] },
+      force: true,
+    });
+    expect(patchedRemove.status, JSON.stringify(patchedRemove.body).slice(0, 200)).toBe(200);
+    expect(patchedRemove.body.types).toEqual([sub]);
+    expect(patchedRemove.body.tags).toEqual(["pinned"]);
+    expect(patchedRemove.body.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: {remove: ["${type}"]}`) }),
+    ]);
 
+    // A flat tags list on PATCH: the type is filed under types.add and the plain names beside it are added as tags.
+    const patchedFlat = await writeApi.patch(`/records/${enc(`${path}-patch`)}`, { tags: [type, "flat-plain"], force: true });
+    expect(patchedFlat.status, JSON.stringify(patchedFlat.body).slice(0, 200)).toBe(200);
+    expect([...patchedFlat.body.types].sort()).toEqual([sub, type].sort());
+    expect([...patchedFlat.body.tags].sort()).toEqual(["flat-plain", "pinned"]);
+    expect(patchedFlat.body.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: {add: ["${type}"]}`) }),
+    ]);
+
+    // 5. Strict schema validation still fires on an auto-filed user type.
+    const strictType = `${R}-strict`;
+    expect((await adminApi.put(`/types/${enc(strictType)}`, { fields: { amount: { type: "number", required: true, strict: true } } })).status).toBe(200);
+    const strictBad = await writeApi.post("/records", { path: `${path}-strict`, body: "x", tags: [strictType] });
+    expect(strictBad.status).toBe(422);
+    expect((await readApi.get(`/records/${enc(`${path}-strict`)}`)).status).toBe(404);
+    const strictGood = await writeApi.post("/records", { path: `${path}-strict`, body: "x", tags: [strictType], fields: { amount: 7 } });
+    expect(strictGood.status).toBe(201);
+    expect(strictGood.body.types).toEqual([strictType]);
+    expect(strictGood.body.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // 6. Reserved and built-in platform names in tags remain hard-refused (422) and nothing is written.
+    for (const [badTag, expectedType] of [
+      ["parachute/applet", "tag_kind"],
+      ["parachute/skill", "tag_kind"],
+      ["parachute-theme", "tag_kind"],
+      ["parachute-applet", "reserved_namespace"],
+      ["parachute/foo", "reserved_namespace"],
+      ["applet", "old_platform_name"],
+    ] as const) {
+      const badPath = `${path}-bad-${badTag.replace(/[^a-z0-9]/g, "-")}`;
+      const refused = await adminApi.post("/records", { path: badPath, body: "x", tags: [badTag] });
+      expect(refused.status, badTag).toBe(422);
+      expect(refused.body.error_type, badTag).toBe(expectedType);
+      expect((await readApi.get(`/records/${enc(badPath)}`)).status, badTag).toBe(404);
+    }
+
+    // 7. MCP create-record & update-record: user types auto-file with warning; built-in types remain refused.
     const c = await mcp(`${s.vaultViaHub}/mcp`, adminToken);
     try {
-      expect((await c.refused("create-record", { path: `${path}-mcp`, body: "x", tags: [type] }))?.error_type).toBe("tag_kind");
-      expect((await c.refused("query-records", { id: `${path}-mcp` }))?.error_type).toBe("not_found");
+      const mcpMade = await c.call("create-record", { path: `${path}-mcp`, body: "x", tags: [type, "pinned"] });
+      expect(mcpMade.types).toEqual([type]);
+      expect(mcpMade.tags).toEqual(["pinned"]);
+      expect(mcpMade.warnings).toEqual([
+        expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: ["${type}"]`) }),
+      ]);
+      const mcpUpdated = await c.call("update-record", { id: mcpMade.id, tags: { remove: [type] }, force: true });
+      expect(mcpUpdated.types).toEqual([]);
+      expect(mcpUpdated.warnings).toEqual([
+        expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining(`types: {remove: ["${type}"]}`) }),
+      ]);
+      expect((await c.refused("create-record", { path: `${path}-mcp-bad`, body: "x", tags: ["parachute/applet"] }))?.error_type).toBe("tag_kind");
+      expect((await c.refused("query-records", { id: `${path}-mcp-bad` }))?.error_type).toBe("not_found");
     } finally {
       await c.close();
     }
 
+    // 8. Legacy note door keeps 0.8's way (no type_in_tags warning).
     const old = await writeApi.post("/notes", { path: `${path}-note`, content: "x", tags: [type] });
     expect(old.status).toBe(201);
     expect(old.body.types).toEqual([type]);
+    expect((old.body.warnings ?? []).some((w: any) => w.code === "type_in_tags")).toBe(false);
   });
 });
 
@@ -225,22 +311,29 @@ describe("compat/types-rest: a tag-scoped pass", () => {
     const inTags = await answer(scoped.post("/records", { path: `${R}/scoped-a`, body: "x", tags: [work, hiddenType] }));
     expect(inTags.type).not.toBe("tag_kind");
     expect(await answer(scoped.post("/records", { path: `${R}/scoped-b`, body: "x", tags: [work, hiddenTag] }))).toEqual(inTags);
+    // An out-of-scope built-in type in tags also hits tag-scope enforcement rather than leaking tag_kind before scope.
+    expect(await answer(scoped.post("/records", { path: `${R}/scoped-builtin`, body: "x", tags: [work, "parachute/applet"] }))).toEqual(inTags);
     const m = await mcp(`${s.vaultViaHub}/mcp`, await pass({ level: "write", tags: [work] }));
     try {
       const viaMcp = async (name: string) => {
-        const r: any = await m.client.callTool({ name: "create-record", arguments: { path: `${R}/scoped-mcp-${name}`, body: "x", tags: [work, name] } });
+        const r: any = await m.client.callTool({ name: "create-record", arguments: { path: `${R}/scoped-mcp-${name.replace("/", "-")}`, body: "x", tags: [work, name] } });
         return r?.structuredContent?.error_type ?? (r?.isError ? "isError" : "ok");
       };
       const mcpType = await viaMcp(hiddenType);
       expect(mcpType).not.toBe("tag_kind");
       expect(await viaMcp(hiddenTag)).toBe(mcpType);
+      expect(await viaMcp("parachute/applet")).toBe(mcpType);
     } finally {
       await m.close();
     }
-    // A name it can see is refused with the fix as for anyone.
+    // A user type it can see auto-files into types with a type_in_tags warning.
     const visibleType = `${work}/kind`;
     expect((await adminApi.put(`/types/${enc(visibleType)}`, { fields: { y: { type: "string" } } })).status).toBe(200);
-    expect(await answer(scoped.post("/records", { path: `${R}/scoped-c`, body: "x", tags: [work, visibleType] }))).toEqual({ status: 422, type: "tag_kind", n: null });
+    const vis = await scoped.post("/records", { path: `${R}/scoped-c`, body: "x", tags: [work, visibleType] });
+    expect(vis.status).toBe(201);
+    expect(vis.body.types).toEqual([visibleType]);
+    expect(vis.body.tags).toEqual([work]);
+    expect(vis.body.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
   });
 });
 

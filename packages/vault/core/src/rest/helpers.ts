@@ -99,7 +99,7 @@ export function gateStrictWrite(
 ): void {
   enforceStrictWrite(store, shape, {
     maySkills: writeCtx.maySkills === true,
-    ...(tagScope.raw !== null ? { mayChangePublished: mayPublish(host, tagScope) } : {}),
+    ...(tagScope.raw !== null ? { scoped: true, mayChangePublished: mayPublish(host, tagScope) } : {}),
     isVisible: buildNoteVisibility(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
     bypass: writeCtx.bypassStrict === true,
     onBypass: (violations: ValidationWarning[]) => {
@@ -245,16 +245,32 @@ export function conflictResponse(e: any): Response | null {
   if (e && e.code === "SKILL_NEEDS_ADMIN") {
     return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
   }
+  // T-685: an applet is executable code that runs inside the Parachute app; only an admin key adds, changes or removes one.
+  if (e && e.code === "APPLET_NEEDS_ADMIN") {
+    return json({ error: "Forbidden", error_type: "applet_needs_admin", message: e.message, hint: e.hint }, 403);
+  }
   // Schema 34 (T-643 §5.4): built-in type definition lock.
-  if (e instanceof BuiltinTypeLockedError || (e && e.code === "builtin_type_locked")) {
+  if (e instanceof BuiltinTypeLockedError || (e && (e.error_type === "builtin_type_locked" || e.code === "BUILTIN_TYPE_LOCKED"))) {
     return json({ error: "Forbidden", error_type: "builtin_type_locked", message: e.message }, 403);
   }
   // Schema 34 (T-643 §6.2): store-level built-in record class / shape refusal.
-  if (e instanceof BuiltinRecordError || (e && typeof e.status === "number" && typeof e.code === "string" && e.name === "BuiltinRecordError")) {
+  if (
+    e instanceof BuiltinRecordError ||
+    (e && typeof e.status === "number" && ((typeof e.error_type === "string" && e.error_type) || typeof e.code === "string") && e.name === "BuiltinRecordError")
+  ) {
     return json(
       {
-        error: e.status === 403 ? "Forbidden" : e.status === 409 ? "Conflict" : e.status === 429 ? "Too Many Requests" : "Unprocessable Entity",
-        error_type: e.code,
+        error:
+          e.status === 400
+            ? "Bad Request"
+            : e.status === 403
+              ? "Forbidden"
+              : e.status === 409
+                ? "Conflict"
+                : e.status === 429
+                  ? "Too Many Requests"
+                  : "Unprocessable Entity",
+        error_type: (typeof e.error_type === "string" && e.error_type) || e.code,
         message: e.message,
         ...(e.field ? { field: e.field } : {}),
         ...(e.hint ? { hint: e.hint } : {}),

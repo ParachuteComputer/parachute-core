@@ -101,7 +101,7 @@ describe.skipIf(!is09 || noApp)("app links: a write's reply carries a ready link
   });
 
   test("an applet's link opens the applet; a record it opens also says so, with the record's address in that applet", async () => {
-    const c = await mcp("write");
+    const c = await mcp("admin");
     const app = await saidApp(c);
     const id = slug("seeds");
     const folder = `${runId("Seeds")}/`;

@@ -17,7 +17,7 @@
  */
 
 import { getGrant, grantState } from "../core/src/grants.ts";
-import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import { hasAppletType, isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, unlinkSync } from "fs";
 import { join } from "path";
 import type { Attachment, Store } from "../core/src/types.ts";
@@ -290,6 +290,9 @@ async function handleUploadSpend(
     if (e && e.code === "SKILL_NEEDS_ADMIN") {
       return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
     }
+    if (e && e.code === "APPLET_NEEDS_ADMIN") {
+      return json({ error: "Forbidden", error_type: "applet_needs_admin", message: e.message, hint: e.hint }, 403);
+    }
     throw e;
   }
 
@@ -453,7 +456,7 @@ export async function storeTicketUpload(
     }
   } else if (decision.action === "fail" && decision.origin === "legacy") {
     const note = await store.getNote(noteId);
-    if (note && !isSkillTags(note.tags, skillTypeNames(store.db))) {
+    if (note && !isSkillTags(note.tags, skillTypeNames(store.db)) && !hasAppletType(note.tags)) {
       await markNotePendingMarkerUnavailable(store, note, ticket.segmentIndex);
     }
   }

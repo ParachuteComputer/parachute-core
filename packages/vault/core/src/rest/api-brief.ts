@@ -97,7 +97,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     path: "/api/records",
     scope: "read",
     mcp_tool: "query-records",
-    summary: "Query, filter, search, aggregate, or paginate records (`?type=`, `?tag=`, `?search=`, `?meta[field][op]=`, `?limit=`, `?cursor=`).",
+    summary: "Query, filter, search, aggregate, or paginate records (`?type=`, `?tag=`, `?search=`, `?fields[field]=`, `?fields[field][op]=`, `?limit=`, `?cursor=`).",
     params: [
       "type",
       "exclude_type",
@@ -108,6 +108,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
       "search_mode",
       "path",
       "path_prefix",
+      "fields[field][op]",
       "meta[field][op]",
       "sort",
       "order_by",
@@ -370,7 +371,7 @@ const KEY_RULES = {
   concurrency:
     "Updates (`PATCH /api/records/:id`) require `if_updated_at` (the record's `updatedAt` value) or `force: true`, except append/prepend-only edits. Stale writes return `409 conflict`; missing preconditions return `428 precondition_required`.",
   types_vs_tags:
-    "`types` are schema-bearing kinds with declared `fields` (e.g. `types: [\"task\"]`); `tags` are sparse plain labels (e.g. `tags: [\"urgent\"]`). Never put a type name in `tags`.",
+    "`types` are schema-bearing kinds with declared `fields` (e.g. `types: [\"task\"]`); `tags` are sparse plain labels (e.g. `tags: [\"urgent\"]`). Pass types in `types` directly — user types sent in `tags` are auto-filed into `types` with a `type_in_tags` warning, while built-in `parachute/*` and reserved names in `tags` are refused.",
   strict_fields:
     "Fields declared `strict: true` enforce type, enum, required, and cardinality rules. Invalid writes are rejected atomically with `422 schema_validation` and `violations`.",
   unknown_parameters:
@@ -401,8 +402,8 @@ export const REST_SHAPES = {
 /** Query recipes for the REST door: the REST form of the projection's `query_hints` (which name the MCP tool). */
 export const REST_QUERY_HINTS: readonly string[] = [
   "GET /api/records?type=X — every record of type X (subtypes included)",
-  "GET /api/records?type=X&meta[field][gte]=3 — operators eq, ne, gt, gte, lt, lte, exists, and in / not_in as meta[field][in][]=a&meta[field][in][]=b; an indexed field is faster",
-  "GET /api/records?meta[field][exists]=false — records missing a field",
+  "GET /api/records?type=X&fields[field][gte]=3 — operators eq, ne, gt, gte, lt, lte, exists, and in / not_in as fields[field][in][]=a&fields[field][in][]=b (`meta[...]` also works); an indexed field is faster",
+  "GET /api/records?fields[field][exists]=false — records missing a field",
   "GET /api/records?search=... — full-text search",
   "GET /api/records?near[note_id]=<id>&near[depth]=2 — records within N link hops of one",
   "GET /api/records/<id, or path with / as %2F> — one record",

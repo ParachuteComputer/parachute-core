@@ -27,12 +27,22 @@ import { getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarc
  *  Its `description` field is what clients list and match a task against, and `name` may override the path slug. */
 export const SKILL_TYPE = "parachute/skill";
 
+/** The built-in type that makes a record an applet (T-643 schema 34; admin-only writes T-685). The same string as
+ *  applet-record's `APPLET_TAG`, kept here as a literal so this light module doesn't load the applet checker. */
+export const APPLET_TYPE = "parachute/applet";
+
 /** Does this tag list make a record a skill? Any case and a leading `#` count, so `#Skill` can't slip past the rule. */
 export function hasSkillType(tags: readonly unknown[] | null | undefined): boolean {
   return Array.isArray(tags) && tags.some((t) => typeof t === "string" && stripTagHash(t).toLowerCase() === SKILL_TYPE);
 }
 
+/** Does this tag/type list make a record an applet? Any case and a leading `#` count, so `#Parachute/Applet` can't slip past the rule. */
+export function hasAppletType(tags: readonly unknown[] | null | undefined): boolean {
+  return Array.isArray(tags) && tags.some((t) => typeof t === "string" && stripTagHash(t).toLowerCase() === APPLET_TYPE);
+}
+
 const WHY = "a skill is instructions every AI connected to this vault may follow";
+const APPLET_WHY = "an applet is executable code that runs inside the Parachute app";
 
 /** Refused: a write that adds, changes or removes a skill without admin. Both doors map `code` to a 403-class refusal. */
 export class SkillWriteError extends Error {
@@ -43,6 +53,18 @@ export class SkillWriteError extends Error {
   constructor(what: string) {
     super(`Only an admin key can ${what}: ${WHY}.`);
     this.name = "SkillWriteError";
+  }
+}
+
+/** Refused: a write that adds, changes or removes an applet without admin (T-685). Both doors map `code` to a 403-class refusal. */
+export class AppletWriteError extends Error {
+  readonly code = "APPLET_NEEDS_ADMIN";
+  readonly error_type = "applet_needs_admin";
+  readonly hint =
+    "Ask the vault's owner to add or change it with an admin key, or install it as part of a pack. Reading and using applets needs no admin.";
+  constructor(what: string) {
+    super(`Only an admin key can ${what}: ${APPLET_WHY}.`);
+    this.name = "AppletWriteError";
   }
 }
 
@@ -202,6 +224,23 @@ export function refuseSkillWrite(
   if (wasSkill && isSkill) throw new SkillWriteError("change a skill");
   if (wasSkill) throw new SkillWriteError("take the skill type off a record");
   if (isSkill) throw new SkillWriteError("make a record a skill");
+}
+
+/**
+ * The applet write check (T-685), given the record before (`wasApplet`, or `wasTags`) and the tags/types it will have.
+ * Throws {@link AppletWriteError} when a caller without vault-wide admin write standing (`maySkills` not true) would
+ * create, edit, retype into, or remove a `parachute/applet`.
+ */
+export function refuseAppletWrite(
+  shape: { tags?: readonly unknown[] | null; wasApplet?: boolean; wasTags?: readonly unknown[] | null },
+  maySkills: boolean | undefined,
+): void {
+  if (maySkills === true) return;
+  const isApplet = hasAppletType(shape.tags ?? []);
+  const wasApplet = shape.wasApplet === true || hasAppletType(shape.wasTags);
+  if (wasApplet && isApplet) throw new AppletWriteError("change an applet");
+  if (wasApplet) throw new AppletWriteError("take the applet type off a record");
+  if (isApplet) throw new AppletWriteError("make a record an applet");
 }
 
 /** Slugify a record path's last segment into an Agent Skills name (`Skills/Style Guide` → `style-guide`). */

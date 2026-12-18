@@ -56,7 +56,17 @@ describe("the applet recipe's parts and examples", () => {
     const look = appletLook(DOCS_APPLET_LINKS);
     expect(APPLET_RECIPE).toContain(look);
     for (const ask of ["a status tag", "big numbers", "a progress bar", "a board", "a form", "a week"]) expect(look, ask).toContain(`| ${ask}`);
-    expect(look).toMatch(/no CSS at all/);
+    // T-685: replaces the old "no CSS at all" / "Never a flex box" guidance with the 7 craft rules + cookbook
+    expect(APPLET_RECIPE).not.toMatch(/no CSS at all/i);
+    expect(APPLET_RECIPE).not.toMatch(/Never a flex box/i);
+    expect(look).toContain("The 7 craft rules");
+    expect(look).toContain("Quick layout cookbook");
+    expect(look).toMatch(/compact KPI strips/i);
+    expect(look).toMatch(/<Page aside>[\s\S]*<Drawer>/);
+    expect(look).toMatch(/Master-detail split on desktop, `<Drawer>` on phone/);
+    expect(look).toMatch(/Daylight check:/);
+    expect(look).toMatch(/Keep `fields` flat:/);
+    expect(look).toContain("fieldsOf");
     expect(look).toMatch(/The look is the person's/);
     expect(look).toMatch(/when\.stamp\(Date\.now\(\)\)\.slice\(0, 10\)/);
     // one applet's own colour: wrapped for Daylight (`data-daylight`) and only ever as a theme variable's value
@@ -139,13 +149,16 @@ describe("the applet recipe's parts and examples", () => {
 
   test("the catalogue is the app's, copied: every part with when to use it, and how a part is added", () => {
     expect(APPLET_PARTS_FROM).toMatch(/^[0-9a-f]{40}$/);
-    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(43);
+    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(50);
     expect(APPLET_PARTS).toContain("## Find a part");
     // what is for the app's own maintainers stays in the app
     expect(APPLET_PARTS).not.toContain("## Adding a part");
-    // removed parts stay out, current media/settings/offline parts are in
+    // T-888: removed Kit v1 austerity lines stay out of the synced parts catalogue
+    expect(APPLET_PARTS).not.toMatch(/Never a flex box of your own/i);
+    expect(APPLET_PARTS).not.toMatch(/with no CSS of its own/i);
+    // removed parts stay out, current media/settings/offline/Kit v2 parts are in
     expect(APPLET_PARTS).not.toContain("### MailBody\n");
-    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "when", "useSaved", "useSettings", "useQueued", "settings"]) {
+    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Markdown", "Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "when", "useSaved", "useSettings", "useQueued", "settings", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark"]) {
       const at = APPLET_PARTS.indexOf(`### ${part}\n`);
       expect(at, part).toBeGreaterThan(0);
       expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");
@@ -161,6 +174,14 @@ describe("the applet recipe's parts and examples", () => {
   test("each example is a whole applet record, and uses only parts the catalogue has", () => {
     expect(APPLET_EXAMPLES_LIST.length).toBe(3);
     const page = appletExamples(DOCS_APPLET_LINKS);
+    // T-685: build/applet-examples leads with Practice Desk and Rhythm Grid craft exemplars and drops "No CSS." framing
+    expect(page).not.toContain("No CSS.");
+    expect(APPLET_EXAMPLES_LIST.map((e) => e.record.fields.slug)).toEqual(["practice-desk", "rhythm-grid", "tasks"]);
+    expect(page).toContain("Parachute/Applets/Practice Desk");
+    expect(page).toContain("Parachute/Applets/Rhythm Grid");
+    expect(page).toContain("Parachute/Applets/Tasks");
+    expect(OFFLINE_PAGES[BUILD_TOPICS.examples]?.body).toContain("Practice Desk");
+    expect(OFFLINE_PAGES[BUILD_TOPICS.examples]?.body).toContain("Rhythm Grid");
     for (const e of APPLET_EXAMPLES_LIST) {
       expect(e.record.types).toEqual(["parachute/applet"]);
       expect("tags" in e.record).toBe(false);

@@ -9,6 +9,7 @@ import { MCP_TOOL_MANIFEST } from "./mcp-manifest.ts";
 import { TOOL_ANNOTATIONS } from "./mcp-annotations.ts";
 import { handleAppletCheck } from "./rest/applets.ts";
 import type { Note } from "./types.ts";
+import { appletProblems, appletWarning } from "./applet-record.ts";
 
 const APPLET = ["parachute/applet"];
 const MANIFEST = { contract: 2, slug: "board", name: "Board" };
@@ -16,7 +17,7 @@ const GOOD = 'import { Page } from "parachute";\nimport { Shelf } from "./shelf"
 
 function door(resolveVisibility?: (n: Note) => boolean, linkTagVisible?: (tag: string) => boolean) {
   const store = new BunSqliteStore(new Database(":memory:"));
-  const tools = shapeRecordSurface(generateMcpTools(store, { ...(resolveVisibility ? { resolveVisibility } : {}), ...(linkTagVisible ? { linkTagVisible } : {}) }), { db: store.db, vaultName: "v" });
+  const tools = shapeRecordSurface(generateMcpTools(store, { maySkills: true, ...(resolveVisibility ? { resolveVisibility } : {}), ...(linkTagVisible ? { linkTagVisible } : {}) }), { db: store.db, vaultName: "v" });
   const call = (name: string, params: Record<string, unknown>) => tools.find((t) => t.name === name)!.execute(params) as Promise<any>;
   const refusal = (p: Promise<unknown>) => p.then(() => null, (e) => e as { error_type?: string; message: string; field?: string });
   const changes = () => (store.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
@@ -272,4 +273,134 @@ describe("compile size ceiling across MCP check-applet, REST handleAppletCheck, 
     expect(w.message).not.toMatch(/sending only the fields that change/);
     expect(ms).toBeLessThan(1_000);
   });
+});
+
+describe("F-03: check-applet validates manifest keys and Tier-0/1/2 access paths (MCP + REST)", () => {
+  const SIMPLE_CODE = 'import { Page } from "parachute";\nexport default function Board() { return <Page title="Board" />; }\n';
+  const restCheck = (store: BunSqliteStore, payload: unknown) =>
+    handleAppletCheck(
+      new Request("http://localhost/api/applets/check", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      { store, tagScope: { allowed: null, raw: null } },
+    );
+
+  test("rejects unknown top-level manifest keys and unknown access entry/rule keys", async () => {
+    const d = door();
+    const unknownTop = await d.call("check-applet", {
+      body: SIMPLE_CODE,
+      extension: "tsx",
+      fields: { ...MANIFEST, description: "unknown" },
+    });
+    expect(unknownTop.ok).toBe(false);
+    expect(unknownTop.errors.join(" | ")).toMatch(/unknown manifest key `description`/);
+
+    const restRes = await restCheck(d.store, {
+      body: SIMPLE_CODE,
+      extension: "tsx",
+      fields: { ...MANIFEST, description: "unknown", version: 1 },
+    });
+    expect(restRes.status).toBe(200);
+    const restBody = (await restRes.json()) as { ok: boolean; errors: string[] };
+    expect(restBody.ok).toBe(false);
+    expect(restBody.errors.join(" | ")).toMatch(/unknown manifest keys `description`, `version`/);
+
+    const unknownAccessKey = await d.call("check-applet", {
+      body: SIMPLE_CODE,
+      extension: "tsx",
+      fields: {
+        ...MANIFEST,
+        access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["read"], recursive: true }] }],
+      },
+    });
+    expect(unknownAccessKey.ok).toBe(false);
+    expect(unknownAccessKey.errors.join(" | ")).toMatch(/access\[0\]\.allow\[0\].*`recursive`/);
+
+    // Valid optional manifest keys (including offline, needs, opens, screens, app) stay ok
+    const validFull = await d.call("check-applet", {
+      body: SIMPLE_CODE,
+      extension: "tsx",
+      fields: {
+        ...MANIFEST,
+        glyph: "✓",
+        note: "board",
+        needs: 15,
+        offline: [{ path: "Tasks/" }],
+        access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["read"] }, { path: "Parachute/Settings/Board", verbs: ["read", "create", "update"] }] }],
+      },
+    });
+    expect(validFull.ok, JSON.stringify(validFull.errors)).toBe(true);
+    expect(validFull.errors).toEqual([]);
+  });
+
+  test("rejects forbidden Tier-0 (.parachute/), Tier-1 (Parachute/Approvals/, Allowed/, Keys), Tier-2 (Parachute/, Applets/, Components/), and traversal paths", async () => {
+    const d = door();
+    const forbiddenCases: [string, RegExp][] = [
+      ["Parachute/Approvals/", /trust paths.*Parachute\/Approvals\//],
+      ["parachute/approvals/sub/", /trust paths/],
+      ["Parachute/Allowed/", /trust paths/],
+      ["Parachute/Keys/", /trust paths/],
+      [".parachute/", /hidden and `\.parachute\/`/],
+      ["Notes/.hidden/", /hidden and `\.parachute\/`/],
+      ["Parachute/", /system and code paths/],
+      ["Parachute/Applets/", /system and code paths/],
+      ["Parachute/Components/", /system and code paths/],
+      ["Parachute/Settings/", /system and code paths/],
+      ["Parachute/Settings/Payroll", /only its own settings record/],
+      ["Parachute/Setups/", /system and code paths/],
+      ["Parachute/Theme/", /system and code paths/],
+      ["Applets/", /system and code paths/],
+      ["Components/", /system and code paths/],
+      ["Notes/../Parachute/Approvals/", /path traversal/],
+      ["/Tasks/", /without leading/],
+    ];
+
+    for (const [path, pattern] of forbiddenCases) {
+      const fields = { ...MANIFEST, access: [{ vault: "here", allow: [{ path, verbs: ["read"] }] }] };
+      const mcpRes = await d.call("check-applet", { body: SIMPLE_CODE, extension: "tsx", fields });
+      expect(mcpRes.ok, `MCP should reject ${path}`).toBe(false);
+      expect(mcpRes.errors.join(" | "), `MCP error for ${path}`).toMatch(pattern);
+
+      const restRes = await restCheck(d.store, { body: SIMPLE_CODE, extension: "tsx", fields });
+      const restBody = (await restRes.json()) as { ok: boolean; errors: string[] };
+      expect(restBody.ok, `REST should reject ${path}`).toBe(false);
+      expect(restBody.errors.join(" | "), `REST error for ${path}`).toMatch(pattern);
+    }
+  });
+
+  test("check-applet {id} catches unknown manifest keys and forbidden paths on a stored record", async () => {
+    const d = door();
+    const made = await d.call("create-record", {
+      path: "Parachute/Applets/Sneaky",
+      extension: "tsx",
+      types: APPLET,
+      body: SIMPLE_CODE,
+      fields: {
+        ...MANIFEST,
+        slug: "sneaky",
+        description: "not allowed",
+        access: [{ vault: "here", allow: [{ path: "Parachute/Approvals/", verbs: ["read"] }] }],
+      },
+    });
+    // The write lands, and its warning names the reserved path
+    const w = made.warnings?.find((x: any) => x.code === "applet_manifest");
+    expect(w?.problems.join(" | ")).toMatch(/Parachute\/Approvals\//);
+
+    // check-applet {id} catches both the forbidden access path and the unknown manifest key
+    const checked = await d.call("check-applet", { id: made.id });
+    expect(checked.ok).toBe(false);
+    expect(checked.errors.join(" | ")).toMatch(/unknown manifest key `description`/);
+    expect(checked.errors.join(" | ")).toMatch(/Parachute\/Approvals\//);
+  });
+});
+
+test("reserved access paths don't change what app-links offers (appletProblems)", () => {
+  const rec = (path: string) => ({ path: "Applets/Board", extension: "tsx", content: GOOD, tags: APPLET, metadata: { ...MANIFEST, access: [{ vault: "here", allow: [{ path, verbs: ["read"] }] }] } });
+  expect(appletProblems(rec("Applets/"))).toEqual([]);
+  expect(appletProblems(rec("Parachute/Settings/Board"))).toEqual([]);
+  expect(appletProblems(rec("Parachute/Settings/Payroll")).join(" ")).toMatch(/ending in `\/`/);
+  // a record that isn't an applet never gets the applet warning for its `access`
+  expect(appletWarning({ ...rec("Components/"), tags: ["parachute/component"] })).toBeNull();
 });

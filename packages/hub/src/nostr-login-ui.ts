@@ -370,28 +370,29 @@ export const NOSTR_LOGIN_STYLES = `
     font-size: 0.75rem;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    opacity: 0.55;
+    opacity: 0.72;
   }
   .btn-key {
     width: 100%;
     background: transparent;
     color: inherit;
-    border: 1px solid rgba(128, 128, 128, 0.4);
+    border: 1px solid rgba(110, 106, 98, 0.72);
   }
   .btn-key:hover:not([disabled]) {
     border-color: currentColor;
     background: rgba(128, 128, 128, 0.08);
   }
-  .btn-key[disabled] { cursor: not-allowed; opacity: 0.55; }
+  .btn-key[disabled] { cursor: not-allowed; opacity: 0.68; }
   .alt-signin-status {
     margin: 0.6rem 0 0;
     font-size: 0.88rem;
     line-height: 1.45;
     min-height: 1.3em;
-    opacity: 0.75;
+    opacity: 0.82;
   }
-  .alt-signin-status[data-tone="error"] { color: #a3392b; opacity: 1; }
+  .alt-signin-status[data-tone="error"] { color: #9b2f22; opacity: 1; }
   @media (prefers-color-scheme: dark) {
-    .alt-signin-status[data-tone="error"] { color: #e59484; }
+    .btn-key { border-color: #857f75; }
+    .alt-signin-status[data-tone="error"] { color: #f09080; }
   }
 `;

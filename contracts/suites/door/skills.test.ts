@@ -349,7 +349,7 @@ describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () =>
 
   // The worked examples are held to the same: each, written as its page says, is an applet record the door takes
   // without a warning. (That the app runs each with no design-rule finding is checked there: scripts/check-applet.ts.)
-  test("each worked example is a record a write key makes, with no warning", async () => {
+  test("each worked example is a record an admin key makes, with no warning", async () => {
     const list = await modern("read", "skills/list");
     const build = list.result.skills.find((s: any) => s.frontmatter.name === "pages-and-applets");
     const uri = build.resources.find((r: any) => r.uri.endsWith("/applet-examples.md")).uri;
@@ -358,7 +358,7 @@ describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () =>
     const codes = [...page.matchAll(/```tsx\n([\s\S]*?)```/g)].map((m) => m[1]!);
     expect(records.length).toBe(3);
     expect(codes.length).toBe(3);
-    const writer = await mcp("write");
+    const writer = await mcp("admin");
     for (const [i, args] of records.entries()) {
       const id = runId(args.fields.slug).toLowerCase().replace(/[^a-z0-9]+/g, "-");
       const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: codes[i], fields: { ...args.fields, slug: id } });
@@ -370,10 +370,10 @@ describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () =>
     }
   });
 
-  // The recipe is held to what it says: its own example, written as it says by a connection with write, is an applet
+  // The recipe is held to what it says: its own example, written as it says by a connection with admin, is an applet
   // record the door takes without a warning, and a change made the way it says lands. (That the Parachute app then
   // lists it, asks on its card and runs it is the app's end-to-end test, e2e/airecipe.spec.ts there.)
-  test("the applet recipe's own example is a record a write key makes and changes, with no warning", async () => {
+  test("the applet recipe's own example is a record an admin key makes and changes, with no warning", async () => {
     const list = await modern("read", "skills/list");
     const build = list.result.skills.find((s: any) => s.frontmatter.name === "pages-and-applets");
     const uri = build.resources.find((r: any) => r.uri.endsWith("/applet.md")).uri;
@@ -382,7 +382,7 @@ describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () =>
     const code = /```tsx\n([\s\S]*?)```/.exec(recipe)![1]!;
     expect(code).toMatch(/export default function/);
     const id = runId("tasks").toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    const writer = await mcp("write");
+    const writer = await mcp("admin");
     try {
       const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: code, fields: { ...args.fields, slug: id } });
       expect(made.warnings, JSON.stringify(made.warnings)).toBeUndefined();

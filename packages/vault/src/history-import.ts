@@ -10,8 +10,8 @@ import { applyImportedNote, beginImportRun, canonicalJson, importObservationDige
 import { hashContent, resolveHistoryPolicy, VERSION_MAX_BYTES, type HistoryPolicy } from "../core/src/history.ts";
 import { decodeFrontmatterV3, FLOW_QUOTING_SINCE, fromExportedAttachmentLinks, parseFrontmatter } from "../core/src/portable-md.ts";
 import { applyConnectionPragmas, initSchema } from "../core/src/schema.ts";
-import { DEFAULT_PORT, readGlobalConfig, readVaultConfig, vaultDbPath, vaultDir } from "./config.ts";
-import { checkHealth } from "./health.ts";
+import { CONFIG_DIR, readGlobalConfig, readVaultConfig, vaultDbPath, vaultDir } from "./config.ts";
+import { checkHealth, vaultOriginsForHome } from "./health.ts";
 import { defaultMirrorConfig, historyImportRecoveryPath, historyMirrorStatePath, mirrorConfigPath, readHistoryMirrorPhase, readMirrorConfigForVault, serializeMirrorConfig } from "./mirror-config.ts";
 
 const MAX_OUTPUT = 32 * 1024 * 1024;
@@ -600,8 +600,10 @@ function project(vault: string, repo: string, tip: string, dir: string, opts: { 
 }
 interface Recovery { prior_config: string | null; prior_marker: string | null; backup: string; backup_hash: string; phase: "preparing" | "prepared"; run_id?: string; }
 async function offline(): Promise<void> {
-  const health = await checkHealth(readGlobalConfig().port || DEFAULT_PORT);
-  if (health.status !== "not-listening") throw new Error("Stop the vault daemon before history import; keep it stopped through retire");
+  for (const origin of vaultOriginsForHome(process.env.PARACHUTE_HOME || CONFIG_DIR, readGlobalConfig().port)) {
+    const health = await checkHealth(origin);
+    if (health.status !== "not-listening") throw new Error("Stop the vault daemon before history import; keep it stopped through retire");
+  }
 }
 function privateBundle(archive: string, expected: string, dir: string): string {
   if (fileHash(archive) !== expected) throw new Error("Archive hash mismatch");

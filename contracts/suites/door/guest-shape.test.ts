@@ -121,6 +121,52 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
       expect((Array.isArray(skills) ? skills : skills.records).map((r: any) => [r.path, r.body])).toEqual([["Skills/log-it", "File it under Log/ with type log."]]);
       await admin.call("delete-record", { id: skill.id });
 
+      // T-685: an applet is executable code in the Parachute app — locked to vault admins/owners, matching skills
+      const applet = await admin.call("create-record", {
+        path: "Applets/owner-board",
+        extension: "tsx",
+        types: ["parachute/applet"],
+        fields: { contract: 2, slug: "owner-board", name: "Owner Board" },
+        body: 'export default function OwnerBoard() { return null; }\n',
+      });
+      try {
+        expect((await bo.refused("create-record", {
+          path: "Applets/planted",
+          extension: "tsx",
+          types: ["parachute/applet"],
+          fields: { contract: 2, slug: "planted", name: "Planted" },
+          body: 'export default function Planted() { return null; }\n',
+        }))?.error_type).toBe("applet_needs_admin");
+        expect((await bo.refused("update-record", {
+          id: mine.id,
+          if_updated_at: mine.updatedAt,
+          types: { add: ["parachute/applet"] },
+          fields: { contract: 2, slug: "mine-applet", name: "Mine" },
+        }))?.error_type).toBe("applet_needs_admin");
+        for (const change of [
+          { body: "export default () => 'HIJACKED';" },
+          { fields: { name: "Hijacked" } },
+          { types: { remove: ["parachute/applet"] } },
+        ]) {
+          expect((await bo.refused("update-record", { id: applet.id, if_updated_at: applet.updatedAt, ...change }))?.error_type, JSON.stringify(change)).toBe("applet_needs_admin");
+        }
+        expect((await bo.refused("delete-record", { id: applet.id }))?.error_type).toBe("applet_needs_admin");
+        const appletOverRest = await asBo(t!, "/api/records", {
+          method: "POST",
+          body: JSON.stringify({
+            path: "Applets/planted-rest",
+            extension: "tsx",
+            types: ["parachute/applet"],
+            fields: { contract: 2, slug: "planted-rest", name: "Planted" },
+            body: 'export default function Planted() { return null; }\n',
+          }),
+        });
+        expect(appletOverRest.status).toBe(403);
+        expect(((await appletOverRest.json()) as { error_type?: string }).error_type).toBe("applet_needs_admin");
+      } finally {
+        await admin.call("delete-record", { id: applet.id });
+      }
+
       // the brief's Start here points at the live docs, never at a record (T-476): even if a member creates a note
       // named "Getting Started", the owner's brief never sends an AI to read it
       const ownersBrief = async () => {

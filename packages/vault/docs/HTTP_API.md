@@ -663,7 +663,9 @@ unless the field already holds that key with that value. A read key asking for a
 `/api/types/` that matches no route because a name holds a `/` answers `404` with `did_you_mean`, the `%2F` form.
 `sort` takes `asc` or `desc` (any case); another value sorts by the default with an `invalid_value` warning. `if_exists`
 takes `error`, `ignore`, `update`, `replace`; another value is `400 invalid_request` (`valid`, `did_you_mean`).
-`fields[x]=` on a record list warns with `did_you_mean: "meta[x][eq]"`.
+`fields[x]=` / `fields[x][op]=` (plus `fields=<json object>`, `types=` for `type=`, `pathPrefix=` for `path_prefix=`) work directly on `GET /api/records`
+(including `aggregate`), alongside legacy `meta[...]`; unknown bracket aliases like `filter[x]=` or `where[x]=` warn with
+`did_you_mean: "fields[x][eq]"`.
 
 ### MCP refusals: one shape (T-476)
 
@@ -758,6 +760,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `payload_too_large` | 413 | `limit`, `got` | The JSON request body exceeds the 10MB cap on the mutating routes (`POST /notes`, `POST /notes/{id}/attachments`, `PATCH /notes/{idOrPath}`, `PUT /tags/{name}`, `PATCH /vault`). Parallel to `file_too_large` (the 100MB `/upload` cap); use the binary `/upload` path for large attachments. |
 | `tag_scope_violation` | 403 (REST) / forbidden (MCP) | `scoped_tags` | A tag-scoped token attempted a write outside its allowlist. |
 | `skill_needs_admin` | 403 (REST) / -32600 (MCP) | `message`, `hint` | A key without admin, or a member of a shared vault at any level, tried to make, change or unmake a skill (a record of type `skill`, any case). A skill is instructions every connected AI may follow, so only an admin key, or a pack installed with `add-pack`, adds or changes one (T-476). Reading skills needs no admin; deleting one stays at write, as for any record. |
+| `applet_needs_admin` | 403 (REST) / structured refusal (MCP) | `message`, `hint` | A key without admin, or a member of a shared vault at any level, tried to create, edit, retype into, untype, or remove an applet (a record of type `parachute/applet`, any case). An applet is executable code that runs inside the Parachute app, so only an unscoped admin key, or a pack/import below the door, may write one (T-685). Reading and running applets (and `POST /api/applets/check`) need no admin. |
 | `skill_relabel` | 409 (REST) / -32600 (MCP) | `message`, `hint`, `tag`, `records` | A type change would turn records that already exist into skills: a parent that is `skill` or a type under it (`PUT /api/types/:name`, `PUT /api/tags/:name`, `manage-types`), or a rename or merge into one. Admin doesn't lift it: it would make skills of records nobody passed through the skill rule, whoever wrote them. Make the type a kind of skill while it has no records, or add the skill type to each record (T-476). |
 | `internal_error` | 500 | — | An invariant the server expected to hold didn't (e.g. a just-created note not found on immediate re-read). Rare; file an issue if seen. |
 
@@ -1045,11 +1048,18 @@ scopes and gates, in the words of the MCP record tools (`query-records`, `create
 
 A person's own field names are never renamed (a field called `content` stays `content` inside `fields`).
 
-- **Writes.** `types` names a record's types (`types: ["task"]`; on PATCH `types: {add, remove}`); `tags` takes plain
-  labels only. A type's name in `tags` is refused with the fix: `422 {error_type: "tag_kind", field: "tags", hint:
-  "types: [...]"}` (the error names the type), and nothing is written (the MCP record tools refuse it the same way). A body that names an old
-  word beside its new one (`body` and `content`) is refused: `400 {error_type: "invalid_query", field: "body"}`.
-  An old word alone is still taken.
+- **Writes.** `types` names a record's types (`types: ["task"]`; on PATCH `types: {add, remove}`); `tags` holds plain
+  labels. A user type passed in `tags` (create or patch, single or batch, on REST and on MCP `create-record`/
+  `update-record`) is auto-filed into `types` (preserving sibling plain tags and any existing `types`, and still
+  enforcing tag scope and strict schema validation) with a soft `type_in_tags` warning in the JSON `warnings` array
+  (a batch answered as an array carries each record's warnings on that record). On PATCH, a flat `tags` list holding
+  a type becomes `types: {add}` plus `tags: {add}` for the plain names beside it. A type's name in `tags` beside a
+  batch's `records` belongs to no record and is refused (`422 tag_kind`).
+  Reserved and built-in platform names (`parachute/*` built-ins, legacy `parachute-*`, reserved `parachute*`, and
+  absent old plain platform words like `applet`/`skill`) remain hard-refused (`422` with `tag_kind`,
+  `reserved_namespace`, or `old_platform_name`), and nothing is written. A body that names an old word beside its new
+  one (`body` and `content`) is refused: `400 {error_type: "invalid_query", field: "body"}`. An old word alone is
+  still taken.
 - **`GET /api/records?type=<name>`** — records of that type and its subtypes (`event` finds `event/meeting`); several
   types match any of them (`&tag_match=all`: all of them); with `?tag=`, records carrying all of them. A plain tag's name is refused with the fix
   (`422 tag_kind`, use `?tag=`). An empty `?type=` is no filter.
@@ -1839,7 +1849,8 @@ The first message is `{"type":"auth","token":"..."}`. Then:
   (delivered to subscribers whose scope and query filter cover the owning note whenever an attachment reaches terminal `done` or `failed`).
 
 `include_content=false` (or `include_body=false`) makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
-unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s.
+unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s,
+`4503` the token couldn't be checked right now (the hub's keys or revocation list unreachable; reconnect and retry).
 
 ### Imported git history references
 

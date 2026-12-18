@@ -2390,7 +2390,7 @@ describe("scope enforcement on /api/*", () => {
   test("POST /api/applets/check {id} reads the record and its own files; a tag-scoped key sees only its own", async () => {
     createVault("journal");
     const store = getVaultStore("journal");
-    await store.createNote(APPLET_OK, { path: "Applets/Board", extension: "tsx", tags: ["parachute/applet", "work"], metadata: APPLET_MANIFEST });
+    await store.createNote(APPLET_OK, { path: "Applets/Board", extension: "tsx", tags: ["parachute/applet", "work"], metadata: APPLET_MANIFEST, skillAuthority: "caller-may" });
     const admin = await createAdminToken("journal");
     const path = "/vault/journal/api/applets/check";
 
@@ -3412,5 +3412,39 @@ describe("GET /api/export concurrency cap (0.9.3, T-463)", () => {
     expect(e.status).toBe(200);
     await d.body!.cancel();
     await e.body!.cancel();
+  });
+});
+
+describe("Transient hub auth unavailability maps to 503 across REST and MCP (T-1003)", () => {
+  test("REST /vault/<name>/api/notes, per-vault /vault/<name>/mcp, and root /mcp all return 503 + Retry-After (no 401 WWW-Authenticate)", async () => {
+    createVault("journal");
+    const token = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"] });
+    const dead = Bun.serve({ port: 0, fetch: () => new Response("") });
+    const deadOrigin = `http://127.0.0.1:${dead.port}`;
+    dead.stop(true);
+    process.env.PARACHUTE_HUB_JWKS_ORIGIN = deadOrigin;
+    resetJwksCache();
+    resetRevocationCache();
+
+    const headers = { authorization: `Bearer ${token}` };
+    const rest = await route(new Request("http://localhost:1940/vault/journal/api/notes", { headers }), "/vault/journal/api/notes");
+    expect(rest.status).toBe(503);
+    expect(rest.headers.get("retry-after")).toBe("1");
+
+    const scopedMcp = await route(
+      new Request("http://localhost:1940/vault/journal/mcp", { method: "POST", headers }),
+      "/vault/journal/mcp",
+    );
+    expect(scopedMcp.status).toBe(503);
+    expect(scopedMcp.headers.get("retry-after")).toBe("1");
+    expect(scopedMcp.headers.get("www-authenticate")).toBeNull();
+
+    const rootMcp = await route(
+      new Request("http://localhost:1940/mcp", { method: "POST", headers }),
+      "/mcp",
+    );
+    expect(rootMcp.status).toBe(503);
+    expect(rootMcp.headers.get("retry-after")).toBe("1");
+    expect(rootMcp.headers.get("www-authenticate")).toBeNull();
   });
 });

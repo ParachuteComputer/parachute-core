@@ -74,4 +74,23 @@ describe("VaultPart: the vault's .env in the hub's process", () => {
     expect(values.at(-1)!.hubOrigin).toBe("https://hub.example"); // the hub's issuer over both
     expect(process.env.PARACHUTE_HUB_ORIGIN).toBe("http://127.0.0.1:47001");
   });
+
+  test("in-process auth readers persist across setHub and vault restarts (T-1003)", async () => {
+    const { p, values } = part({});
+    const revocationFetcher = async () => ({ generated_at: new Date().toISOString(), jtis: [] });
+    const jwksFetcher = () => ({ keys: [] });
+    p.setInProcessAuth({ revocationFetcher, jwksFetcher });
+    expect(values.at(-1)!.revocationFetcher).toBe(revocationFetcher);
+    expect(values.at(-1)!.jwksFetcher).toBe(jwksFetcher);
+
+    // Setting issuer or starting/stopping the vault keeps the in-process readers wired.
+    p.setHub({ origin: "https://hub.example" });
+    expect(values.at(-1)!.revocationFetcher).toBe(revocationFetcher);
+    expect(values.at(-1)!.jwksFetcher).toBe(jwksFetcher);
+
+    await p.start();
+    expect(values.at(-1)!.revocationFetcher).toBe(revocationFetcher);
+    expect(values.at(-1)!.jwksFetcher).toBe(jwksFetcher);
+    await p.stop(1_000);
+  });
 });

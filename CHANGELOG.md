@@ -6,6 +6,107 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## 0.9.1-pre.3 (2026-12-18)
+
+No schema change: the vault stays at 35 and hub.db at 24, so going back to 0.9.1-pre.2 is putting the older release
+back; no restore is needed. On the way back, a write key or a member can again write an applet (#317), a read-only
+member is again shown a write box at consent (#318), `parachute serve` again checks tokens over HTTP to itself
+(#323), and a refused built-in write again says `BUILTIN_CLASS_FORBIDDEN` (uppercase) over REST.
+
+### The applet parts catalogue is Kit v2, and a refused built-in write names its error in lowercase (T-888, T-685; no schema change) [#324]
+
+- **`build/components` and `build/make-an-applet` list the 50 parts of the app's Kit v2**, copied from the app's
+  `docs/PARTS.md` at its merged commit: new are `Markdown`, `Icon` (bundled icons), `StatGrid`, `Switch`,
+  `ChipGroup`, `Split` and `Mark`, and the entries for `List`, `Fields`, `Search`, `Tag` and `Days` follow the app's
+  fixes to them. The old "never a flex box" and "no CSS of its own" lines are gone from the catalogue, as from the
+  recipe in #322. The applet checker knows the kit's new type names (`IconName`, `StatItem`, `ChipOption`, `Tone`
+  and others), so an applet importing them is not flagged, and it points `lucide-react` and the like at `Icon`.
+- **A refused write to a built-in record says `error_type: "builtin_class_forbidden"` over REST**, as the applet
+  recipe says. It said `BUILTIN_CLASS_FORBIDDEN` (and the same for the other built-in refusals:
+  `multiple_builtin_types`, `singleton_conflict`, `pinned_path_mismatch` and so on). A client that matched the
+  uppercase form must match the lowercase one. A 400 among them now says `"error": "Bad Request"`, not
+  `"Unprocessable Entity"`.
+- **`PUT` and `DELETE /api/tags/<a built-in type>` say `error_type: "builtin_type_locked"`**, as `/api/types` does.
+  They said `BUILTIN_TYPE_LOCKED`.
+
+### `parachute serve` checks tokens without calling itself; an unreachable hub is 503, not 401 (T-1003; no schema change) [#323]
+
+- **No more spurious 401s under load in `parachute serve`.** The vault in the same process now reads the hub's keys
+  and revocation list from hub.db directly. Before, it fetched them over HTTP from its own process, and a slow write
+  could stall that fetch until it timed out, so valid tokens got a 401 until the next try.
+- **A hub that can't be reached is `503` with `Retry-After: 1`, not `401`.** Clients retry rather than sign in again.
+  Revoked, expired and forged tokens still get `401`. Live subscribe sockets close `4503` (reconnect) in that case.
+
+### The applet recipe teaches layout, with two new worked examples (T-685; no schema change) [#322]
+
+- **`build/make-an-applet` drops "no CSS at all" for seven craft rules and a layout cookbook.** Kit parts still draw
+  every control; one small scoped `<style>` on theme tokens now lays the screen out: the main action in
+  `<Page aside>` opening a `Drawer`, a compact figure strip, one "right now" block at the top, a list-and-detail split
+  on a computer that becomes a `Drawer` on a phone, the three bundled fonts, Daylight-safe borders and 44px phone
+  targets, and flat `fields` (no nested objects). AIs following the old recipe made narrow, settings-like applets.
+- **`build/applet-examples` leads with two new applets**, Practice Desk (clients and sessions) and Rhythm Grid (daily
+  habits with a progress ring and a 7-day grid), then the plain task list. The projects dashboard and the runs log are
+  gone. Each passes the app's `scripts/check-applet.ts --strict` with no finding, and the door writes each with no
+  warning.
+
+### A vault with plain tags upgrades to schema 35 where foreign keys stay on (T-668; no schema change) [#321]
+
+- **The schema 34 step no longer needs foreign keys turned off.** It dropped the old `tags` table while new rows still
+  pointed at it, which works only with `PRAGMA foreign_keys = OFF`. Where foreign keys can't be turned off (Cloudflare
+  Durable Object SQLite, as Parachute Cloud runs), a schema 32 vault with any plain tag failed the upgrade and stayed
+  at 32. It now drops and rebuilds the tables child-first. The upgraded vault is the same as before.
+
+### User types passed in `tags` auto-file into `types` with a warning (T-685; no schema change) [#320]
+
+- **User types passed in `tags` now auto-file into `types` with a `type_in_tags` warning** across REST
+  (`POST /api/records`, `PATCH /api/records/:id`) and MCP (`create-record`, `update-record`), for single and batch
+  writes. Plain tags in a living vault graduate into types over time; auto-filing keeps existing Capture modes,
+  applets, and shortcuts working while still teaching callers the right field (`types: [...]` or
+  `types: {add/remove: [...]}`). Tag-scope enforcement, visibility guards (no existence leak for out-of-scope names),
+  and strict schema validation all apply to auto-filed types identically to passing them in `types`.
+- **Reserved and built-in platform names in `tags` stay hard-refused (422):** `parachute/*` built-ins
+  (`parachute/applet`, `parachute/skill`, etc.), legacy `parachute-*` names, reserved `parachute*` names, and absent
+  old plain platform words (`applet`, `skill`, `component`, `view`) still fail the write before anything lands.
+
+### A read-only member can't grant write at consent; plainer sign-in and consent pages (T-685; no schema change) [#318]
+
+- **The consent page offers only what the person can grant.** A member who holds `read` on a vault, asked by an app
+  for `write`, used to see a ticked write box and a live Approve, and the app then got nothing. Now that row has no box
+  and says why ("You have read-only access to handbook, so you can't grant write access here."), Approve is off when
+  nothing asked for can be granted, and a requested read keeps its box. A Parachute app on this hub no longer skips the
+  page for such an ask. The page decides with the same cap the hub applies when it mints.
+- **Sign-in and consent pages read plainly and pass WCAG AA** in light and dark. On the consent page the client ID and
+  raw scope strings move under "Technical details" below Approve and Deny, which stay in view on a phone; where the app
+  sends you back stays in plain view. On the page that asks the admin to approve a new app, the full redirect addresses
+  move under "Technical details" and their origins show as "Returns to".
+
+### Only an admin writes an applet (T-685; no schema change) [#317]
+
+- **Making, changing or deleting a `parachute/applet` now needs an admin key**, as a skill does. A write key, or a
+  member of a shared vault at any level, is refused with `applet_needs_admin` (403 over REST, a refusal over MCP),
+  on single and batch writes, retyping, untyping, attachments and history (restoring a deleted applet without
+  admin brings it back as a plain record). An applet is code that runs in the
+  Parachute app, so a collaborator could otherwise change or plant one in someone else's vault. Reading and running
+  applets is unchanged. Packs and imports below the door still install applets. An AI at write level that is asked
+  for an applet now has to say it needs admin; the applet recipe tells it so.
+
+### What cold agents still got an "ok" for, refused or fixed (T-685 round 4; no schema change) [#316]
+
+- **`check-applet` refuses what the app would refuse.** On MCP and `POST /api/applets/check`, an unknown manifest key
+  (top level, an access entry or rule) and an access path the app won't grant (hidden or `.parachute` paths,
+  `Parachute/Approvals`, `Parachute/Allowed`, `Parachute/Keys`, `Parachute/` itself, `Applets/`, `Components/`, `..`)
+  are findings; a write of such an applet warns. The applet's own `Parachute/Settings/<name or slug>` passes.
+- **`GET /api/records` filters as the 0.9 docs say:** `fields[f]` and `fields[f][op]` (on lists and `aggregate`),
+  `fields=<json object>`, `types=` and `pathPrefix=`. An HTTP agent following the docs was handed unfiltered results.
+  `meta[...]` still works; the same field and operator under both names is refused. A `fields=` that isn't JSON is a
+  400 on a list (a warning on one record).
+- **`parachute vault import` and history import refuse while this home's vault answers anywhere** it may: its
+  `run/ready.json` address and, for a standalone home, its `services.json` row and configured port. An embedded home
+  no longer probes `127.0.0.1:1940`, which another home's daemon may hold.
+- **The hub serves `/llms.txt` and `/vault/<name>/llms.txt`**, pointing an agent at `/vault/<name>/api`.
+- **0.9 names throughout:** vault info's `record.system` says `createdAt`, `updatedAt`, `createdBy` and
+  `lastUpdatedBy`; the conflict hint names `updatedAt` and `if_updated_at`; batch results say `body_edit`.
+
 ## 0.9.1-pre.2 (2026-12-16)
 
 The vault's schema moves from 32 to 35: 34 splits types from tags (below), and 35 keeps every link in one table, so a

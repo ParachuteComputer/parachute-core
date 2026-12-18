@@ -28,18 +28,19 @@ const PALETTE = {
   bg: "#faf8f4",
   bgSoft: "#f3f0ea",
   fg: "#2c2a26",
-  fgMuted: "#6b6860",
-  fgDim: "#9a9690",
-  accent: "#4a7c59",
-  accentHover: "#3d6849",
-  accentSoft: "rgba(74, 124, 89, 0.08)",
-  border: "#e4e0d8",
-  borderLight: "#ece9e2",
+  fgMuted: "#59564f",
+  fgDim: "#635f57",
+  accent: "#3d6b4c",
+  accentHover: "#2f573c",
+  accentSoft: "rgba(61, 107, 76, 0.09)",
+  border: "#d8d3c9",
+  borderLight: "#e3dfd6",
+  borderControl: "#827d74",
   cardBg: "#ffffff",
-  danger: "#a3392b",
-  dangerSoft: "rgba(163, 57, 43, 0.08)",
-  success: "#3d6849",
-  successSoft: "rgba(61, 104, 73, 0.08)",
+  danger: "#9b2f22",
+  dangerSoft: "rgba(155, 47, 34, 0.08)",
+  success: "#2f573c",
+  successSoft: "rgba(47, 87, 60, 0.09)",
 } as const;
 
 const FONT_SERIF = `Georgia, "Times New Roman", serif`;
@@ -447,7 +448,7 @@ const STYLES = `
     font: inherit;
     width: 100%;
     padding: 0.6rem 0.75rem;
-    border: 1px solid ${PALETTE.border};
+    border: 1px solid ${PALETTE.borderControl};
     border-radius: 6px;
     background: ${PALETTE.bg};
     color: ${PALETTE.fg};
@@ -495,17 +496,18 @@ const STYLES = `
   }
 
   @media (prefers-color-scheme: dark) {
-    body { background: #1a1815; color: #e8e4dc; }
+    body { background: #1a1815; color: #f0ece4; }
     .card { background: #25221d; border-color: #3a362f; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3); }
+    .brand { color: #72b086; }
     h1 { color: #f0ece4; }
-    .subtitle, .field-label { color: #a8a29a; }
+    .subtitle, .field-label { color: #c2bcb3; }
     input[type=text], input[type=password], input[type=email] {
-      background: #1f1c18; border-color: #3a362f; color: #e8e4dc;
+      background: #1f1c18; border-color: #857f75; color: #f0ece4;
     }
     input[type=text]:focus, input[type=password]:focus, input[type=email]:focus {
-      background: #25221d;
+      background: #25221d; border-color: #72b086;
     }
-    .brand-tag { border-color: #3a362f; color: #a8a29a; }
+    .brand-tag { border-color: #4a453c; color: #c2bcb3; }
   }
 ${NOSTR_LOGIN_STYLES}
 `;

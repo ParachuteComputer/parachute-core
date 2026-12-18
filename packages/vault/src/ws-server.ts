@@ -248,8 +248,10 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     cleanupSocket(ws);
   };
 
+  // A 503 (T-1003: the hub's keys or revocation list couldn't be read) is no verdict on the token: 4503, so a
+  // client reconnects and retries instead of treating the token as dead. The socket still closes (fail closed).
   const closeCodeForAuthError = (res: Response): number =>
-    res.status === 403 ? WS_CLOSE.FORBIDDEN : WS_CLOSE.UNAUTHORIZED;
+    res.status === 403 ? WS_CLOSE.FORBIDDEN : res.status === 503 ? WS_CLOSE.UNAVAILABLE : WS_CLOSE.UNAUTHORIZED;
 
   /** Run the full self-host auth seam on `token`, as a request with it as its `Bearer` would. */
   const authenticateToken = (vaultName: string, rawQuery: string, token: string, vaultConfig: VaultConfig) =>

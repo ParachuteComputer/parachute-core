@@ -18,7 +18,7 @@ import {
   type RecordsRefusal,
   type RecordsRoute,
 } from "../rest-records.js";
-import { foldTypeFilter, refuseTypesInTags } from "../tag-kind.js";
+import { attachNameWarnings, foldTypeFilter, resolveTypesInTags, type LegacyNameWarning } from "../tag-kind.js";
 import { headOf, withValidators } from "../http-validators.js";
 import type { QueryWarning } from "../query-warnings.js";
 import { appendWarningsHeader, json } from "./json.js";
@@ -31,6 +31,7 @@ import {
   collectUnknownQueryParamWarnings,
   CREATE_RECORD_ITEM_BODY_KEYS,
   CREATE_RECORD_TOP_BODY_KEYS,
+  FIELDS_BRACKET_PARAM_RE,
   META_BRACKET_PARAM_RE,
   PATCH_RECORD_BODY_KEYS,
   QUERY_ALIASES_RECORDS,
@@ -98,7 +99,7 @@ export async function handleRecordsRest(
   if (req.method === "GET") {
     if (route.kind === "records" && route.twin === "/notes") {
       unknownQueryWarnings = collectUnknownQueryParamWarnings(url, RECORDS_COLLECTION_QUERY_PARAMS, {
-        patterns: [META_BRACKET_PARAM_RE],
+        patterns: [META_BRACKET_PARAM_RE, FIELDS_BRACKET_PARAM_RE],
         aliases: QUERY_ALIASES_RECORDS,
         ignore: REMOVED_DATE_QUERY_PARAMS,
       });
@@ -126,7 +127,7 @@ export async function handleRecordsRest(
       checkedQuery = true;
     }
   }
-  const query = recordsQueryIn(route.kind, url.searchParams);
+  const query = recordsQueryIn(route.kind, url.searchParams, route.kind === "records" && route.twin === "/notes");
   if (!(query instanceof URLSearchParams)) return refusal(query);
 
   // ?type= / ?exclude_type= on the list: validated via foldTypeFilter (matching ANY listed type, refusing plain tags
@@ -174,6 +175,7 @@ export async function handleRecordsRest(
   const headers = new Headers(req.headers);
   let body: string | ArrayBuffer | null = null;
   let checkedBody = false;
+  let typeInTagsWarnings: LegacyNameWarning[] = [];
   if (req.method !== "GET" && req.method !== "HEAD") {
     const ct = (req.headers.get("content-type") ?? "").toLowerCase();
     // Read as JSON whatever the content-type says, as the /api/notes handler does (curl -d sends a form type);
@@ -228,17 +230,21 @@ export async function handleRecordsRest(
         }
         const moved = recordsBodyIn(req.method, parsed);
         if ("status" in moved) return refusal(moved);
-        // The record door's tags hold plain labels: a type's name there is refused with the fix (SPEC §2.4).
-        if (mode && moved.body && typeof moved.body === "object" && !Array.isArray(moved.body)) {
+        let movedBody = moved.body;
+        // The record door's tags hold plain labels: reserved/built-in names are refused (422), while user types
+        // are auto-filed into `types` with a soft `type_in_tags` warning (T-685).
+        if (mode && movedBody && typeof movedBody === "object" && !Array.isArray(movedBody)) {
           try {
-            refuseTypesInTags(store.db, moved.body as Record<string, unknown>, mode, visible);
+            const resolved = resolveTypesInTags(store.db, movedBody as Record<string, unknown>, mode, visible);
+            movedBody = resolved.params;
+            typeInTagsWarnings = resolved.warnings;
           } catch (err) {
             const r = kindRefusal(err);
             if (r) return r;
             throw err;
           }
         }
-        body = JSON.stringify(moved.body);
+        body = JSON.stringify(movedBody);
         headers.set("content-type", "application/json");
       }
       headers.delete("content-length");
@@ -260,7 +266,8 @@ export async function handleRecordsRest(
   }
   const answer = await res.json();
   // Schema 34: `/api/types` returns types without the retired `kind` column.
-  const out = route.kind === "records" ? recordsAnswerOut(req.method, answer) : answer;
+  const out0 = route.kind === "records" ? recordsAnswerOut(req.method, answer) : answer;
+  const out = res.status < 300 && typeInTagsWarnings.length > 0 ? attachNameWarnings(out0, typeInTagsWarnings) : out0;
   const h = new Headers(res.headers);
   h.delete("content-length");
   h.delete("etag"); // the twin's validators describe its note-worded bytes; this answer is in record words

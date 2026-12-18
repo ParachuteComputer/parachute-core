@@ -139,6 +139,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   insufficient_scope: "fix/needs-admin#what-the-refusal-says",
   unknown_tool: "fix/needs-admin#a-tool-it-cant-see",
   skill_needs_admin: "fix/needs-admin#skills",
+  applet_needs_admin: "fix/needs-admin#what-the-refusal-says",
   tag_scope_violation: "fix/needs-admin#a-key-limited-to-some-tags",
   tag_in_use_by_tokens: "fix/needs-admin#a-key-limited-to-some-tags",
   inline_too_large: "fix/file-too-large#in-a-chat-with-claude",
@@ -379,14 +380,14 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     title: "Needs admin (or write)",
     summary: "A connection reaches one vault at one level: read, write or admin. A refusal or a missing tool means this one is below what the act needs.",
     body:
-      "Every connection reaches a vault at one level. Read sees records; write also creates, changes and deletes them and may define types; admin also manages keys, the vault's description and skills. A tool above a connection's level isn't listed for it.\n\n" +
+      "Every connection reaches a vault at one level. Read sees records; write also creates, changes and deletes them and may define types; admin also manages keys, the vault's description, skills and applets. A tool above a connection's level isn't listed for it.\n\n" +
       "The fix is the person's, not the AI's: they remove this AI in their AI app and add it back, then choose the level on the Parachute approval page that opens (admin starts off, as an unticked box). A reconnect that shows no such page keeps the old level. A page that offers no admin choice (Parachute Cloud's page for a vault's own address, today) can't give that connection admin: say so plainly and don't send the person looking for a setting. On their own server they can also make a key with that level: `parachute keys new <name> --vault <vault> --can admin`. Don't try another way round the refusal; tell the person what you were trying and which level it needs.",
   },
   "fix/unknown-type": {
     title: "A type that isn't there",
     summary: "The type you named has no records and no definition. Check its name with list-types, or make it.",
     body:
-      "`list-types` lists every type this connection can see; check the spelling (types are lower-case, `book` not `Books`). If it really doesn't exist, make it: `manage-types {action: \"update\", tag: \"book\", kind: \"type\", fields: {…}}` (write access may define a type), or write a record with `types: [\"book\"]`, which defines it.\n\n" +
+      "`list-types` lists every type this connection can see; check the spelling (types are lower-case, `book` not `Books`). If it really doesn't exist, make it: `manage-types {action: \"update\", name: \"book\", kind: \"type\", fields: {…}}` (write access may define a type), or write a record with `types: [\"book\"]`, which defines it.\n\n" +
       "Ask the person before inventing a type for something they may already keep under another name.",
   },
   "fix/file-too-large": {
@@ -437,7 +438,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   },
   [BUILD_TOPICS.applet]: {
     title: "Make an applet and get it approved",
-    summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it, and the person allows it on its card.",
+    summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it with an admin connection, and the person allows it on its card.",
     body: APPLET_RECIPE,
   },
   // The applet recipe's companions (T-476; Aaron, 12-01): the kit's parts, copied from the app's own catalogue, and
@@ -449,7 +450,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   },
   [BUILD_TOPICS.examples]: {
     title: "Three applets to copy from",
-    summary: "Whole applets the Parachute app runs as written: a list you add to and tick, a dashboard with a drawer, a form that logs records.",
+    summary: "Whole applets the Parachute app runs as written: a practice desk with KPI strip and desktop split-pane, a daily rhythm tracker with SVG ring and 7-day cadence grid, and a minimal task list.",
     body: appletExamples(DOCS_APPLET_LINKS),
   },
   [BUILD_TOPICS.look]: {
@@ -462,7 +463,37 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     summary: "Connect an independent web app or static site to a person's Parachute vault over OAuth 2.1 + PKCE and the REST API, with @openparachute/surface-client or plain fetch.",
     body: WEBSITE_RECIPE,
   },
-  "build/scripts": { title: "Scripts and the REST API", summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app." },
+  "build/scripts": {
+    title: "Scripts and the REST API",
+    summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app.",
+    body:
+      "Every vault has a self-describing HTTP REST API at `<origin>/vault/<vault>/api`.\n\n" +
+      "## Start here\n\n" +
+      "- Fetch `GET <origin>/vault/<vault>/api` with your API key (`Authorization: Bearer <key>` or `X-API-Key: <key>`). It returns a live markdown brief tailored to your key's scope, or JSON with `Accept: application/json` / `?format=json`.\n" +
+      "- Fetch `/llms.txt` (or `/vault/<vault>/llms.txt`) for unauthenticated server discovery.\n" +
+      "- Mint a key on a self-hosted box with `parachute keys new <name> --vault <vault> --can read|write|admin`.\n\n" +
+      "## Reading & filtering records\n\n" +
+      "- `GET /api/records` — list, filter, search, paginate, or aggregate:\n" +
+      "  - `?type=task` (or `?types=task,project`) — filter by type (includes subtypes); `?tag=urgent` — filter by plain tag.\n" +
+      "  - `?path_prefix=Work/` (or `?pathPrefix=Work/`) — filter by folder prefix.\n" +
+      "  - `?fields[status]=active` or `?fields[priority][gte]=3` — filter by field values (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `exists`, `in`, `not_in`; `meta[...]` also works). Works on both lists and `aggregate`.\n" +
+      "  - `?search=...` — full-text search; `?sort=asc|desc` and `?order_by=<indexed_field>` — ordering.\n" +
+      "  - `?cursor=` (empty on first page) — returns `{records, next_cursor}` for cursor pagination.\n" +
+      "  - `?aggregate[op]=count&aggregate[group_by]=type` — rollup counts/sums/averages.\n" +
+      "- `GET /api/records/:id` — read one record by ID or path. Encode `/` in paths as `%2F` (`GET /api/records/Work%2FT1`), or pass `GET /api/records?path=Work/T1`.\n\n" +
+      "## Writing records & types\n\n" +
+      "- `POST /api/records` — create one record (`{path?, body?, types?, tags?, fields?, links?, if_exists?}`) or a batch (`{records: [...]}`). `if_exists` is `error` (default), `ignore`, `update`, or `replace`.\n" +
+      "- `PATCH /api/records/:id` — update a record. Pass `if_updated_at` (the record's current `updatedAt`) or `force: true` (a lone `append`/`prepend` needs neither). Supports `body`, `append`/`prepend`, `body_edit: [{old_text, new_text}]`, `fields` (merge patch), `types`/`tags` (`{add, remove}`), and `links`.\n" +
+      "- `DELETE /api/records/:id` — delete a record.\n" +
+      "- `GET /api/types` / `PUT /api/types/:name` — inspect or declare types and field schemas (`type`, `enum`, `required`, `strict`, `indexed`, `default`, `cardinality`, `target_types`).\n" +
+      "- `GET /api/vault` — vault metadata, map, capabilities, and `?include_stats=true`.\n" +
+      "- `POST /api/applets/check` — dry-run check an applet's code and manifest (`{id}` or `{body, extension, fields}`).\n\n" +
+      "## Errors & warnings\n\n" +
+      "- `409 conflict` / `428 precondition_required` — re-read the record and retry with its current `updatedAt` as `if_updated_at`.\n" +
+      "- `422 schema_validation` — a strict field rule failed; check `violations`.\n" +
+      "- `400 unknown_parameter` — unknown write JSON key; check `field` and `hint`.\n" +
+      "- `X-Parachute-Warnings` header — percent-encoded JSON array of non-fatal query warnings (decode with `JSON.parse(decodeURIComponent(header))`).",
+  },
   "run/cloud": { title: "Parachute Cloud", summary: "We run the server; your vaults are yours to export. Sign up with an email." },
   "run/self-host": { title: "Run your own", summary: "One program, `parachute`, runs your vaults on a Mac or a Linux box. Install it, make a vault, sign in." },
 };

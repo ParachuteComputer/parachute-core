@@ -4,6 +4,8 @@ import { Database } from "bun:sqlite";
 import { BunSqliteStore } from "./store.ts";
 import { generateMcpTools } from "./mcp.ts";
 import { shapeRecordSurface, toolHelp, type RecordSurfaceOpts } from "./mcp-surface.ts";
+import { applyTagScopeWrappers } from "./mcp-scope.ts";
+import { expandTokenTagScope, tagVisibleInScope } from "./rest/scope.ts";
 
 function surface(extra: Partial<RecordSurfaceOpts> = {}) {
   const store = new BunSqliteStore(new Database(":memory:"));
@@ -49,6 +51,20 @@ describe("vault-info {help}", () => {
     }
     expect(err.error_type).toBe("unknown_tool");
     expect(err.message).toBe('No tool named "no-such-tool". Tools: query-records, create-record.');
+  });
+  test("F-08: vault-info {help: 'manage-types'} action schemas use `name` (not stale `tag`) matching top-level schema", async () => {
+    const tools = surface();
+    const help = (await call(tools, "vault-info", { help: "manage-types" })) as any;
+    expect(help.parameters.properties.name).toBeDefined();
+    for (const act of ["update", "promote", "delete", "migrate"]) {
+      const schema = help.actions[act].parameters;
+      expect(schema.properties.name, `action ${act} should document name`).toBeDefined();
+      expect(schema.properties.tag, `action ${act} should not list stale tag as primary`).toBeUndefined();
+      if (Array.isArray(schema.required)) {
+        expect(schema.required).not.toContain("tag");
+        expect(schema.required).toContain("name");
+      }
+    }
   });
 });
 
@@ -188,5 +204,131 @@ describe("manage-types ergonomics (T-581)", () => {
     expect(manageProps).not.toContain("tag");
     expect(manage.description).not.toMatch(/`tag`\/`name`/);
     expect(manage.description).toContain("`name`");
+  });
+});
+
+describe("MCP record writes: auto-file user types in tags & refuse reserved types (T-685)", () => {
+  test("create-record and update-record auto-file user types in tags with type_in_tags warnings, single and batch", async () => {
+    const tools = surface();
+    await tools.store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    await tools.store.upsertTagRecord("meeting", { fields: { topic: { type: "string" } } });
+    await tools.store.upsertTagRecord("invoice", { fields: { amount: { type: "number", required: true, strict: true } } });
+
+    // Single create-record
+    const made = (await call(tools, "create-record", {
+      path: "Journal/1",
+      body: "good morning",
+      tags: ["journal", "morning"],
+    })) as any;
+    expect(made.types).toEqual(["journal"]);
+    expect(made.tags).toEqual(["morning"]);
+    expect(made.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining('types: ["journal"]') }),
+    ]);
+
+    // Single update-record preserving existing types
+    const updated = (await call(tools, "update-record", {
+      id: made.id,
+      tags: { add: ["meeting", "draft"], remove: ["journal", "morning"] },
+      force: true,
+    })) as any;
+    expect(updated.types).toEqual(["meeting"]);
+    expect(updated.tags).toEqual(["draft"]);
+    expect(updated.warnings.map((w: any) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+    expect(updated.warnings[0].message).toContain('types: {add: ["meeting"]}');
+    expect(updated.warnings[1].message).toContain('types: {remove: ["journal"]}');
+
+    // Batch create-record with sibling-introduced type
+    const batch = (await call(tools, "create-record", {
+      records: [
+        { path: "Batch/1", body: "a", types: ["fresh-mcp"] },
+        { path: "Batch/2", body: "b", tags: ["fresh-mcp", "journal", "plain"] },
+      ],
+    })) as any[];
+    expect(batch[0].types).toEqual(["fresh-mcp"]);
+    expect(batch[0].warnings).toBeUndefined();
+    expect(batch[1].types.sort()).toEqual(["fresh-mcp", "journal"]);
+    expect(batch[1].tags).toEqual(["plain"]);
+    expect(batch[1].warnings.map((w: any) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+
+    // Batch summary envelope
+    const summary = (await call(tools, "create-record", {
+      summary: true,
+      records: [{ path: "Batch/3", body: "c", tags: ["journal"] }],
+    })) as any;
+    expect(summary.created).toBe(1);
+    expect(summary.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // Reserved/built-in names in tags remain hard-refused
+    for (const [badTag, expectedType] of [
+      ["parachute/applet", "tag_kind"],
+      ["parachute/skill", "tag_kind"],
+      ["parachute-theme", "tag_kind"],
+      ["parachute-applet", "reserved_namespace"],
+      ["parachute/foo", "reserved_namespace"],
+      ["applet", "old_platform_name"],
+    ] as const) {
+      await expect(call(tools, "create-record", { path: "Bad/1", body: "x", tags: [badTag] })).rejects.toMatchObject({
+        error_type: expectedType,
+      });
+    }
+
+    // Strict schema validation still fires on auto-filed user type
+    await expect(call(tools, "create-record", { path: "Inv/1", body: "x", tags: ["invoice"] })).rejects.toThrow();
+    expect(await tools.store.getNote("Inv/1")).toBeNull();
+    const inv = (await call(tools, "create-record", {
+      path: "Inv/1",
+      body: "x",
+      tags: ["invoice"],
+      fields: { amount: 99 },
+    })) as any;
+    expect(inv.types).toEqual(["invoice"]);
+    expect(inv.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+  });
+
+  test("tag-scoped MCP create-record never leaks hidden user/built-in types and never attaches warnings to scope violations", async () => {
+    const store = new BunSqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("secret-type", { fields: { x: { type: "string" } } });
+    await store.upsertTagRecord("work/kind", { fields: { y: { type: "string" } } });
+    const rawTags = ["work"];
+    const tools = generateMcpTools(store);
+    const info = tools.find((t) => t.name === "vault-info")!;
+    info.execute = async () => ({ vault: "v" });
+    const privateTags = { privateTags: () => ({ state: "none" as const }) };
+    const getAllowed = () => expandTokenTagScope(store, rawTags, privateTags);
+    applyTagScopeWrappers(tools, {
+      store,
+      scopedTags: rawTags,
+      skillsPin: null,
+      privateTags,
+    });
+    const shaped = shapeRecordSurface(tools, {
+      db: store.db,
+      vaultName: "v",
+      tagVisible: async () => {
+        const allowed = await getAllowed();
+        return (t: string) => tagVisibleInScope(t, allowed, rawTags);
+      },
+    });
+    const run = (name: string, params: Record<string, unknown>) => shaped.find((t) => t.name === name)!.execute(params);
+
+    const hiddenTypeRes = (await run("create-record", { path: "S/1", body: "x", tags: ["work", "secret-type"] })) as any;
+    const hiddenTagRes = (await run("create-record", { path: "S/2", body: "x", tags: ["work", "secret-plain"] })) as any;
+    const hiddenBuiltinRes = (await run("create-record", { path: "S/3", body: "x", tags: ["work", "parachute/applet"] })) as any;
+    expect(hiddenTypeRes.error_type).toBe("tag_scope_violation");
+    expect(hiddenTypeRes.warnings).toBeUndefined();
+    expect(hiddenTagRes.error_type).toBe("tag_scope_violation");
+    expect(hiddenBuiltinRes.error_type).toBe("tag_scope_violation");
+
+    // Visible user type + visible plain tag succeeds with auto-filing + warning
+    const ok = (await run("create-record", { path: "S/4", body: "x", tags: ["work", "work/kind"] })) as any;
+    expect(ok.types).toEqual(["work/kind"]);
+    expect(ok.tags).toEqual(["work"]);
+    expect(ok.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // Visible user type + invisible tag is blocked by scope and attaches NO type_in_tags warning
+    const mixed = (await run("create-record", { path: "S/5", body: "x", tags: ["work/kind", "secret-plain"] })) as any;
+    expect(mixed.error_type).toBe("tag_scope_violation");
+    expect(mixed.warnings).toBeUndefined();
   });
 });

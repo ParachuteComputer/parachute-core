@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { initSchema, SCHEMA_VERSION } from "./schema.js";
 import { generateMcpTools } from "./mcp.js";
-import { tagKinds, typeKindReport } from "./tag-kind.js";
+import { attachNameWarnings, resolveTypesInTags, tagKinds, typeKindReport } from "./tag-kind.js";
 
 function fresh() {
   const db = new Database(":memory:");
@@ -182,5 +182,212 @@ describe("types are read DO-safe: no statement binds more than 100 params (Durab
       (db as unknown as { prepare: unknown }).prepare = orig;
     }
     expect(max).toBeLessThanOrEqual(100);
+  });
+});
+
+describe("resolveTypesInTags (T-685)", () => {
+  test("auto-files user types on create, preserves plain tags & existing types, and emits deduplicated type_in_tags warnings", async () => {
+    const { db, store } = fresh();
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    await store.upsertTagRecord("task", { fields: { done: { type: "boolean" } } });
+
+    const r1 = resolveTypesInTags(db, { path: "A", content: "hi", tags: ["#journal", "journal", "morning"] }, "create");
+    expect(r1.params.tags).toEqual(["morning"]);
+    expect(r1.params.types).toEqual(["journal"]);
+    expect(r1.warnings).toHaveLength(1);
+    expect(r1.warnings[0]).toMatchObject({
+      code: "type_in_tags",
+      name: "journal",
+      message: expect.stringContaining('types: ["journal"]'),
+    });
+
+    // Merges into existing types without duplicates
+    const r2 = resolveTypesInTags(
+      db,
+      { path: "B", content: "hi", types: ["task"], tags: ["task", "journal", "morning"] },
+      "create",
+    );
+    expect(r2.params.tags).toEqual(["morning"]);
+    expect(r2.params.types).toEqual(["task", "journal"]);
+    expect(r2.warnings.map((w) => w.name)).toEqual(["task", "journal"]);
+
+    // Plain tags alone pass through unchanged with zero warnings
+    const r3 = resolveTypesInTags(db, { path: "C", content: "hi", tags: ["morning", "draft"] }, "create");
+    expect(r3.params.tags).toEqual(["morning", "draft"]);
+    expect(r3.params.types).toBeUndefined();
+    expect(r3.warnings).toEqual([]);
+    db.close();
+  });
+
+  test("auto-files user types on update ({add, remove} and flat tags) without clobbering existing types", async () => {
+    const { db, store } = fresh();
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    await store.upsertTagRecord("meeting", { fields: { topic: { type: "string" } } });
+    await store.upsertTagRecord("task", { fields: { done: { type: "boolean" } } });
+
+    const r1 = resolveTypesInTags(
+      db,
+      {
+        id: "n1",
+        types: { add: ["task"], remove: ["old-existing"] },
+        tags: { add: ["journal", "morning"], remove: ["meeting", "draft"] },
+      },
+      "update",
+    );
+    expect(r1.params.tags).toEqual({ add: ["morning"], remove: ["draft"] });
+    expect(r1.params.types).toEqual({ add: ["task", "journal"], remove: ["old-existing", "meeting"] });
+    expect(r1.warnings).toHaveLength(2);
+    expect(r1.warnings[0]!.message).toContain('types: {add: ["journal"]}');
+    expect(r1.warnings[1]!.message).toContain('types: {remove: ["meeting"]}');
+
+    // Flat tags array on update
+    // Flat tags on update: the plain names left behind go to tags.add (the note door refuses types beside a tags list).
+    const r2 = resolveTypesInTags(db, { id: "n1", tags: ["journal", "morning"] }, "update");
+    expect(r2.params.tags).toEqual({ add: ["morning"] });
+    expect(r2.params.types).toEqual({ add: ["journal"] });
+    expect(r2.warnings[0]!.message).toContain('types: {add: ["journal"]}');
+    const r2b = resolveTypesInTags(db, { id: "n1", tags: ["journal"] }, "update");
+    expect("tags" in r2b.params).toBe(false);
+    expect(r2b.params.types).toEqual({ add: ["journal"] });
+
+    // Flat types array on update + tags.remove of a type converts cleanly to {add, remove}
+    const r3 = resolveTypesInTags(
+      db,
+      { id: "n1", types: ["task"], tags: { add: ["journal"], remove: ["meeting"] } },
+      "update",
+    );
+    expect(r3.params.types).toEqual({ add: ["task", "journal"], remove: ["meeting"] });
+    expect(r3.params.tags).toEqual({ add: [], remove: [] });
+    db.close();
+  });
+
+  test("handles batch writes including sibling-introduced types in either order, tracking per-item index", async () => {
+    const { db, store } = fresh();
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    await store.createNote("plain", { tags: ["plain-label"] });
+
+    const r = resolveTypesInTags(
+      db,
+      {
+        notes: [
+          { path: "A", content: "a", tags: ["fresh", "plain-label"] },
+          { path: "B", content: "b", types: ["fresh"] },
+          { path: "C", content: "c", tags: ["journal", "fresh", "extra"] },
+        ],
+      },
+      "create",
+    );
+    const notes = r.params.notes as Record<string, unknown>[];
+    expect(notes[0]).toMatchObject({ tags: ["plain-label"], types: ["fresh"] });
+    expect(notes[1]).toMatchObject({ types: ["fresh"] });
+    expect(notes[2]).toMatchObject({ tags: ["extra"], types: ["journal", "fresh"] });
+    expect(r.warnings.map((w) => [w.index, w.name])).toEqual([
+      [0, "fresh"],
+      [2, "journal"],
+      [2, "fresh"],
+    ]);
+
+    // attachNameWarnings maps per-item warnings to batch arrays and deduplicates onto summary envelopes
+    const arr = attachNameWarnings(
+      [
+        { id: "1", types: ["fresh"], tags: ["plain-label"] },
+        { id: "2", types: ["fresh"], tags: [] },
+        { id: "3", types: ["journal", "fresh"], tags: ["extra"] },
+      ],
+      r.warnings,
+    ) as { warnings?: { code: string; message: string }[] }[];
+    expect(arr[0]!.warnings?.map((w) => w.code)).toEqual(["type_in_tags"]);
+    expect(arr[1]!.warnings).toBeUndefined();
+    expect(arr[2]!.warnings?.map((w) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+
+    const summary = attachNameWarnings({ created: 3, ids: ["1", "2", "3"], failed: [] }, r.warnings) as {
+      warnings?: { code: string; message: string }[];
+    };
+    expect(summary.warnings).toHaveLength(2); // "fresh" deduplicated + "journal"
+    db.close();
+  });
+
+  test("a type in tags beside a batch's notes is refused (no record to file it under)", async () => {
+    const { db, store } = fresh();
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    expect(() => resolveTypesInTags(db, { tags: ["journal"], notes: [{ path: "A", content: "a" }] }, "create")).toThrow(
+      /belongs to no record/,
+    );
+    db.close();
+  });
+
+  test("a built-in in create's object-shaped tags is still refused with the fix", () => {
+    const { db } = fresh();
+    expect(() => resolveTypesInTags(db, { path: "A", content: "a", tags: { add: ["parachute/skill"] } }, "create")).toThrow(
+      /built-in type/,
+    );
+    db.close();
+  });
+
+  test("hard-refuses built-in, legacy, reserved parachute*, and absent old plain platform names in tags", async () => {
+    const { db, store } = fresh();
+    for (const [name, expectedType] of [
+      ["parachute/applet", "tag_kind"],
+      ["parachute/skill", "tag_kind"],
+      ["parachute/settings", "tag_kind"],
+      ["parachute-theme", "tag_kind"],
+      ["parachute-bundle", "tag_kind"],
+      ["parachute-applet", "reserved_namespace"],
+      ["parachute/custom", "reserved_namespace"],
+      ["parachute-custom", "reserved_namespace"],
+      ["applet", "old_platform_name"],
+      ["skill", "old_platform_name"],
+    ] as const) {
+      let err: any = null;
+      try {
+        resolveTypesInTags(db, { path: "X", content: "x", tags: [name] }, "create");
+      } catch (e) {
+        err = e;
+      }
+      expect(err, name).toBeTruthy();
+      expect(err.error_type, name).toBe(expectedType);
+      expect(err.field, name).toBe("tags");
+    }
+
+    // Vault's own user type named "applet" is auto-filed instead of refused as old_platform_name
+    await store.upsertTagRecord("applet", { kind: "type", fields: { label: { type: "string" } } });
+    const own = resolveTypesInTags(db, { path: "Y", content: "y", tags: ["applet", "plain"] }, "create");
+    expect(own.params.types).toEqual(["applet"]);
+    expect(own.params.tags).toEqual(["plain"]);
+    expect(own.warnings[0]?.code).toBe("type_in_tags");
+    db.close();
+  });
+
+  test("respects visible guard: invisible user types and invisible built-ins are untouched (no leak, no warning)", async () => {
+    const { db, store } = fresh();
+    await store.upsertTagRecord("secret-type", { fields: { x: { type: "string" } } });
+    await store.upsertTagRecord("work/kind", { fields: { y: { type: "string" } } });
+    const visible = (name: string) => name === "work" || name.startsWith("work/");
+
+    const hiddenUser = resolveTypesInTags(db, { path: "A", tags: ["work", "secret-type"] }, "create", visible);
+    expect(hiddenUser.params.tags).toEqual(["work", "secret-type"]);
+    expect(hiddenUser.params.types).toBeUndefined();
+    expect(hiddenUser.warnings).toEqual([]);
+
+    const hiddenBuiltin = resolveTypesInTags(db, { path: "B", tags: ["work", "parachute/applet"] }, "create", visible);
+    expect(hiddenBuiltin.params.tags).toEqual(["work", "parachute/applet"]);
+    expect(hiddenBuiltin.params.types).toBeUndefined();
+    expect(hiddenBuiltin.warnings).toEqual([]);
+
+    const visibleUser = resolveTypesInTags(db, { path: "C", tags: ["work", "work/kind"] }, "create", visible);
+    expect(visibleUser.params.tags).toEqual(["work"]);
+    expect(visibleUser.params.types).toEqual(["work/kind"]);
+    expect(visibleUser.warnings).toHaveLength(1);
+    db.close();
+  });
+
+  test("leaves non-array tags untouched for shape validation", async () => {
+    const { db, store } = fresh();
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    const r = resolveTypesInTags(db, { path: "A", tags: "journal" }, "create");
+    expect(r.params.tags).toBe("journal");
+    expect(r.params.types).toBeUndefined();
+    expect(r.warnings).toEqual([]);
+    db.close();
   });
 });

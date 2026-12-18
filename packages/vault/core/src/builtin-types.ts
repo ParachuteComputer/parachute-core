@@ -168,7 +168,7 @@ export const BUILTINS: readonly BuiltinDef[] = [
     legacy: ["applet"],
     blob: { name: "applet", keys: APPLET_BLOB_KEYS, slug: true },
     audience: "builder",
-    cls: "builder",
+    cls: "admin",
     extensions: ["tsx", "jsx", "html"],
     openTopLevel: true,
     body: "Applet source code (tsx, jsx, or html).",
@@ -844,7 +844,7 @@ export function scopeableBuiltinProblem(rawName: string): string | null {
   const name = stripTagHash(rawName);
   const nfkc = name.normalize("NFKC").toLowerCase();
   if (nfkc === "parachute") {
-    return `A scope or grant cannot name the root "parachute" (that would cover every built-in type). Name an exact builder or open built-in type such as "parachute/applet" or "parachute/view".`;
+    return `A scope or grant cannot name the root "parachute" (that would cover every built-in type). Name an exact open, builder or admin built-in type such as "parachute/applet" or "parachute/view".`;
   }
   const b = builtinOf(name) ?? (isLegacyParachuteName(name) ? builtinOf(typeOfLegacy(name)!) : null);
   if (b && (b.cls === "shell" || b.cls === "trust")) {

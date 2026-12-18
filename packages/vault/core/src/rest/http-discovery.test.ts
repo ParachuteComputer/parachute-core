@@ -553,3 +553,160 @@ describe("Unknown write JSON body keys return HTTP 400 unknown_parameter with do
     }
   });
 });
+
+describe("F-04: GET /api/records first-class 0.9 query params (fields[...], types, pathPrefix) on list and aggregate", () => {
+  test("fields[...], fields[...][op], fields=<json>, types, and pathPrefix filter lists and aggregates cleanly", async () => {
+    const { ctx, cleanup } = makeCtx({ level: "write" });
+    try {
+      await ctx.store.upsertTagRecord("task", {
+        kind: "type",
+        fields: {
+          status: { type: "string", enum: ["active", "done"], indexed: true },
+          priority: { type: "integer", indexed: true },
+          note_extra: { type: "string" },
+        },
+      });
+      await ctx.store.upsertTagRecord("project", { kind: "type" });
+
+      await callRecords(ctx, "POST", "/records", { path: "Work/T1", types: ["task"], fields: { status: "active", priority: 1, note_extra: "x" } });
+      await callRecords(ctx, "POST", "/records", { path: "Work/T2", types: ["task"], fields: { status: "active", priority: 5, note_extra: "y" } });
+      await callRecords(ctx, "POST", "/records", { path: "Work/T3", types: ["task"], fields: { status: "done", priority: 5 } });
+      await callRecords(ctx, "POST", "/records", { path: "Home/P1", types: ["project"], fields: { status: "active" } });
+
+      // Shorthand fields[status]=active
+      const activeList = await callRecords(ctx, "GET", "/records?fields[status]=active");
+      expect(activeList.status).toBe(200);
+      expect(decodeWarnings(activeList).filter((w) => w.code === "unknown_parameter")).toEqual([]);
+      expect(((await activeList.json()) as any[]).map((r) => r.path).sort()).toEqual(["Home/P1", "Work/T1", "Work/T2"]);
+
+      // Operator fields[priority][gte]=5
+      const highPri = await callRecords(ctx, "GET", "/records?fields[priority][gte]=5&types=task");
+      expect(highPri.status).toBe(200);
+      expect(decodeWarnings(highPri).filter((w) => w.code === "unknown_parameter")).toEqual([]);
+      expect(((await highPri.json()) as any[]).map((r) => r.path).sort()).toEqual(["Work/T2", "Work/T3"]);
+
+      // pathPrefix + fields[status]
+      const workActive = await callRecords(ctx, "GET", "/records?pathPrefix=Work/&fields[status]=active");
+      expect(workActive.status).toBe(200);
+      expect(decodeWarnings(workActive).filter((w) => w.code === "unknown_parameter")).toEqual([]);
+      expect(((await workActive.json()) as any[]).map((r) => r.path).sort()).toEqual(["Work/T1", "Work/T2"]);
+
+      // JSON fields={"status":{"eq":"done"}}
+      const jsonFields = await callRecords(ctx, "GET", `/records?fields=${encodeURIComponent(JSON.stringify({ status: { eq: "done" } }))}`);
+      expect(jsonFields.status).toBe(200);
+      expect(decodeWarnings(jsonFields).filter((w) => w.code === "unknown_parameter")).toEqual([]);
+      expect(((await jsonFields.json()) as any[]).map((r) => r.path)).toEqual(["Work/T3"]);
+
+      // Aggregate with fields[status]=active + types=task + pathPrefix=Work/
+      const agg = await callRecords(
+        ctx,
+        "GET",
+        "/records?types=task&pathPrefix=Work/&fields[status]=active&aggregate[op]=count",
+      );
+      expect(agg.status).toBe(200);
+      expect(decodeWarnings(agg).filter((w) => w.code === "unknown_parameter")).toEqual([]);
+      expect(await agg.json()).toEqual([{ group: null, value: 2 }]);
+
+      // Aggregate with fields[priority][gte]=5 + fields[status]=active
+      const agg2 = await callRecords(
+        ctx,
+        "GET",
+        "/records?types=task&fields[status]=active&fields[priority][gte]=5&aggregate[op]=count",
+      );
+      expect(agg2.status).toBe(200);
+      expect(await agg2.json()).toEqual([{ group: null, value: 1 }]);
+
+      // Aggregate with shorthand fields[note_extra]=x filters via json_extract (accurate count = 1, never unfiltered 3)
+      const shorthandAgg = await callRecords(
+        ctx,
+        "GET",
+        "/records?types=task&fields[note_extra]=x&aggregate[op]=count",
+      );
+      expect(shorthandAgg.status).toBe(200);
+      expect(await shorthandAgg.json()).toEqual([{ group: null, value: 1 }]);
+
+      // Aggregate with operator fields[note_extra][eq]=x on unindexed field fails closed with 400 field_not_indexed
+      const unindexedAgg = await callRecords(
+        ctx,
+        "GET",
+        "/records?types=task&fields[note_extra][eq]=x&aggregate[op]=count",
+      );
+      expect(unindexedAgg.status).toBe(400);
+      expect(((await unindexedAgg.json()) as any).error_type).toBe("field_not_indexed");
+
+      // A non-JSON `fields=` (a projection list) is refused in record words, not silently ignored
+      const projection = await callRecords(ctx, "GET", "/records?fields=path,title");
+      expect(projection.status).toBe(400);
+      const projectionBody = (await projection.json()) as any;
+      expect(projectionBody.field).toBe("fields");
+      expect(projectionBody.hint).toMatch(/include_fields/);
+
+      // ...but on one record it is still only a warning, as before
+      const one = await callRecords(ctx, "GET", "/records/Work%2FT1?fields=path,title");
+      expect(one.status).toBe(200);
+
+      // `types` beside `type` is one filter named twice, not an old name
+      const both = await callRecords(ctx, "GET", "/records?type=task&types=project");
+      expect(both.status).toBe(400);
+      expect(JSON.stringify(await both.json())).toMatch(/one filter/);
+
+      // fields[...] and meta[...] with different operators on one field compose
+      const range = await callRecords(ctx, "GET", "/records?fields[priority][gte]=2&meta[priority][lte]=5&types=task");
+      expect(range.status).toBe(200);
+      expect(((await range.json()) as any[]).map((r) => r.path).sort()).toEqual(["Work/T2", "Work/T3"]);
+      // ...the same operator twice is refused
+      const dup = await callRecords(ctx, "GET", "/records?fields[priority][gte]=2&meta[priority][gte]=5");
+      expect(dup.status).toBe(400);
+
+      // Legacy meta[status]=done keeps working identically
+      const legacy = await callRecords(ctx, "GET", "/records?meta[status]=done");
+      expect(legacy.status).toBe(200);
+      expect(((await legacy.json()) as any[]).map((r) => r.path)).toEqual(["Work/T3"]);
+
+      // Mixing new + old alias for the same parameter refuses cleanly with 400
+      expect((await callRecords(ctx, "GET", "/records?fields[status]=active&meta[status]=done")).status).toBe(400);
+      expect((await callRecords(ctx, "GET", "/records?types=task&type=project")).status).toBe(400);
+      expect((await callRecords(ctx, "GET", "/records?pathPrefix=Work/&path_prefix=Home/")).status).toBe(400);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("F-08: consistent 0.9 field naming on REST errors", () => {
+  test("PATCH /api/records/:id body_edit error cites body_edit[0].old_text (not content_edit) and unknown_parameter lists 0.9 names first", async () => {
+    const { ctx, cleanup } = makeCtx({ level: "write" });
+    try {
+      const made = await callRecords(ctx, "POST", "/records", { path: "Doc/A", body: "hello world" });
+      const rec = (await made.json()) as any;
+
+      const miss = await callRecords(ctx, "PATCH", `/records/${rec.id}`, {
+        if_updated_at: rec.updatedAt,
+        body_edit: [{ old_text: "not here", new_text: "x" }],
+      });
+      expect(miss.status).toBe(422);
+      const missBody = (await miss.json()) as any;
+      expect(missBody.error_type).toBe("content_edit_not_found");
+      expect(missBody.field).toBe("body_edit[0].old_text");
+      expect(missBody.message).toContain("body_edit[0]");
+      expect(missBody.message).not.toContain("content_edit");
+
+      const badKey = await callRecords(ctx, "PATCH", `/records/${rec.id}`, {
+        if_updated_at: rec.updatedAt,
+        bogus_param: 1,
+      });
+      expect(badKey.status).toBe(400);
+      const badBody = (await badKey.json()) as any;
+      expect(badBody.error_type).toBe("unknown_parameter");
+      const acceptedPart = String(badBody.message).split("Accepted parameters:")[1] ?? "";
+      expect(acceptedPart.indexOf("body")).toBeGreaterThan(-1);
+      expect(acceptedPart.indexOf("body_edit")).toBeGreaterThan(-1);
+      expect(acceptedPart.indexOf("fields")).toBeGreaterThan(-1);
+      expect(acceptedPart.indexOf("body")).toBeLessThan(acceptedPart.indexOf("content"));
+      expect(acceptedPart.indexOf("body_edit")).toBeLessThan(acceptedPart.indexOf("content_edit"));
+      expect(acceptedPart.indexOf("fields")).toBeLessThan(acceptedPart.indexOf("metadata"));
+    } finally {
+      cleanup();
+    }
+  });
+});

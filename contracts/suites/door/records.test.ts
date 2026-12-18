@@ -188,8 +188,8 @@ describe.skipIf(!is09)("the record door over REST", () => {
     const type = runId("kind");
     expect((await admin.put(`/types/${enc(type)}`, { fields: { a: { type: "string" } } })).status).toBe(200);
     const r = await api.post("/records", { path: `records/${runId("r")}`, body: "x", tags: [type] });
-    // The spec refuses it with the fix. Recorded rather than required, so a door that still accepts it shows up in
-    // the comparison instead of failing alone.
+    // T-685: user types passed in `tags` auto-file into `types` with a soft `type_in_tags` warning (201).
+    // Recorded rather than required, so a door still on the old 422 refusal shows up in the comparison.
     fp("records/rest.type-in-tags", { status: r.status, type: r.body?.error_type ?? null, hint: typeof r.body?.hint === "string" ? sha(r.body.hint) : null });
     expect(r.status).toBeLessThan(500);
   });

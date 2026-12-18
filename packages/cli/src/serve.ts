@@ -162,6 +162,8 @@ export class VaultPart {
   failedAt: string | null = null;
   /** The hub's issuer and accepted origins for the vault, once the hub has them. */
   private hub: HubValues = {};
+  /** Direct in-process readers for the hub's revocations and JWKS, wired once the hub opens hub.db (T-1003). */
+  private inProcessAuth: Pick<HubValues, "revocationFetcher" | "jwksFetcher"> = {};
   /** Hub-read keys as the vault's .env file has them (a child read them over the hub's environment). */
   private fromEnvFile: Partial<Record<(typeof HUB_KEYS)[number], string>> = {};
   /** What the environment held, before this vault's start, for each key its .env set: put back when it stops or
@@ -261,6 +263,19 @@ export class VaultPart {
   }
 
   /**
+   * Wire direct in-process readers for the embedded hub's revocation list and JWKS so this vault never makes
+   * loopback HTTP calls to its own hub on the same single-threaded event loop (T-1003). Persists across
+   * `setHub(...)`, `start()`, and `restart()`.
+   */
+  setInProcessAuth(auth: Pick<HubValues, "revocationFetcher" | "jwksFetcher">): void {
+    this.inProcessAuth = {
+      ...(auth.revocationFetcher ? { revocationFetcher: auth.revocationFetcher } : {}),
+      ...(auth.jwksFetcher ? { jwksFetcher: auth.jwksFetcher } : {}),
+    };
+    this.giveHubValues();
+  }
+
+  /**
    * What a vault child saw (supervisor.ts spawn env, then the child's own .env load): the hub's environment, the
    * vault's .env file over it, the hub's issuer and origins over both. Given as values (vault hub-jwt.ts), never
    * written into this process's environment, which is the hub's too.
@@ -274,6 +289,8 @@ export class VaultPart {
     if (origins) values.hubOrigins = origins;
     const jwks = env("PARACHUTE_HUB_JWKS_ORIGIN");
     if (jwks) values.jwksOrigin = jwks;
+    if (this.inProcessAuth.revocationFetcher) values.revocationFetcher = this.inProcessAuth.revocationFetcher;
+    if (this.inProcessAuth.jwksFetcher) values.jwksFetcher = this.inProcessAuth.jwksFetcher;
     this.deps.setHubValues(values);
   }
 }
@@ -466,6 +483,12 @@ export async function serveInProcess(args: string[]): Promise<never> {
           vault.running?.revokeTokens(jtis);
         },
         inProcessVaultPort: () => vault.running?.port,
+        onInProcessAuthReady: (auth) => {
+          vault.setInProcessAuth({
+            revocationFetcher: async () => auth.readRevocations(),
+            jwksFetcher: () => auth.readJwks(),
+          });
+        },
         ...(flags.listen ? { port: flags.listen.port, ...(flags.listen.host !== undefined ? { hostname: flags.listen.host } : {}) } : {}),
       }),
     );

@@ -14,7 +14,8 @@
 // nothing (grant-generation.ts). The key door's revoked 401 carries the vault's CORS headers (hub-server.ts).
 // Mutants "revoke-access-keeps-tokens", "revoke-access-keeps-consent", "drop-vault-keeps-tokens",
 // "lower-role-keeps-tokens", "sweep-ignores-account-door", "mint-skips-role-check" and "revoked-401-no-cors" put each
-// back; "sweep-ends-held-verbs" and "sweep-ends-other-users" make it too broad.
+// back; "sweep-ends-held-verbs" and "sweep-ends-other-users" make it too broad. Section 4 (a read member can't
+// grant write at consent, T-685): "consent-offers-ungrantable" and "consent-cap-ignores-role".
 //
 // Candidate only (safety/). The member is a made-up key; it signs in through the hub's key door, never a password.
 import { describe, expect, test } from "bun:test";
@@ -345,5 +346,47 @@ describe("a revoked token's 401 is readable cross-origin", () => {
     expect({ step: "the revoked 401's CORS headers", cors: corsOf(revoked) }).toEqual({ step: "the revoked 401's CORS headers", cors: want });
     // And the app reads why: the refusal still says invalid_token, in the body and the challenge.
     expect((await revoked.json()).error).toBe("invalid_token");
+  });
+});
+
+// ── 4. a read member can't grant write (core T-685 NEW-5) ───────────────────────────────────────────────────
+//
+// A member who holds `read` on the vault was shown an app's `write` ask as a ticked box with Approve live: the hub
+// dropped write when it minted, so the app came back with nothing, and the page had promised otherwise. The page now
+// draws the write row with no box and says why, Approve is off when nothing asked for is grantable, and a crafted
+// Approve still mints no write.
+
+describe("a read member's consent page offers no write", () => {
+  const WRITE = `vault:${VAULT}:write`;
+  const READ = `vault:${VAULT}:read`;
+
+  /** The consent page the member sees for `scope`. */
+  async function page(session: string, scope: string): Promise<string> {
+    const params = { client_id: await register(), redirect_uri: REDIRECT, response_type: "code", code_challenge: createHash("sha256").update(randomBytes(32)).digest("base64url"), code_challenge_method: "S256", scope, state: "s" };
+    const r = await safeFetch(`${s.hub}/oauth/authorize?${new URLSearchParams(params)}`, { redirect: "manual", headers: { cookie: `parachute_hub_session=${session}` } });
+    const html = await r.text();
+    if (r.status !== 200 || !html.includes('value="consent"')) throw new Error(`setup: expected the consent page, got ${r.status}`);
+    return html;
+  }
+  const boxFor = (html: string, scope: string) => new RegExp(`name="granted_scope"[^>]*value="${scope}"`).test(html);
+  const approveOff = (html: string) => /<button[^>]*value="yes"[^>]*\sdisabled/.test(html);
+
+  test("write alone: no write box, Approve off, and the page says the member reads only", async () => {
+    const m = await member("read");
+    const html = await page(m.session, WRITE);
+    expect({ writeBox: boxFor(html, WRITE), approveOff: approveOff(html), saysReadOnly: html.includes(`You have read-only access to ${VAULT}`) }).toEqual({ writeBox: false, approveOff: true, saysReadOnly: true });
+  });
+
+  test("read and write: read keeps its box, write has none, Approve stays on", async () => {
+    const m = await member("read");
+    const html = await page(m.session, `${READ} ${WRITE}`);
+    expect({ readBox: boxFor(html, READ), writeBox: boxFor(html, WRITE), approveOff: approveOff(html) }).toEqual({ readBox: true, writeBox: false, approveOff: false });
+  });
+
+  test("Approve posted without the page's boxes: write alone mints nothing; read and write mints read only", async () => {
+    const m = await member("read");
+    expect((await authorize(m.session, await register(), WRITE)).stopped).toBe("redirect without a code (invalid_scope)");
+    const r = await authorize(m.session, await register(), `${READ} ${WRITE}`);
+    expect({ stopped: r.stopped, scopes: r.token ? scopesOf(r.token.access_token) : null }).toEqual({ stopped: undefined, scopes: [READ] });
   });
 });

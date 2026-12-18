@@ -4,7 +4,7 @@
  * `Bun.serve` wired with the production `createSubscribeWsBinding` handlers +
  * upgrade decision, then drives a REAL `new WebSocket(...)` client through the
  * wire contract: first-message auth handshake, chunked snapshot, single-writer
- * live upsert/remove, ping/pong, the close codes (4400/4401/4403/4408),
+ * live upsert/remove, ping/pong, the close codes (4400/4401/4403/4408/4503),
  * re-auth narrow-or-equal, and the per-vault cap.
  *
  * This is the self-host proof that the SERVER speaks the contract. The
@@ -70,6 +70,8 @@ async function fakeAuth(req: Request, _cfg: VaultConfig): Promise<{ error: Respo
       return { ...mk(["vault:read"]), skills_pin: "none" };
     case "forbidden":
       return { error: Response.json({ error: "Forbidden" }, { status: 403 }) };
+    case "unavailable": // the hub's keys or revocation list couldn't be read (T-1003)
+      return { error: Response.json({ error: "Service Unavailable", retryable: true }, { status: 503 }) };
     default:
       return { error: Response.json({ error: "Unauthorized" }, { status: 401 }) };
   }
@@ -306,6 +308,14 @@ describe("WS live-query — close codes", () => {
     await h.ready();
     h.send({ type: "auth", token: "wrong" });
     expect((await h.waitClose()).code).toBe(4401);
+  });
+
+  it("auth error 503 (hub keys or revocations unreachable) → 4503, not 4401", async () => {
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token: "unavailable" });
+    expect(await h.waitClose()).toEqual({ code: 4503, reason: "auth failed" });
   });
 
   it("auth error 403 → 4403", async () => {

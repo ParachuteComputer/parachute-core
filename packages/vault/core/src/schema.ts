@@ -2668,10 +2668,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
 
   const now = new Date().toISOString();
 
-  // Disable FK enforcement outside the transaction while rebuilding `tags` + `note_tags`.
-  try { db.exec("PRAGMA foreign_keys = OFF"); } catch {}
-  try {
-    transaction(db, () => {
+  transaction(db, () => {
       const oldTags = db
         .prepare(
           `SELECT name,
@@ -2744,8 +2741,19 @@ export function migrateToV34(db: Database, preExisting = true): void {
 
       // 1. Register every built-in type
       const insertType = db.prepare(`
-        INSERT OR REPLACE INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at, created_by, created_via)
+        INSERT INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at, created_by, created_via)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET
+          description = excluded.description,
+          fields = excluded.fields,
+          parents = excluded.parents,
+          relationships = excluded.relationships,
+          origin = excluded.origin,
+          hidden = excluded.hidden,
+          created_at = excluded.created_at,
+          updated_at = excluded.updated_at,
+          created_by = excluded.created_by,
+          created_via = excluded.created_via
       `);
       for (const b of BUILTINS) {
         // Preserve any user-added fields if a row with the exact built-in name already existed
@@ -2984,17 +2992,26 @@ export function migrateToV34(db: Database, preExisting = true): void {
 
       // 4. Drop empty migrated legacy types (`view` if core view pack had 0 remaining records)
       if (isCoreViewPack && !referencedTypes.has("view")) {
-        db.prepare("DELETE FROM types WHERE origin = 'user' AND name = 'view'").run();
+        db.prepare(
+          "DELETE FROM types WHERE origin = 'user' AND name = 'view' AND NOT EXISTS (SELECT 1 FROM record_types WHERE type_name = 'view')",
+        ).run();
       }
 
-      // 5. Rebuild `tags` (slim) and `note_tags` (plain labels only)
+      // 5. Rebuild `tags` (slim) and `note_tags` (plain labels only).
+      // All old rows are already in memory (`oldTags`, `finalNoteTags`, `referencedTags`) inside
+      // this atomic transaction. Drop child (`note_tags`) before parent (`tags`) and recreate both
+      // directly so the migration succeeds even when `PRAGMA foreign_keys = ON` cannot be disabled
+      // (Cloudflare Durable Object SQLite).
       const typeNamesNow = new Set(
         (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
       );
       const dropIfEmptyLegacy = new Set(["applet", "component", "skill", ...(isCoreViewPack ? ["view"] : [])]);
 
+      db.exec("DROP VIEW IF EXISTS record_names");
+      db.exec("DROP TABLE note_tags");
+      db.exec("DROP TABLE tags");
       db.exec(`
-        CREATE TABLE _tags_v34 (
+        CREATE TABLE tags (
           name        TEXT PRIMARY KEY,
           description TEXT,
           created_at  TEXT,
@@ -3002,7 +3019,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
           created_by  TEXT,
           created_via TEXT
         );
-        CREATE TABLE _note_tags_v34 (
+        CREATE TABLE note_tags (
           note_id  TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
           tag_name TEXT NOT NULL REFERENCES tags(name),
           PRIMARY KEY (note_id, tag_name)
@@ -3010,7 +3027,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
       `);
 
       const insertSlimTag = db.prepare(
-        "INSERT OR IGNORE INTO _tags_v34 (name, description, created_at, updated_at, created_by, created_via) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO tags (name, description, created_at, updated_at, created_by, created_via) VALUES (?, ?, ?, ?, ?, ?)",
       );
       for (const r of oldTags) {
         if (typeNamesNow.has(r.name)) continue;
@@ -3030,7 +3047,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
         insertSlimTag.run(tg, null, now, now, null, null);
       }
 
-      const insertNewNoteTag = db.prepare("INSERT OR IGNORE INTO _note_tags_v34 (note_id, tag_name) VALUES (?, ?)");
+      const insertNewNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
       for (const nt of finalNoteTags) {
         if (typeNamesNow.has(nt.tag_name)) {
           // One name, one space: if a name is a type, membership belongs in record_types
@@ -3040,11 +3057,6 @@ export function migrateToV34(db: Database, preExisting = true): void {
         }
       }
 
-      db.exec("DROP VIEW IF EXISTS record_names");
-      db.exec("DROP TABLE note_tags");
-      db.exec("DROP TABLE tags");
-      db.exec("ALTER TABLE _tags_v34 RENAME TO tags");
-      db.exec("ALTER TABLE _note_tags_v34 RENAME TO note_tags");
       db.exec("CREATE INDEX IF NOT EXISTS idx_note_tags_note ON note_tags(note_id, tag_name)");
       db.exec("CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_name, note_id)");
 
@@ -3065,10 +3077,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
       }
 
       ensureRecordNamesView(db);
-    });
-  } finally {
-    try { db.exec("PRAGMA foreign_keys = ON"); } catch {}
-  }
+  });
 
   if (preExisting) {
     console.error(`[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered ${BUILTINS.length} built-in types.`);

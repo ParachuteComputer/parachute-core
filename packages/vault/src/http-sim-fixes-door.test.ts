@@ -450,13 +450,17 @@ describe("T-797 review: the smaller edges", () => {
 });
 
 describe("T-797 M4: query aliases and paging words", () => {
-  test("`fields[status]=active` suggests `meta[status][eq]`; `fields[n][gte]` keeps its operator", async () => {
+  test("`fields[status]=active` filters records cleanly; `filter[status]=active` suggests `fields[status][eq]`", async () => {
     const w = await keys.write();
-    const r = await call(w, "GET", `/records?${encodeURIComponent("fields[status]")}=active&${encodeURIComponent("fields[n][gte]")}=3`);
+    const ok = await call(w, "GET", `/records?${encodeURIComponent("fields[status]")}=active&${encodeURIComponent("fields[n][gte]")}=3`);
+    expect(ok.status).toBe(200);
+    expect(ok.warnings.filter((x) => x.code === "unknown_parameter")).toEqual([]);
+
+    const r = await call(w, "GET", `/records?${encodeURIComponent("filter[status]")}=active&${encodeURIComponent("where[n][gte]")}=3`);
     expect(r.status).toBe(200);
     const byParam = Object.fromEntries(r.warnings.filter((x) => x.code === "unknown_parameter").map((x) => [x.param, x.did_you_mean]));
-    expect(byParam["fields[status]"]).toBe("meta[status][eq]");
-    expect(byParam["fields[n][gte]"]).toBe("meta[n][gte]");
+    expect(byParam["filter[status]"]).toBe("fields[status][eq]");
+    expect(byParam["where[n][gte]"]).toBe("fields[n][gte]");
   });
 
   test("a cut page says to pass an empty ?cursor= for {records, next_cursor}", async () => {
