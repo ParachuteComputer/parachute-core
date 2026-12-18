@@ -6,6 +6,18 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: the applet recipe teaches layout, with two new worked examples (T-685; no schema change) [#PR]
+
+- **`build/make-an-applet` drops "no CSS at all" for seven craft rules and a layout cookbook.** Kit parts still draw
+  every control; one small scoped `<style>` on theme tokens now lays the screen out: the main action in
+  `<Page aside>` opening a `Drawer`, a compact figure strip, one "right now" block at the top, a list-and-detail split
+  on a computer that becomes a `Drawer` on a phone, the three bundled fonts, Daylight-safe borders and 44px phone
+  targets, and flat `fields` (no nested objects). AIs following the old recipe made narrow, settings-like applets.
+- **`build/applet-examples` leads with two new applets**, Practice Desk (clients and sessions) and Rhythm Grid (daily
+  habits with a progress ring and a 7-day grid), then the plain task list. The projects dashboard and the runs log are
+  gone. Each passes the app's `scripts/check-applet.ts --strict` with no finding, and the door writes each with no
+  warning.
+
 ## Unreleased: user types passed in `tags` auto-file into `types` with a warning (T-685; no schema change) [#PR]
 
 - **User types passed in `tags` now auto-file into `types` with a `type_in_tags` warning** across REST

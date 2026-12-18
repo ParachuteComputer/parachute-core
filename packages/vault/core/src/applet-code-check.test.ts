@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { checkAppletCode, MAX_CODE_CHARS, MAX_COMPILE_CHARS, PARACHUTE_EXPORTS, transpile } from "./applet-code-check.ts";
 import { APPLET_PART_NAMES, APPLET_PARTS } from "./applet-parts.generated.ts";
 import { checkAppletRecord } from "./applet-record.ts";
-import { APPLET_EXAMPLE, APPLET_EXAMPLE_CODE, PROJECTS_EXAMPLE_CODE, RUNS_EXAMPLE_CODE } from "./build-recipes.ts";
+import { APPLET_EXAMPLE, APPLET_EXAMPLE_CODE, APPLET_EXAMPLES_LIST } from "./build-recipes.ts";
 
 const GOOD = `import { useState } from "react";
 import { Page, List, Button, type Queued } from "parachute";
@@ -328,7 +328,17 @@ describe("the app's own applets", () => {
   });
 
   test("the applet recipe's examples check with no errors or warnings", () => {
-    for (const body of [APPLET_EXAMPLE_CODE, PROJECTS_EXAMPLE_CODE, RUNS_EXAMPLE_CODE]) expect(checkAppletCode({ body, extension: "tsx" })).toMatchObject({ errors: [], warnings: [] });
+    for (const ex of APPLET_EXAMPLES_LIST) {
+      expect(checkAppletCode({ body: ex.code, extension: "tsx" }), ex.title).toMatchObject({ errors: [], warnings: [] });
+      const rec = checkAppletRecord({
+        tags: [...ex.record.types],
+        extension: ex.record.extension,
+        metadata: ex.record.fields as unknown as Record<string, unknown>,
+        content: ex.code,
+      });
+      expect(rec.errors, ex.title).toEqual([]);
+      expect(rec.warnings, ex.title).toEqual([]);
+    }
     const r = checkAppletRecord({ tags: APPLET_EXAMPLE.types, extension: APPLET_EXAMPLE.extension, metadata: APPLET_EXAMPLE.fields, content: APPLET_EXAMPLE_CODE });
     expect(r.errors).toEqual([]);
   });
