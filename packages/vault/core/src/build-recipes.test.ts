@@ -149,13 +149,16 @@ describe("the applet recipe's parts and examples", () => {
 
   test("the catalogue is the app's, copied: every part with when to use it, and how a part is added", () => {
     expect(APPLET_PARTS_FROM).toMatch(/^[0-9a-f]{40}$/);
-    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(43);
+    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(50);
     expect(APPLET_PARTS).toContain("## Find a part");
     // what is for the app's own maintainers stays in the app
     expect(APPLET_PARTS).not.toContain("## Adding a part");
-    // removed parts stay out, current media/settings/offline parts are in
+    // T-888: removed Kit v1 austerity lines stay out of the synced parts catalogue
+    expect(APPLET_PARTS).not.toMatch(/Never a flex box of your own/i);
+    expect(APPLET_PARTS).not.toMatch(/with no CSS of its own/i);
+    // removed parts stay out, current media/settings/offline/Kit v2 parts are in
     expect(APPLET_PARTS).not.toContain("### MailBody\n");
-    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "when", "useSaved", "useSettings", "useQueued", "settings"]) {
+    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Markdown", "Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "when", "useSaved", "useSettings", "useQueued", "settings", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark"]) {
       const at = APPLET_PARTS.indexOf(`### ${part}\n`);
       expect(at, part).toBeGreaterThan(0);
       expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");

@@ -7,6 +7,7 @@ import {
   dtsExportsFromDts,
   exportsFromCodeCheck,
   forCore,
+  parseCliArgs,
   parseGenerated,
   partNamesFromMarkdown,
   partNamesFromPartLevel,
@@ -131,5 +132,17 @@ export const PARACHUTE_EXPORTS: ReadonlySet<string> = new Set([
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("parseCliArgs accepts sync, --sha, --check, and --self-check and rejects invalid flags", () => {
+    const sha = "a".repeat(40);
+    expect(parseCliArgs(["--self-check"])).toEqual({ mode: "self-check" });
+    expect(parseCliArgs(["/app"])).toEqual({ mode: "sync", app: "/app" });
+    expect(parseCliArgs(["/app", "--sha", sha])).toEqual({ mode: "sync", app: "/app", sha });
+    expect(parseCliArgs(["/app", "--check"])).toEqual({ mode: "check", app: "/app" });
+    expect(parseCliArgs([])).toBeNull();
+    expect(parseCliArgs(["/app", "--sha", "not-a-sha"])).toBeNull();
+    expect(parseCliArgs(["/app", "--check", "--sha", sha])).toBeNull();
+    expect(parseCliArgs(["/app", "--unknown"])).toBeNull();
   });
 });

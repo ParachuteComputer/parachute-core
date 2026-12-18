@@ -11,9 +11,11 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../store.js";
+import { BuiltinRecordError } from "../builtin-types.js";
 import { SCHEMA_VERSION } from "../schema.js";
 import { recordsRoute } from "../rest-records.js";
 import {
+  conflictResponse,
   expandTokenTagScope,
   handleFindPath,
   handleNotes,
@@ -648,5 +650,201 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(scopedVisibleBody.types).toEqual(["work/note"]);
     expect(scopedVisibleBody.tags).toEqual(["work"]);
     expect(scopedVisibleBody.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+  });
+
+  test("conflictResponse serializes BuiltinRecordError with lowercase error_type (not uppercase code)", async () => {
+    const cases: Array<{
+      err: BuiltinRecordError;
+      expectedStatus: number;
+      expectedError: string;
+      expectedErrorType: string;
+    }> = [
+      {
+        err: new BuiltinRecordError("Tag-scoped key refused.", { error_type: "builtin_class_forbidden", status: 403 }),
+        expectedStatus: 403,
+        expectedError: "Forbidden",
+        expectedErrorType: "builtin_class_forbidden",
+      },
+      {
+        err: new BuiltinRecordError("At most one built-in type.", {
+          error_type: "multiple_builtin_types",
+          status: 400,
+          field: "types",
+        }),
+        expectedStatus: 400,
+        expectedError: "Bad Request",
+        expectedErrorType: "multiple_builtin_types",
+      },
+      {
+        err: new BuiltinRecordError("Shell claim required.", {
+          error_type: "shell_claim_required",
+          status: 403,
+          hint: "sign in again from the Parachute app",
+        }),
+        expectedStatus: 403,
+        expectedError: "Forbidden",
+        expectedErrorType: "shell_claim_required",
+      },
+      {
+        err: new BuiltinRecordError("Pinned path mismatch.", {
+          error_type: "pinned_path_mismatch",
+          status: 422,
+          field: "path",
+        }),
+        expectedStatus: 422,
+        expectedError: "Unprocessable Entity",
+        expectedErrorType: "pinned_path_mismatch",
+      },
+      {
+        err: new BuiltinRecordError("Trust shape.", {
+          error_type: "trust_record_shape",
+          status: 422,
+          field: "tags",
+        }),
+        expectedStatus: 422,
+        expectedError: "Unprocessable Entity",
+        expectedErrorType: "trust_record_shape",
+      },
+      {
+        err: new BuiltinRecordError("Only one settings record.", {
+          error_type: "singleton_conflict",
+          status: 409,
+          field: "types",
+        }),
+        expectedStatus: 409,
+        expectedError: "Conflict",
+        expectedErrorType: "singleton_conflict",
+      },
+      {
+        err: new BuiltinRecordError("Slug already used.", {
+          error_type: "unique_conflict",
+          status: 409,
+          field: "slug",
+        }),
+        expectedStatus: 409,
+        expectedError: "Conflict",
+        expectedErrorType: "unique_conflict",
+      },
+      {
+        err: new BuiltinRecordError("Notification budget exceeded.", {
+          code: "notification_budget",
+          error_type: "notification_budget",
+          status: 429,
+        }),
+        expectedStatus: 429,
+        expectedError: "Too Many Requests",
+        expectedErrorType: "notification_budget",
+      },
+    ];
+
+    for (const c of cases) {
+      const res = conflictResponse(c.err);
+      expect(res, c.expectedErrorType).not.toBeNull();
+      expect(res!.status, c.expectedErrorType).toBe(c.expectedStatus);
+      const body = (await res!.json()) as any;
+      expect(body.error, c.expectedErrorType).toBe(c.expectedError);
+      expect(body.error_type, c.expectedErrorType).toBe(c.expectedErrorType);
+      expect(body.message, c.expectedErrorType).toBe(c.err.message);
+      if (c.err.field) expect(body.field, c.expectedErrorType).toBe(c.err.field);
+      if (c.err.hint) expect(body.hint, c.expectedErrorType).toBe(c.err.hint);
+    }
+
+    // Duck-typed cross-bundle BuiltinRecordError objects: prefer error_type, fall back to code.
+    const duckWithErrorType = conflictResponse({
+      name: "BuiltinRecordError",
+      status: 403,
+      code: "BUILTIN_CLASS_FORBIDDEN",
+      error_type: "builtin_class_forbidden",
+      message: "Refused.",
+    });
+    expect(duckWithErrorType?.status).toBe(403);
+    expect(((await duckWithErrorType!.json()) as any).error_type).toBe("builtin_class_forbidden");
+
+    const duckOnlyErrorType = conflictResponse({
+      name: "BuiltinRecordError",
+      status: 403,
+      error_type: "builtin_class_forbidden",
+      message: "Refused.",
+    });
+    expect(duckOnlyErrorType?.status).toBe(403);
+    expect(((await duckOnlyErrorType!.json()) as any).error_type).toBe("builtin_class_forbidden");
+
+    const duckLegacyCodeOnly = conflictResponse({
+      name: "BuiltinRecordError",
+      status: 403,
+      code: "legacy_code",
+      message: "Refused.",
+    });
+    expect(duckLegacyCodeOnly?.status).toBe(403);
+    expect(((await duckLegacyCodeOnly!.json()) as any).error_type).toBe("legacy_code");
+
+    const duckEmptyErrorType = conflictResponse({ name: "BuiltinRecordError", status: 403, code: "legacy_code", error_type: "", message: "Refused." });
+    expect(((await duckEmptyErrorType!.json()) as any).error_type).toBe("legacy_code");
+
+    // a BuiltinTypeLockedError from another bundle (not instanceof) carries the class's real code and error_type
+    const duckTypeLocked = conflictResponse({ code: "BUILTIN_TYPE_LOCKED", error_type: "builtin_type_locked", status: 403, message: "Locked." });
+    expect(duckTypeLocked?.status).toBe(403);
+    expect(((await duckTypeLocked!.json()) as any).error_type).toBe("builtin_type_locked");
+  });
+
+  test("REST routes return lowercase error_type builtin_class_forbidden when tag-scoped key writes or attaches to an applet", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const host = makeMemoryHost({
+      attachments: {
+        confinePath: (p) => (p.includes("..") ? null : p.replace(/^\/+/, "")),
+        mayAttachPath: async () => true,
+        statFile: async () => ({ exists: true, size: 12 }),
+      },
+    });
+    const applet = await store.createNote('import { Page } from "parachute";\nexport default () => <Page>Ok</Page>;\n', {
+      path: "Applets/ScopedTarget",
+      extension: "tsx",
+      types: ["parachute/applet"],
+      tags: ["work"],
+      metadata: { contract: 2, slug: "scoped-target", name: "Scoped Target" },
+      skillAuthority: "caller-may",
+    });
+
+    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const scopedCtx = makeCtx(store, {
+      host,
+      tagScope: { allowed, raw: ["work"] },
+      writeCtx: {
+        skillAuthority: "caller-may-not",
+        standing: { admin: false, scoped: true, member: false, actor: "bot", via: "api" },
+      },
+    });
+
+    // PATCH /api/notes/:id on a tag-visible applet -> 403 builtin_class_forbidden (lowercase, never leaks "applet")
+    const patchRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${applet.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: "hijacked", force: true }),
+      }),
+      `/${applet.id}`,
+      scopedCtx,
+    );
+    expect(patchRes.status).toBe(403);
+    const patchBody = (await patchRes.json()) as any;
+    expect(patchBody.error).toBe("Forbidden");
+    expect(patchBody.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify(patchBody)).not.toContain("applet");
+
+    // POST /api/notes/:id/attachments on a tag-visible applet -> 403 builtin_class_forbidden
+    const attRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${applet.id}/attachments`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "2026-12-18/a.txt", mimeType: "text/plain" }),
+      }),
+      `/${applet.id}/attachments`,
+      scopedCtx,
+    );
+    expect(attRes.status).toBe(403);
+    const attBody = (await attRes.json()) as any;
+    expect(attBody.error).toBe("Forbidden");
+    expect(attBody.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify(attBody)).not.toContain("applet");
   });
 });

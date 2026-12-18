@@ -372,9 +372,9 @@ describe("the app's own applets", () => {
       for (const m of sec.matchAll(/^### ([^\s#]+)/gm)) headings.push(m[1]!);
     }
     const sortedHeadings = [...new Set(headings)].sort();
-    expect(sortedHeadings.length).toBeGreaterThanOrEqual(43);
+    expect(sortedHeadings.length).toBeGreaterThanOrEqual(50);
     expect([...APPLET_PART_NAMES].sort()).toEqual(sortedHeadings);
-    for (const part of ["Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "useSettings", "useQueued", "settings"]) {
+    for (const part of ["Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "useSettings", "useQueued", "settings", "Markdown", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark"]) {
       expect(sortedHeadings, part).toContain(part);
     }
     // removed parts stay gone from both docs and checker
