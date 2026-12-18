@@ -15,7 +15,7 @@ await report(async () => {
   const trap = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch(req) {
+    fetch: (req: Request) => {
       hits.push(new URL(req.url).pathname);
       return new Response("trap", { status: 503 });
     },
