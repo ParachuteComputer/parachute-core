@@ -6,6 +6,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-668: FK-safe Schema 32 → 35 `migrateToV34` rebuild on Cloudflare DO SQLite; no schema change)
+- `core/src/schema.ts`: `migrateToV34` no longer relies on `PRAGMA foreign_keys = OFF` when rebuilding `tags` and
+  `note_tags`. Instead of creating `_note_tags_v34` referencing the old `tags` table and dropping `tags` while child
+  rows point at it (which failed with `SQLITE_CONSTRAINT` / `FOREIGN KEY constraint failed` on Cloudflare Durable
+  Object SQLite whenever any note carried a plain tag), it drops `record_names`, `note_tags`, and `tags` in
+  child-before-parent order inside the migration transaction, creates the slim `tags` and `note_tags` tables directly,
+  and upserts `types` via `ON CONFLICT DO UPDATE` rather than `INSERT OR REPLACE` (a replace deletes the row, which
+  foreign keys refuse while `record_types` points at it). The core view pack's empty `view` type is deleted only when
+  no `record_types` row names it. Test: `core/src/schema-v34-fk.test.ts`.
+
 ### Changed (T-685: auto-file user types in `tags` with `type_in_tags` warning; keep reserved names refused; no schema change)
 - `core/src/tag-kind.ts` replaces `refuseTypesInTags` with `resolveTypesInTags` and extends `attachNameWarnings` to
   cover single records, batch summary envelopes, and per-item batch arrays.
