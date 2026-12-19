@@ -62,6 +62,9 @@ describe("scripts/sync-applet-parts.ts", () => {
     // code is left as it is: a link in an example's string is the example's
     const code = "```tsx\nconst md = \"[x](PARTS.md#list) [y](notes.md)\";\n```\n";
     expect(forCore(`Text [Page](PARTS.md#page).\n\n${code}`)).toBe(`Text [Page](#page).\n\n${code}`);
+    // ... in a list item's indented fence, and in a ```` block that shows a ``` one
+    const nested = "- item\n\n  ```tsx\n  const md = \"[x](PARTS.md#list)\";\n  ```\n\n````md\n```\n[y](notes.md)\n```\n````\n\n[Page](PARTS.md#page)\n";
+    expect(forCore(nested)).toBe(nested.replace("[Page](PARTS.md#page)", "[Page](#page)"));
   });
 
   // Kit v2.5: PARTS.md names the kit's calls in one line; their words are the guide's parts table, made from the same

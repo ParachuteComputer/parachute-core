@@ -36,17 +36,28 @@ const SECTION_NAME: Readonly<Record<string, string>> = { "PARTS.md": "Find a par
  *  links to the app's other files as addresses that open. `anchors` maps a `SCREENS.md#x` link to the anchor core's
  *  copy gives it, where that differs (a screen's: {@link screensForCore}). */
 export function forCore(md: string, anchors: Readonly<Record<string, string>> = {}): string {
-  return md
+  const lines = md
     .replace(/^# .*\n+/, "")
     .replace(/^<!--[\s\S]*?-->\n+/m, "")
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
     // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
     .replace(/^## Adding a part\n[\s\S]*?(?=^## |(?![\s\S]))/m, "")
-    // code (an example's own text) is left as it is: the links are rewritten between fences only
-    .split(/(^(?:```|~~~)[\s\S]*?^(?:```|~~~)[^\n]*$)/m)
-    .map((part, i) => (i % 2 ? part : links(part, anchors)))
-    .join("")
-    .trim() + "\n";
+    .split("\n");
+  // code (an example's own text) is left as it is: the links are rewritten outside fences only
+  const code = inCode(lines);
+  return lines.map((l, i) => (code[i] ? l : links(l, anchors))).join("\n").trim() + "\n";
+}
+
+/** For each line, whether it is code: a fence (``` or ~~~, indented or not) and what it holds, up to a closing fence of
+ *  the same mark at least as long (so a ```` block can show a ``` one). */
+function inCode(lines: string[]): boolean[] {
+  let open: string | null = null;
+  return lines.map((l) => {
+    const mark = /^\s*(`{3,}|~{3,})/.exec(l)?.[1];
+    if (open === null) { if (mark) open = mark; return !!mark; }
+    if (mark && mark[0] === open[0] && mark.length >= open.length && /^\s*[`~]+\s*$/.test(l)) open = null;
+    return true;
+  });
 }
 
 function links(md: string, anchors: Readonly<Record<string, string>>): string {
@@ -63,10 +74,10 @@ export const slug = (s: string) => s.toLowerCase().replace(/[`*[\]()'’]/g, "")
 /** Every heading of `md` outside code fences: its level, its text and the line it is on. */
 function headings(md: string): { level: number; text: string; line: number }[] {
   const out: { level: number; text: string; line: number }[] = [];
-  let fence = false;
-  md.split("\n").forEach((l, line) => {
-    if (/^\s*(```|~~~)/.test(l)) fence = !fence;
-    const h = !fence && /^(#{1,6}) (.*)$/.exec(l);
+  const lines = md.split("\n");
+  const code = inCode(lines);
+  lines.forEach((l, line) => {
+    const h = !code[line] && /^(#{1,6}) (.*)$/.exec(l);
     if (h) out.push({ level: h[1]!.length, text: h[2]!.trim(), line });
   });
   return out;
@@ -120,13 +131,8 @@ function screensSource(md: string): { md: string; anchors: Record<string, string
     lines[h.line] = `${"#".repeat(h.level + 1)} ${text}`;
   }
   // the page's links to a screen follow it; code (an example's own text) is left as it is
-  let fence = false;
-  const out = lines
-    .map((l) => {
-      if (/^\s*(```|~~~)/.test(l)) fence = !fence;
-      return fence ? l : l.replace(/\]\((#[^)]+)\)/g, (m, h: string) => (anchors[h] ? `](${anchors[h]})` : m));
-    })
-    .join("\n");
+  const code = inCode(lines);
+  const out = lines.map((l, i) => (code[i] ? l : l.replace(/\]\((#[^)]+)\)/g, (m, h: string) => (anchors[h] ? `](${anchors[h]})` : m)))).join("\n");
   return { md: out, anchors: Object.fromEntries(Object.entries(anchors).map(([k, v]) => [`SCREENS.md${k}`, v])) };
 }
 
