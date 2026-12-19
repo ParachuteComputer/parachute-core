@@ -184,6 +184,27 @@ describe("when the site is down", () => {
     expect(sitePage.note).toStartWith("Offline copy:");
     expect(((await tool.execute({ search: "change the look theme" })) as { markdown: string }).markdown).toContain("`build/change-the-look`");
     expect(((await tool.execute({ search: "standalone website oauth pkce" })) as { markdown: string }).markdown).toContain("`build/a-website`");
+    // T-1256: build/theme-and-looks resolves offline and is found by what someone asks for
+    const looks = (await tool.execute({ topic: "build/theme-and-looks" })) as { markdown: string; note: string };
+    expect(looks.markdown).toStartWith("# Theme materials and Looks");
+    expect(looks.markdown).toContain("Parachute/Looks/<Name>");
+    expect(looks.note).toStartWith("Offline copy:");
+    expect(((await tool.execute({ search: "looks materials" })) as { markdown: string }).markdown).toContain("`build/theme-and-looks`");
+    // the catalogue's sections are one topic's anchors: the eight screens, one of them, the layout classes, a call
+    for (const [anchor, start, has] of [
+      ["screens", "## Screens", "### Planner"],
+      ["tracker", "### Tracker", "<Ring"],
+      ["layout", "## Layout", "### pa-cols"],
+      ["when", "### when", "`when.ymd()`"],
+    ] as const) {
+      const part = (await tool.execute({ topic: `build/components#${anchor}` })) as { markdown: string; page: string };
+      expect(part.markdown, anchor).toStartWith(start);
+      expect(part.markdown, anchor).toContain(has);
+      expect(part.page, anchor).toEndWith(`#${anchor}`);
+    }
+    const missed = (await tool.execute({ topic: "build/components#nothing-here" })) as { markdown: string; note: string };
+    expect(missed.markdown).toStartWith("# Components");
+    expect(missed.note).toMatch(/^Offline copy: .* No section "#nothing-here" on this page; here is all of it\.$/);
   });
 
   test("a site that has no fix pages yet (404): the built-in copy, said so; an older site's list naming no docs pages: the built-in list", async () => {

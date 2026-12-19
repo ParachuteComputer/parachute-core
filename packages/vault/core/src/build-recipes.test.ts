@@ -3,8 +3,12 @@
 // the `docs` tool), and the three texts agree with each other.
 import { describe, expect, test } from "bun:test";
 import { APPLET_PART_NAMES, APPLET_PARTS, APPLET_PARTS_FROM } from "./applet-parts.generated.ts";
-import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, pageOrApplet, WEBSITE_RECIPE } from "./build-recipes.ts";
+import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
+import { Database } from "bun:sqlite";
 import { BUILTINS, validateBuiltinRecord } from "./builtin-types.ts";
+import { generateMcpTools } from "./mcp.ts";
+import { shapeRecordSurface } from "./mcp-surface.ts";
+import { BunSqliteStore } from "./store.ts";
 import { OFFLINE_PAGES } from "./docs-tool.ts";
 import { pagesAndAppletsFiles } from "./skill-files.ts";
 
@@ -13,7 +17,7 @@ const partsIn = (code: string) => (/import\s*\{([^}]*)\}\s*from\s*"parachute"/.e
 describe("the applet recipe's parts and examples", () => {
   test("the skill carries the catalogue and the examples, and the recipe links to both", () => {
     const files = pagesAndAppletsFiles();
-    expect(Object.keys(files).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "live-page.md", "website.md"]);
+    expect(Object.keys(files).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "live-page.md", "theme-and-looks.md", "website.md"]);
     // T-798, T-800: the choosing page links its website and look recipes as files, not docs topics
     expect(files["SKILL.md"]).toContain("(website.md)");
     expect(files["SKILL.md"]).toContain("(change-the-look.md)");
@@ -42,12 +46,13 @@ describe("the applet recipe's parts and examples", () => {
     // a folder needs the level that reads one, and its limits are the app's (src/applet/imports.ts MAX_FILES)
     expect(own).toMatch(/"needs": 13/);
     expect(own).toMatch(/24 files at most/);
-    // the new parts are named where an AI reaches for a status, a figure and progress
+    // the parts are named where an AI reaches for a status, a figure, progress and an icon
     const look = appletLook(DOCS_APPLET_LINKS);
-    for (const part of ["<Tag", "<Figure", "<Meter", "<Row"]) expect(look, part).toContain(part);
-    // where it sends an AI to a level-12 part, it says what the record then needs; and no part of the kit is drawn by hand
-    expect(look).toContain('level 12: an applet that uses one gives its record `"needs": 12`');
-    expect(look).not.toMatch(/figure set large/);
+    for (const part of ["<Tag", "<Meter", "<Icon", "`Lead`", "`StatGrid`", "`Ring`", "`Board`", "`Split`", "`Timeline`", "`Month`", "`Facts`", "`Callout`"]) expect(look, part).toContain(part);
+    // where it sends an AI to a newer part, it says what the record then needs; and no part of the kit is drawn by hand
+    expect(look).toMatch(/- \*\*24:\*\* `Section`, `Lead`, `Callout`, `Facts`, `Spark`, `Bars`, `Ring`, `num`/);
+    expect(look).toMatch(/- \*\*25:\*\* `Trend`, `Board`, `Timeline` and `Month`, and the 85 icons/);
+    expect(look).not.toMatch(/figure set large|<svg|strokeWidth|KPI strip/i);
     // a Meter is drawn with its real props (value, of), never a max of its own
     for (const m of look.matchAll(/<Meter\b[^>]*>/g)) { expect(m[0]).toMatch(/\bof=/); expect(m[0]).not.toMatch(/\bmax=/); }
   });
@@ -55,22 +60,21 @@ describe("the applet recipe's parts and examples", () => {
   test("the recipe says what to build each common ask with, and to leave the look to the person", () => {
     const look = appletLook(DOCS_APPLET_LINKS);
     expect(APPLET_RECIPE).toContain(look);
-    for (const ask of ["a status tag", "big numbers", "a progress bar", "a board", "a form", "a week"]) expect(look, ask).toContain(`| ${ask}`);
-    // T-685: replaces the old "no CSS at all" / "Never a flex box" guidance with the 7 craft rules + cookbook
+    for (const ask of ["a dashboard", "a chart", "a status tag", "a progress bar", "a board", "a list and a detail", "a history", "a calendar", "a form", "an icon"]) expect(look, ask).toContain(`| ${ask}`);
+    // T-1256 (Kit v2.5): composition first, from the app's guide. The T-685 hand-drawn KPI strips, SVG rings and
+    // split-pane CSS gave way to parts; a layout of one's own uses the kit's classes and type roles.
     expect(APPLET_RECIPE).not.toMatch(/no CSS at all/i);
     expect(APPLET_RECIPE).not.toMatch(/Never a flex box/i);
-    expect(look).toContain("The 7 craft rules");
-    expect(look).toContain("Quick layout cookbook");
-    expect(look).toMatch(/compact KPI strips/i);
-    expect(look).toMatch(/<Page aside>[\s\S]*<Drawer>/);
-    expect(look).toMatch(/Master-detail split on desktop, `<Drawer>` on phone/);
-    expect(look).toMatch(/Daylight check:/);
-    expect(look).toMatch(/Keep `fields` flat:/);
-    expect(look).toContain("fieldsOf");
+    expect(look).not.toContain("The 7 craft rules");
+    expect(look).not.toContain("Quick layout cookbook");
+    for (const cls of ["pa-stack", "pa-cluster", "pa-aside", "pa-cols", "pa-t-display", "pa-t-num"]) expect(look, cls).toContain(cls);
+    expect(look).toContain("never a `font:` of your own");
+    expect(look).toContain("### What to leave out");
+    for (const out of ["a card inside a card", "a second `primary` button", "made-up sample rows", "says only \"Nothing yet\""]) expect(look, out).toContain(out);
     expect(look).toMatch(/The look is the person's/);
-    expect(look).toMatch(/when\.stamp\(Date\.now\(\)\)\.slice\(0, 10\)/);
-    // one applet's own colour: wrapped for Daylight (`data-daylight`) and only ever as a theme variable's value
-    const css = /```css\n([\s\S]*?)```/.exec(look)![1]!;
+    // one applet's own colour: wrapped for Daylight (`data-daylight`) and only ever as a theme variable's value; a
+    // layout of its own is on the tokens alone
+    const css = [...look.matchAll(/```css\n([\s\S]*?)```/g)].map((m) => m[1]!).join("");
     expect(css).toContain(':root:not([data-daylight="true"]) body { --primary: #2f5470; --accent: #2f5470; }');
     for (const line of css.split("\n").filter((l) => /#[0-9a-f]{3,8}\b/i.test(l))) {
       expect(line, line).toMatch(/^\s*:root:not\(\[data-daylight="true"\]\) body \{ --primary: [^;]+; --accent: [^;]+; \}$/);
@@ -131,6 +135,44 @@ describe("the applet recipe's parts and examples", () => {
     expect(WEBSITE_RECIPE).toContain("/api/records");
   });
 
+  // T-1256: the app's five Looks, a theme's materials, offering a Look in Parachute/Looks/ and the safety surfaces, from
+  // its docs/THEME.md and docs/LOOK.md. The Look is written the way core takes it: no tag (core reserves `parachute…`).
+  test("build/theme-and-looks is served on both channels, and its Look is a write the vault takes", async () => {
+    expect(OFFLINE_PAGES[BUILD_TOPICS.looks]?.body).toBe(THEME_AND_LOOKS_RECIPE);
+    expect(pagesAndAppletsFiles()["theme-and-looks.md"]).toContain(THEME_AND_LOOKS_RECIPE);
+    expect(CHANGE_THE_LOOK_RECIPE).toContain(`docs {topic: "${BUILD_TOPICS.looks}"}`);
+    expect(CHANGE_THE_LOOK_RECIPE).toContain("`palette`");
+    expect(CHANGE_THE_LOOK_RECIPE).toContain("`materials`");
+    for (const look of ["Paper", "Ink", "Studio", "Gallery", "Broadsheet"]) expect(THEME_AND_LOOKS_RECIPE, look).toContain(`| ${look} |`);
+    for (const key of ["radius", "border", "shadow", "type", "motion", "ground", "texture"]) expect(THEME_AND_LOOKS_RECIPE, key).toContain(`| \`${key}\``);
+    for (const surface of ["approval cards", "every sheet", "Settings itself", "the lock screen"]) expect(THEME_AND_LOOKS_RECIPE, surface).toContain(surface);
+    expect(THEME_AND_LOOKS_RECIPE).toContain("Built-in look here");
+    expect(THEME_AND_LOOKS_RECIPE).toContain("`Parachute/Looks/Previous`");
+    // the materials example is the forms its table gives, and the theme record takes it with the other keys
+    const materials = JSON.parse(`{${/```json\n("materials": \{[\s\S]*?\n\})\n```/.exec(THEME_AND_LOOKS_RECIPE)![1]!}}`);
+    const theme = BUILTINS.find((b) => b.type === "parachute/theme")!;
+    expect(validateBuiltinRecord(theme, { look: "paper", palette: "gallery", ...materials })).toEqual({ violations: [], warnings: [] });
+
+    // its Look, written as it says through the vault's own record tools, lands with no warning; the tag it says not
+    // to add is refused
+    const look = JSON.parse(/```json\ncreate-record (\{[\s\S]*?\n\})\n```/.exec(THEME_AND_LOOKS_RECIPE)![1]!);
+    expect(look.path).toStartWith("Parachute/Looks/");
+    expect("tags" in look || "types" in look).toBe(false);
+    expect(validateBuiltinRecord(theme, Object.fromEntries(Object.entries(look.fields).filter(([k]) => k !== "by"))).violations).toEqual([]);
+    const store = new BunSqliteStore(new Database(":memory:"));
+    const tools = generateMcpTools(store);
+    tools.find((t) => t.name === "vault-info")!.execute = async () => ({ vault: "v" });
+    const surface = shapeRecordSurface(tools, { db: store.db, vaultName: "v" });
+    const call = (name: string, params: Record<string, unknown>) => surface.find((t) => t.name === name)!.execute(params) as Promise<any>;
+    const made = await call("create-record", look);
+    expect(made.warnings).toBeUndefined();
+    expect(made.path).toBe(look.path);
+    expect(made.fields).toEqual(look.fields);
+    await expect(call("create-record", { ...look, path: "Parachute/Looks/Tagged", tags: ["parachute-look"] })).rejects.toMatchObject({ error_type: "reserved_namespace" });
+    expect(THEME_AND_LOOKS_RECIPE).toMatch(/`parachute-look` is refused\s+\(`reserved_namespace`\)/);
+    store.db.close();
+  });
+
   test("the recipe matches docs/WRITE-AN-APPLET.md: Parachute/Applets paths, vocabulary, PARTS.md links and check-applet", () => {
     expect(APPLET_RECIPE).not.toContain("COMPONENTS.md");
     expect(APPLET_RECIPE).not.toContain("`Applets/<Name>`");
@@ -142,33 +184,74 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_RECIPE).toContain("check-applet");
     expect(APPLET_RECIPE).toMatch(/\*\*theme\*\*[\s\S]*\*\*parts\*\*[\s\S]*\*\*components\*\*[\s\S]*\*\*applets\*\*[\s\S]*\*\*setups\*\*/);
     expect(APPLET_RECIPE).toMatch(/`fields` merge at any depth/);
+    // T-1256 (Kit v2.5): the guide opens with composing the screen, so the recipe does, before the record
+    const compose = APPLET_RECIPE.indexOf("## Compose the screen");
+    expect(compose).toBeGreaterThan(0);
+    expect(compose).toBeLessThan(APPLET_RECIPE.indexOf("## The record"));
+    for (const rule of ["One focal point", "Three levels of type", "Group by nearness", "A number as a figure", "Use the width", "Spend the accent", "Design the empty screen"]) expect(APPLET_RECIPE, rule).toContain(`**${rule}`);
+    for (const a of ["Dashboard", "Tracker", "Board", "Collection", "Record", "Feed", "Planner", "Form"]) expect(APPLET_RECIPE, a).toContain(`| ${a} |`);
+    // the docs copy sends an AI to the screens section of the catalogue it can read
+    expect(APPLET_RECIPE).toContain(`docs {topic: "${BUILD_TOPICS.parts}#screens"}`);
+    // the app's fields rule (lists of up to 400 values, or of up to 200 small objects; nothing deeper), not T-685's
+    // "flat arrays of 100"; a day as a key is when.ymd()
+    expect(APPLET_RECIPE).toMatch(/a list of up\s+to 200 small objects/);
+    expect(APPLET_RECIPE).toMatch(/a list of up to 400 texts/);
+    expect(APPLET_RECIPE).not.toMatch(/Keep `fields` flat|100 items at most/);
+    expect(APPLET_RECIPE).toContain("`when.ymd()`");
+    expect(APPLET_RECIPE).not.toMatch(/when\.stamp\(Date\.now\(\)\)\.slice\(0, 10\)/);
+    // newer parts come with the needs that keeps them off an older app
+    expect(APPLET_RECIPE).toContain("### Older apps");
     for (const e of APPLET_EXAMPLES_LIST) {
       expect(e.record.path, e.title).toStartWith("Parachute/Applets/");
     }
   });
 
-  test("the catalogue is the app's, copied: every part with when to use it, and how a part is added", () => {
-    expect(APPLET_PARTS_FROM).toMatch(/^[0-9a-f]{40}$/);
-    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(50);
+  test("the catalogue is the app's, copied: every part with when to use it, every call, and the screens", () => {
+    // a commit of the app's, whole or (from a checkout whose git metadata can't be read) as its brief named it
+    expect(APPLET_PARTS_FROM).toMatch(/^[0-9a-f]{7,40}$/);
+    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(62);
     expect(APPLET_PARTS).toContain("## Find a part");
     // what is for the app's own maintainers stays in the app
     expect(APPLET_PARTS).not.toContain("## Adding a part");
     // T-888: removed Kit v1 austerity lines stay out of the synced parts catalogue
     expect(APPLET_PARTS).not.toMatch(/Never a flex box of your own/i);
     expect(APPLET_PARTS).not.toMatch(/with no CSS of its own/i);
-    // removed parts stay out, current media/settings/offline/Kit v2 parts are in
+    // removed parts stay out; every part (Kit v2.5's too) has its entry with when to use it
     expect(APPLET_PARTS).not.toContain("### MailBody\n");
-    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Markdown", "Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "when", "useSaved", "useSettings", "useQueued", "settings", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark"]) {
-      const at = APPLET_PARTS.indexOf(`### ${part}\n`);
-      expect(at, part).toBeGreaterThan(0);
-      expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");
+    const entry = (name: string) => {
+      const at = APPLET_PARTS.indexOf(`### ${name}\n`);
+      expect(at, name).toBeGreaterThan(0);
+      return APPLET_PARTS.slice(at, at + 1500);
+    };
+    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Markdown", "Attachments", "Attachment", "Gallery", "Player", "Attach", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark", "Section", "Lead", "Callout", "Facts", "Spark", "Bars", "Ring", "Trend", "Board", "Timeline", "Month"]) {
+      expect(entry(part), part).toContain("**When.**");
+    }
+    // the kit's calls, which PARTS.md names without an entry since Kit v2.5, each have one from the guide's parts table
+    const calls = APPLET_PARTS.slice(APPLET_PARTS.indexOf("## Calls\n"), APPLET_PARTS.indexOf("## Compose a screen\n"));
+    for (const call of ["toast", "link", "useAttachments", "when", "num", "useSaved", "useSettings", "useQueued", "settings", "useTheme", "still", "voiceNote", "useTranscripts"]) {
+      expect(calls, call).toMatch(new RegExp(`### ${call}\\n\\n\`${call}[ (]`));
+    }
+    expect(entry("when")).toContain("`when.ymd()`");
+    expect(entry("num")).toContain("num.money(x, currency)");
+    // how parts make a whole screen: the layout classes and the eight screens (they were PARTS.md's before Kit v2.5)
+    expect(APPLET_PARTS).toContain("## Compose a screen\n");
+    for (const cls of ["pa-actions", "pa-grid", "pa-stack", "pa-cluster", "pa-aside", "pa-cols", "pa-t", "pa-tight"]) expect(APPLET_PARTS, cls).toContain(`### ${cls}\n`);
+    const screens = APPLET_PARTS.slice(APPLET_PARTS.indexOf("## Screens\n"));
+    for (const name of ["Dashboard", "Tracker", "Board", "Collection", "Record", "Feed", "Planner", "Form"]) {
+      const at = screens.indexOf(`### ${name}\n`);
+      expect(at, name).toBeGreaterThan(0);
+      expect(/```tsx\n[\s\S]*?\n<Page[\s\S]*?<\/Page>\n```/.test(screens.slice(at)), name).toBe(true);
     }
     // nothing for the page's editors, and no picture an AI can't see
     expect(APPLET_PARTS).not.toMatch(/<!--|^!\[/m);
     // an address inside the vault (a picture's /api/storage/…) is left as it is, not made a link into the app's docs
     expect(APPLET_PARTS).not.toContain("docs//");
-    // links to the app's other files open (an address inside the vault, /api/…, is not a file of the app's)
-    for (const m of APPLET_PARTS.matchAll(/\]\((?!\/)([^)#]+)[^)]*\)/g)) expect(m[1]!, m[0]).toMatch(/^https:\/\/github\.com\/ParachuteComputer\/parachute\/blob\//);
+    // a link to a page this copy holds is an anchor in it, and one that heading has; the app's other pages open
+    const slug = (h: string) => h.toLowerCase().replace(/[`*[\]()'’]/g, "").replace(/[^a-z0-9_]+/g, "-").replace(/^-|-$/g, "");
+    const anchors = new Set([...APPLET_PARTS.matchAll(/^#{2,3} (.+)$/gm)].map((m) => slug(m[1]!)));
+    for (const m of APPLET_PARTS.matchAll(/\]\(#([^)]+)\)/g)) expect(anchors, m[0]).toContain(m[1]!);
+    for (const m of APPLET_PARTS.matchAll(/\]\((?!\/|#)([^)#]+)[^)]*\)/g)) expect(m[1]!, m[0]).toMatch(/^https:\/\/github\.com\/ParachuteComputer\/parachute\/blob\//);
+    expect(APPLET_PARTS).not.toMatch(/\]\((?:PARTS|SCREENS)\.md/);
   });
 
   test("each example is a whole applet record, and uses only parts the catalogue has", () => {
@@ -201,8 +284,14 @@ describe("the applet recipe's parts and examples", () => {
       const folders = e.record.fields.access.flatMap((a) => a.allow.map((r) => r.path));
       for (const m of e.code.matchAll(/pathPrefix:\s*"([^"]+)"/g)) expect(folders, e.title).toContain(m[1]!);
       expect(page).toContain(e.code);
-      // a part of level 12 (Figure, Tag, Meter, Row) needs a record that asks for it, or an older app breaks instead of asking to update
-      if (partsIn(e.code).some((n) => ["Figure", "Tag", "Meter", "Row"].includes(n))) expect((e.record.fields as { needs?: number }).needs ?? 0, e.title).toBeGreaterThanOrEqual(12);
+      // a part above the floor needs a record that asks for its level (the catalogue's "*(level N)*" beside the part),
+      // or an older app breaks instead of asking to update
+      const levelOf = (p: string) => {
+        const at = APPLET_PARTS.indexOf(`### ${p}\n`);
+        return Number(/\*\(level (\d+)/.exec(APPLET_PARTS.slice(at, APPLET_PARTS.indexOf("\n### ", at + 4)))?.[1] ?? 1);
+      };
+      const highest = Math.max(1, ...partsIn(e.code).filter((n) => APPLET_PARTS.includes(`### ${n}\n`)).map(levelOf));
+      expect({ example: e.title, needs: (e.record.fields as { needs?: number }).needs ?? 1 }).toEqual({ example: e.title, needs: Math.max(highest, (e.record.fields as { needs?: number }).needs ?? 1) });
     }
     // what the recipe forbids, its examples don't do
     for (const e of APPLET_EXAMPLES_LIST) expect(e.code, e.title).not.toMatch(/<(?:button|input|select|textarea|ul|ol|a|h1|main)[\s>]|#[0-9a-f]{3,8}\b|getFullYear|toISOString|toLocaleDateString|Intl\./);

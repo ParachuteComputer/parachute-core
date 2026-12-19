@@ -26,7 +26,7 @@
  * the app's parts catalogue as one string), so the cloud door builds the same tool.
  */
 import { APPLET_PARTS } from "./applet-parts.generated.ts";
-import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet, WEBSITE_RECIPE } from "./build-recipes.ts";
+import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
 
 /** The tool's shape: `McpToolDef` (mcp.ts) as far as this tool needs it, said here so this file imports nothing and
  *  a Worker that wants only the refusal half (Cloud's account door) doesn't pull the engine's SQLite types with it. */
@@ -445,18 +445,23 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   // three whole applets. The site's Components page answers first when it can be read.
   [BUILD_TOPICS.parts]: {
     title: "Components: the parts an applet is built from",
-    summary: "Every part of the applet kit: what it is, when to use it, what to use instead, its props and an example.",
+    summary: "Every part and call of the applet kit (what it is, when to use it, what instead, its props and an example), the layout classes, and eight whole screens to start from.",
     body: APPLET_PARTS,
   },
   [BUILD_TOPICS.examples]: {
     title: "Three applets to copy from",
-    summary: "Whole applets the Parachute app runs as written: a practice desk with KPI strip and desktop split-pane, a daily rhythm tracker with SVG ring and 7-day cadence grid, and a minimal task list.",
+    summary: "Whole applets the Parachute app runs as written: a client practice desk (Split, Facts, Timeline), a habit tracker (Lead, Ring, Days), and a minimal task list.",
     body: appletExamples(DOCS_APPLET_LINKS),
   },
   [BUILD_TOPICS.look]: {
     title: "Change the look",
     summary: "Restyle the Parachute app and every applet by updating Parachute/Theme (paper or ink, accent, corners, density, colors, fonts), or give a setup its own theme overlay.",
     body: CHANGE_THE_LOOK_RECIPE,
+  },
+  [BUILD_TOPICS.looks]: {
+    title: "Theme materials and Looks",
+    summary: "The five Looks the app carries, the materials a theme can set (corners, borders, shadows, type, motion, ground, texture), how to offer a whole Look in Parachute/Looks/ without changing theirs, and what no look restyles.",
+    body: THEME_AND_LOOKS_RECIPE,
   },
   [BUILD_TOPICS.website]: {
     title: "Build a standalone website on a vault",
@@ -757,8 +762,12 @@ export function buildDocsTool(opts: DocsToolOpts = {}): DocsToolDef {
         const url = docsPageUrl({ origin, version: opts.version }, anchor ? `${topic}#${anchor}` : topic);
         if (!kept && got === null) refuse(`No page "${topic}".`, "unknown_topic", "docs {search: \"<words>\"} finds a page; docs {} lists them");
         if (!kept) refuse(`The docs at ${url} couldn't be read (${(got as { unreachable: string }).unreachable}).`, "docs_unreachable", `open ${url} yourself, or try again`);
-        const note = got === null ? `The site has no page at ${url}; this is the copy built into Parachute${opts.version ? ` ${opts.version}` : ""}.` : offlineNote(url, got.unreachable);
-        return { topic, page: url, markdown: `# ${kept.title}\n\n${kept.body ?? kept.summary}`, note };
+        const why = got === null ? `The site has no page at ${url}; this is the copy built into Parachute${opts.version ? ` ${opts.version}` : ""}.` : offlineNote(url, got.unreachable);
+        // a section of the built-in copy too (T-1256: the recipe names the catalogue's, `build/components#screens`)
+        const whole = `# ${kept.title}\n\n${kept.body ?? kept.summary}`;
+        const part = anchor ? section(whole, anchor) : null;
+        const note = [why, anchor && part === null ? `No section "#${anchor}" on this page; here is all of it.` : undefined].filter(Boolean).join(" ");
+        return { topic, page: url, markdown: part ?? whole, note };
       }
       const part = anchor ? section(got.markdown, anchor) : null;
       const missed = anchor && part === null ? `No section "#${anchor}" on this page; here is all of it.` : undefined;

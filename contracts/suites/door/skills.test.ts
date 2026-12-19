@@ -306,7 +306,7 @@ describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () =>
       expect(uri, `${name} in ${build.resources.map((r: any) => r.uri).join(", ")}`).toBeDefined();
       return (await modern("read", "resources/read", { uri })).result.contents[0].text as string;
     };
-    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "live-page.md", "website.md"]);
+    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "live-page.md", "theme-and-looks.md", "website.md"]);
     // The entry: how to choose, the one question to ask, and both recipes one link away.
     const entry = await file("SKILL.md");
     expect(entry).toMatch(/can't build a page that calls a connector[\s\S]{0,120}an applet/);
