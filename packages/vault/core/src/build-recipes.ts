@@ -629,7 +629,7 @@ type Session = { id: string; path: string; updatedAt: string | null; body?: stri
 
 const nameOf = (path: string) => path.replace("Clients/", "");
 // a session names its client as written: "alice" is Alice's
-const same = (a: string | undefined, b: string) => (a ?? "").toLowerCase() === b.toLowerCase();
+const same = (a: unknown, b: string) => typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const wordsOf = (body?: string) => (body ?? "").replace(/^#\\s+[^\\n]+\\n+/, "").trim();
 
 export default function PracticeDesk() {

@@ -22,7 +22,9 @@ const BUILD_RECIPES = join(ROOT, "packages", "vault", "core", "src", "build-reci
 // links name the branch the catalogue lives on (they open its page as it is now, which may be newer than this copy)
 const blob = (p: string) => `https://github.com/ParachuteComputer/parachute/blob/next/docs/${p}`;
 
-const NON_PART_SECTIONS = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part", "Compose a screen", "Screens"]);
+// `## ` sections that hold no part: "Layout" is PARTS.md's own before Kit v2.5 (since, the layout classes are in
+// SCREENS.md, which core's copy holds inside "Compose a screen")
+const NON_PART_SECTIONS = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part", "Compose a screen"]);
 const JS_IDENT = /^[A-Za-z_$][\w$]*$/;
 
 /** Links between the app's pages that core's copy holds in one text: PARTS.md and SCREENS.md become anchors in it. */
@@ -40,10 +42,9 @@ export function forCore(md: string, anchors: Readonly<Record<string, string>> = 
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
     // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
     .replace(/^## Adding a part\n[\s\S]*?(?=^## |(?![\s\S]))/m, "")
-    .replace(/\[([^\]]*)\]\(((?:PARTS|SCREENS)\.md)(#[^)]*)?\)/g, (_m, text: string, page: string, h?: string) => {
-      const to = h ? (anchors[`${page}${h}`] ?? h) : IN_CATALOGUE[page]!;
-      return `[${text === page ? SECTION_NAME[page] : text}](${to})`;
-    })
+    // a link to the whole page, named for it, is named for its section; then every link to either page is an anchor
+    .replace(/\[(PARTS|SCREENS)\.md\]\(\1\.md\)/g, (_m, page: string) => `[${SECTION_NAME[`${page}.md`]}](${page}.md)`)
+    .replace(/\]\(((?:PARTS|SCREENS)\.md)(#[^)]*)?\)/g, (_m, page: string, h?: string) => `](${h ? (anchors[`${page}${h}`] ?? h) : IN_CATALOGUE[page]!})`)
     .replace(/\]\((?!https?:|#|\/)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
     .trim() + "\n";
 }
@@ -101,13 +102,22 @@ function screensSource(md: string): { md: string; anchors: Record<string, string
   const lines = md.replace(/^# .*\n+/, "# Compose a screen\n\n").split("\n");
   const anchors: Record<string, string> = {};
   let section = "";
-  for (const h of headings(lines.join("\n"))) {
+  const heads = headings(lines.join("\n"));
+  for (const h of heads) {
+    if (h.level === 6) throw new Error(`docs/SCREENS.md's "###### ${h.text}" has no level below it to move to in core's copy`);
     if (h.level === 2) section = h.text;
     const text = section === "Screens" && h.level === 3 ? `${h.text} screen` : h.text;
     if (text !== h.text) anchors[`#${slug(h.text)}`] = `#${slug(text)}`;
     lines[h.line] = `${"#".repeat(h.level + 1)} ${text}`;
   }
-  const out = lines.join("\n").replace(/\]\((#[^)]+)\)/g, (m, h: string) => (anchors[h] ? `](${anchors[h]})` : m));
+  // the page's links to a screen follow it; code (an example's own text) is left as it is
+  let fence = false;
+  const out = lines
+    .map((l) => {
+      if (/^\s*(```|~~~)/.test(l)) fence = !fence;
+      return fence ? l : l.replace(/\]\((#[^)]+)\)/g, (m, h: string) => (anchors[h] ? `](${anchors[h]})` : m));
+    })
+    .join("\n");
   return { md: out, anchors: Object.fromEntries(Object.entries(anchors).map(([k, v]) => [`SCREENS.md${k}`, v])) };
 }
 
@@ -119,7 +129,7 @@ export function assembleCatalogue(pages: { parts: string; screens: string; guide
   const parts = forCore(pages.parts, screens.anchors);
   const level = partNamesFromPartLevel(pages.partLevel);
   const drawn = new Set(partNamesFromMarkdown(parts));
-  const taken = new Set(headings(parts).map((h) => slug(h.text)));
+  const taken = new Set(headings(`${parts}\n${screens.md}`).map((h) => slug(h.text)));
   const calls = callsFromGuide(pages.guide, level.filter((n) => !drawn.has(n)), taken);
   const md = `${parts}\n${forCore(calls, screens.anchors)}\n${forCore(screens.md)}`;
   const partNames = partNamesFromMarkdown(md);

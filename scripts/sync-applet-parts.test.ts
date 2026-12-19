@@ -57,6 +57,8 @@ describe("scripts/sync-applet-parts.ts", () => {
     );
     // a screen's anchor in core's copy is not the part of the same name's
     expect(forCore("A [Board](SCREENS.md#board) of [Boards](PARTS.md#board).\n", { "SCREENS.md#board": "#board-screen" })).toBe("A [Board](#board-screen) of [Boards](#board).\n");
+    // a link named for the page keeps its name when it goes to a section of it; any link text, brackets and all
+    expect(forCore("[SCREENS.md](SCREENS.md#layout) and [`rows[]`](PARTS.md#list).\n")).toBe("[SCREENS.md](#layout) and [`rows[]`](#list).\n");
   });
 
   // Kit v2.5: PARTS.md names the kit's calls in one line; their words are the guide's parts table, made from the same
@@ -105,6 +107,10 @@ describe("scripts/sync-applet-parts.ts", () => {
     // its sections sit inside it (a link to the whole page reads all of it); a screen has an anchor no part has
     expect(screens).toContain("\n### Layout\n\n#### pa-stack\n\n### Screens\n\n| [Board](#board-screen) |\n\n#### Board screen\n");
     expect(screens).toContain("```tsx\n# not a heading\n");
+    // code is an example's own text: a link in it is left as it is
+    expect(screensForCore("# C\n\n## Screens\n\n### Board\n\n```tsx\nconst md = \"[Board](#board)\";\n```\n")).toContain('"[Board](#board)"');
+    // a heading with no level below it would stop being one
+    expect(() => screensForCore("# C\n\n###### Deep\n")).toThrow(/no level below it/);
     expect(partNamesFromMarkdown(screens)).toEqual([]);
   });
 
@@ -125,6 +131,9 @@ describe("scripts/sync-applet-parts.ts", () => {
     // a call named like a part keeps an anchor of its own
     const named = assembleCatalogue({ parts: `${parts}\n### Toast\n\n**When.** Bread.\n`, screens, guide: GUIDE, partLevel: level("Page: 1, Toast: 1, toast: 1") });
     expect(named.md).toContain("### toast (call)\n");
+    // ... named like one of the screens' headings too
+    const asScreen = assembleCatalogue({ parts, screens: "# Compose a screen\n\n## Toast\n", guide: GUIDE, partLevel: level("Page: 1, toast: 1") });
+    expect(asScreen.md).toContain("### toast (call)\n");
   });
 
   test("partNamesFromMarkdown extracts kit parts and skips Layout CSS classes", () => {
