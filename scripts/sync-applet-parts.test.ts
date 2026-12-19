@@ -59,6 +59,9 @@ describe("scripts/sync-applet-parts.ts", () => {
     expect(forCore("A [Board](SCREENS.md#board) of [Boards](PARTS.md#board).\n", { "SCREENS.md#board": "#board-screen" })).toBe("A [Board](#board-screen) of [Boards](#board).\n");
     // a link named for the page keeps its name when it goes to a section of it; any link text, brackets and all
     expect(forCore("[SCREENS.md](SCREENS.md#layout) and [`rows[]`](PARTS.md#list).\n")).toBe("[SCREENS.md](#layout) and [`rows[]`](#list).\n");
+    // code is left as it is: a link in an example's string is the example's
+    const code = "```tsx\nconst md = \"[x](PARTS.md#list) [y](notes.md)\";\n```\n";
+    expect(forCore(`Text [Page](PARTS.md#page).\n\n${code}`)).toBe(`Text [Page](#page).\n\n${code}`);
   });
 
   // Kit v2.5: PARTS.md names the kit's calls in one line; their words are the guide's parts table, made from the same
@@ -109,6 +112,8 @@ describe("scripts/sync-applet-parts.ts", () => {
     expect(screens).toContain("```tsx\n# not a heading\n");
     // code is an example's own text: a link in it is left as it is
     expect(screensForCore("# C\n\n## Screens\n\n### Board\n\n```tsx\nconst md = \"[Board](#board)\";\n```\n")).toContain('"[Board](#board)"');
+    // its own links to a screen by the page's name follow the screen too
+    expect(screensForCore("# C\n\nSee [the board](SCREENS.md#board).\n\n## Screens\n\n### Board\n")).toContain("[the board](#board-screen)");
     // a heading with no level below it would stop being one
     expect(() => screensForCore("# C\n\n###### Deep\n")).toThrow(/no level below it/);
     expect(partNamesFromMarkdown(screens)).toEqual([]);

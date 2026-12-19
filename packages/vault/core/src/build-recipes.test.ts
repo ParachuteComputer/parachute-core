@@ -144,7 +144,7 @@ describe("the applet recipe's parts and examples", () => {
     expect(skill["theme-and-looks.md"]).toContain("[change-the-look.md](change-the-look.md)");
     expect(skill["change-the-look.md"]).toContain("[theme-and-looks.md](theme-and-looks.md)");
     expect(skill["change-the-look.md"]).toContain("[applet.md](applet.md)");
-    for (const f of ["theme-and-looks.md", "change-the-look.md"]) expect(skill[f], f).not.toMatch(/docs \{topic: "build\/(theme-and-looks|change-the-look|make-an-applet|components|applet-examples|a-website)"\}/);
+    for (const f of ["theme-and-looks.md", "change-the-look.md"]) expect(skill[f], f).not.toMatch(/docs \{topic: "(build\/(page-or-applet|theme-and-looks|change-the-look|make-an-applet|components|applet-examples|a-website)|use\/claude-artifacts)(#[^"]*)?"\}/);
     expect(skill["theme-and-looks.md"]).toContain(THEME_AND_LOOKS_RECIPE.slice(THEME_AND_LOOKS_RECIPE.indexOf("## Five Looks")));
     expect(CHANGE_THE_LOOK_RECIPE).toContain(`docs {topic: "${BUILD_TOPICS.looks}"}`);
     expect(CHANGE_THE_LOOK_RECIPE).toContain("`palette`");

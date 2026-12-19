@@ -22,9 +22,9 @@ const BUILD_RECIPES = join(ROOT, "packages", "vault", "core", "src", "build-reci
 // links name the branch the catalogue lives on (they open its page as it is now, which may be newer than this copy)
 const blob = (p: string) => `https://github.com/ParachuteComputer/parachute/blob/next/docs/${p}`;
 
-// `## ` sections that hold no part: "Layout" is PARTS.md's own before Kit v2.5 (since, the layout classes are in
-// SCREENS.md, which core's copy holds inside "Compose a screen")
-const NON_PART_SECTIONS = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part", "Compose a screen"]);
+// `## ` sections that hold no part: "Layout" is PARTS.md's own before Kit v2.5; since, the layout classes and the screens
+// are SCREENS.md's, which core's copy holds inside "Compose a screen" (and "Screens" is that page's own section)
+const NON_PART_SECTIONS = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part", "Compose a screen", "Screens"]);
 const JS_IDENT = /^[A-Za-z_$][\w$]*$/;
 
 /** Links between the app's pages that core's copy holds in one text: PARTS.md and SCREENS.md become anchors in it. */
@@ -42,11 +42,19 @@ export function forCore(md: string, anchors: Readonly<Record<string, string>> = 
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
     // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
     .replace(/^## Adding a part\n[\s\S]*?(?=^## |(?![\s\S]))/m, "")
+    // code (an example's own text) is left as it is: the links are rewritten between fences only
+    .split(/(^(?:```|~~~)[\s\S]*?^(?:```|~~~)[^\n]*$)/m)
+    .map((part, i) => (i % 2 ? part : links(part, anchors)))
+    .join("")
+    .trim() + "\n";
+}
+
+function links(md: string, anchors: Readonly<Record<string, string>>): string {
+  return md
     // a link to the whole page, named for it, is named for its section; then every link to either page is an anchor
     .replace(/\[(PARTS|SCREENS)\.md\]\(\1\.md\)/g, (_m, page: string) => `[${SECTION_NAME[`${page}.md`]}](${page}.md)`)
     .replace(/\]\(((?:PARTS|SCREENS)\.md)(#[^)]*)?\)/g, (_m, page: string, h?: string) => `](${h ? (anchors[`${page}${h}`] ?? h) : IN_CATALOGUE[page]!})`)
-    .replace(/\]\((?!https?:|#|\/)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
-    .trim() + "\n";
+    .replace(/\]\((?!https?:|#|\/)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`);
 }
 
 /** A heading's anchor, as the `docs` tool finds it (`section()` in core/src/docs-tool.ts). */
@@ -93,7 +101,8 @@ export function callsFromGuide(guide: string, names: readonly string[], taken: R
  *  level down inside it, so a link to the whole page reads all of it. Each screen is headed `<Name> screen`, since
  *  some share a part's name (`Board`, `Record`) and the first heading of a name takes its anchor; its links follow. */
 export function screensForCore(md: string): string {
-  return forCore(screensSource(md).md);
+  const screens = screensSource(md);
+  return forCore(screens.md, screens.anchors);
 }
 
 /** SCREENS.md with its headings moved down and its screens renamed, and the anchors that moved (`SCREENS.md#board` ->
@@ -131,7 +140,7 @@ export function assembleCatalogue(pages: { parts: string; screens: string; guide
   const drawn = new Set(partNamesFromMarkdown(parts));
   const taken = new Set(headings(`${parts}\n${screens.md}`).map((h) => slug(h.text)));
   const calls = callsFromGuide(pages.guide, level.filter((n) => !drawn.has(n)), taken);
-  const md = `${parts}\n${forCore(calls, screens.anchors)}\n${forCore(screens.md)}`;
+  const md = `${parts}\n${forCore(calls, screens.anchors)}\n${forCore(screens.md, screens.anchors)}`;
   const partNames = partNamesFromMarkdown(md);
   const drift = diffSets(level, partNames);
   if (drift.missing.length || drift.extra.length) {

@@ -20,6 +20,8 @@ import { appletExamples, appletRecipe, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, LIV
 /** A recipe written for the docs tool, as a file of this skill: each docs topic the skill holds (`docs {topic: …}`) is a
  *  link to its file beside it. */
 const SKILL_FILE_OF: Readonly<Record<string, string>> = {
+  [BUILD_TOPICS.choose]: "SKILL.md",
+  [BUILD_TOPICS.livePage]: "live-page.md",
   [BUILD_TOPICS.applet]: "applet.md",
   [BUILD_TOPICS.parts]: "applet-parts.md",
   [BUILD_TOPICS.examples]: "applet-examples.md",
@@ -27,7 +29,8 @@ const SKILL_FILE_OF: Readonly<Record<string, string>> = {
   [BUILD_TOPICS.looks]: "theme-and-looks.md",
   [BUILD_TOPICS.website]: "website.md",
 };
-const asSkillFile = (md: string) => md.replace(/`docs \{topic: "([^"#]+)"\}`/g, (m, topic: string) => (SKILL_FILE_OF[topic] ? `[${SKILL_FILE_OF[topic]}](${SKILL_FILE_OF[topic]})` : m));
+const asSkillFile = (md: string) =>
+  md.replace(/`docs \{topic: "([^"#]+)(#[^"]*)?"\}`/g, (m, topic: string, h = "") => (SKILL_FILE_OF[topic] ? `[${SKILL_FILE_OF[topic]}${h}](${SKILL_FILE_OF[topic]}${h})` : m));
 
 /** Claude Code reads up to 100 skills per server and 100 KB per text file (code.claude.com/docs/en/mcp, 2026-11-24). */
 export const MAX_VAULT_SKILLS = 100;
