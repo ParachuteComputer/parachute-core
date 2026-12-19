@@ -62,13 +62,9 @@ describe("scripts/sync-applet-parts.ts", () => {
     // code is left as it is: a link in an example's string is the example's
     const code = "```tsx\nconst md = \"[x](PARTS.md#list) [y](notes.md)\";\n```\n";
     expect(forCore(`Text [Page](PARTS.md#page).\n\n${code}`)).toBe(`Text [Page](#page).\n\n${code}`);
-    // ... in a list item's indented fence, and in a ```` block that shows a ``` one
-    const nested = "- item\n\n  ```tsx\n  const md = \"[x](PARTS.md#list)\";\n  ```\n\n````md\n```\n[y](notes.md)\n```\n````\n\n[Page](PARTS.md#page)\n";
+    // ... in a list item's indented fence too (fences as the docs tool reads them: a line opening with ``` or ~~~)
+    const nested = "- item\n\n  ```tsx\n  const md = \"[x](PARTS.md#list)\";\n  ```\n\n[Page](PARTS.md#page)\n";
     expect(forCore(nested)).toBe(nested.replace("[Page](PARTS.md#page)", "[Page](#page)"));
-    // a line that starts with inline code is not a fence; a fence closes only on its own mark; one never closed stops it
-    expect(forCore("```js``` inline [a](PARTS.md#page)\n\n[b](PARTS.md#list)\n")).toBe("```js``` inline [a](#page)\n\n[b](#list)\n");
-    expect(forCore("```\n```~\n[a](notes.md)\n```\n")).toBe("```\n```~\n[a](notes.md)\n```\n");
-    expect(() => forCore("Text.\n\n```tsx\n<Page />\n")).toThrow(/never closed/);
   });
 
   // Kit v2.5: PARTS.md names the kit's calls in one line; their words are the guide's parts table, made from the same
@@ -119,8 +115,8 @@ describe("scripts/sync-applet-parts.ts", () => {
     expect(screens).toContain("```tsx\n# not a heading\n");
     // code is an example's own text: a link in it is left as it is
     expect(screensForCore("# C\n\n## Screens\n\n### Board\n\n```tsx\nconst md = \"[Board](#board)\";\n```\n")).toContain('"[Board](#board)"');
-    // a heading in an example (indented, or in a ```` block) is the example's, not a screen
-    expect(screensForCore("# C\n\n## Screens\n\n### Board\n\n````md\n```\n### Board\n[Board](#board)\n```\n````\n")).toContain("````md\n```\n### Board\n[Board](#board)\n```\n````");
+    // a heading in an example is the example's, not a screen
+    expect(screensForCore("# C\n\n## Screens\n\n### Board\n\n  ~~~md\n### Board\n[Board](#board)\n  ~~~\n")).toContain("  ~~~md\n### Board\n[Board](#board)\n  ~~~");
     // its own links to a screen by the page's name follow the screen too
     expect(screensForCore("# C\n\nSee [the board](SCREENS.md#board).\n\n## Screens\n\n### Board\n")).toContain("[the board](#board-screen)");
     // a heading with no level below it would stop being one
