@@ -9,6 +9,9 @@ import { APPLET_PART_NAMES, APPLET_PARTS } from "./applet-parts.generated.ts";
 import { checkAppletRecord } from "./applet-record.ts";
 import { APPLET_EXAMPLE, APPLET_EXAMPLE_CODE, APPLET_EXAMPLES_LIST } from "./build-recipes.ts";
 
+/** The parts and calls Kit v2.5 brought (app levels 24 and 25). */
+const KIT_V25 = ["Section", "Lead", "Callout", "Facts", "Spark", "Bars", "Ring", "num", "Trend", "Board", "Timeline", "Month"];
+
 const GOOD = `import { useState } from "react";
 import { Page, List, Button, type Queued } from "parachute";
 
@@ -363,8 +366,51 @@ describe("the app's own applets", () => {
     }
   });
 
+  // Kit v2.5 (T-1256, app levels 24 and 25): a screen's shape, charts, structures, and numbers said one way. An applet
+  // drawn with all of them, their item types and the icons that came with them, is one the app runs: no finding.
+  test("an applet on every Kit v2.5 part, its types and its new icons gets no finding", () => {
+    const code = `import { useState } from "react";
+import { Bars, Board, Callout, Facts, Lead, Month, num, Page, Ring, Section, Spark, Timeline, Trend, when } from "parachute";
+import type { BarItem, BoardColumn, BoardItem, TimelineItem, TrendSeries } from "parachute";
+
+const bars: BarItem[] = [{ label: "Food", value: 412, limit: 380 }];
+const card: BoardItem = { key: "a", title: "Poster" };
+const columns: BoardColumn[] = [{ key: "doing", title: "Doing", items: [card] }];
+const items: TimelineItem[] = [{ key: "1", at: when.ymd(), title: "Paid", icon: "receipt" }];
+const series: TrendSeries[] = [{ name: "Steps", points: [{ x: "2026-12-18", y: 4 }, { x: "2026-12-19", y: 6 }] }];
+
+export default function Money() {
+  const [month, setMonth] = useState("2026-12");
+  return (
+    <Page title="Money" wide>
+      <Lead title="Spent" value={num.money(1204, "EUR")} media={<Ring value={1204} of={1500} label="80% spent" />} />
+      <Section title="By kind" aside={<span className="pa-t-label">{when.month(Date.now())}</span>}>
+        <Bars items={bars} label="Food is over" />
+        <Spark values={[1, 3, 2]} label="Rising" />
+        <Trend series={series} label="Up" />
+      </Section>
+      <Facts items={[{ label: "Card", value: "Visa", icon: "credit-card" }, { label: "Saved", value: num.percent(0.2), icon: "piggy-bank" }]} />
+      <Callout tone="warning" icon="wallet" title="Food is over budget">{when.until(Date.now() + 3e5)}</Callout>
+      <Board label="Bills" columns={columns} onMove={() => {}} />
+      <Timeline label="History" items={items} />
+      <Month month={month} onMonth={setMonth} label="December" counts={{ "2026-12-19": 2 }} />
+    </Page>
+  );
+}
+`;
+    const r = check(code);
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([]);
+    for (const part of KIT_V25) expect(PARACHUTE_EXPORTS.has(part), part).toBe(true);
+    for (const t of ["BarItem", "BoardColumn", "BoardItem", "TimelineItem", "TrendSeries"]) expect(PARACHUTE_EXPORTS.has(t), t).toBe(true);
+    // what an AI reaches for instead is named, with the part to use
+    expect(said(check(`import { Alert } from "parachute";\nexport default () => <Alert />;`))).toMatch(/Callout/);
+    expect(said(check(`import { Kanban } from "parachute";\nexport default () => <Kanban />;`))).toMatch(/Board/);
+    expect(said(check(`import { LineChart } from "parachute";\nexport default () => <LineChart />;`))).toMatch(/Trend/);
+  });
+
   test("every part heading in APPLET_PARTS is synced into APPLET_PART_NAMES and passes checkAppletCode with zero false positives", () => {
-    const nonPartSections = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part"]);
+    const nonPartSections = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part", "Compose a screen", "Screens"]);
     const headings: string[] = [];
     for (const sec of APPLET_PARTS.split(/^## /m).slice(1)) {
       const title = sec.split("\n", 1)[0]!.trim();
@@ -374,7 +420,7 @@ describe("the app's own applets", () => {
     const sortedHeadings = [...new Set(headings)].sort();
     expect(sortedHeadings.length).toBeGreaterThanOrEqual(50);
     expect([...APPLET_PART_NAMES].sort()).toEqual(sortedHeadings);
-    for (const part of ["Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "useSettings", "useQueued", "settings", "Markdown", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark"]) {
+    for (const part of ["Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "useSettings", "useQueued", "settings", "Markdown", "Icon", "StatGrid", "Switch", "ChipGroup", "Split", "Mark", ...KIT_V25]) {
       expect(sortedHeadings, part).toContain(part);
     }
     // removed parts stay gone from both docs and checker

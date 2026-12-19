@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  assembleCatalogue,
+  callsFromGuide,
   diffSets,
   dtsExportsFromDts,
   exportsFromCodeCheck,
@@ -13,6 +15,7 @@ import {
   partNamesFromPartLevel,
   renderGenerated,
   runSelfCheck,
+  screensForCore,
 } from "./sync-applet-parts.ts";
 
 describe("scripts/sync-applet-parts.ts", () => {
@@ -44,6 +47,68 @@ describe("scripts/sync-applet-parts.ts", () => {
     expect(out).not.toContain("## Adding a part");
     expect(out).toContain("https://github.com/ParachuteComputer/parachute/blob/next/docs/WRITE-AN-APPLET.md#older-apps");
     expect(out).toContain("### Page");
+  });
+
+  test("forCore makes links to PARTS.md and SCREENS.md anchors in core's one text", () => {
+    const out = forCore("See [SCREENS.md](SCREENS.md), [Layout](SCREENS.md#layout), [the parts](PARTS.md) and [Page](PARTS.md#page); [LOOK.md](LOOK.md).\n");
+    expect(out).toBe(
+      "See [SCREENS.md](#compose-a-screen), [Layout](#layout), [the parts](#find-a-part) and [Page](#page); " +
+        "[LOOK.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/LOOK.md).\n",
+    );
+  });
+
+  // Kit v2.5: PARTS.md names the kit's calls in one line; their words are the guide's parts table, made from the same
+  // catalogue. Core's copy gives each its entry, so an AI still finds `when` and `toast` where it finds `Page`.
+  const GUIDE = [
+    "# Write an applet",
+    "",
+    "<!-- parts table: made from src/kit/catalogue.ts by `npm run catalogue`; don't edit between the marks -->",
+    "| Part | What it draws |",
+    "|---|---|",
+    "| `<Page title?>…</Page>` | The screen. ([example](PARTS.md#page)) |",
+    "| `toast(text, { error? }?)` | A short word after an action. |",
+    "| `useSaved(key, initial)` | Kept on this device. See [Saved state](#saved-state). |",
+    "| `num (.count, .money)` | Numbers (level 24): `\"all\" \\| \"none\"`. |",
+    "| `pa-actions`, `pa-grid` (class names) | Layout helpers. |",
+    "<!-- /parts table -->",
+    "",
+    "### Saved state",
+  ].join("\n");
+
+  test("callsFromGuide gives each call PART_LEVEL has its entry from the guide's table, and says which it lacks", () => {
+    const calls = callsFromGuide(GUIDE, ["toast", "useSaved", "num"]);
+    expect(calls).toStartWith("## Calls\n");
+    expect(calls).toContain("### toast\n\n`toast(text, { error? }?)`: A short word after an action.\n");
+    // a guide anchor names the guide; a table's escaped bar is a bar again
+    expect(calls).toContain("See [Saved state](WRITE-AN-APPLET.md#saved-state).");
+    expect(calls).toContain('`"all" | "none"`');
+    // the parts (<Page>) and the class names are not calls
+    expect(calls).not.toContain("### Page");
+    expect(calls).not.toContain("### pa-actions");
+    expect(partNamesFromMarkdown(calls)).toEqual(["num", "toast", "useSaved"]);
+    expect(() => callsFromGuide(GUIDE, ["toast", "when"])).toThrow(/no row for: when/);
+    expect(() => callsFromGuide("# no table", ["toast"])).toThrow(/could not find the parts table/);
+  });
+
+  test("screensForCore keeps SCREENS.md's sections under one heading, and its screens are not parts", () => {
+    const screens = screensForCore("# Compose a screen\n\n<!-- MADE FROM … -->\n\nHow the [parts](PARTS.md) make a screen.\n\n## Layout\n\n### pa-stack\n\n## Screens\n\n### Board\n\n```tsx\n<Page />\n```\n");
+    expect(screens).toStartWith("## Compose a screen\n\nHow the [parts](#find-a-part) make a screen.");
+    expect(screens).not.toContain("<!--");
+    expect(partNamesFromMarkdown(screens)).toEqual([]);
+  });
+
+  test("assembleCatalogue joins parts, calls and screens, and refuses a name with no entry or an entry with no name", () => {
+    const parts = "# The parts\n\n## Find a part\n\n- **Calls:** `toast`\n\n## The screen\n\n### Page\n\n**When.** A screen.\n";
+    const screens = "# Compose a screen\n\nIntro.\n\n## Screens\n\n### Tracker\n";
+    const level = (keys: string) => `export const PART_LEVEL = { ${keys} } as const;`;
+    const { md, partNames } = assembleCatalogue({ parts, screens, guide: GUIDE, partLevel: level("Page: 1, toast: 1") });
+    expect(partNames).toEqual(["Page", "toast"]);
+    expect(md.indexOf("### Page")).toBeLessThan(md.indexOf("## Calls"));
+    expect(md.indexOf("## Calls")).toBeLessThan(md.indexOf("## Compose a screen"));
+    expect(md).toContain("### Tracker");
+    // a call with no row in the guide, and a part PART_LEVEL doesn't have, are the app's pages drifting
+    expect(() => assembleCatalogue({ parts, screens, guide: GUIDE, partLevel: level("Page: 1, toast: 1, when: 1") })).toThrow(/no row for: when/);
+    expect(() => assembleCatalogue({ parts: `${parts}\n### Gallery\n`, screens, guide: GUIDE, partLevel: level("Page: 1, toast: 1") })).toThrow(/an entry PART_LEVEL lacks: \[Gallery\]/);
   });
 
   test("partNamesFromMarkdown extracts kit parts and skips Layout CSS classes", () => {
@@ -141,6 +206,8 @@ export const PARACHUTE_EXPORTS: ReadonlySet<string> = new Set([
     expect(parseCliArgs(["/app", "--sha", sha])).toEqual({ mode: "sync", app: "/app", sha });
     expect(parseCliArgs(["/app", "--check"])).toEqual({ mode: "check", app: "/app" });
     expect(parseCliArgs([])).toBeNull();
+    expect(parseCliArgs(["/app", "--sha", "04cad19d"])).toEqual({ mode: "sync", app: "/app", sha: "04cad19d" });
+    expect(parseCliArgs(["/app", "--sha", "04cad1"])).toBeNull();
     expect(parseCliArgs(["/app", "--sha", "not-a-sha"])).toBeNull();
     expect(parseCliArgs(["/app", "--check", "--sha", sha])).toBeNull();
     expect(parseCliArgs(["/app", "--unknown"])).toBeNull();

@@ -63,18 +63,19 @@ export const PARACHUTE_EXPORTS: ReadonlySet<string> = new Set([
   "storage", "techne", "theme", "vault", "VaultClient", "vaults", "voice",
   // types (applets/parachute.d.ts)
   "AggregateBucket", "AggregateQuery", "AggregateScalar", "AppletLink", "AppletLinkEnd", "AppletRecord", "AppletVault",
-  "AttachmentKind", "AttachOptions", "AttachSource", "ChipOption", "FieldFilter", "FieldItem", "IconName", "JobFields",
+  "AttachmentKind", "AttachOptions", "AttachSource", "BarItem", "BoardColumn", "BoardItem", "ChipOption", "FieldFilter",
+  "FieldItem", "IconName", "JobFields",
   "KeptFolderInfo", "KeptRecording", "LiveRecording", "MarkdownLinkRenderer", "MarkdownToken", "MarkdownTokenMatch",
   "MarkdownTokenRenderer", "PickedFile", "Queued", "ReadyContext", "RecordQuery", "SettingsOptions", "SettingsStore",
   "SignedEvent", "SkippedKeptFile", "StatItem", "TabItem", "TableColumn", "TableGroup", "TableRow", "TextWindow",
-  "Tone", "TranscribeProgress", "TranscribeStatus", "UploadManifest", "VaultInfo", "VaultsRecord",
+  "TimelineItem", "Tone", "TranscribeProgress", "TranscribeStatus", "TrendSeries", "UploadManifest", "VaultInfo", "VaultsRecord",
   "VaultTranscriptionInfo", "WhenYmd",
   // a default import is the whole kit
   "default",
 ]);
 
 /** The parts, for a message that names what to use instead. */
-const PARTS_HINT = "Page, List, Card, Button, Field, Write, Drawer, Tabs, Table, Empty, Loading, Problem";
+const PARTS_HINT = "Page, Section, Lead, List, Card, Button, Field, Write, Drawer, Tabs, Table, Empty, Loading, Problem";
 
 /** What an AI commonly imports that no applet has, with what to use instead. */
 const IMPORT_HINTS: Readonly<Record<string, string>> = {
@@ -105,11 +106,24 @@ const PART_HINTS: Readonly<Record<string, string>> = {
   Select: "Choice",
   Toggle: "Choice",
   Header: "Page",
+  Heading: "Section",
+  Hero: "Lead",
   Stat: "Figure",
+  Stats: "StatGrid",
   Progress: "Meter",
   ProgressBar: "Meter",
-  Alert: "Problem",
+  ProgressRing: "Ring",
+  CircularProgress: "Ring",
+  Alert: "Callout",
+  Banner: "Callout",
   ErrorMessage: "Problem",
+  Chart: "Bars",
+  BarChart: "Bars",
+  LineChart: "Trend",
+  Sparkline: "Spark",
+  Kanban: "Board",
+  Calendar: "Month",
+  DescriptionList: "Facts",
   Grid: "Table",
   ListItem: "List",
 };
