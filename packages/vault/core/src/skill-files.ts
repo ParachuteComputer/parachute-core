@@ -15,7 +15,10 @@ import { hasSkillType, skillName } from "./skills.ts";
 /** A record path's last segment as a skill name (`Skills/Brand Design` → `brand-design`); it lives in skills.ts now. */
 export { skillName };
 import { APPLET_PARTS } from "./applet-parts.generated.ts";
-import { appletExamples, appletRecipe, CHANGE_THE_LOOK_RECIPE, LIVE_PAGE_RECIPE, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
+import { appletExamples, appletRecipe, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, LIVE_PAGE_RECIPE, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
+
+/** How a recipe names another docs topic, which the skill holds as a file beside it. */
+const docsLink = (topic: string) => `\`docs {topic: "${topic}"}\``;
 
 /** Claude Code reads up to 100 skills per server and 100 KB per text file (code.claude.com/docs/en/mcp, 2026-11-24). */
 export const MAX_VAULT_SKILLS = 100;
@@ -256,8 +259,9 @@ ${pageOrApplet({ livePage: "[live-page.md](live-page.md)", applet: "[applet.md](
     "applet-parts.md": `# The parts an applet is built from\n\n${APPLET_PARTS}`,
     "applet-examples.md": `# Three applets to copy from\n\n${appletExamples({ parts: "[applet-parts.md](applet-parts.md)" })}`,
     "website.md": `# A standalone website on this vault\n\n${WEBSITE_RECIPE}`,
-    "change-the-look.md": `# Change the look\n\n${CHANGE_THE_LOOK_RECIPE}`,
-    "theme-and-looks.md": `# Theme materials and Looks\n\n${THEME_AND_LOOKS_RECIPE}`,
+    // the two look pages name each other as the files beside them here, as the docs tool's copies name topics
+    "change-the-look.md": `# Change the look\n\n${CHANGE_THE_LOOK_RECIPE.replaceAll(docsLink(BUILD_TOPICS.looks), "[theme-and-looks.md](theme-and-looks.md)")}`,
+    "theme-and-looks.md": `# Theme materials and Looks\n\n${THEME_AND_LOOKS_RECIPE.replaceAll(docsLink(BUILD_TOPICS.look), "[change-the-look.md](change-the-look.md)")}`,
   };
 }
 

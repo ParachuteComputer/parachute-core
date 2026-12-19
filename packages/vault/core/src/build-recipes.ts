@@ -628,6 +628,8 @@ type Client = { id: string; path: string; updatedAt: string | null; body?: strin
 type Session = { id: string; path: string; updatedAt: string | null; body?: string; fields?: { client?: string; date?: string; status?: string; followUp?: string; followUpDone?: boolean } };
 
 const nameOf = (path: string) => path.replace("Clients/", "");
+// a session names its client as written: "alice" is Alice's
+const same = (a: string | undefined, b: string) => (a ?? "").toLowerCase() === b.toLowerCase();
 const wordsOf = (body?: string) => (body ?? "").replace(/^#\\s+[^\\n]+\\n+/, "").trim();
 
 export default function PracticeDesk() {
@@ -675,8 +677,8 @@ export default function PracticeDesk() {
   const followUps = newest.filter((s) => s.fields?.followUp && !s.fields?.followUpDone);
   const client = clients.find((c) => c.id === open);
   const name = client ? nameOf(client.path) : "";
-  const theirs = newest.filter((s) => s.fields?.client === name);
-  const next = upcoming.find((s) => s.fields?.client === name);
+  const theirs = newest.filter((s) => same(s.fields?.client, name));
+  const next = upcoming.find((s) => same(s.fields?.client, name));
 
   return (
     <Page title="Practice Desk" wide onRefresh={load} aside={<Button kind="primary" icon="plus" onClick={() => logFor(name)}>Log a session</Button>}>
@@ -735,6 +737,8 @@ type Habit = { id: string; path: string; updatedAt: string | null; fields?: { do
 type Energy = "low" | "steady" | "bright";
 const DAY_MS = 86_400_000;
 const nameOf = (path: string) => path.replace("Habits/", "");
+// the ticked days, or none when the field holds something else (a field written by hand)
+const daysOf = (h: Habit) => (Array.isArray(h.fields?.doneDays) ? h.fields.doneDays : []);
 // the last n days as keys, oldest first: from today's noon, so a daylight-saving hour never lands two on one date
 const lastDays = (n: number) => {
   const noon = (when.parse(when.ymd())?.getTime() ?? Date.now()) + DAY_MS / 2;
@@ -761,7 +765,7 @@ export default function RhythmGrid() {
 
   const toggle = async (h: Habit) => {
     if (!h.updatedAt) return;
-    const was = h.fields?.doneDays ?? [];
+    const was = daysOf(h);
     const on = !was.includes(today);
     // a field's list holds 400 at most: keep the last year
     const doneDays = on ? [...was, today].slice(-366) : was.filter((d) => d !== today);
@@ -782,7 +786,7 @@ export default function RhythmGrid() {
   const checkIn = async () => {
     if (!line.trim()) return;
     try {
-      await vault.createRecord({ path: \`Checkins/\${when.stamp(Date.now())}\`, body: line.trim(), fields: { date: today, energy } });
+      await vault.createRecord({ path: \`Checkins/\${when.path(Date.now(), true)}\`, body: line.trim(), fields: { date: today, energy } });
       setLine("");
       toast("Kept");
     } catch { toast("Couldn't keep it", { error: true }); }
@@ -791,8 +795,8 @@ export default function RhythmGrid() {
   if (error) return <Page title="Rhythm"><Problem error={error} onRetry={load}>Couldn't read your habits.</Problem></Page>;
   if (!habits) return <Page title="Rhythm"><Loading /></Page>;
 
-  const done = habits.filter((h) => (h.fields?.doneDays ?? []).includes(today)).length;
-  const counts = lastDays(28).map((day) => habits.filter((h) => (h.fields?.doneDays ?? []).includes(day)).length);
+  const done = habits.filter((h) => daysOf(h).includes(today)).length;
+  const counts = lastDays(28).map((day) => habits.filter((h) => daysOf(h).includes(day)).length);
   return (
     <Page title="Rhythm" onRefresh={load}>
       <Lead kicker={when.date(Date.now())} title="Done today" value={\`\${done} of \${habits.length}\`} note="A tick keeps a streak going."
@@ -800,7 +804,7 @@ export default function RhythmGrid() {
       <Section title="Habits" aside={habits.length ? <Button small icon="plus" onClick={() => setAdding(true)}>Add</Button> : null}>
         {habits.length
           ? <List label="Today's habits" hideLabel rows={habits.map((h) => {
-              const days = new Set(h.fields?.doneDays ?? []);
+              const days = new Set(daysOf(h));
               const streak = streakOf(days);
               return { key: h.id, title: nameOf(h.path), meta: streak > 1 ? \`\${streak}-day streak\` : h.fields?.cue, check: days.has(today), done: days.has(today), onPress: () => toggle(h) };
             })} />

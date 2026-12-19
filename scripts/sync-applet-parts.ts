@@ -27,26 +27,47 @@ const JS_IDENT = /^[A-Za-z_$][\w$]*$/;
 
 /** Links between the app's pages that core's copy holds in one text: PARTS.md and SCREENS.md become anchors in it. */
 const IN_CATALOGUE: Readonly<Record<string, string>> = { "PARTS.md": "#find-a-part", "SCREENS.md": "#compose-a-screen" };
+const SECTION_NAME: Readonly<Record<string, string>> = { "PARTS.md": "Find a part", "SCREENS.md": "Compose a screen" };
 
 /** The app's page as an AI reads it here: no title (the channel gives one), no pictures or notes for the page's
- *  editors, links to a page core's copy holds as anchors in it, and links to the app's other files as addresses that
- *  open. */
-export function forCore(md: string): string {
+ *  editors, links to a page core's copy holds as anchors in it (a link named for the page is named for its section), and
+ *  links to the app's other files as addresses that open. `anchors` maps a `SCREENS.md#x` link to the anchor core's
+ *  copy gives it, where that differs (a screen's: {@link screensForCore}). */
+export function forCore(md: string, anchors: Readonly<Record<string, string>> = {}): string {
   return md
     .replace(/^# .*\n+/, "")
     .replace(/^<!--[\s\S]*?-->\n+/m, "")
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
     // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
     .replace(/^## Adding a part\n[\s\S]*?(?=^## |(?![\s\S]))/m, "")
-    .replace(/\]\((PARTS|SCREENS)\.md(#[^)]*)?\)/g, (_m, page: string, h?: string) => `](${h ?? IN_CATALOGUE[`${page}.md`]})`)
+    .replace(/\[([^\]]*)\]\(((?:PARTS|SCREENS)\.md)(#[^)]*)?\)/g, (_m, text: string, page: string, h?: string) => {
+      const to = h ? (anchors[`${page}${h}`] ?? h) : IN_CATALOGUE[page]!;
+      return `[${text === page ? SECTION_NAME[page] : text}](${to})`;
+    })
     .replace(/\]\((?!https?:|#|\/)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
     .trim() + "\n";
 }
 
+/** A heading's anchor, as the `docs` tool finds it (`section()` in core/src/docs-tool.ts). */
+export const slug = (s: string) => s.toLowerCase().replace(/[`*[\]()'’]/g, "").replace(/[^a-z0-9_]+/g, "-").replace(/^-|-$/g, "");
+
+/** Every heading of `md` outside code fences: its level, its text and the line it is on. */
+function headings(md: string): { level: number; text: string; line: number }[] {
+  const out: { level: number; text: string; line: number }[] = [];
+  let fence = false;
+  md.split("\n").forEach((l, line) => {
+    if (/^\s*(```|~~~)/.test(l)) fence = !fence;
+    const h = !fence && /^(#{1,6}) (.*)$/.exec(l);
+    if (h) out.push({ level: h[1]!.length, text: h[2]!.trim(), line });
+  });
+  return out;
+}
+
 /** The kit's calls from the guide's parts table (docs/WRITE-AN-APPLET.md, between its `parts table` marks, made from
  *  the catalogue), as a `## Calls` section with a `### <name>` entry each, in the table's order. `names` are the calls
- *  PART_LEVEL has and PARTS.md gives no entry; one the table lacks is an error (the app's pages have drifted). */
-export function callsFromGuide(guide: string, names: readonly string[]): string {
+ *  PART_LEVEL has and PARTS.md gives no entry; one the table lacks is an error (the app's pages have drifted). A call
+ *  whose anchor a part already has (`link` and `Link`) is headed `### link (call)`, so each keeps an anchor of its own. */
+export function callsFromGuide(guide: string, names: readonly string[], taken: ReadonlySet<string> = new Set()): string {
   const table = /<!-- parts table[^>]*-->\n([\s\S]*?)<!-- \/parts table -->/.exec(guide);
   if (!table) throw new Error("could not find the parts table (<!-- parts table … --> … <!-- /parts table -->) in docs/WRITE-AN-APPLET.md");
   const want = new Set(names);
@@ -59,26 +80,48 @@ export function callsFromGuide(guide: string, names: readonly string[]): string 
     found.add(name!);
     // a cell's own `|` is escaped in the table; its `#…` links are the guide's sections
     const words = what!.replace(/\\\|/g, "|").replace(/\]\(#([^)]+)\)/g, "](WRITE-AN-APPLET.md#$1)");
-    entries.push(`### ${name}\n\n\`${name}${rest}\`: ${words}\n`);
+    const heading = taken.has(slug(name!)) ? `${name} (call)` : name;
+    entries.push(`### ${heading}\n\n\`${name}${rest!.replace(/\\\|/g, "|")}\`: ${words}\n`);
   }
   const missing = names.filter((n) => !found.has(n));
   if (missing.length) throw new Error(`docs/WRITE-AN-APPLET.md's parts table has no row for: ${missing.join(", ")}`);
   return `## Calls\n\nWhat an applet calls from \`"parachute"\` beside the parts: each with what it does, and its level where it is newer than the floor ([Older apps](WRITE-AN-APPLET.md)).\n\n${entries.join("\n")}`;
 }
 
-/** SCREENS.md under the heading core's copy gives it: its title is `## Compose a screen`, its own sections follow. */
+/** SCREENS.md under the heading core's copy gives it: its title is `## Compose a screen` and its own sections sit one
+ *  level down inside it, so a link to the whole page reads all of it. Each screen is headed `<Name> screen`, since
+ *  some share a part's name (`Board`, `Record`) and the first heading of a name takes its anchor; its links follow. */
 export function screensForCore(md: string): string {
-  return forCore(md.replace(/^# .*\n+/, "## Compose a screen\n\n"));
+  return forCore(screensSource(md).md);
+}
+
+/** SCREENS.md with its headings moved down and its screens renamed, and the anchors that moved (`SCREENS.md#board` ->
+ *  `#board-screen`), for links to them from the app's other pages. */
+function screensSource(md: string): { md: string; anchors: Record<string, string> } {
+  const lines = md.replace(/^# .*\n+/, "# Compose a screen\n\n").split("\n");
+  const anchors: Record<string, string> = {};
+  let section = "";
+  for (const h of headings(lines.join("\n"))) {
+    if (h.level === 2) section = h.text;
+    const text = section === "Screens" && h.level === 3 ? `${h.text} screen` : h.text;
+    if (text !== h.text) anchors[`#${slug(h.text)}`] = `#${slug(text)}`;
+    lines[h.line] = `${"#".repeat(h.level + 1)} ${text}`;
+  }
+  const out = lines.join("\n").replace(/\]\((#[^)]+)\)/g, (m, h: string) => (anchors[h] ? `](${anchors[h]})` : m));
+  return { md: out, anchors: Object.fromEntries(Object.entries(anchors).map(([k, v]) => [`SCREENS.md${k}`, v])) };
 }
 
 /** Core's copy of the catalogue: the parts, the calls and the screens, as one text. Throws when the app's pages
- *  disagree with PART_LEVEL (a part or call with no entry, or an entry for a name it doesn't have). */
+ *  disagree with PART_LEVEL (a part or call with no entry, or an entry for a name it doesn't have), or when two
+ *  headings would share an anchor (the second could never be read on its own). */
 export function assembleCatalogue(pages: { parts: string; screens: string; guide: string; partLevel: string }): { md: string; partNames: string[] } {
-  const parts = forCore(pages.parts);
+  const screens = screensSource(pages.screens);
+  const parts = forCore(pages.parts, screens.anchors);
   const level = partNamesFromPartLevel(pages.partLevel);
   const drawn = new Set(partNamesFromMarkdown(parts));
-  const calls = callsFromGuide(pages.guide, level.filter((n) => !drawn.has(n)));
-  const md = `${parts}\n${forCore(calls)}\n${screensForCore(pages.screens)}`;
+  const taken = new Set(headings(parts).map((h) => slug(h.text)));
+  const calls = callsFromGuide(pages.guide, level.filter((n) => !drawn.has(n)), taken);
+  const md = `${parts}\n${forCore(calls, screens.anchors)}\n${forCore(screens.md)}`;
   const partNames = partNamesFromMarkdown(md);
   const drift = diffSets(level, partNames);
   if (drift.missing.length || drift.extra.length) {
@@ -87,6 +130,9 @@ export function assembleCatalogue(pages: { parts: string; screens: string; guide
         `no entry for: [${drift.missing.join(", ")}], an entry PART_LEVEL lacks: [${drift.extra.join(", ")}]`,
     );
   }
+  const seen = new Set<string>();
+  const twice = headings(md).map((h) => slug(h.text)).filter((a) => (seen.has(a) ? true : (seen.add(a), false)));
+  if (twice.length) throw new Error(`two headings in core's copy share an anchor: ${[...new Set(twice)].join(", ")}`);
   return { md, partNames };
 }
 

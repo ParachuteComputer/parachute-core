@@ -192,9 +192,12 @@ describe("when the site is down", () => {
     expect(((await tool.execute({ search: "looks materials" })) as { markdown: string }).markdown).toContain("`build/theme-and-looks`");
     // the catalogue's sections are one topic's anchors: the eight screens, one of them, the layout classes, a call
     for (const [anchor, start, has] of [
-      ["screens", "## Screens", "### Planner"],
-      ["tracker", "### Tracker", "<Ring"],
-      ["layout", "## Layout", "### pa-cols"],
+      ["screens", "### Screens", "#### Planner screen"],
+      ["tracker-screen", "#### Tracker screen", "<Ring"],
+      ["record-screen", "#### Record screen", "<Facts"],
+      ["record", "### Record", "**When.**"],
+      ["layout", "### Layout", "#### pa-cols"],
+      ["compose-a-screen", "## Compose a screen", "#### Form screen"],
       ["when", "### when", "`when.ymd()`"],
     ] as const) {
       const part = (await tool.execute({ topic: `build/components#${anchor}` })) as { markdown: string; page: string };

@@ -52,9 +52,11 @@ describe("scripts/sync-applet-parts.ts", () => {
   test("forCore makes links to PARTS.md and SCREENS.md anchors in core's one text", () => {
     const out = forCore("See [SCREENS.md](SCREENS.md), [Layout](SCREENS.md#layout), [the parts](PARTS.md) and [Page](PARTS.md#page); [LOOK.md](LOOK.md).\n");
     expect(out).toBe(
-      "See [SCREENS.md](#compose-a-screen), [Layout](#layout), [the parts](#find-a-part) and [Page](#page); " +
+      "See [Compose a screen](#compose-a-screen), [Layout](#layout), [the parts](#find-a-part) and [Page](#page); " +
         "[LOOK.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/LOOK.md).\n",
     );
+    // a screen's anchor in core's copy is not the part of the same name's
+    expect(forCore("A [Board](SCREENS.md#board) of [Boards](PARTS.md#board).\n", { "SCREENS.md#board": "#board-screen" })).toBe("A [Board](#board-screen) of [Boards](#board).\n");
   });
 
   // Kit v2.5: PARTS.md names the kit's calls in one line; their words are the guide's parts table, made from the same
@@ -69,6 +71,7 @@ describe("scripts/sync-applet-parts.ts", () => {
     "| `toast(text, { error? }?)` | A short word after an action. |",
     "| `useSaved(key, initial)` | Kept on this device. See [Saved state](#saved-state). |",
     "| `num (.count, .money)` | Numbers (level 24): `\"all\" \\| \"none\"`. |",
+    "| `useQueued(kind: \"a\" \\| \"b\")` | Queued. |",
     "| `pa-actions`, `pa-grid` (class names) | Layout helpers. |",
     "<!-- /parts table -->",
     "",
@@ -86,14 +89,22 @@ describe("scripts/sync-applet-parts.ts", () => {
     expect(calls).not.toContain("### Page");
     expect(calls).not.toContain("### pa-actions");
     expect(partNamesFromMarkdown(calls)).toEqual(["num", "toast", "useSaved"]);
+    // the signature's escaped bar is a bar again too: it is code an AI copies
+    expect(callsFromGuide(GUIDE, ["useQueued"])).toContain('`useQueued(kind: "a" | "b")`: Queued.');
+    // a call whose anchor a part has (`link` and `Link`) gets one of its own
+    expect(callsFromGuide(GUIDE, ["toast", "num"], new Set(["toast"]))).toContain("### toast (call)\n\n`toast(");
+    expect(partNamesFromMarkdown(callsFromGuide(GUIDE, ["toast"], new Set(["toast"])))).toEqual(["toast"]);
     expect(() => callsFromGuide(GUIDE, ["toast", "when"])).toThrow(/no row for: when/);
     expect(() => callsFromGuide("# no table", ["toast"])).toThrow(/could not find the parts table/);
   });
 
-  test("screensForCore keeps SCREENS.md's sections under one heading, and its screens are not parts", () => {
-    const screens = screensForCore("# Compose a screen\n\n<!-- MADE FROM … -->\n\nHow the [parts](PARTS.md) make a screen.\n\n## Layout\n\n### pa-stack\n\n## Screens\n\n### Board\n\n```tsx\n<Page />\n```\n");
+  test("screensForCore keeps SCREENS.md's sections inside one heading, and its screens are not parts", () => {
+    const screens = screensForCore("# Compose a screen\n\n<!-- MADE FROM … -->\n\nHow the [parts](PARTS.md) make a screen.\n\n## Layout\n\n### pa-stack\n\n## Screens\n\n| [Board](#board) |\n\n### Board\n\n```tsx\n# not a heading\n<Page />\n```\n");
     expect(screens).toStartWith("## Compose a screen\n\nHow the [parts](#find-a-part) make a screen.");
     expect(screens).not.toContain("<!--");
+    // its sections sit inside it (a link to the whole page reads all of it); a screen has an anchor no part has
+    expect(screens).toContain("\n### Layout\n\n#### pa-stack\n\n### Screens\n\n| [Board](#board-screen) |\n\n#### Board screen\n");
+    expect(screens).toContain("```tsx\n# not a heading\n");
     expect(partNamesFromMarkdown(screens)).toEqual([]);
   });
 
@@ -105,10 +116,15 @@ describe("scripts/sync-applet-parts.ts", () => {
     expect(partNames).toEqual(["Page", "toast"]);
     expect(md.indexOf("### Page")).toBeLessThan(md.indexOf("## Calls"));
     expect(md.indexOf("## Calls")).toBeLessThan(md.indexOf("## Compose a screen"));
-    expect(md).toContain("### Tracker");
+    expect(md).toContain("#### Tracker screen");
     // a call with no row in the guide, and a part PART_LEVEL doesn't have, are the app's pages drifting
     expect(() => assembleCatalogue({ parts, screens, guide: GUIDE, partLevel: level("Page: 1, toast: 1, when: 1") })).toThrow(/no row for: when/);
     expect(() => assembleCatalogue({ parts: `${parts}\n### Gallery\n`, screens, guide: GUIDE, partLevel: level("Page: 1, toast: 1") })).toThrow(/an entry PART_LEVEL lacks: \[Gallery\]/);
+    // two headings with one anchor: the docs tool could never read the second
+    expect(() => assembleCatalogue({ parts: `${parts}\n### Page\n`, screens, guide: GUIDE, partLevel: level("Page: 1, toast: 1") })).toThrow(/share an anchor: page/);
+    // a call named like a part keeps an anchor of its own
+    const named = assembleCatalogue({ parts: `${parts}\n### Toast\n\n**When.** Bread.\n`, screens, guide: GUIDE, partLevel: level("Page: 1, Toast: 1, toast: 1") });
+    expect(named.md).toContain("### toast (call)\n");
   });
 
   test("partNamesFromMarkdown extracts kit parts and skips Layout CSS classes", () => {

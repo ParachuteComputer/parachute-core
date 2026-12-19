@@ -139,7 +139,12 @@ describe("the applet recipe's parts and examples", () => {
   // its docs/THEME.md and docs/LOOK.md. The Look is written the way core takes it: no tag (core reserves `parachute…`).
   test("build/theme-and-looks is served on both channels, and its Look is a write the vault takes", async () => {
     expect(OFFLINE_PAGES[BUILD_TOPICS.looks]?.body).toBe(THEME_AND_LOOKS_RECIPE);
-    expect(pagesAndAppletsFiles()["theme-and-looks.md"]).toContain(THEME_AND_LOOKS_RECIPE);
+    // in the skill the two look pages are files beside each other, linked as files (as SKILL.md links them)
+    const skill = pagesAndAppletsFiles();
+    expect(skill["theme-and-looks.md"]).toContain("[change-the-look.md](change-the-look.md)");
+    expect(skill["change-the-look.md"]).toContain("[theme-and-looks.md](theme-and-looks.md)");
+    for (const f of ["theme-and-looks.md", "change-the-look.md"]) expect(skill[f], f).not.toMatch(/docs \{topic: "build\/(theme-and-looks|change-the-look)"\}/);
+    expect(skill["theme-and-looks.md"]).toContain(THEME_AND_LOOKS_RECIPE.slice(THEME_AND_LOOKS_RECIPE.indexOf("## Five Looks")));
     expect(CHANGE_THE_LOOK_RECIPE).toContain(`docs {topic: "${BUILD_TOPICS.looks}"}`);
     expect(CHANGE_THE_LOOK_RECIPE).toContain("`palette`");
     expect(CHANGE_THE_LOOK_RECIPE).toContain("`materials`");
@@ -160,9 +165,7 @@ describe("the applet recipe's parts and examples", () => {
     expect("tags" in look || "types" in look).toBe(false);
     expect(validateBuiltinRecord(theme, Object.fromEntries(Object.entries(look.fields).filter(([k]) => k !== "by"))).violations).toEqual([]);
     const store = new BunSqliteStore(new Database(":memory:"));
-    const tools = generateMcpTools(store);
-    tools.find((t) => t.name === "vault-info")!.execute = async () => ({ vault: "v" });
-    const surface = shapeRecordSurface(tools, { db: store.db, vaultName: "v" });
+    const surface = shapeRecordSurface(generateMcpTools(store), { db: store.db, vaultName: "v" });
     const call = (name: string, params: Record<string, unknown>) => surface.find((t) => t.name === name)!.execute(params) as Promise<any>;
     const made = await call("create-record", look);
     expect(made.warnings).toBeUndefined();
@@ -229,16 +232,16 @@ describe("the applet recipe's parts and examples", () => {
     // the kit's calls, which PARTS.md names without an entry since Kit v2.5, each have one from the guide's parts table
     const calls = APPLET_PARTS.slice(APPLET_PARTS.indexOf("## Calls\n"), APPLET_PARTS.indexOf("## Compose a screen\n"));
     for (const call of ["toast", "link", "useAttachments", "when", "num", "useSaved", "useSettings", "useQueued", "settings", "useTheme", "still", "voiceNote", "useTranscripts"]) {
-      expect(calls, call).toMatch(new RegExp(`### ${call}\\n\\n\`${call}[ (]`));
+      expect(calls, call).toMatch(new RegExp(`### ${call}( \\(call\\))?\\n\\n\`${call}[ (]`));
     }
     expect(entry("when")).toContain("`when.ymd()`");
     expect(entry("num")).toContain("num.money(x, currency)");
     // how parts make a whole screen: the layout classes and the eight screens (they were PARTS.md's before Kit v2.5)
     expect(APPLET_PARTS).toContain("## Compose a screen\n");
-    for (const cls of ["pa-actions", "pa-grid", "pa-stack", "pa-cluster", "pa-aside", "pa-cols", "pa-t", "pa-tight"]) expect(APPLET_PARTS, cls).toContain(`### ${cls}\n`);
-    const screens = APPLET_PARTS.slice(APPLET_PARTS.indexOf("## Screens\n"));
+    for (const cls of ["pa-actions", "pa-grid", "pa-stack", "pa-cluster", "pa-aside", "pa-cols", "pa-t", "pa-tight"]) expect(APPLET_PARTS, cls).toContain(`#### ${cls}\n`);
+    const screens = APPLET_PARTS.slice(APPLET_PARTS.indexOf("### Screens\n"));
     for (const name of ["Dashboard", "Tracker", "Board", "Collection", "Record", "Feed", "Planner", "Form"]) {
-      const at = screens.indexOf(`### ${name}\n`);
+      const at = screens.indexOf(`#### ${name} screen\n`);
       expect(at, name).toBeGreaterThan(0);
       expect(/```tsx\n[\s\S]*?\n<Page[\s\S]*?<\/Page>\n```/.test(screens.slice(at)), name).toBe(true);
     }
@@ -248,7 +251,11 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_PARTS).not.toContain("docs//");
     // a link to a page this copy holds is an anchor in it, and one that heading has; the app's other pages open
     const slug = (h: string) => h.toLowerCase().replace(/[`*[\]()'’]/g, "").replace(/[^a-z0-9_]+/g, "-").replace(/^-|-$/g, "");
-    const anchors = new Set([...APPLET_PARTS.matchAll(/^#{2,3} (.+)$/gm)].map((m) => slug(m[1]!)));
+    const heads = [...APPLET_PARTS.replace(/```[\s\S]*?```/g, "").matchAll(/^#{2,4} (.+)$/gm)].map((m) => slug(m[1]!));
+    const anchors = new Set(heads);
+    // and each heading's anchor is its own: `#board` is the part, `#board-screen` the screen, `#link-call` the call
+    expect(heads.filter((a, i) => heads.indexOf(a) !== i)).toEqual([]);
+    for (const a of ["board", "board-screen", "record", "record-screen", "link", "link-call"]) expect(anchors, a).toContain(a);
     for (const m of APPLET_PARTS.matchAll(/\]\(#([^)]+)\)/g)) expect(anchors, m[0]).toContain(m[1]!);
     for (const m of APPLET_PARTS.matchAll(/\]\((?!\/|#)([^)#]+)[^)]*\)/g)) expect(m[1]!, m[0]).toMatch(/^https:\/\/github\.com\/ParachuteComputer\/parachute\/blob\//);
     expect(APPLET_PARTS).not.toMatch(/\]\((?:PARTS|SCREENS)\.md/);
