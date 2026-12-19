@@ -48,16 +48,21 @@ export function forCore(md: string, anchors: Readonly<Record<string, string>> = 
   return lines.map((l, i) => (code[i] ? l : links(l, anchors))).join("\n").trim() + "\n";
 }
 
-/** For each line, whether it is code: a fence (``` or ~~~, indented or not) and what it holds, up to a closing fence of
- *  the same mark at least as long (so a ```` block can show a ``` one). */
+/** For each line, whether it is code: a fence (``` or ~~~, indented or not; "```js``` is …" is inline code, not one)
+ *  and what it holds, up to a closing fence of the same mark at least as long (so a ```` block can show a ``` one). A
+ *  fence never closed is an error: everything after it would silently be code. */
 function inCode(lines: string[]): boolean[] {
   let open: string | null = null;
-  return lines.map((l) => {
-    const mark = /^\s*(`{3,}|~{3,})/.exec(l)?.[1];
-    if (open === null) { if (mark) open = mark; return !!mark; }
-    if (mark && mark[0] === open[0] && mark.length >= open.length && /^\s*[`~]+\s*$/.test(l)) open = null;
+  const out = lines.map((l) => {
+    if (open === null) {
+      open = /^\s*(`{3,}(?=[^`]*$)|~{3,})/.exec(l)?.[1] ?? null;
+      return open !== null;
+    }
+    if (new RegExp(`^\\s*\\${open[0]}{${open.length},}\\s*$`).test(l)) open = null;
     return true;
   });
+  if (open !== null) throw new Error(`a code fence opened with ${open} is never closed`);
+  return out;
 }
 
 function links(md: string, anchors: Readonly<Record<string, string>>): string {
