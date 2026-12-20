@@ -997,7 +997,7 @@ How, and the five Looks the app carries: \`docs {topic: "${BUILD_TOPICS.looks}"}
 - A bespoke style for **one applet alone**: \`docs {topic: "${BUILD_TOPICS.applet}"}\` ("Your own style").
 - Different **screens** (the home screen, a vault, a note, Open with) or a different way of drawing the bar's places: a
   frame of their own (\`Parachute/Frame\`), not a theme: \`docs {topic: "${BUILD_TOPICS.frame}"}\`. Which places
-  are on the bar is their setup's \`bar\` (\`Parachute/Setups/<id>\`).
+  are on the bar is their setup's \`bar\` (\`Parachute/Setups/<slug>\`, older \`Parachute/Bundles/<slug>\`).
 - **Any CSS** beyond the keys above: a stylesheet in a Look, \`docs {topic: "${BUILD_TOPICS.looks}#a-stylesheet"}\`.
 `;
 
@@ -1153,9 +1153,8 @@ A frame is for arranging the app's own screens. Colours, type and spacing are th
 
 ## The recipe
 
-1. **Read what is there:** \`query-records { type: "parachute/frame", include_fields: true }\` in the home vault, and
-   \`{ id: "Parachute/Frame" }\` (an older vault's frame may carry only the tag \`parachute-frame\`). If a frame
-   comes back, change that one with \`update-record\` and \`if_updated_at\` (one frame per vault). If none does,
+1. **Read what is there:** \`query-records { type: "parachute/frame", include_fields: true }\` in the home vault. If a
+   frame comes back, change that one with \`update-record\` and \`if_updated_at\` (one frame per vault). If none does,
    start from the built-in frame: the person taps Settings → You → Frame → **Make this mine** (it copies the built-in
    frame in as \`Parachute/Frame\`), or you write one from its code,
    [src/frame/default-frame.tsx](https://github.com/ParachuteComputer/parachute/blob/next/src/frame/default-frame.tsx).
@@ -1178,7 +1177,7 @@ A frame is for arranging the app's own screens. Colours, type and spacing are th
 |---|---|
 | \`path\` | \`Parachute/Frame\`. Its files are records under it: \`Parachute/Frame/<name>\` |
 | \`extension\` | \`"tsx"\` (or \`"jsx"\`) |
-| \`types\` | \`["parachute/frame"]\` (an older vault names it with the tag \`parachute-frame\`) |
+| \`types\` | \`["parachute/frame"]\` (the app's older tag \`parachute-frame\` became this type when the vault moved to schema 34; write the type, never the tag) |
 | \`fields\` | \`change_note\`: one line on what this version changes. \`based_on\`, set by Make this mine: leave it as it is |
 | \`body\` | the module |
 
@@ -1345,8 +1344,8 @@ Three whole frames (a home dashboard, a grouped launcher with its own navigation
 - The way back is always theirs: Settings → You → Frame → **Use the built-in frame** (theirs stays in the vault), or
   deleting the record \`Parachute/Frame\`.
 
-The bar's places, the first screen and groups are the person's setup, not the frame: \`Parachute/Setups/<id>\`
-(\`docs {topic: "${BUILD_TOPICS.look}"}\` says how a setup takes its own look).
+The bar's places, the first screen and groups are the person's setup, not the frame: \`Parachute/Setups/<slug>\`
+(older \`Parachute/Bundles/<slug>\`; \`docs {topic: "${BUILD_TOPICS.look}"}\` says how a setup takes its own look).
 `;
 
 /** How to build a standalone OAuth website on a person's vault (`build/a-website`). */

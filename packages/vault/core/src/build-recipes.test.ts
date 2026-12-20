@@ -216,8 +216,7 @@ describe("the applet recipe's parts and examples", () => {
     expect(FRAME_RECIPE).toContain('"component:clock"');
     expect(FRAME_RECIPE).toMatch(/Applets, the Inbox and Settings stay the app's own/);
     expect(FRAME_RECIPE).toContain("useBar()");
-    // an older vault's frame may be tagged, not typed: the recipe reads the path too before it makes one
-    expect(FRAME_RECIPE).toContain('{ id: "Parachute/Frame" }');
+    // the frame is found and written by its type: core takes no `parachute-frame` tag (schema 34 made it the type)
 
     // its module compiles as the app compiles a frame, imports only what a frame may, exports the frame and a Bar,
     // keeps the app's routes and adds a page of its own
@@ -246,6 +245,8 @@ describe("the applet recipe's parts and examples", () => {
     expect(made.fields).toEqual(args.fields);
     const read = await call("query-records", { type: "parachute/frame", include_fields: true });
     expect((read.records ?? read).map((r: any) => r.path)).toEqual(["Parachute/Frame"]);
+    await expect(call("create-record", { ...args, path: "Frames/Tagged", types: undefined, tags: ["parachute-frame"], body: code })).rejects.toMatchObject({ error_type: "tag_kind" });
+    expect(FRAME_RECIPE).toContain("write the type, never the tag");
     store.db.close();
   });
 
