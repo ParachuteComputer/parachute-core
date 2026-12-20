@@ -284,7 +284,7 @@ steps, in this order:
 | a chart, a trend | \`Spark\` (a line in a row), \`Bars\` (amounts against each other or a limit), \`Ring\` (how far along), \`Trend\` (lines over time). Each says its finding in words (\`label\`) |
 | a status tag, a coloured label, a pill | \`<Tag tone="warning">Late</Tag>\` in a row's \`meta\` or \`aside\`, or \`under: "Late"\` across a row's foot. A tag is always a word: colour alone never carries meaning |
 | a progress bar | \`<Meter value={3} of={5} label="Stretch: 3 of 5" />\`, or a \`Ring\`, with the numbers in words beside it |
-| a board, kanban, columns | \`Board\` with \`onMove\` on \`<Page wide>\`; a card's \`onPress\` opens a \`Drawer\` with its \`Facts\` |
+| a board, kanban, columns | a \`plain\` \`Lead\` with how far along, then \`Board\` with \`onMove\` on \`<Page wide>\`; a card's \`onPress\` opens a \`Drawer\` with its \`Facts\` |
 | a list and a detail, a master-detail | \`Split\`: a \`List\` beside the record open from it on a computer, one at a time on a phone |
 | a record's facts | \`Facts\` to read them, \`Fields\` to change them where they stand |
 | a history, a log, a journal | \`Timeline\`, under a heading a day; \`Write\` to add one |
@@ -356,8 +356,9 @@ open …" instead of breaking. The highest level the applet uses is the one it s
   \`Empty\`'s \`title\` and \`action\`; a List row's \`done\`; \`Meter\`'s \`tone\`, \`limit\` and \`over\`; \`Figure\`'s
   \`plain\`; \`ChipGroup\`'s \`labelled\`; \`Choice\` with five to seven; the \`pa-stack\`, \`pa-cluster\`, \`pa-aside\`,
   \`pa-cols\` and \`pa-t-*\` classes.
-- **25:** \`Trend\`, \`Board\`, \`Timeline\` and \`Month\`, and the 85 icons by domain (\`wallet\` to \`heart-filled\`: an
-  older app draws nothing for them).
+- **25:** \`Trend\`, \`Board\`, \`Timeline\` and \`Month\`; \`Lead\`'s \`plain\` and \`Days\`' \`tone\`; \`when.monthShort\`,
+  \`.weekday\` and a bare \`when.stamp()\`; and the 85 icons by domain (\`wallet\` to \`heart-filled\`: an older app
+  draws nothing for them).
 - Earlier: \`Icon\`, \`StatGrid\`, \`Switch\`, \`ChipGroup\`, \`Split\` and \`Mark\` are 23; \`Attachments\` and the media
   parts 19; \`Figure\`, \`Tag\`, \`Meter\` and \`Row\` 12; \`Drawer\` 4; \`Table\` and \`Fields\` 3. Each part's level is
   beside it in ${links.parts}.
@@ -395,7 +396,8 @@ screen look like Parachute; these rules make it look made.
 5. **Use the width.** On a computer, put side by side what belongs together (\`Page wide\` with \`pa-aside\`, \`pa-cols\`,
    \`Split\` or \`Board\`). On a phone, one column, the action in reach.
 6. **Spend the accent once or twice:** the next thing to do (one \`primary\` button) and the one figure that matters. A
-   tone (\`success\`, \`warning\`, \`danger\`, \`info\`) means a status, never decoration.
+   tone (\`success\`, \`warning\`, \`danger\`, \`info\`) means a status, never decoration. Marks that aren't the point
+   take \`tone: "neutral"\` (\`Bars\`, \`Trend\`, \`Days\`, \`Month\`, \`Meter\`).
 7. **Design the empty screen:** say what this will become and give the one action that starts it (\`Empty\` with
    \`title\` and \`action\`).
 
@@ -406,7 +408,7 @@ the kit (${screens}); start from the nearest and change what is yours.
 |---|---|---|
 | Dashboard | "how am I doing" | \`Lead\` with a \`Ring\`, \`StatGrid\`, \`Bars\` in a \`Section\`, a short \`List\` of what needs you |
 | Tracker | habits, a log, a streak | \`Lead\` with a \`Ring\`, today's rows with \`check\` and \`done\`, \`Days\` |
-| Board | stages of work | \`ChipGroup\`, \`Board\` with \`onMove\`, a \`Drawer\` for a card |
+| Board | stages of work | a \`plain\` \`Lead\` (an opening with no box), \`ChipGroup\`, \`Board\` with \`onMove\`, a \`Drawer\` for a card |
 | Collection | recipes, books, places | \`Search\`, \`ChipGroup\`, \`Card\`s with \`onPress\` in \`pa-grid\`, \`Empty\` with an action |
 | Record | one thing in full | \`Split\`, its \`Note\`, \`Facts\`, a \`Timeline\` in a \`Section\` |
 | Feed | a journal, a room, notes over time | \`Write\`, a \`Timeline\` under a heading a day (\`Write dock\` on a screen of its own) |
@@ -472,7 +474,8 @@ roles) are there too, each with an example. Most of these parts are the app's le
   to 200 small objects of those, up to 24 keys each (\`ingredients: [{ name, qty, checked }]\`). No deeper than that: an
   object inside an object is refused (\`400\`, \`bad_params\`, naming the field). At most 50 fields, the lists of
   objects 64 KB together. An app from before Kit v2 takes only lists of up to 100 plain values.
-- **Dates:** show them with \`when\` (\`when.short(t)\`, \`when.day(t)\`, \`when.date(t)\`). A day as a key (a habit's
+- **Dates:** show them with \`when\` (\`when.short(t)\`, \`when.day(t)\`, \`when.date(t)\`, \`when.weekday(t)\`,
+  \`when.monthShort(t)\`: 25). A day as a key (a habit's
   check-in, a day's note) is \`when.ymd()\` (\`"2026-11-17"\`, the day where the person is; \`when.ymd(t)\` another's),
   never the UTC day \`toISOString().slice(0, 10)\` gives in the evening; dates of that shape compare as text. Never
   \`getFullYear\`, \`toLocaleDateString\` or \`Intl\`.
@@ -487,14 +490,14 @@ Draw the screen with these; they follow the person's theme (Light, Dark and Dayl
 |---|---|
 | \`<Page title onRefresh wide? aside?>\` | the screen. \`onRefresh\` is your load function: pull down to read again. \`wide\` for a board or columns; \`aside\` an action at the title's right |
 | \`<Section title note? aside?>\` | a titled group: the second level of type (level 24) |
-| \`<Lead title value? kicker? note? media? actions? />\` | the screen's one focal block: its figure or state in the display face, a \`Ring\` as \`media\` (level 24) |
+| \`<Lead title value? kicker? note? media? actions? plain? />\` | the screen's one focal block: its figure or state in the display face, a \`Ring\` as \`media\` (level 24); \`plain\` sets it on the page with no box (25) |
 | \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, under?, icon?, check?, done?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`under\` words across its foot for what wants the person ("Overdue"), \`check: false\` an empty circle to tick and \`true\` a tick, \`done\` struck through. A row with \`onPress\` is a button |
 | \`<Field label placeholder? action onAction />\` | one line to write on, with its button: \`onAction(text)\` on the button or Enter. It clears itself after |
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
 | \`<Empty title? action?>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet (what it will become, and the action that starts it), reading, and what went wrong with Try again |
 | \`<Card title onPress?>\`, \`<Tabs label tabs current onChange />\`, \`<Drawer open onClose title>\` | a block apart; places to switch between; a panel from the foot for a detail or a short form |
 | \`<StatGrid items />\`, \`<Figure label value />\`, \`<Facts items />\` | three or four figures in a strip (23); one figure (12); a record's facts to read (24) |
-| \`<Spark values label />\`, \`<Bars items label />\`, \`<Ring value of label />\`, \`<Trend series label />\` | a line in a row, amounts, how far along (24); lines over time (25). \`label\` says the finding in words |
+| \`<Spark values label />\`, \`<Bars items label format? />\`, \`<Ring value of label />\`, \`<Trend series label format? formatX? />\` | a line in a row, amounts, how far along (24); lines over time (25). \`label\` says the finding in words; \`format\` writes each figure, \`formatX\` each x under a \`Trend\`; a bar or line that isn't the point takes \`tone: "neutral"\` |
 | \`<Split list detail open />\`, \`<Board label columns onMove? />\`, \`<Timeline label items />\`, \`<Month month … />\` | a list and the record open from it (23); stages as columns, what happened day by day, a month to walk and pick from (25) |
 | \`<Callout tone? title?>\`, \`<Tag tone?>\`, \`<Meter value of label />\` | a note in the flow (24); a status as a word; how far along |
 | \`toast(text, { error? })\` | a short word after an action |

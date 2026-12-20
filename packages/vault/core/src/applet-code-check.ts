@@ -62,7 +62,7 @@ export const PARACHUTE_EXPORTS: ReadonlySet<string> = new Set([
   "onProps", "onQueued", "onReach", "onShown", "props", "reach", "ready", "saved", "services", "shown", "signal",
   "storage", "techne", "theme", "vault", "VaultClient", "vaults", "voice",
   // types (applets/parachute.d.ts)
-  "AggregateBucket", "AggregateQuery", "AggregateScalar", "AppletLink", "AppletLinkEnd", "AppletRecord", "AppletVault",
+  "AggregateBucket", "AggregateQuery", "AggregateScalar", "AppletLink", "AppletLinkEnd", "AppletRecord", "AppletTheme", "AppletVault",
   "AttachmentKind", "AttachOptions", "AttachSource", "BarItem", "BoardColumn", "BoardItem", "ChipOption", "FieldFilter",
   "FieldItem", "IconName", "JobFields",
   "KeptFolderInfo", "KeptRecording", "LiveRecording", "MarkdownLinkRenderer", "MarkdownToken", "MarkdownTokenMatch",

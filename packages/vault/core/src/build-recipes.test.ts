@@ -51,7 +51,7 @@ describe("the applet recipe's parts and examples", () => {
     for (const part of ["<Tag", "<Meter", "<Icon", "`Lead`", "`StatGrid`", "`Ring`", "`Board`", "`Split`", "`Timeline`", "`Month`", "`Facts`", "`Callout`"]) expect(look, part).toContain(part);
     // where it sends an AI to a newer part, it says what the record then needs; and no part of the kit is drawn by hand
     expect(look).toMatch(/- \*\*24:\*\* `Section`, `Lead`, `Callout`, `Facts`, `Spark`, `Bars`, `Ring`, `num`/);
-    expect(look).toMatch(/- \*\*25:\*\* `Trend`, `Board`, `Timeline` and `Month`, and the 85 icons/);
+    expect(look).toMatch(/- \*\*25:\*\* `Trend`, `Board`, `Timeline` and `Month`; `Lead`'s `plain`[\s\S]*`when.monthShort`,\s+`.weekday`[\s\S]*the 85 icons/);
     expect(look).not.toMatch(/figure set large|<svg|strokeWidth|KPI strip/i);
     // a Meter is drawn with its real props (value, of), never a max of its own
     for (const m of look.matchAll(/<Meter\b[^>]*>/g)) { expect(m[0]).toMatch(/\bof=/); expect(m[0]).not.toMatch(/\bmax=/); }
