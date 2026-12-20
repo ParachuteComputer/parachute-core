@@ -160,8 +160,7 @@ describe("the applet recipe's parts and examples", () => {
     const theme = BUILTINS.find((b) => b.type === "parachute/theme")!;
     expect(validateBuiltinRecord(theme, { look: "paper", palette: "gallery", ...materials })).toEqual({ violations: [], warnings: [] });
 
-    // its Look, written as it says through the vault's own record tools, lands with no warning; the tag it says not
-    // to add is refused
+    // its Look, written as it says through the vault's own record tools, lands with no warning
     const look = JSON.parse(/```json\ncreate-record (\{[\s\S]*?\n\})\n```/.exec(THEME_AND_LOOKS_RECIPE)![1]!);
     expect(look.path).toStartWith("Parachute/Looks/");
     expect("tags" in look || "types" in look).toBe(false);
@@ -217,6 +216,8 @@ describe("the applet recipe's parts and examples", () => {
     expect(FRAME_RECIPE).toContain('"component:clock"');
     expect(FRAME_RECIPE).toMatch(/Applets, the Inbox and Settings stay the app's own/);
     expect(FRAME_RECIPE).toContain("useBar()");
+    // an older vault's frame may be tagged, not typed: the recipe reads the path too before it makes one
+    expect(FRAME_RECIPE).toContain('{ id: "Parachute/Frame" }');
 
     // its module compiles as the app compiles a frame, imports only what a frame may, exports the frame and a Bar,
     // keeps the app's routes and adds a page of its own
