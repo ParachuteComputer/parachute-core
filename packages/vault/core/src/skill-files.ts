@@ -266,7 +266,7 @@ description: ${yamlString(
 
 ${pageOrApplet({ livePage: "[live-page.md](live-page.md)", applet: "[applet.md](applet.md)", website: "[website.md](website.md)", look: "[change-the-look.md](change-the-look.md)" })}`,
     "live-page.md": `# A live page on this vault\n\n${LIVE_PAGE_RECIPE}`,
-    "applet.md": `# An applet in the Parachute app\n\n${appletRecipe({ parts: "[applet-parts.md](applet-parts.md)", examples: "[applet-examples.md](applet-examples.md)" })}`,
+    "applet.md": `# An applet in the Parachute app\n\n${asSkillFile(appletRecipe({ parts: "[applet-parts.md](applet-parts.md)", examples: "[applet-examples.md](applet-examples.md)" }))}`,
     // the applet recipe's two companions (T-476; Aaron, 12-01): one place to look for every part, and whole applets
     // to copy from. The catalogue is the app's own, copied (applet-parts.generated.ts).
     "applet-parts.md": `# The parts an applet is built from\n\n${APPLET_PARTS}`,
