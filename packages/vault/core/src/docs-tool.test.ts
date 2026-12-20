@@ -190,6 +190,14 @@ describe("when the site is down", () => {
     expect(looks.markdown).toContain("Parachute/Looks/<Name>");
     expect(looks.note).toStartWith("Offline copy:");
     expect(((await tool.execute({ search: "looks materials" })) as { markdown: string }).markdown).toContain("`build/theme-and-looks`");
+    expect(((await tool.execute({ search: "stylesheet css" })) as { markdown: string }).markdown).toContain("`build/theme-and-looks`");
+    expect(((await tool.execute({ topic: "build/theme-and-looks#a-stylesheet" })) as { markdown: string }).markdown).toContain("fenced `css` blocks");
+    // T-1256 Slice 5: build/change-your-frame resolves offline and is found by what someone asks for
+    const frame = (await tool.execute({ topic: "build/change-your-frame" })) as { markdown: string; note: string };
+    expect(frame.markdown).toStartWith("# Change your frame");
+    expect(frame.markdown).toContain("Parachute/Frame");
+    expect(frame.note).toStartWith("Offline copy:");
+    expect(((await tool.execute({ search: "frame navigation" })) as { markdown: string }).markdown).toContain("`build/change-your-frame`");
     // the catalogue's sections are one topic's anchors: the eight screens, one of them, the layout classes, a call
     for (const [anchor, start, has] of [
       ["screens", "### Screens", "#### Planner screen"],

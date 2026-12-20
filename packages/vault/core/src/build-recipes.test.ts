@@ -3,7 +3,7 @@
 // the `docs` tool), and the three texts agree with each other.
 import { describe, expect, test } from "bun:test";
 import { APPLET_PART_NAMES, APPLET_PARTS, APPLET_PARTS_FROM } from "./applet-parts.generated.ts";
-import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
+import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, FRAME_RECIPE, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
 import { Database } from "bun:sqlite";
 import { BUILTINS, validateBuiltinRecord } from "./builtin-types.ts";
 import { generateMcpTools } from "./mcp.ts";
@@ -11,13 +11,14 @@ import { shapeRecordSurface } from "./mcp-surface.ts";
 import { BunSqliteStore } from "./store.ts";
 import { OFFLINE_PAGES } from "./docs-tool.ts";
 import { pagesAndAppletsFiles } from "./skill-files.ts";
+import { transform } from "sucrase";
 
 const partsIn = (code: string) => (/import\s*\{([^}]*)\}\s*from\s*"parachute"/.exec(code)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
 describe("the applet recipe's parts and examples", () => {
   test("the skill carries the catalogue and the examples, and the recipe links to both", () => {
     const files = pagesAndAppletsFiles();
-    expect(Object.keys(files).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "live-page.md", "theme-and-looks.md", "website.md"]);
+    expect(Object.keys(files).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "change-your-frame.md", "live-page.md", "theme-and-looks.md", "website.md"]);
     // T-798, T-800: the choosing page links its website and look recipes as files, not docs topics
     expect(files["SKILL.md"]).toContain("(website.md)");
     expect(files["SKILL.md"]).toContain("(change-the-look.md)");
@@ -172,8 +173,78 @@ describe("the applet recipe's parts and examples", () => {
     expect(made.warnings).toBeUndefined();
     expect(made.path).toBe(look.path);
     expect(made.fields).toEqual(look.fields);
-    await expect(call("create-record", { ...look, path: "Parachute/Looks/Tagged", tags: ["parachute-look"] })).rejects.toMatchObject({ error_type: "reserved_namespace" });
-    expect(THEME_AND_LOOKS_RECIPE).toMatch(/`parachute-look` is refused\s+\(`reserved_namespace`\)/);
+    // a Look is an ordinary record found by its folder (the app's pathPrefix "Parachute/Looks/"): no tag to add, no
+    // refusal to explain; its stylesheet rides in its body as a fenced css block
+    expect(made.body).toMatch(/^```css\n[^`]+\n```$/m);
+    const found = await call("query-records", { path_prefix: "Parachute/Looks/", include_fields: true });
+    expect((found.records ?? found).map((r: any) => r.path)).toEqual([look.path]);
+    expect(THEME_AND_LOOKS_RECIPE).toContain('query-records { path_prefix: "Parachute/Looks/"');
+    expect(THEME_AND_LOOKS_RECIPE).not.toContain("parachute-look");
+    expect(THEME_AND_LOOKS_RECIPE).not.toContain("reserved_namespace");
+    store.db.close();
+  });
+
+  // T-1256 Slice 4: a look's stylesheet, from the app's docs/THEME.md "The stylesheet": proposed as a Look, kept per
+  // device, never on the app's own surfaces, and what is cut
+  test("build/theme-and-looks says how a stylesheet is written, kept, bounded and cut", () => {
+    const sheet = THEME_AND_LOOKS_RECIPE.slice(THEME_AND_LOOKS_RECIPE.indexOf("## A stylesheet"), THEME_AND_LOOKS_RECIPE.indexOf("## What no look restyles"));
+    expect(sheet.length).toBeGreaterThan(500);
+    expect(sheet).toContain("fenced `css` blocks");
+    expect(sheet).toMatch(/```css\n[\s\S]+?\n```/);
+    for (const w of ["**Keep**", "Preview", "Off on this device", "Built-in look here", "Daylight", "Settings", "every card that asks"]) expect(sheet, w).toContain(w);
+    for (const cut of ["`url()`", "`data:`", "`image-set()`", "`@import`", "`@font-face`", "64 KB", "2,000 rules"]) expect(sheet, cut).toContain(cut);
+    expect(sheet).toContain("`!important`");
+    // the Look section points at it, and the docs anchor and the skill file's both find it
+    expect(THEME_AND_LOOKS_RECIPE).toContain("[A stylesheet](#a-stylesheet)");
+    expect(CHANGE_THE_LOOK_RECIPE).toContain(`docs {topic: "${BUILD_TOPICS.looks}#a-stylesheet"}`);
+    expect(pagesAndAppletsFiles()["change-the-look.md"]).toContain("[theme-and-looks.md#a-stylesheet](theme-and-looks.md#a-stylesheet)");
+  });
+
+  // T-1256 Slice 5: the frame, from the app's docs/CHANGE-YOUR-FRAME.md and docs/NAVIGATION.md
+  test("build/change-your-frame is served on both channels, and its frame is a record the vault takes", async () => {
+    expect(BUILD_TOPICS.frame).toBe("build/change-your-frame");
+    expect(OFFLINE_PAGES[BUILD_TOPICS.frame]?.body).toBe(FRAME_RECIPE);
+    const skill = pagesAndAppletsFiles();
+    expect(skill["change-your-frame.md"]).toContain(FRAME_RECIPE.slice(FRAME_RECIPE.indexOf("## The record"), FRAME_RECIPE.indexOf("## What `@parachute/frame` gives")));
+    expect(skill["change-your-frame.md"]).toContain("[change-the-look.md](change-the-look.md)");
+    expect(skill["change-your-frame.md"]).toContain("[applet.md](applet.md)");
+    expect(skill["change-the-look.md"]).toContain("[change-your-frame.md](change-your-frame.md)");
+    expect(skill["change-your-frame.md"]).not.toMatch(/docs \{topic: "build\//);
+    expect(CHANGE_THE_LOOK_RECIPE).toContain(`docs {topic: "${BUILD_TOPICS.frame}"}`);
+    // what an AI must keep: the routes, the Sheet, the imports a frame may take, the Bar's bounds, the /f/ pages
+    for (const route of ["`/applets`", "`/v/:vault`", "`/v/:vault/n/:id`", "`*`", "`<Sheet />`"]) expect(FRAME_RECIPE, route).toContain(route);
+    expect(FRAME_RECIPE).toContain("`/f/<slug>`");
+    expect(FRAME_RECIPE).toContain('"component:clock"');
+    expect(FRAME_RECIPE).toMatch(/Applets, the Inbox and Settings stay the app's own/);
+    expect(FRAME_RECIPE).toContain("useBar()");
+
+    // its module compiles as the app compiles a frame, imports only what a frame may, exports the frame and a Bar,
+    // keeps the app's routes and adds a page of its own
+    const code = /```tsx\n([\s\S]*?)\n```/.exec(FRAME_RECIPE)![1]!;
+    expect(() => transform(code, { transforms: ["typescript", "jsx"], jsxRuntime: "automatic", production: true })).not.toThrow();
+    const imports = [...code.matchAll(/^import [^;]* from "([^"]+)";$/gm)].map((m) => m[1]);
+    for (const from of imports) expect(["react", "react-dom", "react-dom/client", "react/jsx-runtime", "react-router", "@parachute/frame"], from!).toContain(from!);
+    expect(code).toMatch(/^export default function Frame\(/m);
+    expect(code).toMatch(/^export function Bar\(/m);
+    for (const route of ['"/applets"', '"/v/:vault"', '"/v/:vault/n/:id"', '"*"', '"/f/week"']) expect(code, route).toContain(`<Route path=${route}`);
+    expect(code.match(/<Sheet \/>/g)).toHaveLength(1);
+
+    // the record, written as it says through the vault's own tools, lands as a frame with no warning
+    const args = JSON.parse(/```json\ncreate-record (\{[\s\S]*?\n\})\n```/.exec(FRAME_RECIPE)![1]!);
+    expect(args.path).toBe("Parachute/Frame");
+    expect(args.types).toEqual(["parachute/frame"]);
+    expect("tags" in args).toBe(false);
+    const frame = BUILTINS.find((b) => b.type === "parachute/frame")!;
+    expect(validateBuiltinRecord(frame, args.fields)).toEqual({ violations: [], warnings: [] });
+    const store = new BunSqliteStore(new Database(":memory:"));
+    const surface = shapeRecordSurface(generateMcpTools(store), { db: store.db, vaultName: "v" });
+    const call = (name: string, params: Record<string, unknown>) => surface.find((t) => t.name === name)!.execute(params) as Promise<any>;
+    const made = await call("create-record", { ...args, body: code });
+    expect(made.warnings).toBeUndefined();
+    expect(made.types).toEqual(["parachute/frame"]);
+    expect(made.fields).toEqual(args.fields);
+    const read = await call("query-records", { type: "parachute/frame", include_fields: true });
+    expect((read.records ?? read).map((r: any) => r.path)).toEqual(["Parachute/Frame"]);
     store.db.close();
   });
 

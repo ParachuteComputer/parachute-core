@@ -25,6 +25,7 @@ export const BUILD_TOPICS = {
   examples: "build/applet-examples",
   look: "build/change-the-look",
   looks: "build/theme-and-looks",
+  frame: "build/change-your-frame",
   website: "build/a-website",
 } as const;
 
@@ -994,15 +995,17 @@ How, and the five Looks the app carries: \`docs {topic: "${BUILD_TOPICS.looks}"}
 ## One applet or different screens
 
 - A bespoke style for **one applet alone**: \`docs {topic: "${BUILD_TOPICS.applet}"}\` ("Your own style").
-- Different **screens and navigation** (vault list, note view, Open with): a custom frame (\`Parachute/Frame\`), not a theme.
+- Different **screens and navigation** (the home screen, a vault, a note, Open with, the bar's places): a frame of their
+  own (\`Parachute/Frame\`), not a theme: \`docs {topic: "${BUILD_TOPICS.frame}"}\`.
+- **Any CSS** beyond the keys above: a stylesheet in a Look, \`docs {topic: "${BUILD_TOPICS.looks}#a-stylesheet"}\`.
 `;
 
-/** The looks the app carries, a theme's materials, how an AI offers a whole Look without changing the person's, and
- *  what no look can restyle (`build/theme-and-looks`; T-1256, from the app's docs/THEME.md and docs/LOOK.md). A Look is
- *  written untagged: core reserves every `parachute…` name, so the app's `parachute-look` tag is refused here. */
+/** The looks the app carries, a theme's materials, how an AI offers a whole Look without changing the person's, its
+ *  stylesheet, and what no look can restyle (`build/theme-and-looks`; T-1256, from the app's docs/THEME.md and
+ *  docs/LOOK.md). A Look is an ordinary record in `Parachute/Looks/`: the folder makes it one, with no type or tag. */
 export const THEME_AND_LOOKS_RECIPE = `The person's look is one record, \`Parachute/Theme\` (changing it: \`docs {topic: "${BUILD_TOPICS.look}"}\`).
 This page is what sits around it: the five Looks the app carries, the materials a theme can set, how to offer a whole
-Look without changing theirs, and what no look can restyle.
+Look without changing theirs, a stylesheet of real CSS, and what no look can restyle.
 
 ## Five Looks
 
@@ -1057,8 +1060,10 @@ value has its own form; a value outside it is ignored without an error, and the 
 ## Offer a Look without changing theirs
 
 When the person wants to try a look, or you want to offer one, write it as a Look of its own instead of changing
-\`Parachute/Theme\`. They preview it on their device, where nothing changes until they tap **Keep**; Keep saves the look
-they had as \`Parachute/Looks/Previous\`, so one tap brings it back.
+\`Parachute/Theme\`. Writing it changes nothing on screen: the app offers it on the line above the bar (*Claude made a
+look: Harbor · Preview*) and under **Yours** in Settings → Look. They preview it on their own device, flip between
+**Mine** and **Preview** on any screen, and tap **Keep** or not; Keep saves the look they had as
+\`Parachute/Looks/Previous\`, so one tap brings it back.
 
 \`\`\`json
 create-record {
@@ -1071,19 +1076,55 @@ create-record {
     "density": "roomy",
     "materials": { "shadow": { "card": "0 1px 2px rgb(0 0 0 / 0.12), 0 10px 28px -12px rgb(0 0 0 / 0.4)" }, "texture": "grain" }
   },
-  "body": "A calm, dark blue look with soft depth."
+  "body": "A calm, dark blue look with soft depth.\\n\\n\`\`\`css\\n.pa-card { border-inline-start: 3px solid var(--accent); }\\n\`\`\`\\n"
 }
 \`\`\`
 
-- One record in their home vault at \`Parachute/Looks/<Name>\`: the last part of the path is the Look's name. The
-  theme's keys sit at the top of \`fields\`, the same keys as \`Parachute/Theme\`; \`by\` (40 characters at most) is who
-  made it, shown beside its name.
-- No type and no tag: names that start with \`parachute\` are reserved, and a tag such as \`parachute-look\` is refused
-  (\`reserved_namespace\`).
+- A Look is an ordinary record in their home vault at \`Parachute/Looks/<Name>\`, with no type and no tag: the folder
+  makes it a Look, and the last part of the path is its name. The app follows the folder live; you find the Looks
+  there with \`query-records { path_prefix: "Parachute/Looks/", include_fields: true }\`.
+- The theme's keys sit at the top of \`fields\`, the same keys as \`Parachute/Theme\`; \`by\` (40 characters at most) is
+  who made it, shown beside its name. Its stylesheet, if it has one, is in fenced \`css\` blocks in its body
+  ([A stylesheet](#a-stylesheet)), and is previewed and kept with it.
 - To change a Look you offered, read it and \`update-record\` with \`if_updated_at\`. Leave alone
   \`Parachute/Looks/Previous\` (the app's way back) and the Looks the person saved.
 - Tell them its name, and that they can preview it in Settings → Look, under Yours, and keep it or not. Write it into
   \`Parachute/Theme\` only when they ask you to make it theirs.
+
+## A stylesheet
+
+A Look, and \`Parachute/Theme\` itself, can carry real CSS: fenced \`css\` blocks in its body. The app joins the blocks
+in order; the words around them are for people and are ignored. A body with no \`css\` block has no stylesheet.
+
+\`\`\`css
+.pa-card { box-shadow: 0 1px 0 var(--line), 0 18px 40px -22px rgb(0 0 0 / .35); }
+.launcher-group { margin-block: 14px; }
+@keyframes settle { from { transform: translateY(6px); opacity: .85; } }
+.pa-list li { animation: settle var(--t-state) var(--ease-out) both; }
+\`\`\`
+
+- **Propose it as a Look.** A stylesheet runs on a device only while it is previewed there, or after the person taps
+  **Keep** there. One written straight into \`Parachute/Theme\` waits on every device: the line above the bar says *Your
+  look has changed* with **Preview**, and the device keeps drawing the look it kept. A kept sheet is held on the device
+  by its hash, so it works offline; **Off on this device** in Settings → Look turns it off there.
+- **Where it runs:** the frame's screens (the home screen, Applets, a vault, a note, Open with) and each applet's own
+  screen. Never in Daylight or under **Built-in look here**, and never on what the app keeps for itself: Settings,
+  the bar, the PIN, the idle lock, the update line and every card that asks the person something; not in an embed or
+  an applet's section in Settings.
+- **What it may do:** any CSS inside the frame: selectors, nesting, \`@media\`, \`@supports\`, \`@container\`,
+  \`@layer\`, \`@keyframes\`, \`@property\`, \`@starting-style\`, \`@scope\`. It wins over the kit and the frame's
+  screens; an applet's own CSS wins over it unless it says \`!important\`. The contrast clamp holds for the dials and
+  materials, not for what a stylesheet writes: its legibility is yours.
+- **What is cut:** anything that could load or send. \`url()\` (except a still \`data:\` image: JPEG, PNG, WebP or a
+  plain SVG), \`image()\`, \`image-set()\`, \`src()\`, \`element()\`, \`@import\`, \`@font-face\` (a look's fonts are
+  \`fonts\`), \`@namespace\`, \`@page\` and any other at-rule: the declaration holding one is cut, its neighbours stay.
+  A sheet over 64 KB or 2,000 rules, nested more than 64 deep, or whose braces, brackets or strings don't close is
+  refused whole, and Settings → Look says why.
+- **Still is still:** with reduce motion, on an e-paper screen, under a \`still\` theme or in Daylight, nothing a
+  stylesheet animates moves.
+- **While a stylesheet runs, the frame asks first** before a link out, a write or a save, on the app's own sheet.
+- Change colours with the dials (\`accent\`, \`colors\`), and write rules on the tokens (\`var(--accent)\`,
+  \`var(--surface)\`, \`var(--line)\`). Check it in light and dark, and know that Daylight draws without it.
 
 ## What no look restyles
 
@@ -1095,6 +1136,215 @@ theme, a frame or an applet.
 
 If a look ever makes the app hard to read: Settings → Look → **Built-in look here** draws the built-in look on that
 device until it is turned off; on the web, \`?look=built-in\` in the address does the same for one visit.
+`;
+
+/** How to change the person's frame (`build/change-your-frame`; T-1256, from the app's docs/CHANGE-YOUR-FRAME.md and
+ *  docs/NAVIGATION.md): the screens around their notes as one record, its files and components, pages of its own at
+ *  `/f/<slug>`, and its own navigation in the bounded `Bar` slot. Core types the record `parachute/frame`. */
+export const FRAME_RECIPE = `The **frame** is the screens around the person's notes in the Parachute app: the home screen, Applets, a vault, a
+note and **Open with…**. The app has a built-in frame. Theirs is **one record** in their home vault, \`Parachute/Frame\`:
+a TSX module that may have files beside it, import their components, add pages of its own and draw the navigation.
+Sign-ins, grants and approval cards stay the app's, and so do Applets, the Inbox and Settings: no frame can hide them.
+
+A frame is for arranging the app's own screens. Colours, type and spacing are the look
+(\`docs {topic: "${BUILD_TOPICS.look}"}\`); one new screen over their records is an applet
+(\`docs {topic: "${BUILD_TOPICS.applet}"}\`).
+
+## The recipe
+
+1. **Read what is there:** \`query-records { type: "parachute/frame", include_fields: true }\` in the home vault. If a
+   frame comes back, change that one with \`update-record\` and \`if_updated_at\` (one frame per vault). If none does,
+   start from the built-in frame: the person taps Settings → You → Frame → **Make this mine** (it copies the built-in
+   frame in as \`Parachute/Frame\`), or you write one from its code,
+   [src/frame/default-frame.tsx](https://github.com/ParachuteComputer/parachute/blob/next/src/frame/default-frame.tsx).
+2. **Write the module.** Its **default export is the frame**, a React component. It may import only \`react\`,
+   \`react-dom\`, \`react-dom/client\`, \`react/jsx-runtime\`, \`react-router\` and \`@parachute/frame\`, plus its own
+   files and the home vault's components ([Files and components](#files-and-components)). Keep the routes you don't
+   change: \`/applets\`, \`/v/:vault\`, \`/v/:vault/n/:id\` and \`*\`. Draw \`<Sheet />\` once.
+3. **Check it** where you can run the app's code: \`npx vite-node scripts/check-applet.ts --frame Frame.tsx\` in a
+   checkout of the app (its own files in \`Frame/\` beside it) says whether it compiles, has a frame to show, imports
+   only what a frame may, and draws the navigation. Everything \`@parachute/frame\` gives is typed in
+   [src/frame/parachute-frame.d.ts](https://github.com/ParachuteComputer/parachute/blob/next/src/frame/parachute-frame.d.ts).
+4. **Say what changed** in one plain line, \`change_note\` in its fields ("Added a week page"). The card shows it above
+   the code's diff.
+5. **Tell the person.** Nothing runs until they tap **Use it** on the card their app shows the next time it reads the
+   frame; where frames run sealed, they can **Preview it first**. You can't approve it for them.
+
+## The record
+
+| Part | What goes in it |
+|---|---|
+| \`path\` | \`Parachute/Frame\`. Its files are records under it: \`Parachute/Frame/<name>\` |
+| \`extension\` | \`"tsx"\` (or \`"jsx"\`) |
+| \`types\` | \`["parachute/frame"]\` (an older vault names it with the tag \`parachute-frame\`) |
+| \`fields\` | \`change_note\`: one line on what this version changes. \`based_on\`, set by Make this mine: leave it as it is |
+| \`body\` | the module |
+
+\`\`\`json
+create-record {
+  "path": "Parachute/Frame",
+  "extension": "tsx",
+  "types": ["parachute/frame"],
+  "fields": { "change_note": "A home screen of what changed lately, a week page, and the places by name" },
+  "body": "<the module below>"
+}
+\`\`\`
+
+The frame runs inside the app's router, so \`react-router\`'s \`Routes\`, \`Route\`, \`Link\`, \`useParams\` and
+\`useLocation\` work. It runs sealed: no network, no storage of its own, no reach into the app's page. It reads the
+person's vaults through \`@parachute/frame\` (read only), and it moves them only on a tap.
+
+\`\`\`tsx
+import { useEffect } from "react";
+import { Link, Route, Routes, useLocation } from "react-router";
+import { Card, closeSheet, Empty, installLongPress, Launcher, Loading, NoteRoute, noteHref, Sheet, titleOf, useBar, useHome, useVaultQuery, useVaults, VaultView } from "@parachute/frame";
+
+function Presses() {
+  const location = useLocation();
+  useEffect(() => installLongPress(), []);
+  useEffect(() => { closeSheet(); }, [location.key]);
+  return null;
+}
+
+function NoteRouteKeyed() {
+  const location = useLocation();
+  return <NoteRoute key={location.key} />;
+}
+
+/** Notes in the main vault changed since \`since\` (an ISO date), newest first. */
+function Changed({ since, limit }: { since?: string; limit: number }) {
+  const home = useVaults().find((v) => v.home) ?? null;
+  const read = useVaultQuery(home, (r) => r.queryNotes({ orderBy: "updated_at", sort: "desc", limit }), [home?.key, limit]);
+  if (!home || read.state === "loading") return <Loading />;
+  if (read.state === "error") return <p>{read.error}</p>;
+  const notes = read.data.filter((n) => !since || (n.updatedAt ?? n.createdAt) >= since);
+  if (notes.length === 0) return <Empty>Nothing changed.</Empty>;
+  return <ul>{notes.map((n) => <li key={n.id}><Link to={noteHref(home.key, n.id)}>{titleOf(n)}</Link></li>)}</ul>;
+}
+
+function Today() {
+  const { bar } = useHome();
+  return (
+    <main className="screen">
+      <h1>Today</h1>
+      <Card title="Lately"><Changed limit={8} /></Card>
+      <Card title="On your bar"><p>{bar.length} applets pinned. <Link to="/applets">All applets</Link> · <Link to="/f/week">This week</Link></p></Card>
+    </main>
+  );
+}
+
+function Week() {
+  const since = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  return (
+    <main className="screen">
+      <h1>This week</h1>
+      <Changed since={since} limit={50} />
+      <p><Link to="/">Back to today</Link></p>
+    </main>
+  );
+}
+
+/** The navigation: the bar's places, by name. Applets, the Inbox and Settings are drawn beside it by the app. */
+export function Bar() {
+  const bar = useBar();
+  if (!bar) return null;
+  const column = bar.layout === "column";
+  return (
+    <nav aria-label="Places" style={{ display: "flex", flexDirection: column ? "column" : "row", gap: 8, padding: 8, overflow: "auto" }}>
+      {bar.places.map((p) => (
+        <Link key={p.href} to={p.href} aria-current={p.current ? "page" : undefined} style={{ fontWeight: p.current ? 700 : 400, whiteSpace: "nowrap" }}>
+          {p.name}{p.count > 0 ? \` (\${p.count})\` : ""}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+export default function Frame() {
+  return (
+    <>
+      <Presses />
+      <Routes>
+        <Route path="/" element={<Today />} />
+        <Route path="/f/week" element={<Week />} />
+        <Route path="/applets" element={<Launcher />} />
+        <Route path="/v/:vault" element={<VaultView />} />
+        <Route path="/v/:vault/n/:id" element={<NoteRouteKeyed />} />
+        <Route path="*" element={<Today />} />
+      </Routes>
+      <Sheet />
+    </>
+  );
+}
+\`\`\`
+
+## Files and components
+
+- **Files of its own**, beside it: \`import { Week } from "./week"\` reads \`Parachute/Frame/week\` (TSX or JSX), and
+  \`import "./styles.css"\` reads the CSS record \`Parachute/Frame/styles\`. A name is lower-case letters, digits and
+  \`-\`, up to 40 characters; up to 24 files. Files may import each other and the runtime, not components.
+- **Components of the home vault:** \`import Clock from "component:clock"\` reads the component whose id is \`clock\`
+  from the main vault (its own, not a pointer to someone else's). A component may import only the runtime; up to 8.
+- Everything a frame imports is read with it and is **inside what the person approves**: a change to the frame, a file
+  or a component makes the card ask again, and says what changed.
+
+## Pages of its own: \`/f/<slug>\`
+
+A frame can add pages at \`/f/<slug>\`: one lower-case word, or words joined by \`-\` (\`/f/week\`,
+\`/f/reading-list\`). Add a \`<Route path="/f/week" … />\` and link to it; \`call("nav.go", { to: "/f/week" })\` works
+on a tap. A slug the app uses for itself (\`/f/settings\`, \`/f/applets\`, \`/f/inbox\` and the like) is refused, so a
+frame's page can never pass for one of the app's own screens.
+
+## Its own navigation: \`Bar\`
+
+Export a component named **\`Bar\`** from the frame's module and it draws the bar's places its own way, in a slot the
+app gives it:
+
+- It runs in a second sealed frame, in the box the places take: a strip at the foot on a phone, a column at the side
+  from 960 px. **Applets, the Inbox and Settings stay the app's own**, beside the slot and outside it, in the app's
+  look: it can't cover, move or remove them.
+- \`useBar()\` tells it what to draw: \`places\` (each with \`href\`, \`name\`, \`glyph\`, \`count\`, \`current\`, and
+  \`home\` or \`fresh\`), \`here\`, and \`layout\` (\`"strip"\` or \`"column"\`); null until the app has said. A
+  \`<Link to={place.href}>\` goes there on a tap, or to a page of the frame's own. That is all it can do: it reads no
+  vault, pins nothing, writes nothing and opens nothing outside the app.
+- If it throws, leaves its page or goes quiet for 10 seconds, the app's own places come back, and Settings → You →
+  Frame offers **Try its navigation again**. A frame without \`Bar\` keeps the app's own places.
+- The card tells the person **Draws your navigation.** for a frame that has one.
+- \`Bar\` *imported* from \`@parachute/frame\` is something else: a screen's top bar, with Back and a title.
+
+Whether every app gives a frame this slot is still to be decided: it is built, and waits on that decision. Offer
+the person their own navigation as something to try, not a promise.
+
+## What \`@parachute/frame\` gives
+
+- Screens: \`Launcher\` (Applets, \`/applets\`), \`NotesHome\`, \`VaultView\`, \`NoteRoute\` (key it by
+  \`location.key\`), \`NoteView { note?, above? }\`, \`NoVault\`, and \`Sheet\` (Open with…; draw it once) with
+  \`openSheet\`, \`closeSheet\` and \`installLongPress\`.
+- Reading: \`useVaults\`, \`useVault\`, \`useVaultQuery(vault, (reader) => …, deps)\` (\`{ state, data }\`),
+  \`readerFor\`, \`useApplets\`, \`useDefaults\`, \`useOpenWith\`, \`useHome\` (the bar's pins, the home applet, groups),
+  \`useShownAgain\`, and \`noteHref\`, \`titleOf\`, \`folderOf\`.
+- On a tap only: \`pinApplet\`, \`startApplet\`, and \`call(method, params)\` for anything else.
+- Inside your \`Bar\`: \`useBar\`.
+- The kit's parts (\`Note\`, \`Markdown\`, \`List\`, \`Card\`, \`Field\`, \`Empty\`, \`Page\`, \`Loading\`, \`Problem\`,
+  \`Button\` and the rest), in the person's look: \`docs {topic: "${BUILD_TOPICS.parts}"}\`.
+
+Three whole frames (a home dashboard, a grouped launcher with its own navigation, a reading-first note screen):
+[docs/CHANGE-YOUR-FRAME.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/CHANGE-YOUR-FRAME.md).
+
+## What the person sees, and the way back
+
+- A frame runs only once the app's self-test has passed on the device. The card says first **Can read all your
+  vaults.**, then the change note, **See code diff**, what changed in what it imports, and each file and component by
+  name. On a device that holds their key, **Use it** is a signed approval of that exact code.
+- **Preview it first**, where frames run sealed, runs it under the app's own line *Preview · not approved*: it can
+  read, to draw itself, and everything that moves or writes is refused.
+- If the frame stops with an error, the built-in one takes its place until its code changes, and Settings says what
+  it said. If only its \`Bar\` stops, only the navigation goes back to the app's own.
+- The way back is always theirs: Settings → You → Frame → **Use the built-in frame** (theirs stays in the vault), or
+  deleting the record \`Parachute/Frame\`.
+
+The bar's places, the first screen and groups are the person's setup, not the frame: \`Parachute/Setups/<id>\`
+(\`docs {topic: "${BUILD_TOPICS.look}"}\` says how a setup takes its own look).
 `;
 
 /** How to build a standalone OAuth website on a person's vault (`build/a-website`). */

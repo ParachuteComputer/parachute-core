@@ -26,7 +26,7 @@
  * the app's parts catalogue as one string), so the cloud door builds the same tool.
  */
 import { APPLET_PARTS } from "./applet-parts.generated.ts";
-import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
+import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, FRAME_RECIPE, LIVE_PAGE_RECIPE, pageOrApplet, THEME_AND_LOOKS_RECIPE, WEBSITE_RECIPE } from "./build-recipes.ts";
 
 /** The tool's shape: `McpToolDef` (mcp.ts) as far as this tool needs it, said here so this file imports nothing and
  *  a Worker that wants only the refusal half (Cloud's account door) doesn't pull the engine's SQLite types with it. */
@@ -460,8 +460,13 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   },
   [BUILD_TOPICS.looks]: {
     title: "Theme materials and Looks",
-    summary: "The five Looks the app carries, the materials a theme can set (corners, borders, shadows, type, motion, ground, texture), how to offer a whole Look in Parachute/Looks/ without changing theirs, and what no look restyles.",
+    summary: "The five Looks the app carries, the materials a theme can set (corners, borders, shadows, type, motion, ground, texture), how to offer a whole Look in Parachute/Looks/ without changing theirs, a stylesheet of real CSS (previewed, then kept per device), and what no look restyles.",
     body: THEME_AND_LOOKS_RECIPE,
+  },
+  [BUILD_TOPICS.frame]: {
+    title: "Change your frame",
+    summary: "Make the Parachute app's own screens (home, Applets, a vault, a note, Open with) yours: one Parachute/Frame record, its files and components, pages at /f/<slug>, and its own navigation in a Bar slot that never covers Applets, the Inbox or Settings.",
+    body: FRAME_RECIPE,
   },
   [BUILD_TOPICS.website]: {
     title: "Build a standalone website on a vault",
