@@ -1154,7 +1154,8 @@ A frame is for arranging the app's own screens. Colours, type and spacing are th
 ## The recipe
 
 1. **Read what is there:** \`query-records { type: "parachute/frame", include_fields: true }\` in the home vault. If a
-   frame comes back, change that one with \`update-record\` and \`if_updated_at\` (one frame per vault). If none does,
+   frame comes back, change that one with \`update-record\` and \`if_updated_at\` (one frame per vault; if
+   \`Parachute/Frame\` is taken by a record without the type, read it and ask the person). If none does,
    start from the built-in frame: the person taps Settings → You → Frame → **Make this mine** (it copies the built-in
    frame in as \`Parachute/Frame\`), or you write one from its code,
    [src/frame/default-frame.tsx](https://github.com/ParachuteComputer/parachute/blob/next/src/frame/default-frame.tsx).
@@ -1177,7 +1178,7 @@ A frame is for arranging the app's own screens. Colours, type and spacing are th
 |---|---|
 | \`path\` | \`Parachute/Frame\`. Its files are records under it: \`Parachute/Frame/<name>\` |
 | \`extension\` | \`"tsx"\` (or \`"jsx"\`) |
-| \`types\` | \`["parachute/frame"]\` (the app's older tag \`parachute-frame\` became this type when the vault moved to schema 34; write the type, never the tag) |
+| \`types\` | \`["parachute/frame"]\` (\`parachute-frame\` is this type's old name: write the type, never the tag) |
 | \`fields\` | \`change_note\`: one line on what this version changes. \`based_on\`, set by Make this mine: leave it as it is |
 | \`body\` | the module |
 
