@@ -43,7 +43,9 @@ makes, changes or deletes an applet, as with a skill.
 reaches the person's devices through the Parachute app, with a per-device choice of how much it shows.
 
 **Erasing a person.** `parachute user erase` (and `POST /account/delete` for someone erasing themselves) revokes the
-person's keys, deletes the vaults only they had, and clears their accounts, then checks each is gone. Details:
+person's keys, deletes the vaults they made that nobody else is a member of, and clears their accounts, then checks
+each is gone. A vault from before the box recorded who made it is kept unless an admin names it with `--also-vault`.
+Details:
 `docs/ERASING-A-PERSON.md`.
 
 **Also:** a device may choose a record's id (a ULID) so an app can save offline; import and export keep a note's body
@@ -64,12 +66,13 @@ Most people need to do nothing. If you wrote your own client, script or applet a
 - **A record id you send must be a ULID.** Leave `id` out to let the vault choose one.
 - **Lists stop at 1,000 per call.** A bigger `limit` gives 1,000 and a `limit_clamped` warning; page on with `cursor`.
   Paging by `offset` with a `limit` over 1,000 is refused.
-- **Built-in refusals are lowercase over REST:** `error_type: "builtin_class_forbidden"`, `"builtin_type_locked"`
-  and so on, as `/api/types` and the recipes say.
+- **Built-in types are locked.** A write that would change a built-in `parachute/…` type is refused over REST with a
+  lowercase `error_type` (`"builtin_class_forbidden"`, `"builtin_type_locked"` and so on), as `/api/types` and the
+  recipes say.
 - **Admin only:** writing an applet or a skill, and setting a vault's description (`update-vault`). A write key or a
   member is refused with a plain reason.
-- **`parachute/bundle` is now `parachute/setup`.** Writes and queries naming the old one still work, with a warning,
-  but records come back as `parachute/setup`.
+- **A setup is `parachute/setup`.** Writes and queries naming `parachute/bundle` (its name in some 0.9.1
+  prereleases) still work, with a warning, but records come back as `parachute/setup`.
 - **Transcription settings:** the engines are `local`, `http` (any OpenAI-compatible server) and `off`. The old
   `TRANSCRIPTION_PROVIDER`, `SCRIBE_URL` and `SCRIBE_AUTH_TOKEN` are read for this release only; `SCRIBE_TOKEN` and
   the hub's `--transcribe-key` are gone, as are the `transcribe-cpp`, `parakeet-mlx` and `onnx-asr` engines.
@@ -85,13 +88,13 @@ Most people need to do nothing. If you wrote your own client, script or applet a
 1. **Try it on a copy** while 0.9.0 keeps serving: `bunx @openparachute/core@latest upgrade --check`. It copies the
    home's databases to a scratch folder, runs the step and the schema move there, reports what it found and removes
    the copy. Your home doesn't change.
-2. **Move:** `parachute upgrade`, or by hand: `parachute stop`, `bun add -g @openparachute/core@latest`,
-   `parachute start`. Before the first command opens anything, 0.9.1 backs up every database beside the home (in
+2. **Move:** `parachute upgrade` (it installs 0.9.1 but doesn't restart the server), then `parachute restart`; or by
+   hand: `parachute stop`, `bun add -g @openparachute/core@latest`, `parachute start`. Before the first command opens anything, 0.9.1 backs up every database beside the home (in
    `parachute-upgrade/0.9.0-to-0.9.1-<time>/`) and records the step in `run/release.json`. It won't take the step
    while 0.9.0 still serves the home. The first open then moves each vault to schema 35 and re-indexes it once for
    search; on a large vault that first start takes longer.
 3. **Check:** `parachute status` and `curl -s http://127.0.0.1:1939/health` say 0.9.1, and `parachute backup status`
-   says when the first nightly backup ran.
+   says when the first backup ran.
 
 A host that runs Parachute inside its own app (`serve --embedded`) gets no upgrade backup: back the home up before you
 hand it to 0.9.1.
