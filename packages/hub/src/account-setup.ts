@@ -57,7 +57,7 @@
  * untouched — an invited user is never the earliest row). The shared-vault
  * shape is admin-authorized by construction: only a host:admin bearer can
  * mint an invite, and that same authority can already assign any user to any
- * vault via POST /api/users. The role ('read' or 'write') is enforced at
+ * vault via POST /api/users. The role ('read', 'member' or 'write') is enforced at
  * every mint chokepoint via `vaultVerbsForRole` and at the vault by
  * scope-guard.
  */
@@ -394,7 +394,8 @@ export async function handleAccountSetupPost(
     }
   } else if (invite.vaultName !== null) {
     // SHARED-VAULT invite: assign the redeemer to the admin's EXISTING vault
-    // at the invite's baked-in role ('read' or 'write') — no provisioning.
+    // at the invite's baked-in role ('read', 'member', or 'write' for an owner;
+    // a row is never reinterpreted) — no provisioning.
     // Admin-authorized by construction: only a host:admin bearer can mint an
     // invite, and that same authority can already assign any user to any
     // vault via POST /api/users; the invite packages that assignment as a

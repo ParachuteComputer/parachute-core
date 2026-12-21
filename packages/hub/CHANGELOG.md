@@ -8,6 +8,16 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Changed (shared-vault invites: "Read & write" no longer hides admin)
+- An invite to an existing vault (`POST /api/invites` with `provision_vault: false`) now defaults to `role: "member"`
+  (read and write, no admin) instead of `"write"`, which carries admin (`vaultVerbsForRole`). `"member"` joins
+  `"read"` and `"write"` as an accepted role; `"write"` stays allowed by name as the owner role (read, write and
+  admin). A provisioned-vault invite still defaults to, and requires, `"write"`. `issueInvite` takes the same default.
+  The admin app's "Read & write" option sends `member`; a third option, "Owner: read, write & admin", sends `write`;
+  invite rows, the live summary, the copied message and the redemption page call a `write` share owner access with
+  admin. Stored `invites` and `user_vaults` rows are not changed: a pending invite minted as `write` still redeems as
+  `write`.
+
 ## [0.9.1-pre.3] - 2026-12-18
 
 ### Added (T-1003: in-process key and revocation readers for `parachute serve`)

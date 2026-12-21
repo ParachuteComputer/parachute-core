@@ -67,8 +67,14 @@ export interface ApiInvitesDeps {
   now?: () => Date;
 }
 
-/** Roles an invite may grant. `'write'` = owner (full vault admin); `'read'` = read-only (shared). */
-const ALLOWED_ROLES = new Set(["read", "write"]);
+/**
+ * Roles an invite may grant (users.ts `vaultVerbsForRole`):
+ *   - `'read'`   read-only (shared vaults);
+ *   - `'member'` read + write, NO admin: the default for a shared vault ("Read & write");
+ *   - `'write'`  owner: read + write + admin (can re-share, reshape and mint admin tokens). Required for, and the
+ *                default of, a provisioned vault (its sole user); on a shared vault only when asked for by name.
+ */
+const ALLOWED_ROLES = new Set(["read", "member", "write"]);
 /** Cap an invite TTL so a typo can't mint a ~forever link. 90 days. */
 const MAX_INVITE_TTL_SECONDS = 90 * 24 * 60 * 60;
 /**
@@ -252,8 +258,8 @@ async function parseCreateBody(
     username = u.name;
   }
 
-  // role — default 'write' (owner).
-  let role = "write";
+  // role — default chosen below, once provision_vault is known.
+  let role: string | null = null;
   const rawRole = obj.role;
   if (rawRole !== undefined && rawRole !== null) {
     if (typeof rawRole !== "string" || !ALLOWED_ROLES.has(rawRole)) {
@@ -261,7 +267,8 @@ async function parseCreateBody(
         ok: false,
         status: 400,
         error: "invalid_request",
-        description: '"role" must be "read" or "write"',
+        description:
+          '"role" must be "read", "member" (read + write, no admin) or "write" (owner: read, write and admin)',
       };
     }
     role = rawRole;
@@ -286,6 +293,9 @@ async function parseCreateBody(
     }
     provisionVault = rawProvision;
   }
+  // A provisioned vault's sole user is its owner ('write'). Anyone joining an existing vault reads and writes
+  // as a 'member' unless the caller names 'write' (owner / admin) on purpose: admin is never hidden in a default.
+  if (role === null) role = provisionVault ? "write" : "member";
 
   // default_mirror — optional 'internal' | 'off'.
   let defaultMirror: string | null = null;
@@ -441,8 +451,8 @@ export async function handleCreateInvite(req: Request, deps: ApiInvitesDeps): Pr
   //      the redeemer is the vault's ONLY user, so a read-only sole user
   //      would leave the new vault permanently un-writable.
   //   2. provision_vault=false + vault_name — SHARED-VAULT invite: redemption
-  //      assigns the redeemer to the admin's EXISTING vault at `role` ('read'
-  //      or 'write'). The vault must exist NOW (services.json) — pinning a
+  //      assigns the redeemer to the admin's EXISTING vault at `role` ('read',
+  //      'member' (the default: read + write, no admin) or 'write' (owner, admin)). The vault must exist NOW (services.json) — pinning a
   //      nonexistent name is a typo, not a future reservation. Issuing is
   //      host:admin-gated, the same authority that can already assign any
   //      user to any vault via POST /api/users — the invite only packages
@@ -454,7 +464,7 @@ export async function handleCreateInvite(req: Request, deps: ApiInvitesDeps): Pr
     return jsonError(
       400,
       "invalid_request",
-      'a provisioned vault\'s sole user must hold write — use role "write", or share an existing vault (provision_vault=false + vault_name) for read-only access',
+      'a provisioned vault\'s sole user must be its owner — use role "write" (read, write and admin), or share an existing vault (provision_vault=false + vault_name) for "read" or "member" access',
     );
   }
 

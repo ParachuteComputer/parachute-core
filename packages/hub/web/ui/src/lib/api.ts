@@ -1363,7 +1363,10 @@ export interface CreateInviteInput {
   vault_name?: string | null;
   /** Pre-name the redeemer's username (enforced at redemption). */
   username?: string | null;
-  /** `'write'` (owner) | `'read'` (read-only; shared-vault invites only). */
+  /**
+   * `'write'` (owner: read, write & admin; the provisioned-vault default) | `'member'` (read & write, no admin; the
+   * shared-vault default) | `'read'` (read-only). `member` and `read` are for shared-vault invites only.
+   */
   role?: string;
   provision_vault?: boolean;
   default_mirror?: "internal" | "off" | null;

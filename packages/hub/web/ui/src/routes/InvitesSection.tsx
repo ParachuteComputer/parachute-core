@@ -7,7 +7,9 @@
  *   - "Create a new vault" (default) — the redeemer becomes owner of a
  *     freshly-provisioned vault (optionally pre-named by the admin).
  *   - "Share an existing vault" — the redeemer is assigned to one of this
- *     hub's existing vaults at the chosen role (read-only or read & write).
+ *     hub's existing vaults at the chosen role: read-only, read & write
+ *     (`member`, no admin), or owner (`write`: read, write & admin, so they
+ *     can also share and reshape it — offered only by name, never the default).
  *     This is the "give Jonathan read-only access to the vault I built for
  *     him" flow.
  *
@@ -49,12 +51,24 @@ type CreateState =
   | { kind: "error"; message: string };
 
 type AccessMode = "provision" | "share";
+type ShareRole = "read" | "member" | "write";
+
+/** How a shared invite's role reads. `write` carries admin (users.ts `vaultVerbsForRole`), so it says so. */
+function shareAccess(role: string): string {
+  if (role === "read") return "read-only";
+  if (role === "write") return "owner access (read, write & admin)";
+  if (role === "member") return "read & write access (no admin)";
+  return `no access (unknown role "${role}")`;
+}
 
 /** Human label for an invite row's access shape. */
 function accessLabel(inv: InviteListing): string {
   if (inv.provision_vault) return "owner (new vault)";
   if (inv.vault_name === null) return "account only";
-  return inv.role === "read" ? "read-only (shared)" : "read & write (shared)";
+  if (inv.role === "read") return "read-only (shared)";
+  if (inv.role === "write") return "owner: read, write & admin (shared)";
+  if (inv.role === "member") return "read & write (shared)";
+  return `unknown role "${inv.role}" (shared)`;
 }
 
 /** The fields that prefigure what a link does — shared by the live form preview and minted rows. */
@@ -81,8 +95,8 @@ function prefigSummary(p: Prefiguration): string {
     return `Creates ${who} + ${vault}, as owner.`;
   }
   if (p.vault_name === null) return `Creates ${who} with no vault access yet.`;
-  const access = p.role === "read" ? "read-only" : "read & write";
-  return `Creates ${who} with ${access} access to your existing vault "${p.vault_name}".`;
+  const access = p.role === "read" ? "read-only access" : shareAccess(p.role);
+  return `Creates ${who} with ${access} to your existing vault "${p.vault_name}".`;
 }
 
 /**
@@ -97,7 +111,7 @@ function inviteMessage(p: Prefiguration, url: string, expiresAt: string): string
       ? ` You'll get your own new vault ("${p.vault_name}").`
       : " You'll get your own new vault."
     : p.vault_name !== null
-      ? ` You'll get ${p.role === "read" ? "read-only" : "read & write"} access to the vault "${p.vault_name}".`
+      ? ` You'll get ${p.role === "read" ? "read-only access" : shareAccess(p.role)} to the vault "${p.vault_name}".`
       : "";
   const expires = new Date(expiresAt).toLocaleDateString();
   return `You're invited to my Parachute. Open this link to set your password and claim your account.${who}${access} The link works once and expires ${expires}: ${url}`;
@@ -110,7 +124,7 @@ export function InvitesSection({ hubOrigin }: { hubOrigin: string }) {
   const [mode, setMode] = useState<AccessMode>("provision");
   const [vaultName, setVaultName] = useState("");
   const [shareVault, setShareVault] = useState("");
-  const [shareRole, setShareRole] = useState<"read" | "write">("read");
+  const [shareRole, setShareRole] = useState<ShareRole>("read");
   const [knownVaults, setKnownVaults] = useState<string[]>([]);
   const [expiresDays, setExpiresDays] = useState("7");
   const [createSt, setCreateSt] = useState<CreateState>({ kind: "idle" });
@@ -219,8 +233,8 @@ export function InvitesSection({ hubOrigin }: { hubOrigin: string }) {
       <p className="muted">
         Generate a one-time, expiring link. The recipient opens it and picks their password — no
         admin-typed default password. Either provision them a new vault of their own, or share an
-        existing vault read-only or read &amp; write. Pre-naming the username makes the link a named
-        deliverable (the recipient can't change it).
+        existing vault read-only, read &amp; write, or as an owner who can also share it (admin).
+        Pre-naming the username makes the link a named deliverable (the recipient can't change it).
       </p>
 
       <form onSubmit={(e) => void onSubmit(e)} style={{ marginBottom: "1rem" }}>
@@ -275,14 +289,21 @@ export function InvitesSection({ hubOrigin }: { hubOrigin: string }) {
                   ))}
                 </select>
               </label>
-              <label className="field" style={{ flex: "0 0 9rem" }}>
+              <label className="field" style={{ flex: "0 0 14rem" }}>
                 <span className="field-label">Role</span>
                 <select
                   value={shareRole}
-                  onChange={(e) => setShareRole(e.target.value === "write" ? "write" : "read")}
+                  onChange={(e) =>
+                    setShareRole(
+                      e.target.value === "write" || e.target.value === "member"
+                        ? e.target.value
+                        : "read",
+                    )
+                  }
                 >
                   <option value="read">Read-only</option>
-                  <option value="write">Read &amp; write</option>
+                  <option value="member">Read &amp; write</option>
+                  <option value="write">Owner: read, write &amp; admin</option>
                 </select>
               </label>
             </>

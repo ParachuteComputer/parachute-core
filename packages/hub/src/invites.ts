@@ -78,7 +78,7 @@ export interface Invite {
    * or null when the redeemer picks their own. v13.
    */
   username: string | null;
-  /** `user_vaults.role` granted on redemption (`'write'` = owner). */
+  /** `user_vaults.role` granted on redemption: `'read'`, `'member'` (read + write) or `'write'` (owner, with admin). */
   role: string;
   /** Whether redemption provisions a NEW vault for the redeemer. */
   provisionVault: boolean;
@@ -223,7 +223,10 @@ export interface IssueInviteOpts {
    * pick their own. Caller validates the vocabulary + uniqueness.
    */
   username?: string | null;
-  /** `user_vaults` role granted on redemption. Default `'write'` (owner). */
+  /**
+   * `user_vaults` role granted on redemption. Default: `'write'` (owner, with admin) for a provisioned vault,
+   * `'member'` (read + write, no admin) otherwise. Stored as given, so a row minted as `'write'` redeems as `'write'`.
+   */
   role?: string;
   /** Provision a new vault on redemption. Default `true` (the primary flow). */
   provisionVault?: boolean;
@@ -266,10 +269,10 @@ export function issueInvite(db: Database, opts: IssueInviteOpts): IssuedInvite {
   const createdAt = now.toISOString();
   const ttl = opts.expiresInSeconds ?? DEFAULT_INVITE_TTL_SECONDS;
   const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
-  const role = opts.role ?? "write";
   const vaultName = opts.vaultName ?? null;
   const username = opts.username ?? null;
   const provisionVault = opts.provisionVault ?? true;
+  const role = opts.role ?? (provisionVault ? "write" : "member");
   const defaultMirror = opts.defaultMirror ?? null;
   const maxUses = opts.maxUses ?? 1;
   const vaultCapBytes = opts.vaultCapBytes ?? null;
