@@ -84,6 +84,52 @@ export function resolveHistoryPolicy(
   p.burst_window_seconds = Number.isFinite(burst) ? Math.floor(Math.min(86_400, Math.max(0, burst))) : DEFAULT_HISTORY_POLICY.burst_window_seconds;
   return p;
 }
+/** The policy a record with a history cap follows: the cap lowers the vault's ceiling, and its floor with it. */
+export function capHistoryPolicy(policy: HistoryPolicy, cap: number | null): HistoryPolicy {
+  if (cap === null) return policy;
+  return { ...policy, max_versions: Math.min(policy.max_versions, cap), min_versions: Math.min(policy.min_versions, cap) };
+}
+/**
+ * The policy for one record, given the vault's and each type's cap (schema-defaults.ts `historyCaps`). A cap applies
+ * only when every type on the record has one, and then the largest wins. A record with no type, or a deleted one
+ * (whose types are gone), follows the vault's.
+ */
+export function historyPolicyFor(db: Database, noteId: string, policy: HistoryPolicy, caps: ReadonlyMap<string, number>): HistoryPolicy {
+  if (caps.size === 0) return policy;
+  const types = db.prepare("SELECT type_name FROM record_types WHERE note_id = ?").all(noteId) as { type_name: string }[];
+  if (types.length === 0 || types.some((t) => !caps.has(t.type_name))) return policy;
+  return capHistoryPolicy(policy, Math.max(...types.map((t) => caps.get(t.type_name)!)));
+}
+/**
+ * The records that keep more versions than their types' cap allows, and by how many (`over`: what pruning would drop
+ * for the count; delete markers never count), most first. `typeNames` narrows it to records with one of those types,
+ * `noteId` to one record. Reads every version of the capped records, and nothing when no type has a cap.
+ */
+export function recordsOverHistoryCap(
+  db: Database,
+  policy: HistoryPolicy,
+  caps: ReadonlyMap<string, number>,
+  only?: { typeNames?: Iterable<string>; noteId?: string },
+): { note_id: string; over: number }[] {
+  if (caps.size === 0 || !policy.enabled || !historyTablesPresent(db)) return [];
+  const names = only?.typeNames ? [...only.typeNames] : [...caps.keys()];
+  return db
+    .prepare(
+      `WITH caps AS (SELECT json_extract(value, '$[0]') AS name, json_extract(value, '$[1]') AS cap FROM json_each(?1)),
+        capped AS (
+          SELECT rt.note_id, MIN(MAX(c.cap), ?2) AS keep FROM record_types rt LEFT JOIN caps c ON c.name = rt.type_name
+          WHERE rt.note_id IN (SELECT note_id FROM record_types WHERE type_name IN (SELECT value FROM json_each(?3)))
+            AND (?4 IS NULL OR rt.note_id = ?4)
+          GROUP BY rt.note_id HAVING COUNT(*) = COUNT(c.cap)
+        ),
+        ranked AS (
+          SELECT v.note_id, v.op, capped.keep, ROW_NUMBER() OVER (PARTITION BY v.note_id ORDER BY v.version_ix DESC) AS place
+          FROM capped JOIN note_versions v ON v.note_id = capped.note_id
+        )
+      SELECT note_id, COUNT(*) AS over FROM ranked WHERE place > keep AND op <> 'delete' GROUP BY note_id ORDER BY over DESC, note_id`,
+    )
+    .all(JSON.stringify([...caps]), policy.max_versions, JSON.stringify(names), only?.noteId ?? null) as { note_id: string; over: number }[];
+}
 export const VERSION_MAX_BYTES = 2_000_000;
 export interface PriorNoteRow {
   id: string;
@@ -346,23 +392,43 @@ export function pruneVersions(
       r.op !== "delete" &&
       (i >= policy.max_versions || r.superseded_at < cutoff),
   );
-  let versionsDeleted = 0,
-    blobsDeleted = 0;
+  let versionsDeleted = 0;
   for (const r of doomed)
     versionsDeleted += db
       .prepare("DELETE FROM note_versions WHERE note_id = ? AND version_ix = ?")
       .run(noteId, r.version_ix).changes;
-  for (const hash of new Set(
-    doomed.map((r) => r.content_hash).filter((h) => h !== null),
-  )) {
-    blobsDeleted += db
-      .prepare(
-        "DELETE FROM note_blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM note_versions WHERE content_hash = ?) AND NOT EXISTS (SELECT 1 FROM note_blobs WHERE delta_of = ?)",
-      )
-      .run(hash, hash, hash).changes;
-  }
+  const blobsDeleted = dropUnusedBlobs(db, doomed.map((r) => r.content_hash));
   if (refresh) refreshCompactState(db, noteId);
   return { versionsDeleted, blobsDeleted };
+}
+/**
+ * Delete the blobs among `hashes` that nothing uses any more, and return how many went. Blobs are shared by content, so
+ * a blob goes only when no version holds it and no other blob is a delta against it; a freed delta's base is then tried
+ * too (deltas are depth one), or a compacted base would be left behind with nothing pointing at it.
+ */
+function dropUnusedBlobs(db: Database, hashes: Iterable<string | null>): number {
+  const baseOf = db.prepare("SELECT delta_of FROM note_blobs WHERE hash = ?");
+  const drop = db.prepare(
+    "DELETE FROM note_blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM note_versions WHERE content_hash = ?) AND NOT EXISTS (SELECT 1 FROM note_blobs WHERE delta_of = ?)",
+  );
+  let blobsDeleted = 0;
+  let wave = [...new Set(hashes)].filter((h) => h !== null);
+  // Bounded like gcBlobs: two waves suffice at depth one; four even in a corrupt chain.
+  for (let pass = 0; pass < 4 && wave.length > 0; pass++) {
+    const next = new Set<string>();
+    for (const hash of wave) {
+      const row = baseOf.get(hash) as { delta_of: string | null } | null;
+      if (!row) continue;
+      drop.run(hash, hash, hash);
+      // Counted by looking, not by `.changes`: under Bun 1.4 this DELETE, when it removed nothing, reported the
+      // previous statement's count, which overstated blobs_deleted.
+      if (baseOf.get(hash)) continue;
+      blobsDeleted++;
+      if (row.delta_of) next.add(row.delta_of);
+    }
+    wave = [...next];
+  }
+  return blobsDeleted;
 }
 export function gcBlobs(db: Database): { blobsDeleted: number } {
   let blobsDeleted = 0;
@@ -522,9 +588,7 @@ export function eraseHistory(
   });
 }
 /**
- * Delete every version of one note, its compaction state, and the blobs only those versions used (T-412). Blobs are
- * shared by content, so a blob goes only when no other version holds it and no other blob is a delta against it; a
- * freed delta's base is then tried too (deltas are depth one). Reads grow with this note's history, not with the
+ * Delete every version of one note, its compaction state, and the blobs only those versions used (T-412). Reads grow with this note's history, not with the
  * vault's, unlike {@link gcBlobs}, which {@link eraseHistory} still runs (it also sweeps orphans other paths left).
  * Call inside a transaction.
  */
@@ -537,27 +601,7 @@ export function eraseNoteVersions(
     .all(noteId) as { content_hash: string }[]).map((r) => r.content_hash);
   const versionsDeleted = db.prepare("DELETE FROM note_versions WHERE note_id = ?").run(noteId).changes;
   db.prepare("DELETE FROM history_compact_state WHERE note_id=?").run(noteId);
-  const baseOf = db.prepare("SELECT delta_of FROM note_blobs WHERE hash = ?");
-  const drop = db.prepare(
-    "DELETE FROM note_blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM note_versions WHERE content_hash = ?) AND NOT EXISTS (SELECT 1 FROM note_blobs WHERE delta_of = ?)",
-  );
-  let blobsDeleted = 0;
-  let wave = [...new Set(hashes)];
-  // Bounded like gcBlobs: two waves suffice at depth one; four even in a corrupt chain.
-  for (let pass = 0; pass < 4 && wave.length > 0; pass++) {
-    const next = new Set<string>();
-    for (const hash of wave) {
-      const row = baseOf.get(hash) as { delta_of: string | null } | null;
-      if (!row) continue;
-      drop.run(hash, hash, hash);
-      // Counted by looking, not by `.changes`: under Bun 1.4 this DELETE, when it removed nothing, reported the
-      // previous statement's count, which overstated blobs_deleted.
-      if (baseOf.get(hash)) continue;
-      blobsDeleted++;
-      if (row.delta_of) next.add(row.delta_of);
-    }
-    wave = [...next];
-  }
+  const blobsDeleted = dropUnusedBlobs(db, hashes);
   return { versionsDeleted, blobsDeleted };
 }
 /** One deleted note that still has history: what `GET /history/deleted` lists. */
@@ -769,6 +813,8 @@ export interface CompactSummary {
   bytes_before: number;
   bytes_after: number;
   remaining_candidates: number;
+  /** Records still holding more versions than their types' history cap allows. Repeat the call until it is 0. */
+  remaining_over_limit: number;
   duration_ms: number;
   stopped_by: "complete" | "budget" | "max_notes" | "disabled";
 }
@@ -872,25 +918,58 @@ function enforceByteCeiling(db: Database, noteId: string, policy: HistoryPolicy)
     if (!victim)
       break;
     dropped += db.prepare("DELETE FROM note_versions WHERE note_id = ? AND version_ix = ?").run(noteId, victim.version_ix).changes;
-    db.prepare("DELETE FROM note_blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM note_versions WHERE content_hash = ?) AND NOT EXISTS (SELECT 1 FROM note_blobs WHERE delta_of = ?)").run(victim.content_hash, victim.content_hash, victim.content_hash);
+    dropUnusedBlobs(db, [victim.content_hash]);
   }
   return dropped;
 }
+/**
+ * One maintenance pass, within a time and a record budget. First the types' history caps (`caps`): records written
+ * before their type had one are trimmed to it, at most `maxNotes` a pass, each in its own transaction, so a stopped
+ * pass is picked up by the next. Then compaction, when it is on. Trimmed versions count in `versions_dropped`.
+ */
 export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
   noteId?: string;
   budgetMs?: number | null;
   maxNotes?: number | null;
-}): CompactSummary {
-  const result: CompactSummary = { notes_scanned: 0, notes_compacted: 0, notes_failed: 0, blobs_deltified: 0, versions_dropped: 0, bytes_before: 0, bytes_after: 0, remaining_candidates: 0, duration_ms: 0, stopped_by: "complete" };
-  if (!historyTablesPresent(db) || !policy.enabled || !policy.compact_enabled)
+}, caps: ReadonlyMap<string, number> = new Map()): CompactSummary {
+  const result: CompactSummary = { notes_scanned: 0, notes_compacted: 0, notes_failed: 0, blobs_deltified: 0, versions_dropped: 0, bytes_before: 0, bytes_after: 0, remaining_candidates: 0, remaining_over_limit: 0, duration_ms: 0, stopped_by: "complete" };
+  if (!historyTablesPresent(db) || !policy.enabled)
     return { ...result, stopped_by: "disabled" };
+  const started = performance.now();
+  const over = recordsOverHistoryCap(db, policy, caps, { noteId: opts?.noteId });
+  result.remaining_over_limit = over.length;
   const budget = opts?.budgetMs === undefined ? policy.compact_budget_ms : opts.budgetMs;
   const max = opts?.maxNotes === undefined ? policy.compact_max_notes : opts.maxNotes;
   if (max !== null && max <= 0)
     return { ...result, stopped_by: "max_notes" };
   if (budget !== null && budget <= 0)
     return { ...result, stopped_by: "budget" };
-  const started = performance.now();
+  let trimmed = 0;
+  for (const { note_id } of over) {
+    if (max !== null && trimmed >= max) {
+      result.stopped_by = "max_notes";
+      break;
+    }
+    // Always trim one, so repeated calls end however small the budget. A record that can't be trimmed doesn't count (up
+    // to 20 of them), or it would hold up the rest on every call.
+    if ((trimmed > 0 || result.notes_failed >= 20) && budget !== null && performance.now() - started >= budget) {
+      result.stopped_by = "budget";
+      break;
+    }
+    try {
+      result.versions_dropped += transaction(db, () => pruneVersions(db, note_id, historyPolicyFor(db, note_id, policy, caps))).versionsDeleted;
+      result.remaining_over_limit--;
+      trimmed++;
+    }
+    catch (err) {
+      result.notes_failed++;
+      console.warn("[history] trimming to the type's cap failed", note_id, err);
+    }
+  }
+  if (!policy.compact_enabled) {
+    result.duration_ms = performance.now() - started;
+    return result.stopped_by === "complete" ? { ...result, stopped_by: "disabled" } : result;
+  }
   const predicate = `refused=0 AND ((live>0 AND versions >= ? AND stored > ? * MAX(live,1)) OR (? IS NOT NULL AND stored > ?))`;
   const args = [policy.compact_min_versions, policy.compact_ratio, policy.max_bytes_per_note, policy.max_bytes_per_note];
   const total = opts?.noteId !== undefined ? 1 : (db.prepare(`SELECT COUNT(*) AS n FROM history_compact_state WHERE ${predicate}`).get(...args) as { n: number }).n;
@@ -909,7 +988,7 @@ export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
     }
     result.notes_scanned++;
     try {
-      const r = compactNote(db, candidate.note_id, policy);
+      const r = compactNote(db, candidate.note_id, historyPolicyFor(db, candidate.note_id, policy, caps));
       if (r.blobs_deltified || r.versions_dropped)
         result.notes_compacted++;
       result.blobs_deltified += r.blobs_deltified;

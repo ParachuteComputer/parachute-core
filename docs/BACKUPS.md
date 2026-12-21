@@ -101,6 +101,8 @@ the home's own disk.
   and a `WARNING` line), and warns about each registered vault whose `vault.db` is missing. Kept snapshots age out
   normally once a backup holds the vault whole again. If the loss was on purpose (a vault you emptied or removed),
   delete the kept snapshot's folder under `snapshots/` by hand to let it go sooner.
+- **A history cap reaches new snapshots only.** Versions trimmed by a type's `max_versions` are gone from the vault, and
+  so from every snapshot taken after. Snapshots taken before still hold them until retention removes those.
 - **One at a time.** A lock in the folder stops two backups from running into it at once. A second one does nothing,
   says so, records nothing and exits 75. What a run cut short leaves (a half snapshot, a half-copied file) is removed
   by the next one.

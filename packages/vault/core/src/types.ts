@@ -822,9 +822,11 @@ export interface Store {
       relationships?: TagRelationshipMap | null;
       parent_names?: string[] | null;
       hidden?: boolean;
+      /** How many past versions each record of the type keeps; null takes the cap off. Setting one deletes nothing. */
+      max_versions?: number | null;
       kind?: "type" | "tag";
     },
-  ): Promise<TagRecord>;
+  ): Promise<TagRecord & { /** With `max_versions` in the patch: what is over it now. */ over_limit?: { records: number; versions: number } }>;
 
   /**
    * Conformance check (vault#283) — count existing notes carrying `tag`

@@ -80,6 +80,17 @@ function ensureTagCreators(db: Database): void {
   }
 }
 
+/**
+ * A type's history cap: `types.max_versions`, how many past versions each of its records keeps (NULL: the vault's own
+ * setting). Additive with no schema number, like ensureTagCreators: an older engine ignores the column and keeps the
+ * vault's setting for every record.
+ */
+function ensureTypeHistoryCap(db: Database): void {
+  if (hasTable(db, "types") && !hasColumn(db, "types", "max_versions")) {
+    db.exec("ALTER TABLE types ADD COLUMN max_versions INTEGER");
+  }
+}
+
 
 /**
  * Deterministic last-resort epoch for a note whose `updated_at` AND
@@ -297,7 +308,8 @@ CREATE TABLE IF NOT EXISTS types (
   created_at    TEXT,
   updated_at    TEXT,
   created_by    TEXT,
-  created_via   TEXT
+  created_via   TEXT,
+  max_versions  INTEGER
 );
 
 -- Record-Type join (v34, T-643)
@@ -857,6 +869,7 @@ export function unnumberedStepsDone(db: Database): boolean {
     !hasColumn(db, "tags", "kind") &&
     !hasColumn(db, "tags", "fields") &&
     hasColumn(db, "tags", "created_via") && // ensureTagCreators (T-476)
+    hasColumn(db, "types", "max_versions") && // ensureTypeHistoryCap
     (!hasTable(db, "note_versions") || hasColumn(db, "note_versions", "via_kind")) && // ensureRevisionKeyKind (0.9.1)
     (!hasTable(db, "notes") || hasColumn(db, "notes_fts", "transcripts")) && // ensureFtsColumns (0.9.3 fields, T-701 C8 transcripts)
     (!hasTable(db, "notes") || ftsInsertTriggerIsCurrent(db)) && // ensureFtsInsertTrigger (0.9.3)
@@ -884,6 +897,7 @@ export function initSchema(db: Database): void {
       ensurePathNocaseIndex(db);
       ensureRevisionKeyKind(db);
       ensureTagCreators(db);
+      ensureTypeHistoryCap(db);
       ensureFtsColumns(db);
       ensureFtsInsertTrigger(db);
       ensureKeyNames(db);
@@ -1051,6 +1065,8 @@ export function initSchema(db: Database): void {
   ensureRevisionKeyKind(db);
   // Who defined each tag/type, for write access's own types (T-476).
   ensureTagCreators(db);
+  // How many versions a type's records keep.
+  ensureTypeHistoryCap(db);
   // Field values (0.9.3) and attachment transcripts (T-701 C8) in the search index: notes_fts columns, rebuilt once.
   ensureFtsColumns(db);
   // The insert trigger clears a leftover field-text row first (0.9.3).
@@ -2622,7 +2638,8 @@ export function migrateToV34(db: Database, preExisting = true): void {
       created_at    TEXT,
       updated_at    TEXT,
       created_by    TEXT,
-      created_via   TEXT
+      created_via   TEXT,
+      max_versions  INTEGER
     );
     CREATE TABLE IF NOT EXISTS record_types (
       note_id   TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,

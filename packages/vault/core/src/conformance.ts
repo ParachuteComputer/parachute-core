@@ -121,6 +121,8 @@ function overlayProposedSchema(
     allTags: new Set(base.allTags).add(tag),
     tagToFields,
     tagToParents: base.tagToParents,
+    historyCaps: base.historyCaps,
+    ownHistoryCaps: base.ownHistoryCaps,
   };
 }
 

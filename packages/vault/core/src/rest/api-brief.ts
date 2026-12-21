@@ -222,7 +222,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     path: "/api/types/:name",
     scope: "write",
     mcp_tool: "manage-types",
-    summary: "Define a new type or add fields (`{description?, fields?, parent_names?, relationships?}`; a field is `{type, enum?, required?, strict?, indexed?, default?, cardinality?, target_types?}`, see Write shapes).",
+    summary: "Define a new type or add fields (`{description?, fields?, parent_names?, relationships?, max_versions?}`; `max_versions`, admin only, caps each record's past versions; a field is `{type, enum?, required?, strict?, indexed?, default?, cardinality?, target_types?}`, see Write shapes).",
     typeChange: true,
   },
   {

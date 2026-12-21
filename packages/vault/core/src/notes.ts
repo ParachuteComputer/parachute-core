@@ -39,12 +39,12 @@ import {
   type SearchMode,
 } from "./search-query.js";
 import { generateUlid, ULID_REGEX } from "./ulid.js";
-import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
+import { captureVersion, historyPolicyFor, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import { tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
 import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
-import type { SchemaField } from "./schema-defaults.js";
+import { loadSchemaConfig, type SchemaField } from "./schema-defaults.js";
 
 /**
  * Write-attribution context (vault#298) — the two axes of provenance threaded
@@ -3578,11 +3578,11 @@ export function renameTag(
 
     if (inTypes) {
       const readStmt = db.prepare(
-        "SELECT description, fields, relationships, parents, origin, hidden, created_at, created_by, created_via FROM types WHERE name = ?",
+        "SELECT description, fields, relationships, parents, origin, hidden, created_at, created_by, created_via, max_versions FROM types WHERE name = ?",
       );
       const insertStmt = db.prepare(
-        `INSERT INTO types (name, description, fields, relationships, parents, origin, hidden, created_at, updated_at, created_by, created_via)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO types (name, description, fields, relationships, parents, origin, hidden, created_at, updated_at, created_by, created_via, max_versions)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const repointStmt = db.prepare(
         "UPDATE record_types SET type_name = ? WHERE type_name = ? RETURNING note_id",
@@ -3599,6 +3599,7 @@ export function renameTag(
           created_at: string | null;
           created_by: string | null;
           created_via: string | null;
+          max_versions: number | null;
         } | null;
         insertStmt.run(
           to,
@@ -3612,6 +3613,7 @@ export function renameTag(
           now,
           old?.created_by ?? null,
           old?.created_via ?? null,
+          old?.max_versions ?? null,
         );
         const repointed = repointStmt.all(to, from) as { note_id: string }[];
         renamedMemberships += repointed.length;
@@ -3699,6 +3701,10 @@ export function renameTag(
       }
     }
 
+    // Each record's history cap, read after the types moved (the store's cache still holds the old names).
+    let caps: ReadonlyMap<string, number> | undefined;
+    const policyFor = (id: string) => historyPolicyFor(db, id, policy, (caps ??= loadSchemaConfig(db).historyCaps));
+
     let notesRewritten = 0;
     {
       const candidates = db
@@ -3713,7 +3719,7 @@ export function renameTag(
         const next = rewriteNoteBody(row.content, renames);
         if (next === row.content) continue;
         const prior = readPriorNoteRow(db, row.id);
-        if (prior) captureVersion(db, prior, { actor: attr?.actor ?? null, via: attr?.via ?? null, op: "tag-rename", policy });
+        if (prior) captureVersion(db, prior, { actor: attr?.actor ?? null, via: attr?.via ?? null, op: "tag-rename", policy: policyFor(row.id) });
         updateStmt.run(next, now, nowMs, row.id);
         refreshCompactState(db, row.id);
         notesRewritten++;
@@ -3732,7 +3738,7 @@ export function renameTag(
         const next = rewriteTagConfigPath(row.path, renames);
         if (next === row.path) continue;
         const prior = readPriorNoteRow(db, row.id);
-        if (prior) captureVersion(db, prior, { actor: attr?.actor ?? null, via: attr?.via ?? null, op: "tag-rename", policy });
+        if (prior) captureVersion(db, prior, { actor: attr?.actor ?? null, via: attr?.via ?? null, op: "tag-rename", policy: policyFor(row.id) });
         updateStmt.run(next, now, nowMs, row.id);
         refreshCompactState(db, row.id);
         pathsRenamed++;

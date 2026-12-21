@@ -3499,6 +3499,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               fields: record?.fields ?? null,
               relationships: record?.relationships ?? null,
               parent_names: record?.parent_names ?? null,
+              ...(record?.max_versions !== undefined ? { max_versions: record.max_versions } : {}),
               created_at: record?.created_at ?? null,
               updated_at: record?.updated_at ?? null,
             };
@@ -3549,6 +3550,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                     fields: r.fields ?? null,
                     relationships: r.relationships ?? null,
                     parent_names: r.parent_names ?? null,
+                    ...(r.max_versions !== undefined ? { max_versions: r.max_versions } : {}),
                     created_at: r.created_at ?? null,
                     updated_at: r.updated_at ?? null,
                   }
@@ -3672,6 +3674,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           throw new tagSchemaOps.TagFieldConflictError(tag, fieldViolations);
         }
 
+        const badCap = tagSchemaOps.maxVersionsProblem(tag, params.max_versions);
+        if (badCap) throw structuredError(badCap.message, badCap);
+
         // ---- relationships: replace wholesale when provided. `relationships`
         // is an opaque vocabulary map (relationship-name → arbitrary JSON the
         // app interprets). Validate only that it's a JSON object (a map), then
@@ -3746,6 +3751,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           ...(parentNamesPatch !== undefined ? { parent_names: parentNamesPatch } : {}),
           ...(params.kind !== undefined ? { kind: params.kind as "type" | "tag" } : {}),
           ...(typeof params.hidden === "boolean" ? { hidden: params.hidden } : {}),
+          ...(params.max_versions !== undefined ? { max_versions: params.max_versions as number | null } : {}),
         });
 
         return near.length > 0 && result && typeof result === "object" ? { ...result, warnings: near } : result;

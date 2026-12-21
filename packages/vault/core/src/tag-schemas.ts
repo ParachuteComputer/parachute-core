@@ -135,8 +135,33 @@ export interface TagRecord extends TagSchema {
   kind?: TagKind;
   relationships?: TagRelationshipMap;
   parent_names?: string[];
+  /** How many past versions each record of this type keeps; absent: the vault's own history setting (or a parent's cap). */
+  max_versions?: number;
   created_at?: string;
   updated_at?: string;
+}
+
+/** The most versions a type's history cap may keep. */
+export const MAX_VERSIONS_LIMIT = 10_000;
+
+/** What is wrong with a `max_versions` a caller sent for `type`, or null: a whole number from 1, or null to take the cap off. */
+export function maxVersionsProblem(type: string, v: unknown): { error_type: "invalid_request"; field: "max_versions"; message: string; hint: string } | null {
+  if (v === undefined || v === null || (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_VERSIONS_LIMIT)) {
+    // Every record's implicit parent, untyped ones included: a cap there would be the vault's own setting.
+    if (type !== "_default" || v === undefined || v === null) return null;
+    return {
+      error_type: "invalid_request",
+      field: "max_versions",
+      message: "_default takes no max_versions: how many versions every record keeps is the vault's own history setting. Nothing was changed.",
+      hint: "set history.max_versions in the vault's vault.yaml, or max_versions on a type",
+    };
+  }
+  return {
+    error_type: "invalid_request",
+    field: "max_versions",
+    message: `max_versions must be a whole number from 1 to ${MAX_VERSIONS_LIMIT}, or null for a parent's cap or the vault's own history setting. Nothing was changed.`,
+    hint: 'pass e.g. {"max_versions": 5}, or null to take the cap off',
+  };
 }
 
 export interface PlainTagRecord {
@@ -155,6 +180,7 @@ interface TypeRow {
   parents: string | null;
   origin: string | null;
   hidden: number | null;
+  max_versions: number | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -166,7 +192,7 @@ interface TypeRow {
 /** List all type records, sorted by name. */
 export function listTagRecords(db: Database): TagRecord[] {
   const rows = db.prepare(
-    `SELECT name, description, fields, relationships, parents, origin, hidden, created_at, updated_at FROM types ORDER BY name`,
+    `SELECT name, description, fields, relationships, parents, origin, hidden, max_versions, created_at, updated_at FROM types ORDER BY name`,
   ).all() as TypeRow[];
   return rows.map(rowToRecord);
 }
@@ -192,7 +218,7 @@ export function ensureParentType(db: Database, rawName: string): void {
 
 export function getTypeRecord(db: Database, name: string): TagRecord | null {
   const row = db.prepare(
-    `SELECT name, description, fields, relationships, parents, origin, hidden, created_at, updated_at FROM types WHERE name = ?`,
+    `SELECT name, description, fields, relationships, parents, origin, hidden, max_versions, created_at, updated_at FROM types WHERE name = ?`,
   ).get(name.replace(/^#+/, "").trim()) as TypeRow | null;
   return row ? rowToRecord(row) : null;
 }
@@ -203,7 +229,7 @@ export function getTypeRecord(db: Database, name: string): TagRecord | null {
  */
 export function getTagRecord(db: Database, tag: string): TagRecord | null {
   const t = db.prepare(
-    `SELECT name, description, fields, relationships, parents, origin, hidden, created_at, updated_at FROM types WHERE name = ?`,
+    `SELECT name, description, fields, relationships, parents, origin, hidden, max_versions, created_at, updated_at FROM types WHERE name = ?`,
   ).get(tag) as TypeRow | null;
   if (t) return rowToRecord(t);
   const p = getPlainTag(db, tag);
@@ -687,6 +713,8 @@ export function upsertTagRecord(
     relationships?: TagRelationshipMap | null;
     parent_names?: string[] | null;
     hidden?: boolean;
+    /** The history cap; null takes it off. */
+    max_versions?: number | null;
     /** Legacy param: "tag" is refused on schema 34 types (demote is not allowed on built-ins or types with fields/parents). */
     kind?: TagKind;
   },
@@ -718,6 +746,12 @@ export function upsertTagRecord(
     }
     if (patch.hidden !== undefined && patch.hidden !== true) {
       throw new BuiltinTypeLockedError(tag);
+    }
+    if (patch.max_versions !== undefined) {
+      throw new BuiltinTypeLockedError(
+        tag,
+        `[builtin_type_locked] "${tag}" is one of Parachute's own types: its records follow the vault's history setting. Leave it alone.`,
+      );
     }
     if (patch.fields !== undefined) {
       if (builtin.cls === "shell" || builtin.cls === "trust") {
@@ -763,6 +797,9 @@ export function upsertTagRecord(
     return getTagRecord(db, tag)!;
   }
 
+  const badCap = maxVersionsProblem(tag, patch.max_versions);
+  if (badCap) throw Object.assign(new Error(badCap.message), badCap);
+
   // Reserved namespace guard (§5.1): nobody may create a non-builtin `parachute*` type
   if (isReservedParachuteName(tag)) {
     throw kindError(
@@ -799,12 +836,13 @@ export function upsertTagRecord(
   const hasStructuredProps =
     (patch.fields !== undefined && patch.fields !== null && Object.keys(patch.fields).length > 0) ||
     (patch.parent_names !== undefined && patch.parent_names !== null && patch.parent_names.length > 0) ||
-    (patch.relationships !== undefined && patch.relationships !== null && Object.keys(patch.relationships).length > 0);
+    (patch.relationships !== undefined && patch.relationships !== null && Object.keys(patch.relationships).length > 0) ||
+    typeof patch.max_versions === "number";
   if (patch.kind === "tag" && hasStructuredProps) {
     throw kindError(
-      `"${tag}" can't be a plain tag while it has fields or parent_names. Remove them first, or leave it a type.`,
+      `"${tag}" can't be a plain tag while it has fields, parent_names or max_versions. Remove them first, or leave it a type.`,
       "kind",
-      "drop kind, or clear fields and parent_names",
+      "drop kind, or clear fields, parent_names and max_versions",
     );
   }
   const hasTypeProps = patch.kind === "type" || hasStructuredProps || patch.hidden !== undefined;
@@ -865,14 +903,15 @@ export function upsertTagRecord(
     patch.parent_names === undefined ? existing?.parent_names : patch.parent_names === null ? undefined : patch.parent_names;
   const parents = parentsArr && parentsArr.length > 0 ? JSON.stringify(parentsArr) : "[]";
   const hidden = patch.hidden === undefined ? (existing?.hidden ? 1 : 0) : patch.hidden ? 1 : 0;
+  const maxVersions = patch.max_versions === undefined ? (existing?.max_versions ?? null) : patch.max_versions;
 
   if (patch.kind === "tag") {
-    const structured = fields !== "{}" || parents !== "[]";
+    const structured = fields !== "{}" || parents !== "[]" || maxVersions !== null;
     if (structured) {
       throw kindError(
-        `"${tag}" can't be a plain tag while it has fields or parent_names. Remove them first, or leave it a type.`,
+        `"${tag}" can't be a plain tag while it has fields, parent_names or max_versions. Remove them first, or leave it a type.`,
         "kind",
-        "drop kind, or clear fields and parent_names",
+        "drop kind, or clear fields, parent_names and max_versions",
       );
     }
     if (isParent(db, tag)) {
@@ -899,9 +938,9 @@ export function upsertTagRecord(
 
   db.prepare(
     `UPDATE types
-       SET description = ?, fields = ?, relationships = ?, parents = ?, hidden = ?, updated_at = ?
+       SET description = ?, fields = ?, relationships = ?, parents = ?, hidden = ?, max_versions = ?, updated_at = ?
      WHERE name = ?`,
-  ).run(description, fields, relationships, parents, hidden, now, tag);
+  ).run(description, fields, relationships, parents, hidden, maxVersions, now, tag);
 
   return getTagRecord(db, tag)!;
 }
@@ -1067,6 +1106,7 @@ function rowToRecord(row: TypeRow): TagRecord {
     fields: userFields,
     relationships: parseJson<TagRelationshipMap>(row.relationships),
     parent_names: parents && parents.length > 0 ? parents : undefined,
+    ...(row.max_versions !== null ? { max_versions: row.max_versions } : {}),
     created_at: row.created_at ?? undefined,
     updated_at: row.updated_at ?? undefined,
   };

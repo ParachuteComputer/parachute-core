@@ -17,7 +17,7 @@
  * when existing values would lose data or fail to resolve, adding binding constraints (`required`, `strict`, `default`,
  * new `indexed`) on types with others' records or subtypes, `force: true` past key tag-scopes / `private_tags` /
  * `published`, `prune`, `relationships`, `kind: "tag"`, `_default` / `_` / `skill` / `published`, keys/grants/sharing,
- * vault delete, and `erase_history`.
+ * a type's history cap (`max_versions`, which deletes old versions), vault delete, and `erase_history`.
  *
  * One rule for both doors: MCP `manage-types` (mcp-surface.ts) and REST `/api/types/*`, the record door's
  * (src/routing.ts, src/routes.ts). REST's `/api/tags/*` stays admin (Prism's compat suite pins it).
@@ -33,7 +33,7 @@ import { reservedType } from "./app-links.js";
 import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-types.js";
 import { chunkForInClause } from "./sql-in.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
-import { loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
+import { inheritHistoryCaps, loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
@@ -50,6 +50,7 @@ export interface TypeChange {
   fields?: unknown;
   relationships?: unknown;
   parent_names?: unknown;
+  max_versions?: unknown;
   kind?: unknown;
   /** REST only: replace the field map instead of merging. */
   replace_fields?: unknown;
@@ -116,7 +117,7 @@ export function typeIsUndefined(db: Database, name: string): boolean {
     return !inTags;
   }
   if (t.origin !== "user" || typeCreator(db, name)) return false;
-  return empty(t.fields) && empty(t.description) && empty(t.parent_names) && empty(t.relationships);
+  return empty(t.fields) && empty(t.description) && empty(t.parent_names) && empty(t.relationships) && t.max_versions === undefined;
 }
 
 /** Collect every note carrying `tag` or any of its descendants (unbounded, chunked under SQLite param cap). */
@@ -311,11 +312,12 @@ function reservedName(name: string): boolean {
 }
 
 /**
- * The first field that binds records (required, strict or a default) on any of `names` or their ancestors, walking
- * `parent_names` as schema-defaults.ts does when a record inherits fields. An inherited index refuses and fills
- * nothing, and adds no index room (the parent's column exists), so it isn't counted.
+ * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict
+ * or has a default, or a history cap (it deletes their old versions, and only admin sets one). Walks `parent_names` as
+ * schema-defaults.ts does when a record inherits fields. An inherited index refuses and fills nothing, and adds no
+ * index room (the parent's column exists), so it isn't counted.
  */
-function bindingFieldUp(db: Database, names: readonly string[]): { tag: string; field: string } | null {
+function bindingUp(db: Database, names: readonly string[]): { tag: string; why: string } | null {
   const seen = new Set<string>();
   // The names as given (a legacy `#name` row is its own row); parents are stored stripped.
   const queue = names.filter(Boolean);
@@ -326,9 +328,31 @@ function bindingFieldUp(db: Database, names: readonly string[]): { tag: string; 
     const t = getTagRecord(db, p);
     for (const [field, spec] of Object.entries((t?.fields ?? {}) as Record<string, unknown>)) {
       const sp = (spec ?? {}) as Record<string, unknown>;
-      if (sp.required === true || sp.strict === true || sp.default !== undefined) return { tag: p, field };
+      if (sp.required === true || sp.strict === true || sp.default !== undefined) return { tag: p, why: `the field "${field}" of "${p}" is required, strict or has a default` };
     }
+    if (t?.max_versions !== undefined) return { tag: p, why: `"${p}" keeps only ${t.max_versions} past version${t.max_versions === 1 ? "" : "s"} of each record` };
     for (const gp of (t?.parent_names ?? []) as string[]) queue.push(stripTagHash(gp));
+  }
+  return null;
+}
+
+/**
+ * The first type whose records would keep fewer past versions once `parents` replaces a type's parents, or the `gone`
+ * types are removed, in words; or null. Taking a parent away can do it as well as adding one: of two equally near caps
+ * the larger holds, and without it the smaller does. Only admin may lower how much history is kept.
+ */
+function capFalls(db: Database, change: { parents?: [name: string, parents: string[]]; gone?: string[] }): { tag: string; why: string } | null {
+  const now = loadSchemaConfig(db);
+  if (now.ownHistoryCaps.size === 0) return null;
+  const names = new Set(now.allTags), parents = new Map(now.tagToParents), own = new Map(now.ownHistoryCaps);
+  if (change.parents) {
+    names.add(change.parents[0]);
+    parents.set(...change.parents);
+  }
+  for (const g of change.gone ?? []) for (const m of [names, parents, own]) m.delete(g);
+  for (const [tag, cap] of inheritHistoryCaps(names, parents, own)) {
+    const before = now.historyCaps.get(tag);
+    if (before === undefined || cap < before) return { tag, why: `records of "${tag}" would keep only ${cap} past version${cap === 1 ? "" : "s"}${before === undefined ? "" : `, not ${before}`}` };
   }
   return null;
 }
@@ -345,6 +369,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (writer?.member === true) return { message: MEMBER_MAY, needsAdmin: true, member: true };
   if (scoped) return needs("Defining a type with a tag-scoped key");
   if (change.relationships !== undefined) return needs("Setting relationships");
+  if (change.max_versions !== undefined) return needs("Setting max_versions (how many past versions each record keeps)");
   if (change.replace_fields !== undefined && change.replace_fields !== false) return needs("Replacing a type's fields");
   if (change.kind !== undefined && change.kind !== "type") return needs(`Making "${name}" a plain tag`);
   if (change.fields === null) return needs("Removing a type's fields");
@@ -420,13 +445,18 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (Array.isArray(change.parent_names) && !mayBind) {
     const had = new Set(((record?.parent_names ?? []) as string[]).map((p) => stripTagHash(p)));
     const added = (change.parent_names as string[]).map((p) => stripTagHash(p)).filter((p) => p && !had.has(p));
-    const binds = bindingFieldUp(db, added);
+    const binds = bindingUp(db, added);
     if (binds) {
       return needs(
-        `Setting "${binds.tag}" as a parent of "${name}" (its field "${binds.field}" is required, strict or has a default)`,
+        `Setting "${binds.tag}" as a parent of "${name}" (${binds.why})`,
         ` That would bind records that aren't all yours (or another type's): give "${name}" the field without them instead.`,
       );
     }
+  }
+  if (change.parent_names !== undefined && !mayBind) {
+    const next = ((change.parent_names ?? []) as string[]).map((p) => stripTagHash(p)).filter(Boolean);
+    const falls = capFalls(db, { parents: [name, next] });
+    if (falls) return needs(`Changing the parents of "${name}" (${falls.why})`);
   }
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   // A plain tag: owner write may promote it to a type (across any non-reserved tag), optionally adding non-binding
@@ -562,10 +592,10 @@ export function writeRenameProblem(
   }
   for (const { src, dst } of moves) {
     if (!namedAsParent(db, dst)) continue;
-    const binds = bindingFieldUp(db, [src]);
+    const binds = bindingUp(db, [src]);
     if (binds) {
       return needs(
-        `Renaming "${src}" to "${dst}", which other types name as their parent (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default),`,
+        `Renaming "${src}" to "${dst}", which other types name as their parent (${binds.why}),`,
         " That would bind their records.",
       );
     }
@@ -602,7 +632,7 @@ export function writeMergeProblem(
     if (reservedName(n)) return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
   // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
-  const binds = bindingFieldUp(db, [target, stripTagHash(target)]);
+  const binds = bindingUp(db, [target, stripTagHash(target)]);
   if (binds) {
     for (const raw of sources) {
       if (typeof raw !== "string") continue;
@@ -612,12 +642,15 @@ export function writeMergeProblem(
       const spellings = raw === src ? [src] : [raw, src];
       if (spellings.some((n) => othersRecords(db, n, writer) || namedAsParent(db, n))) {
         return needs(
-          `Merging "${src}" into "${stripTagHash(target)}" (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default)`,
+          `Merging "${src}" into "${stripTagHash(target)}" (${binds.why})`,
           ` That would bind records that aren't all yours (or another type's): merge into a type without binding fields, or use admin.`,
         );
       }
     }
   }
+  // A merged source is gone, and the types that named it as a parent lose the cap it passed down.
+  const falls = capFalls(db, { gone: (sources as unknown[]).filter((s): s is string => typeof s === "string" && s !== target) });
+  if (falls) return needs(`Merging these types (${falls.why})`);
   return null;
 }
 

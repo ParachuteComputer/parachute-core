@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
 import type { Store, Note, Link, Attachment, QueryOpts, QueryNotesPage, AggregateRow, SemanticSearchResult } from "./types.js";
-import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
+import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, historyPolicyFor, recordsOverHistoryCap, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
 import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
@@ -49,7 +49,7 @@ import {
 import { normalizePath } from "./paths.js";
 import { chunkForInClause } from "./sql-in.js";
 import { timestampToMs } from "./cursor.js";
-import { afterCommit, afterTxnEnd, transaction } from "./txn.js";
+import { afterCommit, afterTxnEnd, transaction, txnState } from "./txn.js";
 import { HookRegistry } from "./hooks.js";
 import {
   loadTagHierarchy,
@@ -196,16 +196,22 @@ export class BunSqliteStore implements Store {
   private _tagHierarchy: TagHierarchy | null = null;
   private _schemaConfig: ResolvedSchemas | null = null;
   private configDataVersion: number | undefined;
+  private configRollbacks = 0;
 
   /** SQLite data_version changes on commits by OTHER connections (e.g. CLI
    * pack installation). Check at both cache accessors so validation, defaults,
    * reference fields and scope/hierarchy expansion see external writes too.
-   * Local writers keep their existing synchronous invalidation. */
+   * Local writers keep their existing synchronous invalidation. A rollback on
+   * this connection moves no data_version, and may have undone what a cache
+   * read inside the transaction: a failed import must leave no history cap
+   * behind to prune by. */
   private refreshExternalConfigWrites(): void {
     const { data_version } = this.db.query("PRAGMA data_version").get() as { data_version: number };
-    if (this.configDataVersion !== data_version) {
+    const { rollbacks } = txnState(this.db);
+    if (this.configDataVersion !== data_version || this.configRollbacks !== rollbacks) {
       this.rebuildConfigCaches();
       this.configDataVersion = data_version;
+      this.configRollbacks = rollbacks;
     }
   }
 
@@ -1210,7 +1216,7 @@ export class BunSqliteStore implements Store {
       }
       if (willWriteNoteRow(updates)) {
         const prior = readPriorNoteRow(this.db, id);
-        if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicy, next: { path: updates.path, extension: updates.extension } });
+        if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicyFor(id), next: { path: updates.path, extension: updates.extension } });
       }
       const note = noteOps.updateNote(this.db, id, updates);
       if (markedRead && typeof note.metadata?.read_at === "string") this.onNotification?.(readEvent(note, note.metadata.read_at));
@@ -1383,7 +1389,7 @@ export class BunSqliteStore implements Store {
       );
       if (updated !== row.content) {
         const prior = readPriorNoteRow(this.db, sourceId);
-        if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicy });
+        if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
         noteOps.updateNote(this.db, sourceId, { content: updated });
         syncWikilinks(this.db, sourceId, updated);
         refreshCompactState(this.db, sourceId);
@@ -1455,7 +1461,7 @@ export class BunSqliteStore implements Store {
       if (!next) continue;
 
       const prior = readPriorNoteRow(this.db, sourceId);
-      if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicy });
+      if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
       noteOps.updateNote(this.db, sourceId, { metadata: next, actor: attr.actor, via: attr.via });
       refreshCompactState(this.db, sourceId);
       rewritten?.add(sourceId);
@@ -1469,10 +1475,12 @@ export class BunSqliteStore implements Store {
     this.assertAppletAuthorityForNote(id, opts?.skillAuthority, "erase an applet's history", opts?.standing, "remove");
     return eraseHistory(this.db, id);
   }
+  /** The history policy one record follows: the vault's, lowered by its types' cap (history.ts). */
+  private historyPolicyFor(id: string): HistoryPolicy { return historyPolicyFor(this.db, id, this.historyPolicy, this.getSchemaConfig().historyCaps); }
   sweepDeletedHistory() { return sweepDeletedHistory(this.db, this.historyPolicy); }
   async countNoteVersions(id: string) { return countNoteVersions(this.db, id); }
-  compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
-  compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
+  compactNote(id: string) { return compactNote(this.db, id, this.historyPolicyFor(id)); }
+  compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts, this.getSchemaConfig().historyCaps); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
   async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; membership?: { types: string[]; tags: string[] } }): Promise<Note> {
     const liveNote = noteOps.getNote(this.db, id);
@@ -1559,7 +1567,7 @@ export class BunSqliteStore implements Store {
         extension: v.extension ?? undefined, created_at: v.created_at ?? tomb.superseded_at,
         actor: opts.actor ?? null, via: opts.via ?? null,
       });
-      appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicy);
+      appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicyFor(id));
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
       const writer: LinkWriter = { visible: opts.linkVisible, scope: opts.linkVisible ? opts.linkScope ?? null : null };
@@ -1761,7 +1769,7 @@ export class BunSqliteStore implements Store {
         ? ((this.db.prepare("SELECT MAX(version_ix) AS ix FROM note_versions WHERE note_id = ?").get(id) as { ix: number | null } | null)?.ix ?? null)
         : null;
       const before = prior ? newestVersion() : null;
-      if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicy });
+      if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicyFor(id) });
       const captured = prior ? newestVersion() : null;
       // T-797 M3: and its types and plain tags, as one more entry no link reader takes (wikilinks.ts SavedMembership).
       if (captured !== null && captured !== before) {
@@ -2598,6 +2606,7 @@ export class BunSqliteStore implements Store {
       relationships?: tagSchemaOps.TagRelationshipMap | null;
       parent_names?: string[] | null;
       hidden?: boolean;
+      max_versions?: number | null;
       kind?: "type" | "tag";
     },
   ) {
@@ -2756,6 +2765,7 @@ export class BunSqliteStore implements Store {
       if (
         patch.parent_names !== undefined ||
         patch.fields !== undefined ||
+        patch.max_versions !== undefined ||
         tag === "_default" ||
         referenceFieldNames.size > 0
       ) {
@@ -2770,7 +2780,13 @@ export class BunSqliteStore implements Store {
     // contents the mirror persists. (Success path only — a thrown/rolled-back
     // write never reaches here.)
     this.hooks.dispatchTag("upserted", tag, this);
-    return result;
+    if (patch.max_versions === undefined) return result;
+    // A cap deletes nothing here: say what the next writes and `compactHistory` will trim. Taking one off counts too: a
+    // parent's smaller cap may now hold.
+    const over = recordsOverHistoryCap(this.db, this.historyPolicy, this.getSchemaConfig().historyCaps, {
+      typeNames: getTagDescendants(this.getTagHierarchy(), tag),
+    });
+    return { ...result, over_limit: { records: over.length, versions: over.reduce((n, r) => n + r.over, 0) } };
   }
 
   /**

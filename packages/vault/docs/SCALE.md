@@ -103,6 +103,16 @@ single transaction. Delete tombstones are not pruned by the ordinary version
 ceiling; repeated delete/recreate cycles can grow retained history until
 explicit erasure or a configured deleted-history sweep.
 
+### A cap per type
+
+A few busy types can hold most of a vault's history: run logs, status boards, sync mirrors. `max_versions` on a type
+(admin only; 1 to 10000, 5 suits a run log) keeps that many versions per record of it, below the vault's floor of 20
+too. `doctor` lists the five types holding the most versions in `history_by_type`, and warns when a type without a cap
+holds more than 10,000 and more than half of the vault's. Records already over a new cap are trimmed when a
+write next saves a version, up to 50 per vault open within the compaction budget, or by repeating `POST /api/history/compact` until
+`remaining_over_limit` is 0. When any type has a cap, each pass first counts the versions of all capped records, outside the
+time budget: about 160 ms for 200,000 versions in one local run. Trimming frees pages inside the database file; the file itself shrinks only at a VACUUM.
+
 ### Compaction (v30)
 
 A prototype on this box reduced 5,705,987 to 369,015 blob bytes (**15.5×**)

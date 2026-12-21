@@ -666,6 +666,10 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             type: "boolean",
             description: "Hide this user type from connect briefs, default list-types, and unnamed queries",
           },
+          max_versions: {
+            type: ["integer", "null"],
+            description: "Admin only. How many past versions each record of this type keeps (1 to 10000; 5 suits a run log); null follows a parent's cap, else the vault's history setting. Subtypes inherit it. A record with several types is capped only when all of them are, by the largest. Deletes nothing in this call: `over_limit` counts what later writes and history compaction will drop.",
+          },
           replace_fields: {
             type: "boolean",
             description: "Replace the type's entire field map instead of merging",

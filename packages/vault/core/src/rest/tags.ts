@@ -240,6 +240,7 @@ export async function handleTags(
         fields: typeRec?.fields ?? null,
         relationships: typeRec?.relationships ?? null,
         parent_names: typeRec?.parent_names ?? null,
+        ...(typeRec?.max_versions !== undefined ? { max_versions: typeRec.max_versions } : {}),
         created_at: typeRec?.created_at ?? null,
         updated_at: typeRec?.updated_at ?? null,
       }), queryWarnings);
@@ -280,6 +281,7 @@ export async function handleTags(
             fields: r?.fields ?? null,
             relationships: r?.relationships ?? null,
             parent_names: r?.parent_names ?? null,
+            ...(r?.max_versions !== undefined ? { max_versions: r.max_versions } : {}),
             created_at: r?.created_at ?? null,
             updated_at: r?.updated_at ?? null,
           };
@@ -657,6 +659,7 @@ export async function handleTags(
       fields: typeRec?.fields ?? null,
       relationships: typeRec?.relationships ?? null,
       parent_names: typeRec?.parent_names ?? null,
+      ...(typeRec?.max_versions !== undefined ? { max_versions: typeRec.max_versions } : {}),
       created_at: typeRec?.created_at ?? null,
       updated_at: typeRec?.updated_at ?? null,
     }), singleQueryWarnings);
@@ -690,6 +693,7 @@ export async function handleTags(
       relationships?: Record<string, unknown> | null;
       parent_names?: unknown;
       hidden?: unknown;
+      max_versions?: number | null;
       replace_fields?: unknown;
     };
     if (!isTypesSpace) {
@@ -697,12 +701,12 @@ export async function handleTags(
         const err = new BuiltinTypeLockedError(putTagName);
         return json({ error: "Forbidden", error_type: err.error_type, message: err.message }, 403);
       }
-      if (body.fields !== undefined || body.parent_names !== undefined || body.relationships !== undefined) {
+      if (body.fields !== undefined || body.parent_names !== undefined || body.relationships !== undefined || body.max_versions !== undefined) {
         return json(
           {
-            error: `Plain tags take only a description; define fields, parents or relationships on a type via PUT /api/types/${encodeURIComponent(putTagName)}.`,
+            error: `Plain tags take only a description; define fields, parents, relationships or max_versions on a type via PUT /api/types/${encodeURIComponent(putTagName)}.`,
             error_type: "use_types_endpoint",
-            field: body.fields !== undefined ? "fields" : body.parent_names !== undefined ? "parent_names" : "relationships",
+            field: body.fields !== undefined ? "fields" : body.parent_names !== undefined ? "parent_names" : body.relationships !== undefined ? "relationships" : "max_versions",
             hint: `use PUT /api/types/${encodeURIComponent(putTagName)}`,
           },
           422,
@@ -776,12 +780,14 @@ export async function handleTags(
     const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
     if (writeCtx.typeWriteOnly) {
       const change: TypeChange = {};
-      for (const k of ["description", "fields", "relationships", "parent_names", "kind", "replace_fields"] as const) {
+      for (const k of ["description", "fields", "relationships", "parent_names", "max_versions", "kind", "replace_fields"] as const) {
         if ((body as Record<string, unknown>)[k] !== undefined) change[k] = (body as Record<string, unknown>)[k];
       }
       const problem = writeTypeProblem(store.db, putTagName, change, typeWriter, tagScope.allowed !== null);
       if (problem) return typeWriteRefusal(problem);
     }
+    const badCap = tagSchemaOps.maxVersionsProblem(putTagName, body.max_versions);
+    if (badCap) return json({ error: badCap.message, ...badCap }, 400);
     const typeWasUndefined = typeIsUndefined(store.db, putTagName);
 
     // Validate the relationships payload up front so a bad payload returns
@@ -949,7 +955,10 @@ export async function handleTags(
           ? { kind: (body as { kind?: "type" | "tag" }).kind }
           : isTypesSpace ? { kind: "type" as const } : {}),
         ...(typeof body.hidden === "boolean" ? { hidden: body.hidden } : {}),
+        ...(body.max_versions !== undefined ? { max_versions: body.max_versions } : {}),
       });
+      // The counts take in records a tag-scoped key can't see.
+      if (tagScope.allowed) delete result.over_limit;
       stampTypeCreator(store.db, putTagName, typeWriter, typeWasUndefined);
     } catch (err) {
       const locked = conflictResponse(err);

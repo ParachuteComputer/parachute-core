@@ -78,7 +78,8 @@ nothing in the call lands.
 Everything destructive, lossy, or crossing a security fence stays **admin**: deleting a non-empty type/tag, dropping a
 field (`fields: null` or `field: null`), `replace_fields: true`, changing a field's type or `enum` when existing records
 would lose data or fail to resolve, `force: true` past key tag-scopes / `private_tags` / `publish`, `prune`,
-`relationships`, `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
+`relationships`, `max_versions` (a history cap deletes old versions; so does bringing existing records under one by re-parenting,
+renaming or merging, though write may still give a record it edits a capped type), `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
 `erase_history`. A refused call changes nothing and says so: "needs `vault:<name>:admin`", with what write access may
 do instead. A refused lossy kind change names the non-matching values and points to `manage-types {action: "migrate"}`.
 
@@ -106,7 +107,7 @@ write key there makes a type at the vault's own address, the one the app's Conne
 `POST /api/types/:name/rename`, `POST /api/types/merge`, `POST /api/types/:name/migrate`, and `DELETE /api/types/:name`
 with write and not admin may do exactly what `manage-types` may (the rule above, 1 to 6). Everything else answers 403
 "needs admin" with what write may do instead (lossy retype, dropping an in-use enum value, non-empty delete,
-`replace_fields`, `fields: null`, `relationships`, `kind: "tag"`, or `?force=true` past a scoped-key / `private_tags` /
+`replace_fields`, `fields: null`, `relationships`, `max_versions`, `kind: "tag"`, or `?force=true` past a scoped-key / `private_tags` /
 `publish` fence); a malformed payload answers 400 and nothing lands. Pinned by
 `contracts/suites/compat/types-write-rest.test.ts`.
 

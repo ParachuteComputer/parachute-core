@@ -177,7 +177,8 @@ describe("doctor query complexity (no N+1 regressions)", () => {
       expect(largeStmts.length).toBeLessThanOrEqual(smallStmts.length);
       // 27: T-655 added two constant queries (relationship names for near_names, and frozen_links).
       // 28: T-685 added one (every type's fields and parents, for the schema_drift check).
-      expect(largeStmts.length).toBeLessThanOrEqual(28);
+      // 29: one for history_by_type (which types hold the past versions).
+      expect(largeStmts.length).toBeLessThanOrEqual(29);
 
       // One pass over `notes` feeds every per-note check (the history checks' joins and the batched
       // compact-state query don't count: they read notes by id).
