@@ -450,7 +450,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   },
   [BUILD_TOPICS.examples]: {
     title: "Three applets to copy from",
-    summary: "Whole applets the Parachute app runs as written: a list you add to and tick, a dashboard with a drawer, a form that logs records.",
+    summary: "Whole applets the Parachute app runs as written: a practice desk with KPI strip and desktop split-pane, a daily rhythm tracker with SVG ring and 7-day cadence grid, and a minimal task list.",
     body: appletExamples(DOCS_APPLET_LINKS),
   },
   [BUILD_TOPICS.look]: {

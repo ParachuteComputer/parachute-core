@@ -671,7 +671,9 @@ describe("takeover", () => {
 
   test("takeover from a shell that still has the old box's settings (its port, origin and key source) checks v0.8 against itself and succeeds", async () => {
     // Found by lane E's walkthrough: a check run that took the shell's PARACHUTE_HUB_JWKS_ORIGIN fetched keys from
-    // the old box's address, where nothing listens once it is paused, and every vault answered 401.
+    // the old box's address, where nothing listens once it is paused, and every vault answered 401. Since T-1003 the
+    // vault inside serve reads its hub's keys in-process, so only the child build still fetches them (the
+    // check-run-trusts-the-shell mutant runs on that build).
     const { m, s } = await oldMachine("tk-shell");
     const r = await core(m, ["takeover", "--home", m.home, "--yes", "--json"], s.serveEnv);
     must(r.code === 0, `takeover --yes from the old box's environment exited ${r.code}: ${r.stderr.slice(-600)}`);

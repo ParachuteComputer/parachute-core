@@ -11,9 +11,11 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../store.js";
+import { BuiltinRecordError } from "../builtin-types.js";
 import { SCHEMA_VERSION } from "../schema.js";
 import { recordsRoute } from "../rest-records.js";
 import {
+  conflictResponse,
   expandTokenTagScope,
   handleFindPath,
   handleNotes,
@@ -522,5 +524,327 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(await list("limit=2")).toHaveLength(2);
     expect((await list("limit=2&offset=2")).length).toBe(1);
     expect((await list("limit=100&sort=desc")).sort()).toEqual([...mine].sort());
+  });
+
+  test("POST & PATCH /api/records auto-file user types in tags with type_in_tags warning while hard-refusing reserved/built-in types and keeping scope + strict schema checks (T-685)", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("journal", { fields: { mood: { type: "string" } } });
+    await store.upsertTagRecord("meeting", { fields: { topic: { type: "string" } } });
+    await store.upsertTagRecord("invoice", { fields: { amount: { type: "number", required: true, strict: true } } });
+    const ctx = makeCtx(store);
+    const recordsListRoute = recordsRoute("/records")!;
+    const post = (body: unknown, c = ctx) =>
+      handleRecordsRest(
+        new Request("http://localhost/vault/demo/api/records", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        recordsListRoute,
+        "/vault/demo/api",
+        c,
+        (twin) => handleNotes(twin, "", c),
+      );
+    const patch = (id: string, body: unknown, c = ctx) =>
+      handleRecordsRest(
+        new Request(`http://localhost/vault/demo/api/records/${id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        recordsRoute(`/records/${id}`)!,
+        "/vault/demo/api",
+        c,
+        (twin) => handleNotes(twin, `/${id}`, c),
+      );
+
+    // 1. Single create: user type auto-filed, plain sibling tag intact, warning returned
+    const createdRes = await post({ path: "Journal/1", body: "morning", tags: ["journal", "morning"] });
+    expect(createdRes.status).toBe(201);
+    const created = (await createdRes.json()) as any;
+    expect(created.types).toEqual(["journal"]);
+    expect(created.tags).toEqual(["morning"]);
+    expect(created.warnings).toEqual([
+      expect.objectContaining({ code: "type_in_tags", message: expect.stringContaining('types: ["journal"]') }),
+    ]);
+
+    // 2. Patch update: add & remove user types via tags without clobbering existing types
+    const patchedRes = await patch(created.id, {
+      tags: { add: ["meeting", "draft"], remove: ["journal", "morning"] },
+      force: true,
+    });
+    expect(patchedRes.status).toBe(200);
+    const patched = (await patchedRes.json()) as any;
+    expect(patched.types).toEqual(["meeting"]);
+    expect(patched.tags).toEqual(["draft"]);
+    expect(patched.warnings.map((w: any) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+    expect(patched.warnings[0].message).toContain('types: {add: ["meeting"]}');
+    expect(patched.warnings[1].message).toContain('types: {remove: ["journal"]}');
+
+    // 3. Batch create (array and summary) with sibling-introduced type
+    const batchRes = await post({
+      records: [
+        { path: "Batch/a", body: "a", types: ["fresh-kind"] },
+        { path: "Batch/b", body: "b", tags: ["fresh-kind", "journal", "plain"] },
+      ],
+    });
+    expect(batchRes.status).toBe(201);
+    const batch = (await batchRes.json()) as any[];
+    expect(batch[0].types).toEqual(["fresh-kind"]);
+    expect(batch[0].warnings).toBeUndefined();
+    expect(batch[1].types.sort()).toEqual(["fresh-kind", "journal"]);
+    expect(batch[1].tags).toEqual(["plain"]);
+    expect(batch[1].warnings.map((w: any) => w.code)).toEqual(["type_in_tags", "type_in_tags"]);
+
+    const summaryRes = await post({
+      summary: true,
+      records: [{ path: "Batch/c", body: "c", tags: ["journal"] }],
+    });
+    expect(summaryRes.status).toBe(201);
+    const summary = (await summaryRes.json()) as any;
+    expect(summary.created).toBe(1);
+    expect(summary.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // 4. Built-in / legacy / reserved names in tags stay hard-refused (422)
+    for (const [badTag, expectedType] of [
+      ["parachute/applet", "tag_kind"],
+      ["parachute/skill", "tag_kind"],
+      ["parachute-theme", "tag_kind"],
+      ["parachute-applet", "reserved_namespace"],
+      ["parachute/foo", "reserved_namespace"],
+    ] as const) {
+      const r = await post({ path: `Bad/${badTag.replace("/", "-")}`, body: "x", tags: [badTag] });
+      expect(r.status, badTag).toBe(422);
+      expect(((await r.json()) as any).error_type, badTag).toBe(expectedType);
+    }
+
+    // 5. Strict schema validation still fires on an auto-filed user type
+    const strictFail = await post({ path: "Inv/1", body: "missing amount", tags: ["invoice"] });
+    expect(strictFail.status).toBe(422);
+    expect(await store.getNote("Inv/1")).toBeNull();
+    const strictOk = await post({ path: "Inv/1", body: "has amount", tags: ["invoice"], fields: { amount: 42 } });
+    expect(strictOk.status).toBe(201);
+    const strictBody = (await strictOk.json()) as any;
+    expect(strictBody.types).toEqual(["invoice"]);
+    expect(strictBody.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+
+    // 6. Tag-scoped key: invisible user type stays blocked with zero leak; visible user type auto-files
+    await store.upsertTagRecord("work/note", { fields: { project: { type: "string" } } });
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const scopedCtx = makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } });
+
+    const scopedHiddenType = await post({ path: "Scoped/1", body: "x", tags: ["work", "journal"] }, scopedCtx);
+    const scopedHiddenTag = await post({ path: "Scoped/2", body: "x", tags: ["work", "other-plain"] }, scopedCtx);
+    expect(scopedHiddenType.status).toBe(403);
+    expect(scopedHiddenTag.status).toBe(403);
+    const hiddenTypeBody = (await scopedHiddenType.json()) as any;
+    const hiddenTagBody = (await scopedHiddenTag.json()) as any;
+    expect(hiddenTypeBody.error_type).toBe("tag_scope_violation");
+    expect(hiddenTypeBody.warnings).toBeUndefined();
+    expect(hiddenTypeBody.error_type).toBe(hiddenTagBody.error_type);
+
+    const scopedVisible = await post({ path: "Scoped/3", body: "x", tags: ["work", "work/note"] }, scopedCtx);
+    expect(scopedVisible.status).toBe(201);
+    const scopedVisibleBody = (await scopedVisible.json()) as any;
+    expect(scopedVisibleBody.types).toEqual(["work/note"]);
+    expect(scopedVisibleBody.tags).toEqual(["work"]);
+    expect(scopedVisibleBody.warnings).toEqual([expect.objectContaining({ code: "type_in_tags" })]);
+  });
+
+  test("conflictResponse serializes BuiltinRecordError with lowercase error_type (not uppercase code)", async () => {
+    const cases: Array<{
+      err: BuiltinRecordError;
+      expectedStatus: number;
+      expectedError: string;
+      expectedErrorType: string;
+    }> = [
+      {
+        err: new BuiltinRecordError("Tag-scoped key refused.", { error_type: "builtin_class_forbidden", status: 403 }),
+        expectedStatus: 403,
+        expectedError: "Forbidden",
+        expectedErrorType: "builtin_class_forbidden",
+      },
+      {
+        err: new BuiltinRecordError("At most one built-in type.", {
+          error_type: "multiple_builtin_types",
+          status: 400,
+          field: "types",
+        }),
+        expectedStatus: 400,
+        expectedError: "Bad Request",
+        expectedErrorType: "multiple_builtin_types",
+      },
+      {
+        err: new BuiltinRecordError("Shell claim required.", {
+          error_type: "shell_claim_required",
+          status: 403,
+          hint: "sign in again from the Parachute app",
+        }),
+        expectedStatus: 403,
+        expectedError: "Forbidden",
+        expectedErrorType: "shell_claim_required",
+      },
+      {
+        err: new BuiltinRecordError("Pinned path mismatch.", {
+          error_type: "pinned_path_mismatch",
+          status: 422,
+          field: "path",
+        }),
+        expectedStatus: 422,
+        expectedError: "Unprocessable Entity",
+        expectedErrorType: "pinned_path_mismatch",
+      },
+      {
+        err: new BuiltinRecordError("Trust shape.", {
+          error_type: "trust_record_shape",
+          status: 422,
+          field: "tags",
+        }),
+        expectedStatus: 422,
+        expectedError: "Unprocessable Entity",
+        expectedErrorType: "trust_record_shape",
+      },
+      {
+        err: new BuiltinRecordError("Only one settings record.", {
+          error_type: "singleton_conflict",
+          status: 409,
+          field: "types",
+        }),
+        expectedStatus: 409,
+        expectedError: "Conflict",
+        expectedErrorType: "singleton_conflict",
+      },
+      {
+        err: new BuiltinRecordError("Slug already used.", {
+          error_type: "unique_conflict",
+          status: 409,
+          field: "slug",
+        }),
+        expectedStatus: 409,
+        expectedError: "Conflict",
+        expectedErrorType: "unique_conflict",
+      },
+      {
+        err: new BuiltinRecordError("Notification budget exceeded.", {
+          code: "notification_budget",
+          error_type: "notification_budget",
+          status: 429,
+        }),
+        expectedStatus: 429,
+        expectedError: "Too Many Requests",
+        expectedErrorType: "notification_budget",
+      },
+    ];
+
+    for (const c of cases) {
+      const res = conflictResponse(c.err);
+      expect(res, c.expectedErrorType).not.toBeNull();
+      expect(res!.status, c.expectedErrorType).toBe(c.expectedStatus);
+      const body = (await res!.json()) as any;
+      expect(body.error, c.expectedErrorType).toBe(c.expectedError);
+      expect(body.error_type, c.expectedErrorType).toBe(c.expectedErrorType);
+      expect(body.message, c.expectedErrorType).toBe(c.err.message);
+      if (c.err.field) expect(body.field, c.expectedErrorType).toBe(c.err.field);
+      if (c.err.hint) expect(body.hint, c.expectedErrorType).toBe(c.err.hint);
+    }
+
+    // Duck-typed cross-bundle BuiltinRecordError objects: prefer error_type, fall back to code.
+    const duckWithErrorType = conflictResponse({
+      name: "BuiltinRecordError",
+      status: 403,
+      code: "BUILTIN_CLASS_FORBIDDEN",
+      error_type: "builtin_class_forbidden",
+      message: "Refused.",
+    });
+    expect(duckWithErrorType?.status).toBe(403);
+    expect(((await duckWithErrorType!.json()) as any).error_type).toBe("builtin_class_forbidden");
+
+    const duckOnlyErrorType = conflictResponse({
+      name: "BuiltinRecordError",
+      status: 403,
+      error_type: "builtin_class_forbidden",
+      message: "Refused.",
+    });
+    expect(duckOnlyErrorType?.status).toBe(403);
+    expect(((await duckOnlyErrorType!.json()) as any).error_type).toBe("builtin_class_forbidden");
+
+    const duckLegacyCodeOnly = conflictResponse({
+      name: "BuiltinRecordError",
+      status: 403,
+      code: "legacy_code",
+      message: "Refused.",
+    });
+    expect(duckLegacyCodeOnly?.status).toBe(403);
+    expect(((await duckLegacyCodeOnly!.json()) as any).error_type).toBe("legacy_code");
+
+    const duckEmptyErrorType = conflictResponse({ name: "BuiltinRecordError", status: 403, code: "legacy_code", error_type: "", message: "Refused." });
+    expect(((await duckEmptyErrorType!.json()) as any).error_type).toBe("legacy_code");
+
+    // a BuiltinTypeLockedError from another bundle (not instanceof) carries the class's real code and error_type
+    const duckTypeLocked = conflictResponse({ code: "BUILTIN_TYPE_LOCKED", error_type: "builtin_type_locked", status: 403, message: "Locked." });
+    expect(duckTypeLocked?.status).toBe(403);
+    expect(((await duckTypeLocked!.json()) as any).error_type).toBe("builtin_type_locked");
+  });
+
+  test("REST routes return lowercase error_type builtin_class_forbidden when tag-scoped key writes or attaches to an applet", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const host = makeMemoryHost({
+      attachments: {
+        confinePath: (p) => (p.includes("..") ? null : p.replace(/^\/+/, "")),
+        mayAttachPath: async () => true,
+        statFile: async () => ({ exists: true, size: 12 }),
+      },
+    });
+    const applet = await store.createNote('import { Page } from "parachute";\nexport default () => <Page>Ok</Page>;\n', {
+      path: "Applets/ScopedTarget",
+      extension: "tsx",
+      types: ["parachute/applet"],
+      tags: ["work"],
+      metadata: { contract: 2, slug: "scoped-target", name: "Scoped Target" },
+      skillAuthority: "caller-may",
+    });
+
+    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const scopedCtx = makeCtx(store, {
+      host,
+      tagScope: { allowed, raw: ["work"] },
+      writeCtx: {
+        skillAuthority: "caller-may-not",
+        standing: { admin: false, scoped: true, member: false, actor: "bot", via: "api" },
+      },
+    });
+
+    // PATCH /api/notes/:id on a tag-visible applet -> 403 builtin_class_forbidden (lowercase, never leaks "applet")
+    const patchRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${applet.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: "hijacked", force: true }),
+      }),
+      `/${applet.id}`,
+      scopedCtx,
+    );
+    expect(patchRes.status).toBe(403);
+    const patchBody = (await patchRes.json()) as any;
+    expect(patchBody.error).toBe("Forbidden");
+    expect(patchBody.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify(patchBody)).not.toContain("applet");
+
+    // POST /api/notes/:id/attachments on a tag-visible applet -> 403 builtin_class_forbidden
+    const attRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${applet.id}/attachments`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "2026-12-18/a.txt", mimeType: "text/plain" }),
+      }),
+      `/${applet.id}/attachments`,
+      scopedCtx,
+    );
+    expect(attRes.status).toBe(403);
+    const attBody = (await attRes.json()) as any;
+    expect(attBody.error).toBe("Forbidden");
+    expect(attBody.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify(attBody)).not.toContain("applet");
   });
 });

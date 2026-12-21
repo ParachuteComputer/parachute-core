@@ -214,9 +214,9 @@ describe("misc pure helpers", () => {
     expect(urlFromQuery("?tag=chat&a=b").searchParams.get("tag")).toBe("chat");
     expect(urlFromQuery("").search).toBe("");
   });
-  it("WS_CLOSE carries the four application close codes", () => {
-    expect([WS_CLOSE.PROTOCOL, WS_CLOSE.UNAUTHORIZED, WS_CLOSE.FORBIDDEN, WS_CLOSE.AUTH_TIMEOUT]).toEqual([
-      4400, 4401, 4403, 4408,
+  it("WS_CLOSE carries the five application close codes", () => {
+    expect([WS_CLOSE.PROTOCOL, WS_CLOSE.UNAUTHORIZED, WS_CLOSE.FORBIDDEN, WS_CLOSE.AUTH_TIMEOUT, WS_CLOSE.UNAVAILABLE]).toEqual([
+      4400, 4401, 4403, 4408, 4503,
     ]);
   });
 });

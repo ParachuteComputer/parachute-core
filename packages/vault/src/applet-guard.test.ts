@@ -338,6 +338,31 @@ describe("REST /api/records & /api/notes: parachute/applet writes require admin 
     expect(adminPatch.status).toBe(200);
     expect(adminPatch.body.fields.name).toBe("Updated Owner Board");
 
+    // Tag-scoped key (even with admin scope) is refused 403 lowercase `builtin_class_forbidden` on REST too
+    const scopedAdminTok = await mintJwt({
+      scopes: [`vault:${V}:read`, `vault:${V}:write`, `vault:${V}:admin`],
+      scopedTags: ["parachute/applet"],
+      subject: "scoped-admin",
+    });
+    const scopedPost = await restCall("POST", "/api/records", scopedAdminTok, {
+      path: "Applets/ScopedRest",
+      extension: "tsx",
+      types: ["parachute/applet"],
+      fields: manifest("scoped-rest"),
+      body: CODE,
+    });
+    expect(scopedPost.status).toBe(403);
+    expect(scopedPost.body?.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify(scopedPost.body)).not.toContain("applet");
+
+    const scopedPatch = await restCall("PATCH", `/api/records/${ownerApplet.id}`, scopedAdminTok, {
+      fields: { name: "Scoped Hijack" },
+      force: true,
+    });
+    expect(scopedPatch.status).toBe(403);
+    expect(scopedPatch.body?.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify(scopedPatch.body)).not.toContain("applet");
+
     const adminDel = await restCall("DELETE", `/api/records/${ownerApplet.id}`, adminTok);
     expect(adminDel.status).toBe(200);
     expect(adminDel.body?.deleted).toBe(true);

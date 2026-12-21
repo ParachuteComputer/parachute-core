@@ -83,9 +83,9 @@ import {
 import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
 import crypto from "node:crypto";
 import { createSubscribeWsBinding, isWebSocketUpgrade } from "./ws-server.ts";
-import { warnLegacyGlobalApiKeys } from "./auth.ts";
+import { isTransientHubAuthError, transientHubAuthErrorResponse, warnLegacyGlobalApiKeys } from "./auth.ts";
 import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
-import { validateHubJwt } from "./hub-jwt.ts";
+import { HubJwtError, validateHubJwt } from "./hub-jwt.ts";
 import pkg from "../package.json" with { type: "json" };
 
 // Register webhook triggers from global config. Replaces the old hardcoded
@@ -1031,7 +1031,10 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
                 return Response.json({ error: "insufficient_scope" }, { status: 403 });
               }
               authorized = true;
-            } catch {
+            } catch (err) {
+              if (err instanceof HubJwtError && isTransientHubAuthError(err)) {
+                return transientHubAuthErrorResponse(err);
+              }
               return Response.json({ error: "unauthorized" }, { status: 401 });
             }
           }

@@ -62,10 +62,13 @@ export const PARACHUTE_EXPORTS: ReadonlySet<string> = new Set([
   "onProps", "onQueued", "onReach", "onShown", "props", "reach", "ready", "saved", "services", "shown", "signal",
   "storage", "techne", "theme", "vault", "VaultClient", "vaults", "voice",
   // types (applets/parachute.d.ts)
-  "AppletLink", "AppletLinkEnd", "AppletRecord", "AppletVault", "AttachmentKind", "AttachOptions", "AttachSource",
-  "FieldFilter", "JobFields", "KeptFolderInfo", "KeptRecording", "LiveRecording", "PickedFile", "Queued",
-  "ReadyContext", "RecordQuery", "SettingsOptions", "SettingsStore", "SignedEvent", "SkippedKeptFile", "TextWindow",
-  "TranscribeProgress", "TranscribeStatus", "UploadManifest", "VaultInfo", "VaultsRecord", "VaultTranscriptionInfo",
+  "AggregateBucket", "AggregateQuery", "AggregateScalar", "AppletLink", "AppletLinkEnd", "AppletRecord", "AppletVault",
+  "AttachmentKind", "AttachOptions", "AttachSource", "ChipOption", "FieldFilter", "FieldItem", "IconName", "JobFields",
+  "KeptFolderInfo", "KeptRecording", "LiveRecording", "MarkdownLinkRenderer", "MarkdownToken", "MarkdownTokenMatch",
+  "MarkdownTokenRenderer", "PickedFile", "Queued", "ReadyContext", "RecordQuery", "SettingsOptions", "SettingsStore",
+  "SignedEvent", "SkippedKeptFile", "StatItem", "TabItem", "TableColumn", "TableGroup", "TableRow", "TextWindow",
+  "Tone", "TranscribeProgress", "TranscribeStatus", "UploadManifest", "VaultInfo", "VaultsRecord",
+  "VaultTranscriptionInfo", "WhenYmd",
   // a default import is the whole kit
   "default",
 ]);
@@ -75,9 +78,9 @@ const PARTS_HINT = "Page, List, Card, Button, Field, Write, Drawer, Tabs, Table,
 
 /** What an AI commonly imports that no applet has, with what to use instead. */
 const IMPORT_HINTS: Readonly<Record<string, string>> = {
-  "lucide-react": "draw with the kit's parts, or a character in text",
-  "react-icons": "draw with the kit's parts, or a character in text",
-  "@heroicons/react": "draw with the kit's parts, or a character in text",
+  "lucide-react": "draw with the kit's parts (e.g. `Icon`), or a character in text",
+  "react-icons": "draw with the kit's parts (e.g. `Icon`), or a character in text",
+  "@heroicons/react": "draw with the kit's parts (e.g. `Icon`), or a character in text",
   lodash: "write the few lines in the applet",
   axios: "the kit's `vault` calls, or `services.fetch`",
   "date-fns": "the kit's `when`",

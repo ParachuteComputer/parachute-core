@@ -27,27 +27,28 @@ import { isAccountVaultsConnectionScope } from "./grant-generation.ts";
 import { NOSTR_LOGIN_STYLES, renderNostrKeyDoor } from "./nostr-login-ui.ts";
 import { type ScopeExplanation, explainScope, riskForExplanation } from "./scope-explanations.ts";
 
-/** Brand palette — kept in sync with parachute.computer/style.css. */
+/** Brand palette — kept in sync with parachute.computer/style.css, tuned for WCAG AA contrast. */
 const PALETTE = {
   bg: "#faf8f4",
   bgSoft: "#f3f0ea",
   fg: "#2c2a26",
-  fgMuted: "#6b6860",
-  fgDim: "#9a9690",
-  accent: "#4a7c59",
-  accentHover: "#3d6849",
-  accentSoft: "rgba(74, 124, 89, 0.08)",
-  border: "#e4e0d8",
-  borderLight: "#ece9e2",
+  fgMuted: "#59564f",
+  fgDim: "#635f57",
+  accent: "#3d6b4c",
+  accentHover: "#2f573c",
+  accentSoft: "rgba(61, 107, 76, 0.09)",
+  border: "#d8d3c9",
+  borderLight: "#e3dfd6",
+  borderControl: "#827d74",
   cardBg: "#ffffff",
-  danger: "#a3392b",
-  dangerSoft: "rgba(163, 57, 43, 0.08)",
+  danger: "#9b2f22",
+  dangerSoft: "rgba(155, 47, 34, 0.08)",
   // Amber for "full control of ONE vault" — previously this rendered in
   // `danger` red, the same as account-wide authority, so the consent screen
   // gave its loudest signal to the scope most integrations legitimately need.
   // When everything urgent is red, nothing is.
-  caution: "#8a6414",
-  cautionSoft: "rgba(138, 100, 20, 0.09)",
+  caution: "#7d5910",
+  cautionSoft: "rgba(125, 89, 16, 0.09)",
 } as const;
 
 const FONT_SERIF = `Georgia, "Times New Roman", serif`;
@@ -199,6 +200,14 @@ export interface ConsentViewProps {
    * being sent away denied.
    */
   nothingTicked?: boolean;
+  /**
+   * NEW-5: requested scopes (keyed by canonical display scope) that the signed-in
+   * user's vault role cannot grant (e.g. a `read`-only collaborator asked for
+   * `vault:handbook:write`). Each entry maps the scope to a calm plain-English
+   * explanation; those rows render without a checkbox, and if every requested
+   * scope is ungrantable, Approve renders disabled.
+   */
+  ungrantableScopes?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -386,7 +395,8 @@ export function renderLogin(props: LoginViewProps): string {
 function renderReturnsTo(redirectUri: string): string {
   let origin = redirectUri;
   try {
-    origin = new URL(redirectUri).origin;
+    const parsed = new URL(redirectUri).origin;
+    if (parsed !== "null") origin = parsed;
   } catch {
     // The handler only renders consent for a registered, parsed redirect_uri;
     // fall back to the raw value rather than hiding it.
@@ -418,6 +428,7 @@ export function renderConsent(props: ConsentViewProps): string {
     vaultLevels,
     parachuteApp,
     nothingTicked,
+    ungrantableScopes,
   } = props;
   // Substitute unnamed `vault:<verb>` rows with the resolved named form so
   // the operator sees the scope shape that will appear in the token. Raw
@@ -434,6 +445,11 @@ export function renderConsent(props: ConsentViewProps): string {
   }
   const uniqueScopes = [...scopeGroups.values()].map((group) => group.join(" "));
   const displayedScopes = [...scopeGroups.keys()];
+  const reasonForUngrantable = (displayed: string): string | undefined => ungrantableScopes?.[displayed];
+  const grantableIndices = displayedScopes
+    .map((displayed, i) => (reasonForUngrantable(displayed) === undefined ? i : -1))
+    .filter((i) => i >= 0);
+  const allRequestedUngrantable = displayedScopes.length > 0 && grantableIndices.length === 0;
   // On the account door the vault levels below are the choice; the connection row itself has no box (unticking it
   // would silently throw the chosen levels away): it is posted as granted, and the levels decide.
   const levelsDecide = (wire: string) => vaultLevels !== undefined && wire.split(" ").some(isAccountVaultsConnectionScope);
@@ -446,22 +462,35 @@ export function renderConsent(props: ConsentViewProps): string {
         // only way this flow can produce a useful token.
         `<li class="scope scope-empty">This app didn't ask for any specific access. Choose what to grant below — without a selection its token won't be able to do anything.</li>`
       : uniqueScopes
-          .map((wire, i) =>
-            levelsDecide(wire)
-              ? `${renderScopeRow(wire, displayedScopes[i] ?? wire, false)}<input type="hidden" name="granted_scope" value="${escapeHtml(wire)}" />`
-              : renderScopeRow(wire, displayedScopes[i] ?? wire),
-          )
+          .map((wire, i) => {
+            const displayed = displayedScopes[i] ?? wire;
+            const ungrantableReason = reasonForUngrantable(displayed);
+            if (ungrantableReason !== undefined) {
+              return renderUngrantableScopeRow(displayed, ungrantableReason);
+            }
+            return levelsDecide(wire)
+              ? `${renderScopeRow(wire, displayed, false)}<input type="hidden" name="granted_scope" value="${escapeHtml(wire)}" />`
+              : renderScopeRow(wire, displayed);
+          })
           .join("\n");
   // 0.9.1 (SPEC §3.4): a vault grant reaches the whole vault at its level, and what the app reads leaves the box.
   // Not for Parachute's own app (T-476): it returns only to this device or Parachute's own addresses, so there is
   // no company it goes to. Every other client keeps the line.
-  // Every row drawn unticked (admin or account-wide alone): Approve as drawn grants nothing. The form says so, and the
+  // Every grantable row drawn unticked (admin or account-wide alone): Approve as drawn grants nothing. The form says so, and the
   // hub draws the page again instead of a denial (handleConsentSubmit). Forging it only turns a denial into this page.
   const drawnUnticked =
-    displayedScopes.length > 0 && uniqueScopes.every((wire, i) => !levelsDecide(wire) && startsUnticked(displayedScopes[i] ?? wire));
+    grantableIndices.length > 0 &&
+    grantableIndices.every((i) => {
+      const wire = uniqueScopes[i] ?? "";
+      const displayed = displayedScopes[i] ?? wire;
+      return !levelsDecide(wire) && startsUnticked(displayed);
+    });
   const readsVault = parachuteApp === undefined && displayedScopes.some((sc) => sc.startsWith("vault:"));
-  const extrasSection = renderGrantableExtras(grantableExtras ?? [], displayedScopes.length === 0);
-  const pickerSection = vaultPicker ? renderVaultPicker(vaultPicker) : "";
+  const extrasExpanded = displayedScopes.length === 0;
+  const extrasSection = allRequestedUngrantable
+    ? ""
+    : renderGrantableExtras(grantableExtras ?? [], extrasExpanded);
+  const pickerSection = vaultPicker && !allRequestedUngrantable ? renderVaultPicker(vaultPicker) : "";
   const levelsSection = vaultLevels ? renderVaultLevels(vaultLevels) : "";
   // Approve is disabled when the picker can't yield a valid vault. The
   // empty-vault branch (no vaults registered) is the original case. A
@@ -489,7 +518,8 @@ export function renderConsent(props: ConsentViewProps): string {
       vaultPicker.availableVaults.length === 0) ||
     blockApproveForStaleAssignment === true ||
     (vaultLevels !== undefined && vaultLevels.length === 0) ||
-    cannotAuthorize
+    cannotAuthorize ||
+    allRequestedUngrantable
       ? " disabled"
       : "";
   // Banner copy (hub#284). Worded to the *user* — "ask the admin" framing
@@ -516,6 +546,15 @@ export function renderConsent(props: ConsentViewProps): string {
             before authorizing vault access.
           </p>`
     : "";
+  // NEW-5: calm role-cap notice when every requested permission exceeds what
+  // this collaborator's vault role can grant (e.g. read-only user asked for write).
+  const roleCapBanner =
+    allRequestedUngrantable && !cannotAuthorize && staleAssignedVault === undefined
+      ? `<p class="role-cap-banner" role="status">
+            <strong>You can't grant the access this app asked for.</strong>
+            Each request below says why. Click Deny to return to the app.
+          </p>`
+      : "";
   // hub#314 — same-hub vs external trust marker. `sameHub === true` means the
   // client was registered through this hub's own flow (first-party / operator-
   // authenticated DCR); `false` means a third-party app self-registered via
@@ -543,6 +582,17 @@ export function renderConsent(props: ConsentViewProps): string {
             <span class="badge badge-trust-external">Self-registered</span>
             <span class="trust-marker-text">It registered itself when you connected it. Approve if you started this connection.</span>
           </p>`;
+  const technicalDetails = `<details class="technical-details">
+          <summary class="technical-details-summary">Technical details</summary>
+          <dl class="technical-details-list">
+            <dt>Client ID</dt>
+            <dd><code>${escapeHtml(clientId)}</code></dd>${
+              scopes.length > 0
+                ? `\n            <dt>Requested scopes</dt>\n            <dd><code>${escapeHtml(scopes.join(" "))}</code></dd>`
+                : ""
+            }
+          </dl>
+        </details>`;
   const body = `
     <div class="card">
       <div class="card-header">
@@ -556,13 +606,10 @@ export function renderConsent(props: ConsentViewProps): string {
           This app is requesting access to your Parachute account.
         </p>
         ${trustMarker}
-        <p class="client-meta">
-          <span class="client-meta-label">client_id</span>
-          <code>${escapeHtml(clientId)}</code>
-        </p>
       </div>
       ${staleBanner}
       ${noVaultsBanner}
+      ${roleCapBanner}
       <form method="POST" action="/oauth/authorize" class="auth-form consent-form">
         <!-- inside the form: each requested scope's checkbox is posted as granted_scope, so a box the person unticks is
              not granted. Outside it, nothing was posted and the hub granted everything asked (T-476 stranger walk).
@@ -580,11 +627,13 @@ export function renderConsent(props: ConsentViewProps): string {
         ${renderHiddenInputs(params)}
         ${pickerSection}
         ${levelsSection}
-        ${extrasSection}
+        ${extrasExpanded ? extrasSection : ""}
         <div class="button-row">
           <button type="submit" name="approve" value="yes" class="btn btn-primary"${approveDisabled}>Approve</button>
           <button type="submit" name="approve" value="no" class="btn btn-secondary">Deny</button>
         </div>
+        ${extrasExpanded ? "" : extrasSection}
+        ${technicalDetails}
       </form>
     </div>`;
   return baseDocument(`Approve ${clientName}`, body);
@@ -770,7 +819,7 @@ export function renderApprovePending(props: ApprovePendingViewProps): string {
   const vaultRow = requestedVault
     ? `
         <p class="approve-meta-row">
-          <span class="approve-meta-label">vault</span>
+          <span class="approve-meta-label">Vault</span>
           <code class="approve-meta-value">${escapeHtml(requestedVault)}</code>
         </p>`
     : "";
@@ -803,6 +852,27 @@ export function renderApprovePending(props: ApprovePendingViewProps): string {
         <p class="subtitle">
           ${escapeHtml(clientName)} wants to connect to this hub. Sign in to continue.
         </p>`;
+  const redirectOrigins = [
+    ...new Set(
+      redirectUris.map((u) => {
+        try {
+          const origin = new URL(u).origin;
+          // A custom-scheme redirect (`com.example.app:/cb`) has the opaque origin "null": show the address itself.
+          return origin === "null" ? u : origin;
+        } catch {
+          return u;
+        }
+      }),
+    ),
+  ];
+  const returnsToRow =
+    redirectOrigins.length > 0
+      ? `
+        <p class="approve-meta-row">
+          <span class="approve-meta-label">Returns to</span>
+          <code class="approve-meta-value">${escapeHtml(redirectOrigins.join(", "))}</code>
+        </p>`
+      : "";
   const body = `
     <div class="card">
       <div class="card-header">
@@ -815,17 +885,22 @@ export function renderApprovePending(props: ApprovePendingViewProps): string {
       <section class="approve-meta">
         <h2 class="scopes-title">Application</h2>
         <p class="approve-meta-row">
-          <span class="approve-meta-label">name</span>
-          <code class="approve-meta-value">${escapeHtml(clientName)}</code>
-        </p>
-        <p class="approve-meta-row">
-          <span class="approve-meta-label">client_id</span>
-          <code class="approve-meta-value">${escapeHtml(clientId)}</code>
-        </p>${vaultRow}
-        <div class="approve-meta-row approve-meta-row-block">
-          <span class="approve-meta-label">redirect_uris</span>
-          <ul class="approve-redirect-list">${redirectList}</ul>
-        </div>
+          <span class="approve-meta-label">App</span>
+          <span class="approve-meta-value-plain">${escapeHtml(clientName)}</span>
+        </p>${returnsToRow}${vaultRow}
+        <details class="technical-details technical-details-inline">
+          <summary class="technical-details-summary">Technical details</summary>
+          <div class="technical-details-rows">
+            <p class="approve-meta-row">
+              <span class="approve-meta-label">Client ID</span>
+              <code class="approve-meta-value">${escapeHtml(clientId)}</code>
+            </p>
+            <div class="approve-meta-row approve-meta-row-block">
+              <span class="approve-meta-label">Redirect addresses</span>
+              <ul class="approve-redirect-list">${redirectList}</ul>
+            </div>
+          </div>
+        </details>
       </section>
       <section class="scopes">
         <h2 class="scopes-title">Permissions requested</h2>
@@ -1141,6 +1216,31 @@ export function renderUnknownClient(props: UnknownClientViewProps): string {
 }
 
 /**
+ * Render a requested scope that the signed-in user's role cannot grant (NEW-5).
+ * No checkbox is emitted so it can never appear pre-checked or be posted as granted.
+ */
+function renderUngrantableScopeRow(displayScope: string, reason: string): string {
+  const tbdMatch = displayScope.match(/^vault:<TBD>:(read|write|admin)$/);
+  const lookup = tbdMatch ? `vault:${tbdMatch[1]}` : displayScope;
+  const explanation = explainScope(lookup);
+  const label = explanation
+    ? `<span class="scope-label">${escapeHtml(explanation.label)}</span>`
+    : "";
+  return `<li class="scope scope-unavailable">
+      <div class="scope-choice scope-read-only">
+        <span class="scope-choice-body">
+          <span class="scope-head">
+            <code class="scope-name">${escapeHtml(displayScope)}</code>
+            <span class="badge badge-unavailable">Unavailable</span>
+          </span>
+          <span class="scope-unavailable-reason">${escapeHtml(reason)}</span>
+          ${label}
+        </span>
+      </div>
+    </li>`;
+}
+
+/**
  * One consent row.
  *
  * Takes the WIRE scope and the DISPLAY scope separately, and that separation is
@@ -1186,7 +1286,11 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
   // and its blast radius aren't the same axis — `vault:<name>:admin` and
   // `account:self:admin` share a level and differ enormously in consequence.
   const cls = `scope scope-${explanation.level} risk-${risk}`;
-  const badge = badgeForLevel(explanation);
+  const isAccountConnection = isAccountVaultsConnectionScope(displayScope);
+  const badge = isAccountConnection ? "" : badgeForLevel(explanation);
+  const scopeHeading = isAccountConnection
+    ? `<span class="scope-title">Access to your vaults</span>`
+    : `<code class="scope-name">${escapeHtml(displayScope)}</code>`;
   // Pending-vault hint surfaces the silent-narrowing semantics for admin
   // operators who land on the consent screen before touching the picker.
   // Once they pick, the form submission narrows the scope to the chosen
@@ -1217,7 +1321,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
         ${box}
         <span class="scope-choice-body">
           <span class="scope-head">
-            <code class="scope-name">${escapeHtml(displayScope)}</code>
+            ${scopeHeading}
             ${badge}
           </span>
           <span class="scope-label">${escapeHtml(explanation.label)}</span>
@@ -1270,7 +1374,7 @@ function renderGrantableExtras(extras: readonly string[], expanded: boolean): st
         </li>`;
     })
     .join("\n");
-  return `<details class="extras" ${expanded ? "open" : ""}>
+  return `<details class="extras" ${expanded ? "open data-placement=\"above\"" : ""}>
       <summary class="extras-summary">Grant additional access${expanded ? "" : " (optional)"}</summary>
       <p class="extras-note">The app didn't request these. Only grant what you actually want it to have.</p>
       <ul class="scopes-list">${rows}</ul>
@@ -1445,16 +1549,6 @@ const STYLES = `
     color: ${PALETTE.fgMuted};
     font-size: 0.95rem;
   }
-  .client-meta {
-    margin: 0.75rem 0 0;
-    font-size: 0.8rem;
-    color: ${PALETTE.fgDim};
-    display: flex;
-    gap: 0.4rem;
-    align-items: baseline;
-    flex-wrap: wrap;
-  }
-  .client-meta-label { text-transform: uppercase; letter-spacing: 0.05em; }
   .client-return {
     margin: 0 0 0.6rem;
     font-size: 0.9rem;
@@ -1472,15 +1566,6 @@ const STYLES = `
     word-break: break-all;
   }
   .client-return-note { color: ${PALETTE.fgDim}; font-size: 0.8rem; }
-  .client-meta code {
-    font-family: ${FONT_MONO};
-    font-size: 0.78rem;
-    background: ${PALETTE.bgSoft};
-    padding: 0.1rem 0.4rem;
-    border-radius: 4px;
-    color: ${PALETTE.fgMuted};
-    word-break: break-all;
-  }
 
   .auth-form { display: flex; flex-direction: column; gap: 0.9rem; }
   .field { display: flex; flex-direction: column; gap: 0.35rem; }
@@ -1494,7 +1579,7 @@ const STYLES = `
     font: inherit;
     width: 100%;
     padding: 0.6rem 0.75rem;
-    border: 1px solid ${PALETTE.border};
+    border: 1px solid ${PALETTE.borderControl};
     border-radius: 6px;
     background: ${PALETTE.bg};
     color: ${PALETTE.fg};
@@ -1532,23 +1617,42 @@ const STYLES = `
     color: ${PALETTE.cardBg};
     margin-top: 0.4rem;
   }
-  .btn-primary:hover { background: ${PALETTE.accentHover}; }
+  .btn-primary:hover:not(:disabled) { background: ${PALETTE.accentHover}; }
+  .btn-primary:disabled {
+    background: ${PALETTE.fgDim};
+    color: ${PALETTE.cardBg};
+    cursor: not-allowed;
+  }
   .btn-secondary {
     background: ${PALETTE.cardBg};
-    color: ${PALETTE.fgMuted};
-    border-color: ${PALETTE.border};
+    color: ${PALETTE.fg};
+    border-color: ${PALETTE.borderControl};
   }
   .btn-secondary:hover {
     color: ${PALETTE.fg};
-    border-color: ${PALETTE.fgDim};
+    background: ${PALETTE.bgSoft};
+    border-color: ${PALETTE.fg};
   }
   .button-row {
     display: flex;
     gap: 0.6rem;
-    margin-top: 0.5rem;
+    margin-top: 0.35rem;
   }
   .button-row .btn { flex: 1; }
+  .button-row .btn-primary { margin-top: 0; }
   .consent-form { gap: 0; }
+
+  .role-cap-banner {
+    background: ${PALETTE.bgSoft};
+    border: 1px solid ${PALETTE.borderControl};
+    border-radius: 6px;
+    color: ${PALETTE.fg};
+    padding: 0.7rem 0.85rem;
+    margin: 0 0 1rem;
+    font-size: 0.9rem;
+    line-height: 1.45;
+  }
+  .role-cap-banner strong { display: block; margin-bottom: 0.2rem; }
 
   .error-banner {
     background: ${PALETTE.dangerSoft};
@@ -1640,12 +1744,29 @@ const STYLES = `
     font-size: 0.85rem;
     color: ${PALETTE.fg};
   }
+  .scope-title {
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: ${PALETTE.fg};
+  }
   .scope-label {
     font-size: 0.88rem;
     color: ${PALETTE.fgMuted};
     display: block;
   }
   .scope-label-muted { color: ${PALETTE.fgDim}; font-style: italic; }
+  .scope-unavailable {
+    border-color: ${PALETTE.borderControl};
+    background: ${PALETTE.bgSoft};
+  }
+  .scope-unavailable-reason {
+    display: block;
+    font-size: 0.88rem;
+    font-weight: 500;
+    color: ${PALETTE.fg};
+    margin-bottom: 0.2rem;
+  }
+  .badge-unavailable { background: ${PALETTE.cardBg}; color: ${PALETTE.fgMuted}; border: 1px solid ${PALETTE.borderControl}; }
   /* Risk tiers carry the colour. .scope-admin matches the elevated tier, so
      the two can never disagree about how one vault's admin looks. */
   .scope-admin {
@@ -1678,18 +1799,59 @@ const STYLES = `
   .scope-choice-body { display: block; }
 
   .extras {
-    margin: 0 0 1.25rem;
-    border: 1px solid ${PALETTE.borderLight};
+    margin: 0.9rem 0 0;
+    border: 1px solid ${PALETTE.border};
     border-radius: 6px;
     padding: 0.6rem 0.8rem;
     background: ${PALETTE.bgSoft};
   }
+  .extras[data-placement="above"] { margin: 0 0 1rem; }
   .extras-summary {
     cursor: pointer;
     font-size: 0.9rem;
     font-weight: 600;
     color: ${PALETTE.fgMuted};
   }
+  .technical-details {
+    margin: 0.85rem 0 0;
+    border-top: 1px solid ${PALETTE.borderLight};
+    padding-top: 0.65rem;
+  }
+  .technical-details-inline {
+    margin-top: 0.55rem;
+    padding-top: 0.5rem;
+  }
+  .technical-details-summary {
+    cursor: pointer;
+    font-size: 0.84rem;
+    font-weight: 500;
+    color: ${PALETTE.fgMuted};
+  }
+  .technical-details-list {
+    margin: 0.5rem 0 0;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.35rem 0.65rem;
+    font-size: 0.82rem;
+  }
+  .technical-details-list dt {
+    color: ${PALETTE.fgMuted};
+    font-weight: 500;
+  }
+  .technical-details-list dd {
+    margin: 0;
+    min-width: 0;
+  }
+  .technical-details-list code {
+    font-family: ${FONT_MONO};
+    font-size: 0.78rem;
+    background: ${PALETTE.bgSoft};
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+    color: ${PALETTE.fg};
+    word-break: break-all;
+  }
+  .technical-details-rows { margin-top: 0.5rem; }
   .extras-note {
     margin: 0.5rem 0 0.6rem;
     font-size: 0.85rem;
@@ -1753,7 +1915,7 @@ const STYLES = `
     align-items: center;
     gap: 0.5rem;
     padding: 0.45rem 0.6rem;
-    border: 1px solid ${PALETTE.border};
+    border: 1px solid ${PALETTE.borderControl};
     border-radius: 6px;
     background: ${PALETTE.cardBg};
     cursor: pointer;
@@ -1825,10 +1987,14 @@ const STYLES = `
   .approve-meta-row:last-child { margin-bottom: 0; }
   .approve-meta-row-block { flex-direction: column; gap: 0.25rem; }
   .approve-meta-label {
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    font-size: 0.7rem;
-    color: ${PALETTE.fgDim};
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: ${PALETTE.fgMuted};
+  }
+  .approve-meta-value-plain {
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: ${PALETTE.fg};
   }
   .approve-meta-value {
     font-family: ${FONT_MONO};
@@ -1968,28 +2134,54 @@ const STYLES = `
   .badge-trust-external { background: ${PALETTE.bgSoft}; color: ${PALETTE.fgMuted}; }
 
   @media (max-width: 480px) {
-    main { padding: 0.75rem; }
-    .card { padding: 1.5rem 1.25rem; border-radius: 10px; }
-    h1 { font-size: 1.5rem; }
-    .button-row { flex-direction: column; }
+    main { align-items: flex-start; padding: 0.75rem; }
+    .card { padding: 1.15rem 1rem; border-radius: 10px; }
+    .card-header { margin-bottom: 0.9rem; }
+    .brand { margin-bottom: 0.65rem; font-size: 0.88rem; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+    .client-return { margin-bottom: 0.35rem; font-size: 0.86rem; }
+    .subtitle { font-size: 0.88rem; }
+    .trust-marker { margin-top: 0.45rem; font-size: 0.82rem; }
+    .scopes { margin-bottom: 0.9rem; }
+    .scope { padding: 0.5rem 0.65rem; }
+    .vault-picker, .vault-levels { margin-bottom: 0.9rem; }
+    .button-row { flex-direction: row; gap: 0.5rem; margin-top: 0.35rem; }
   }
 
   @media (prefers-color-scheme: dark) {
-    body { background: #1a1815; color: #e8e4dc; }
+    body { background: #1a1815; color: #f0ece4; }
     .card { background: #25221d; border-color: #3a362f; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3); }
+    .brand, h1 .client-name { color: #72b086; }
     h1 { color: #f0ece4; }
-    .subtitle, .field-label { color: #a8a29a; }
-    input[type=text], input[type=password] { background: #1f1c18; border-color: #3a362f; color: #e8e4dc; }
-    input[type=text]:focus, input[type=password]:focus { background: #25221d; }
-    .scope { background: #1f1c18; border-color: #3a362f; }
-    .scope-name { color: #e8e4dc; }
-    .client-meta code { background: #1f1c18; color: #a8a29a; }
-    .client-return { color: #a8a29a; }
+    .subtitle, .field-label, .scopes-title, .scope-label, .trust-marker, .picker-help,
+    .extras-summary, .extras-note, .approve-meta-label, .approve-share-help,
+    .technical-details-summary, .technical-details-list dt { color: #c2bcb3; }
+    .scope-vendor-note, .client-return-note, .vault-locked-note, .scope-pending-note,
+    .scope-wildcard-note, .scope-label-muted, .fine { color: #b8b2a8; }
+    input[type=text], input[type=password] { background: #1f1c18; border-color: #857f75; color: #f0ece4; }
+    input[type=text]:focus, input[type=password]:focus { background: #25221d; border-color: #72b086; }
+    .scope { background: #1f1c18; border-color: #4a453c; }
+    .scope-unavailable { background: #2b2721; border-color: #857f75; }
+    .scope-unavailable-reason { color: #f0ece4; }
+    .scope-name, .scope-title, .approve-meta-value-plain { color: #f0ece4; }
+    .scope-admin .scope-name, .risk-elevated .scope-name, .scope-risk-admin { color: #e6b85c; }
+    .risk-high .scope-name, .scope-risk-note, .error-title, .error-banner, .stale-assignment-banner { color: #f09080; }
+    .role-cap-banner { background: #1f1c18; border-color: #857f75; color: #f0ece4; }
+    .technical-details-list code, .approve-meta-value, .approve-redirect-list li code,
+    .approve-share-link, .picker-help code, .scope-wildcard-note code { background: #1f1c18; color: #f0ece4; border-color: #4a453c; }
+    .client-return { color: #c2bcb3; }
     .client-return code { color: #f0ece4; }
-    .btn-secondary { background: #25221d; border-color: #3a362f; color: #a8a29a; }
-    .btn-secondary:hover { color: #e8e4dc; border-color: #6b6860; }
-    .error-help { border-color: #3a362f; color: #a8a29a; }
-    .scope-empty { background: #1a1815; }
+    .vault-picker, .approve-meta, .extras { background: #1f1c18; border-color: #4a453c; }
+    .vault-option { background: #25221d; border-color: #857f75; }
+    .vault-option-name code { color: #f0ece4; }
+    .badge-read, .badge-trust-external { background: #2f2b25; color: #c2bcb3; }
+    .badge-write, .badge-send, .badge-trust-same-hub, .vault-locked-badge { background: rgba(114, 176, 134, 0.16); color: #8ec9a1; }
+    .badge-unavailable { background: #25221d; color: #c2bcb3; border-color: #857f75; }
+    .btn-primary:disabled { background: #635f57; color: #ffffff; }
+    .btn-secondary { background: #25221d; border-color: #857f75; color: #f0ece4; }
+    .btn-secondary:hover { background: #2f2b25; color: #f0ece4; border-color: #c2bcb3; }
+    .error-help, .approve-share, .technical-details { border-color: #3a362f; color: #c2bcb3; }
+    .scope-empty { background: #1a1815; color: #c2bcb3; }
   }
 ${NOSTR_LOGIN_STYLES}
 `;

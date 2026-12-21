@@ -404,10 +404,19 @@ export function noteAliasSchema(schema: unknown): Record<string, unknown> {
 }
 
 /**
- * A check a record tool runs on its translated call before the note tool does (the runtime's: the record door's
- * `tags` refusing a type's name needs the vault and the caller's scope, tag-kind.ts refuseTypesInTags).
+ * A check/transform a record tool runs on its translated call before the note tool does (the runtime's: the record
+ * door's `tags` refusing reserved/built-in names and auto-filing user types into `types` with a warning needs the
+ * vault and the caller's scope, tag-kind.ts resolveTypesInTags).
  */
-export type RecordCheck = (tool: string, translated: Record<string, unknown>) => void | Promise<void>;
+export interface RecordCheckResult {
+  params?: Record<string, unknown>;
+  /** Optional post-transform over the record-worded result (e.g. attaching `type_in_tags` warnings). */
+  after?: (out: unknown) => unknown;
+}
+export type RecordCheck = (
+  tool: string,
+  translated: Record<string, unknown>,
+) => void | RecordCheckResult | Promise<void | RecordCheckResult>;
 
 /**
  * The five record tools, built over the note tools in `tools` (each a wrapper:
@@ -439,13 +448,16 @@ export function addRecordTools<T extends RecordToolDef>(tools: T[], onUse?: OnUs
             ? { ...renamed, _list_types: true }
             : renamed;
         let result: unknown;
+        let after: ((out: unknown) => unknown) | undefined;
         try {
-          await check?.(name, translated);
-          result = await execute(translated);
+          const checked = await check?.(name, translated);
+          after = checked?.after;
+          result = await execute(checked?.params ?? translated);
         } catch (err) {
           throw errorOut(err, name);
         }
-        return resultOut(name, result);
+        const out = resultOut(name, result);
+        return after ? after(out) : out;
       },
     });
     aliases.push({

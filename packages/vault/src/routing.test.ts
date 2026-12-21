@@ -3414,3 +3414,37 @@ describe("GET /api/export concurrency cap (0.9.3, T-463)", () => {
     await e.body!.cancel();
   });
 });
+
+describe("Transient hub auth unavailability maps to 503 across REST and MCP (T-1003)", () => {
+  test("REST /vault/<name>/api/notes, per-vault /vault/<name>/mcp, and root /mcp all return 503 + Retry-After (no 401 WWW-Authenticate)", async () => {
+    createVault("journal");
+    const token = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"] });
+    const dead = Bun.serve({ port: 0, fetch: () => new Response("") });
+    const deadOrigin = `http://127.0.0.1:${dead.port}`;
+    dead.stop(true);
+    process.env.PARACHUTE_HUB_JWKS_ORIGIN = deadOrigin;
+    resetJwksCache();
+    resetRevocationCache();
+
+    const headers = { authorization: `Bearer ${token}` };
+    const rest = await route(new Request("http://localhost:1940/vault/journal/api/notes", { headers }), "/vault/journal/api/notes");
+    expect(rest.status).toBe(503);
+    expect(rest.headers.get("retry-after")).toBe("1");
+
+    const scopedMcp = await route(
+      new Request("http://localhost:1940/vault/journal/mcp", { method: "POST", headers }),
+      "/vault/journal/mcp",
+    );
+    expect(scopedMcp.status).toBe(503);
+    expect(scopedMcp.headers.get("retry-after")).toBe("1");
+    expect(scopedMcp.headers.get("www-authenticate")).toBeNull();
+
+    const rootMcp = await route(
+      new Request("http://localhost:1940/mcp", { method: "POST", headers }),
+      "/mcp",
+    );
+    expect(rootMcp.status).toBe(503);
+    expect(rootMcp.headers.get("retry-after")).toBe("1");
+    expect(rootMcp.headers.get("www-authenticate")).toBeNull();
+  });
+});

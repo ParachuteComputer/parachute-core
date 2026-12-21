@@ -8,6 +8,38 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+## [0.9.1-pre.3] - 2026-12-18
+
+### Added (T-1003: in-process key and revocation readers for `parachute serve`)
+- `serve()` (`src/commands/serve.ts`) returns `inProcessAuth: InProcessHubAuth` (`readRevocations`, `readJwks`),
+  the same hub.db queries the `/revocations` and JWKS routes run, and calls a new `ServeOpts.onInProcessAuthReady`
+  with it as soon as hub.db is open, before the listener binds. A hub.db fault heals the handle (or exits) as the HTTP
+  routes do; a healed handle gets one retry. `parachute serve` (`packages/cli/src/serve.ts`) hands them to the vault
+  in the same process, which no longer fetches them over loopback HTTP. `hub serve` and its vault children are
+  unchanged.
+
+### Fixed (T-685 NEW-5, NEW-7: consent offers only what the person can grant; AA-contrast OAuth pages)
+- The consent page (`src/oauth-handlers.ts`, `src/oauth-ui.ts`) asks `capScopesToUserAuthority`, the cap the mint
+  runs, which requested scopes the signed-in person can grant. A scope the cap drops or narrows (a read-only member
+  asked for write) renders with no box and a plain reason; Approve is disabled when nothing asked for is grantable;
+  a same-hub Parachute app no longer skips the page for such an ask. The `invalid_scope` sent to the app stays
+  generic, so it doesn't learn the person's role.
+- The sign-in, consent and approve-a-new-app pages (`src/oauth-ui.ts`, `src/admin-login-ui.ts`,
+  `src/nostr-login-ui.ts`) meet WCAG AA in light and dark (muted text at least 4.5:1, control borders at least 3:1).
+  `client_id`, `redirect_uris` and raw scope strings move into a collapsed "Technical details" below Approve and
+  Deny; the approve-a-new-app page shows redirect origins as "Returns to". A custom-scheme redirect shows its
+  address, not "null".
+
+### Changed (T-685: `applet_needs_admin` refusals link their docs)
+- `REFUSAL_DOCS` (`src/docs-links.ts`) maps the vault's new `applet_needs_admin` refusal to
+  `fix/needs-admin#what-the-refusal-says`.
+
+### Added (T-685 round 4: `/llms.txt` for agents)
+- The hub serves `GET /llms.txt` and `GET /vault/<name>/llms.txt` (`src/hub-server.ts`): static plain text, no
+  database read, `cache-control: no-store`, open CORS, pointing an HTTP agent at `/vault/<name>/api` and the MCP
+  endpoints. A vault segment that isn't a valid vault name (or is `admin`) falls through to the usual routes. It
+  never says whether a vault exists.
+
 ## [0.9.1-pre.2] - 2026-12-16
 
 ### Fixed (T-601: an operator token from an older loopback port)

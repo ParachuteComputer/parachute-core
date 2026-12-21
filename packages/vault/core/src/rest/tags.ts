@@ -695,7 +695,7 @@ export async function handleTags(
     if (!isTypesSpace) {
       if (isBuiltinTypeName(putTagName)) {
         const err = new BuiltinTypeLockedError(putTagName);
-        return json({ error: "Forbidden", error_type: err.code, message: err.message }, 403);
+        return json({ error: "Forbidden", error_type: err.error_type, message: err.message }, 403);
       }
       if (body.fields !== undefined || body.parent_names !== undefined || body.relationships !== undefined) {
         return json(
@@ -1071,7 +1071,7 @@ export async function handleTags(
     if (!isTypesSpace && tagSchemaOps.getTypeRecord(store.db, tagName)) {
       if (isBuiltinTypeName(tagName)) {
         const err = new BuiltinTypeLockedError(tagName);
-        return json({ error: "Forbidden", error_type: err.code, message: err.message }, 403);
+        return json({ error: "Forbidden", error_type: err.error_type, message: err.message }, 403);
       }
       return json(
         {

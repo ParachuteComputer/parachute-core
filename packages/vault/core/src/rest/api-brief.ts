@@ -379,7 +379,7 @@ const KEY_RULES = {
   concurrency:
     "Updates (`PATCH /api/records/:id`) require `if_updated_at` (the record's `updatedAt` value) or `force: true`, except append/prepend-only edits. Stale writes return `409 conflict`; missing preconditions return `428 precondition_required`.",
   types_vs_tags:
-    "`types` are schema-bearing kinds with declared `fields` (e.g. `types: [\"task\"]`); `tags` are sparse plain labels (e.g. `tags: [\"urgent\"]`). Never put a type name in `tags`.",
+    "`types` are schema-bearing kinds with declared `fields` (e.g. `types: [\"task\"]`); `tags` are sparse plain labels (e.g. `tags: [\"urgent\"]`). Pass types in `types` directly — user types sent in `tags` are auto-filed into `types` with a `type_in_tags` warning, while built-in `parachute/*` and reserved names in `tags` are refused.",
   strict_fields:
     "Fields declared `strict: true` enforce type, enum, required, and cardinality rules. Invalid writes are rejected atomically with `422 schema_validation` and `violations`.",
   unknown_parameters:

@@ -653,7 +653,7 @@
 {"key":"records/rest.get.shape","value":{"body":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{"city":"string"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","tags":["string"],"types":["string"],"updatedAt":"string","validation_status":{"schemas":["string"],"warnings":[]}}}
 {"key":"records/rest.note-alias.says-leaving","value":{"body":false,"deprecation":"true"}}
 {"key":"records/rest.refusal.old-word-beside-new","value":{"error":"(text)","hint":"ba5bd279831f54a9","keys":["docs","error","error_type","field","hint"],"status":400,"type":"invalid_query"}}
-{"key":"records/rest.type-in-tags","value":{"hint":"b594715fe960c66d","status":422,"type":"tag_kind"}}
+{"key":"records/rest.type-in-tags","value":{"hint":null,"status":201,"type":null}}
 {"key":"refusals/above-level","value":{"keys":["docs","error_type","message","tool"],"type":"unknown_tool"}}
 {"key":"refusals/account.fan-out-row","value":["error","error_type","vault"]}
 {"key":"refusals/account.unknown-tool","value":{"keys":["docs","error_type","message","tool"],"type":"unknown_tool"}}
