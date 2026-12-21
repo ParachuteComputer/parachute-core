@@ -2,8 +2,9 @@
 
 Two ways out, both built by CI from the same commit:
 
-- **npm:** `@openparachute/core`, commands `parachute` and `parachute-core`. For a person with Bun:
-  `npm i -g @openparachute/core@next` or `bun add -g @openparachute/core@next`. Built by `release/npm.ts`.
+- **npm:** `@openparachute/core`, commands `parachute` and `parachute-core`. For a person with Bun, the latest
+  stable: `bun add -g @openparachute/core@latest` (or `npm i -g`); `@next` for the current line's prereleases.
+  Built by `release/npm.ts`.
 - **The bundle:** `parachute-core-<version>-<platform>.tar.gz` plus `SHA256SUMS`, with its own pinned Bun. What Prism
   ships. Built by `release/bundle.ts`, attached to a GitHub release.
 

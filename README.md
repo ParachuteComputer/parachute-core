@@ -36,24 +36,39 @@ say what that program must do, written so they ran against **today's** code firs
 
 ## Install
 
+Install a released version, not a clone of a branch. The latest stable is npm's `latest` tag and the GitHub release
+marked **Latest** (today both are 0.9.1).
+
 **The one line** (Mac or Linux): `curl -fsSL https://parachute.computer/install/parachute.sh | bash` installs the
-newest 0.9 and starts it; a box already on 0.8 stays on 0.8 ([Run your own](https://parachute.computer/docs/run/self-host/)).
-**npm** (needs Bun 1.4+): `bun add -g @openparachute/core@next` (0.9's prereleases; `@latest` is 0.8.0 until 0.9.0
-ships, then 0.9). Moving a box from 0.8: [`docs/UPGRADE-0.9.md`](docs/UPGRADE-0.9.md). **The bundle** (its own Bun, nothing else needed): download
-`parachute-core-<version>-<platform>.tar.gz` and `SHA256SUMS` from a
-[release](https://github.com/ParachuteComputer/parachute-core/releases), check, unpack, and run
-`bin/parachute install` (it links `parachute` and `parachute-core` into `~/.local/share/parachute-core/bin`).
+newest stable and starts it; a box already on 0.8 stays on 0.8 ([Run your own](https://parachute.computer/docs/run/self-host/)).
+**npm** (needs Bun 1.4+): `bun add -g @openparachute/core@latest`, or run it once with
+`bunx @openparachute/core@latest`. `@next` is the current line's prereleases, `@beta` a later line's.
+**The bundle** (its own Bun, nothing else needed): download `parachute-core-<version>-<platform>.tar.gz` and
+`SHA256SUMS` from the [Latest release](https://github.com/ParachuteComputer/parachute-core/releases/latest), check,
+unpack, and run `bin/parachute install` (it links `parachute` and `parachute-core` into
+`~/.local/share/parachute-core/bin`).
+
+**Branches.** `next` is where work lands. `main` is the publish branch: a merge to `main` that changes the version
+publishes it (a stable to `latest`, a prerelease to `next` or `beta`), so while a prerelease is out `main` is ahead of
+the latest stable. [`RELEASING.md`](RELEASING.md) has the details.
+
+**Moving a 0.9.0 box to 0.9.1.** 0.9.1 moves the vault's schema from 32 to 35, so going back to 0.9.0 means restoring
+the backup the upgrade takes. Try it on a copy first with `bunx @openparachute/core@latest upgrade --check`, then
+`parachute upgrade` and `parachute restart` (the upgrade doesn't restart the server). A host running
+`serve --embedded` gets no upgrade backup: back the home up first. 0.9.1 also backs up the whole home every night
+([`docs/BACKUPS.md`](docs/BACKUPS.md)). The steps and the way back:
+[`RELEASE-NOTES-0.9.1.md`](RELEASE-NOTES-0.9.1.md). Moving a box from 0.8: [`docs/UPGRADE-0.9.md`](docs/UPGRADE-0.9.md).
 
 **On a machine with Parachute 0.7** (`@openparachute/hub`, whose command is also `parachute`):
 - `npm i -g @openparachute/core` refuses (`EEXIST`: npm won't replace another package's `parachute`), and the old
   install is untouched. Use the bundle, or npm with a different `--prefix`.
-- `bun add -g @openparachute/core` **replaces** `~/.bun/bin/parachute` with v0.8's, silently; the old hub stays
+- `bun add -g @openparachute/core` **replaces** `~/.bun/bin/parachute` with this version's, silently; the old hub stays
   installed but loses its command name (and `bun remove -g @openparachute/core` then leaves no `parachute` at all).
   Its systemd unit is not affected (it runs the old hub by its file path), but every script that calls `parachute`
-  by name now runs v0.8 against the old home. Don't use `bun add -g` there before the takeover.
+  by name now runs this version against the old home. Don't use `bun add -g` there before the takeover.
 - The bundle's `parachute install` never touches the old install. If the old `parachute` comes first on your PATH,
   it says so: until you move over, this version answers to `parachute-core`, and `parachute-core takeover` moves
-  the home the old hub and vault keep onto v0.8 (first-run takeover, PLAN §8.0).
+  the home the old hub and vault keep onto this version (first-run takeover).
 
 [`RELEASING.md`](RELEASING.md) is how versions reach npm and GitHub; [`docs/PRISM.md`](docs/PRISM.md) is how Prism
 runs v0.8 embedded.
