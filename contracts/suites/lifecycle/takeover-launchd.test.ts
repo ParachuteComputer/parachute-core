@@ -192,10 +192,18 @@ describe("takeover with launchd agents (macOS)", () => {
     expect(existsSync(aside)).toBe(false);
     expect(l.agent(HUB).loaded).toBe(true);
     await waitServing(s, `${HUB} after the rollback`, readLog(join(m.home, "hub", "logs", "hub.log")));
-    const api = rest(`${s.origin}/vault/${s.vaultName}`, s.writePass);
-    const back = await api.get(`/notes/${made.body.id}`);
+    // 0.9 migrated the 0.7 home, so the rollback put the backup back, after exporting every note changed under core
+    // (as on systemd, takeover.test.ts): the old hub serves the notes it had, and the note written under core is in
+    // the export, not the vault.
+    const out = json(r, "takeover --rollback --yes --json");
+    expect(out).toMatchObject({ rolled_back: true, rollback: "restore-backup" });
+    const exports = readdirSync(done.backup).filter((n) => n.startsWith("changed-since-takeover-"));
+    expect(exports.length).toBe(1);
+    const changed = readdirSync(join(done.backup, exports[0]!)).flatMap((f) => JSON.parse(readFileSync(join(done.backup, exports[0]!, f), "utf8")).changed as any[]);
+    expect(changed.find((n) => n.id === made.body.id)).toMatchObject({ content: "Sowed broad beans along the fence in November." });
+    const back = await readNotes(s.origin, s.vaultName, s.readPass);
     expect(back.status).toBe(200);
-    expect(back.body.content).toBe("Sowed broad beans along the fence in November.");
+    expect(back.notes).toEqual(notesBefore);
 
     // The tunnel ran throughout, untouched: same process, same plist, never named in a launchctl call that changes anything.
     expect(l.agent(TUNNEL)).toEqual({ loaded: true, pid: tunnelPid });

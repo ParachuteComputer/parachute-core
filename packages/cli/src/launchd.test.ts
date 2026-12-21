@@ -24,7 +24,45 @@ import {
 // The vault's modules read PARACHUTE_HOME when loaded (and refuse a test run without one): a scratch one here.
 process.env.PARACHUTE_HOME ??= mkdtempSync(join(tmpdir(), "launchd-test-home-"));
 const { generatePlist: renderVaultAgent } = await import("@openparachute/vault/src/launchd.ts");
-const { generateBackupPlist } = await import("@openparachute/vault/src/backup-launchd.ts");
+
+/**
+ * The 0.7 vault's scheduled backup agent (computer.parachute.vault.backup), as its `generateBackupPlist`
+ * wrote it for a daily schedule with the default home. 0.9 dropped that module (the home backs itself up), but a Mac
+ * coming from 0.7 can still have this plist in ~/Library/LaunchAgents.
+ */
+function vaultBackupAgent(bunPath: string, cliPath: string): string {
+  const home = `${USER}/.parachute`;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>computer.parachute.vault.backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bunPath}</string>
+    <string>${cliPath}</string>
+    <string>vault</string>
+    <string>backup</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>${home}/vault/logs/vault.log</string>
+  <key>StandardErrorPath</key>
+  <string>${home}/vault/logs/vault.err</string>
+  <key>WorkingDirectory</key>
+  <string>${home}</string>
+</dict>
+</plist>`;
+}
 
 const USER = "/Users/op";
 const HUB_CLI = `${USER}/.bun/install/global/node_modules/@openparachute/hub/src/cli.ts`;
@@ -128,7 +166,7 @@ describe("which agents are the old hub or vault", () => {
   });
 
   test("the vault's scheduled backup agent isn't (it runs `vault backup`, not serve)", () => {
-    const text = generateBackupPlist({ bunPath: `${USER}/.bun/bin/bun`, cliPath: `${USER}/.bun/install/global/node_modules/@openparachute/vault/src/cli.ts`, schedule: "daily" } as any);
+    const text = vaultBackupAgent(`${USER}/.bun/bin/bun`, `${USER}/.bun/install/global/node_modules/@openparachute/vault/src/cli.ts`);
     const d = dict(text);
     expect(agentLooksOld(String(d.Label), d)).toBe(false);
   });
