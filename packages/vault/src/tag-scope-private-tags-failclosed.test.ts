@@ -515,14 +515,20 @@ describe("private_tags: near / expand_links / aggregate / versions / semantic", 
     expect(named).toEqual([{ group: null, value: 3 }]);
   });
 
-  test("versions: history of a hidden note is not_found", async () => {
+  test("versions: history of a hidden note is not_found; tag-scoped visible note fails closed (tag_scope_violation)", async () => {
     const { store, mixed } = await seed(["capture"]);
     await store.updateNote(mixed.id, { content: "private widget diary v2" });
     const r = (await tool(["project"], "query-notes").execute({ versions: { note_id: mixed.id } })) as any;
     expect(r.error_type).toBe("not_found");
     expect(JSON.stringify(r)).not.toContain("diary");
+    // T-685 P0: even when the note's live tags are in scope, a tag-scoped key cannot read version history.
     const named = (await tool(["project", "capture"], "query-notes").execute({ versions: { note_id: mixed.id } })) as any;
-    expect(named.error_type).toBeUndefined();
+    expect(named.error_type).toBe("tag_scope_violation");
+    expect(JSON.stringify(named)).not.toContain("diary");
+    // Unscoped session still reads version history.
+    const unscoped = (await tool(null, "query-notes").execute({ versions: { note_id: mixed.id } })) as any;
+    expect(unscoped.error_type).toBeUndefined();
+    expect(unscoped.versions.length).toBeGreaterThanOrEqual(1);
   });
 
   test("semantic (mocked embedder): hidden note excluded from near_text results", async () => {

@@ -143,6 +143,43 @@ function fileId(file: string): string | null {
 }
 
 /**
+ * Walk `assetsRoot` recursively and return every regular file with its canonical `/`-separated relative path,
+ * byte size, and mtimeMs. Symlinks and unreadable entries are skipped. Used by `doctor({ deep: true })` to
+ * detect orphaned asset files left behind by interrupted uploads or crashes.
+ */
+export function listAssetFiles(assetsRoot: string, max = Infinity): Array<{ relPath: string; size: number; mtimeMs: number }> {
+  const root = resolve(assetsRoot);
+  if (!existsSync(root)) return [];
+  const out: Array<{ relPath: string; size: number; mtimeMs: number }> = [];
+  const walk = (dir: string) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (out.length >= max) return;
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        try {
+          const st = statSync(full);
+          const relPath = relative(root, full).split(sep).join("/");
+          out.push({ relPath, size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // Unreadable / vanished mid-scan — skip.
+        }
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/**
  * Remove an attachment file the store says no row references any more (T-684 0.2). Stays inside the assets folder;
  * a file already gone is fine. Returns whether a file was removed.
  */

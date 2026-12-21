@@ -6,6 +6,27 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a tag-scoped key reads no history; clearer HTTP, CLI and doctor answers (T-685 round 5b; no schema change) [#319]
+
+- **A key limited to some tags can no longer read or restore a record's earlier versions.** Versions don't record the
+  tags a record had when they were saved, so a record first written under a private tag (or with none), redacted and
+  then tagged into a key's scope kept its secret in version 0, and that key could list it, read it and restore it.
+  Now `GET /api/records/:id/versions`, `.../versions/:ix`, `.../imports/:ix` and `POST .../restore` answer
+  `403 tag_scope_violation` to a tag-scoped key, and MCP `query-records`/`query-notes` `{versions}` refuse the same
+  way. A record the key can't see still answers 404. Grants and skills pins keep their empty history. Use a key without
+  `scoped_tags` for history.
+- `GET /api` no longer tells an agent to page "until `next_cursor` is null" (it never is): stop when a page comes back
+  empty (a `limit` above 1000 is cut to 1000). It now lists `POST /api/types/:name/conformance` and the migrate `transform` kinds, and a
+  migrate with a missing or unknown `transform.kind` names the valid kinds in its `hint` instead of saying
+  `unknown transform: undefined`. `GET` on `.../migrate` or `.../conformance` answers 405 with `Allow: POST`.
+- `parachute vault new` and `parachute vault export` on a folder they can't write say so in one line, naming the
+  folder, and exit non-zero, instead of printing a stack trace.
+- `doctor` reports records that break a user type's `enum` or `strict` field rules (`schema_drift`), and with
+  `deep=true` lists files in `assets/` older than an hour that no attachment points to (`orphaned_asset`), as an
+  interrupted upload leaves.
+- `POST /api/records/:id/attachments` refuses a `path` with a NUL byte or another control character (400
+  `invalid_path`), as record paths already were.
+
 ## 0.9.1 (2026-12-21)
 
 0.9.1-pre.3 as the stable release, on npm `latest`: nothing changed since it but this section and the version. What

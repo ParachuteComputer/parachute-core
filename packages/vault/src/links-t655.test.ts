@@ -193,8 +193,8 @@ describe("B13: a transcript links to its audio's record as transcript-of", () =>
   });
 });
 
-describe("D7: a scoped key's restore resolves in its own scope", () => {
-  test("REST restore doesn't link to a record the key can't see", async () => {
+describe("D7: a scoped key's restore is refused (T-685 P0) and never links to a hidden record", () => {
+  test("REST restore is refused 403 tag_scope_violation for a tag-scoped key and never links to a hidden record", async () => {
     const store = getVaultStore("v");
     await store.upsertTagSchema("work", { fields: { project: { type: "reference" } } });
     const hidden = await store.createNote("secret", { path: "Projects/Secret", tags: ["private"] });
@@ -207,8 +207,9 @@ describe("D7: a scoped key's restore resolves in its own scope", () => {
       new Request(`${BASE}/notes/${task.id}/restore`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version_ix: v.version_ix, if_updated_at: edited.updatedAt }) }),
       store, `/${task.id}/restore`, "v", scope,
     );
-    expect(res.status).toBe(200);
-    expect((await store.getNote(task.id))?.metadata?.project).toBe("Projects/Secret");
+    expect(res.status).toBe(403);
+    expect((await res.json() as any).error_type).toBe("tag_scope_violation");
+    expect((await store.getNote(task.id))?.metadata?.project).toBe("Projects/Open");
     expect(linkOps.getLinks(store.db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
   });
 });

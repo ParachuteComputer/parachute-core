@@ -80,7 +80,7 @@ async function fixture() {
   await store.updateNote(n.id, { content: "two" });
   return n;
 }
-test("tag-scoped REST and MCP history omit provenance without changing stored rows", async () => {
+test("tag-scoped REST and MCP history fail closed (403 tag_scope_violation) without leaking pre-scope revisions or changing stored rows", async () => {
   const n = await store.createNote("original", { path: "history-visible", tags: ["journal"] });
   await store.updateNote(n.id, { content: "current", actor: "PRIVATE_EDITOR", via: "PRIVATE_INTERFACE" });
   const run = { run_id: "visibility", source_fingerprint: "source", tip: "tip", options_digest: "options" };
@@ -90,31 +90,53 @@ test("tag-scoped REST and MCP history omit provenance without changing stored ro
     observations: [{ content: "archive", path: "old/path", metadata: {}, extension: "md", created_at: null,
       observed_at: new Date().toISOString(), commit: "commit", blob: "blob" }] });
   const before = await store.listNoteVersions(n.id);
-  const full = (await call(n.id, "/versions")).body;
+
+  // Unscoped sessions read full history with provenance intact.
+  const fullRest = await call(n.id, "/versions", "GET", undefined, false);
+  expect(fullRest.status).toBe(200);
+  const full = fullRest.body;
   expect(full.versions[0]).toMatchObject({ actor: "PRIVATE_EDITOR", via: "PRIVATE_INTERFACE" });
-  for (const scoped of [false, true]) {
-    const rest = (await call(n.id, "/versions", "GET", undefined, scoped)).body;
-    const mcp = await query(scoped ? ["journal"] : null)({ versions: { note_id: n.id } });
-    expect(mcp).toEqual(rest);
-    expect(rest.total).toBe(2);
-    expect(rest.versions[0].version_ix).toBe(0);
-    expect(rest.versions[1]).toMatchObject({ origin: "git-import", import_ix: 0 });
-    for (const row of rest.versions) {
-      expect(Object.hasOwn(row, "actor")).toBe(!scoped);
-      expect(Object.hasOwn(row, "via")).toBe(!scoped);
-    }
-    for (const [path, selector, content] of [
-      ["/versions/0", { version_ix: 0 }, "original"],
-      ["/imports/0", { origin: "git-import", import_ix: 0 }, "archive"],
-    ] as const) {
-      const one = await call(n.id, path, "GET", undefined, scoped);
-      expect(one.status).toBe(200);
-      expect(one.body.content).toBe(content);
-      expect(await query(scoped ? ["journal"] : null)({ versions: { note_id: n.id, ...selector } })).toEqual(one.body);
-      expect(Object.hasOwn(one.body, "actor")).toBe(!scoped);
-      expect(Object.hasOwn(one.body, "via")).toBe(!scoped);
-    }
+  expect(await query(null)({ versions: { note_id: n.id } })).toEqual(full);
+  expect(full.total).toBe(2);
+  expect(full.versions[0].version_ix).toBe(0);
+  expect(full.versions[1]).toMatchObject({ origin: "git-import", import_ix: 0 });
+  for (const [path, selector, content] of [
+    ["/versions/0", { version_ix: 0 }, "original"],
+    ["/imports/0", { origin: "git-import", import_ix: 0 }, "archive"],
+  ] as const) {
+    const one = await call(n.id, path, "GET", undefined, false);
+    expect(one.status).toBe(200);
+    expect(one.body.content).toBe(content);
+    expect(await query(null)({ versions: { note_id: n.id, ...selector } })).toEqual(one.body);
   }
+
+  // T-685 P0: tag-scoped sessions fail closed on version list, version read, import read, restore, and MCP versions.
+  const scopedList = await call(n.id, "/versions", "GET", undefined, true);
+  expect(scopedList.status).toBe(403);
+  expect(scopedList.body.error_type).toBe("tag_scope_violation");
+  expect(JSON.stringify(scopedList.body)).not.toContain("PRIVATE_EDITOR");
+  expect(JSON.stringify(scopedList.body)).not.toContain("original");
+  const mcpList: any = await query(["journal"])({ versions: { note_id: n.id } });
+  expect(mcpList.error_type).toBe("tag_scope_violation");
+  expect(JSON.stringify(mcpList)).not.toContain("original");
+  for (const [path, selector] of [
+    ["/versions/0", { version_ix: 0 }],
+    ["/imports/0", { origin: "git-import", import_ix: 0 }],
+  ] as const) {
+    const one = await call(n.id, path, "GET", undefined, true);
+    expect(one.status).toBe(403);
+    expect(one.body.error_type).toBe("tag_scope_violation");
+    expect(JSON.stringify(one.body)).not.toContain("original");
+    expect(JSON.stringify(one.body)).not.toContain("archive");
+    const mcpOne: any = await query(["journal"])({ versions: { note_id: n.id, ...selector } });
+    expect(mcpOne.error_type).toBe("tag_scope_violation");
+    expect(JSON.stringify(mcpOne)).not.toContain("original");
+    expect(JSON.stringify(mcpOne)).not.toContain("archive");
+  }
+  const restore = await call(n.id, "/restore", "POST", { version_ix: 0, if_updated_at: (await store.getNote(n.id))!.updatedAt }, true);
+  expect(restore.status).toBe(403);
+  expect(restore.body.error_type).toBe("tag_scope_violation");
+
   expect(await store.listNoteVersions(n.id)).toEqual(before);
   expect((await store.getNote(n.id))!.content).toBe("current");
   // Empty tag lists mean unrestricted in the existing authorization contract.
@@ -295,10 +317,13 @@ test("P18 MCP protects the new object result from out-of-scope disclosure", asyn
   expect(denied.error_type).toBe("not_found");
   expect(JSON.stringify(denied)).not.toContain("Y_SECRET_SENTINEL");
   expect(denied).not.toHaveProperty("versions");
-  expect(
-    ((await query(["journal"])({ versions: { note_id: x.id } })) as any)
-      .versions,
-  ).toHaveLength(2);
+  // T-685 P0: even on an in-scope record, a tag-scoped key cannot read history.
+  const scopedOwn: any = await query(["journal"])({ versions: { note_id: x.id } });
+  expect(scopedOwn.error_type).toBe("tag_scope_violation");
+  expect(scopedOwn).not.toHaveProperty("versions");
+  expect(JSON.stringify(scopedOwn)).not.toContain("X_SENTINEL");
+  // Unscoped still reads history.
+  expect(((await query(null)({ versions: { note_id: x.id } })) as any).versions).toHaveLength(2);
   expect(
     ((await query()({ versions: { note_id: y.id } })) as any).versions,
   ).toHaveLength(2);
@@ -311,7 +336,8 @@ test("P18 MCP protects the new object result from out-of-scope disclosure", asyn
       id: y.id,
       versions: { note_id: x.id },
     }).catch((e) => e);
-    expect(error).toMatchObject({
+    // A tag-scoped key is refused any history call before core validates it (T-685); unscoped gets the usual error.
+    expect(error).toMatchObject(tags ? { error_type: "tag_scope_violation" } : {
       error_type: "invalid_query",
       field: "versions",
       hint: "drop id when using versions",

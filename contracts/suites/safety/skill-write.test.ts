@@ -265,7 +265,8 @@ describe("T-641 K0: non-admin callers cannot tag/untag or version-restore a skil
       const api = rest(s.vaultViaHub, tok);
       const r = await api.post(`/notes/${skill.id}/restore`, { version_ix: 0, if_updated_at: currentUpdatedAt });
       expect(r.status, `${label} restore: ${JSON.stringify(r.body)}`).toBe(403);
-      expect(r.body?.error_type, `${label} restore`).toBe("skill_needs_admin");
+      // A tag-scoped key restores no history at all (T-685, history-scope.test.ts), so it is refused before the skill check.
+      expect(r.body?.error_type, `${label} restore`).toBe(label.startsWith("scoped-admin") ? "tag_scope_violation" : "skill_needs_admin");
     }
 
     expect((await op.get(`/notes/${skill.id}`)).body.content).toBe("Current approved instructions.");

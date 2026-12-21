@@ -250,6 +250,7 @@ export async function handleDoctor(
   req: Request,
   store: Store,
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
+  opts: { assets?: boolean } = {},
 ): Promise<Response> {
   const q = new URL(req.url).searchParams;
   if (q.has("deep") && !["true", "false"].includes(q.get("deep")!)) return json({ error: "deep must be true or false" }, 400);
@@ -263,7 +264,7 @@ export async function handleDoctor(
       (maxBlobs !== undefined && (!Number.isInteger(maxBlobs) || maxBlobs < 1 || maxBlobs > 500)) ||
       (budgetMs !== undefined && (!Number.isInteger(budgetMs) || budgetMs < 1 || budgetMs > 1000))) return json({ error: "invalid history audit bounds or cursor" }, 400);
   const scope = doctorScopeWithSkillsPin(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
-  const report = await store.doctor({ allowedTags: scope?.allowedTags ?? null, ...(scope ? { noteTagsInScope: scope.noteTagsInScope } : {}), deep, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
+  const report = await store.doctor({ allowedTags: scope?.allowedTags ?? null, ...(scope ? { noteTagsInScope: scope.noteTagsInScope } : {}), deep, assets: opts.assets === true, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
   return json(report);
 }
 
@@ -1422,7 +1423,7 @@ export async function handleDeletedNotes(req: Request, store: Store, tagScope: T
  * GET /api/writers — who wrote, in words (T-476 picks; core key-names.ts): each key this vault has a plain name or
  * kind for, `{writers: [{via, name, kind, seen_at}]}`, the most recent writer first (`seen_at` moves once an hour).
  * Keys that wrote records (create, update, delete); one that only made tags, links or attachments is not listed.
- * Read scope. A tag-scoped pass gets an empty list: versions strip who wrote for it too (history-visibility.ts).
+ * Read scope. A tag-scoped pass gets an empty list: it reads no history either (T-685).
  */
 export async function handleWriters(_req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
   if (tagScope.raw !== null) return json({ writers: [] });

@@ -1404,7 +1404,9 @@ export async function route(
       raw: auth.scoped_tags,
       skillsPin: auth.skills_pin ?? null,
     };
-    return handleDoctor(req, store, doctorTagScope);
+    // Orphaned asset names (deep) only for an unscoped admin: they carry upload names (T-685).
+    const assets = hasScopeForVault(auth.scopes, vaultName, "admin") && !auth.scoped_tags?.length && !auth.grant && !auth.skills_pin;
+    return handleDoctor(req, store, doctorTagScope, { assets });
   }
 
   // REST API — scope gate. GET/HEAD/OPTIONS → vault:read,

@@ -155,7 +155,7 @@ describe("query-records names the writers on its answer", () => {
     expect(rows.map((r: any) => r.id)).toEqual([a.id]);
     expect(rows[0].createdViaName).toBe("Claude");
     expect(JSON.stringify(list)).not.toContain("Hidden writer");
-    // its versions carry no `via` (history-visibility.ts), so no name either
+    // it reads no history at all (T-685), so no writer name there either
     const hist = await q({ versions: { id: a.id } });
     expect(JSON.stringify(hist)).not.toContain("via_name");
   });

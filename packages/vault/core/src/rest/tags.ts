@@ -449,7 +449,18 @@ export async function handleTags(
   // `continue_on_error`, strict bypasses logged.
   const migrateMatch = subpath.match(/^\/([^/]+)\/migrate$/);
   if (migrateMatch) {
-    if (req.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    if (req.method !== "POST") {
+      const res = json(
+        {
+          error: "Method not allowed",
+          error_type: "method_not_allowed",
+          hint: 'use POST with {"field": "...", "transform": {"kind": "..."}} to migrate a field',
+        },
+        405,
+      );
+      res.headers.set("Allow", "POST");
+      return res;
+    }
     const mTag = decodeURIComponent(migrateMatch[1]!);
     // A migration rewrites every record carrying the type, including ones a
     // tag-scoped pass can't see, and its plan lists them: vault-wide, so a
@@ -476,7 +487,15 @@ export async function handleTags(
       return json(plan);
     } catch (e) {
       if (e instanceof MigrateRequestError) {
-        return json({ error: e.message, error_type: "invalid_request", field: e.field }, 400);
+        return json(
+          {
+            error: e.message,
+            error_type: "invalid_request",
+            field: e.field,
+            ...(e.hint ? { hint: e.hint } : {}),
+          },
+          400,
+        );
       }
       // A write caller's migrate that would break a strict rule, or reach a skill (T-581): 422 / 403, as a record write.
       const refused = conflictResponse(e);
@@ -491,7 +510,18 @@ export async function handleTags(
   // /:name matcher so "conformance" isn't read as a tag name.
   const conformanceMatch = subpath.match(/^\/([^/]+)\/conformance$/);
   if (conformanceMatch) {
-    if (req.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    if (req.method !== "POST") {
+      const res = json(
+        {
+          error: "Method not allowed",
+          error_type: "method_not_allowed",
+          hint: 'use POST with {"fields": {...}} to check conformance',
+        },
+        405,
+      );
+      res.headers.set("Allow", "POST");
+      return res;
+    }
     const cTag = decodeURIComponent(conformanceMatch[1]!);
     if (tagScope.allowed && !tagScope.allowed.has(cTag)) {
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: cTag }, 404);

@@ -20,13 +20,25 @@ import { mkdirSync } from "fs";
  */
 export function openVaultDb(name: string): Database {
   const dir = vaultDir(name);
+  const dbPath = vaultDbPath(name);
   mkdirSync(dir, { recursive: true });
-  const db = new Database(vaultDbPath(name));
+  let db: Database;
+  try {
+    db = new Database(dbPath);
+  } catch (err) {
+    if (err && typeof err === "object" && !("path" in err)) {
+      (err as { path?: string }).path = dbPath;
+    }
+    throw err;
+  }
   try {
     applyConnectionPragmas(db);
   } catch (err) {
     // A damaged file fails here first (R3-P1-15): don't leave the handle open.
     db.close();
+    if (err && typeof err === "object" && !("path" in err)) {
+      (err as { path?: string }).path = dbPath;
+    }
     throw err;
   }
   return db;

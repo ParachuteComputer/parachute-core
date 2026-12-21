@@ -45,20 +45,24 @@ async function call(path: string, method = "GET", body?: unknown, verb = "admin"
 }
 
 import { applyImportedNote, beginImportRun, importTargetDigest } from "../core/src/history-import.ts";
-test("authenticated history REST redacts scoped provenance for read/write/admin tokens", async () => {
+test("authenticated history REST refuses tag-scoped tokens (403) and keeps unscoped provenance intact", async () => {
   const note = await store.createNote("before", { tags: ["journal"] });
   await store.updateNote(note.id, { content: "after", actor: "HISTORICAL_EDITOR", via: "HISTORICAL_INTERFACE" });
   for (const verb of ["read", "write", "admin"]) {
-    for (const scoped of [false, true]) {
-      for (const suffix of ["/versions", "/versions/0"]) {
-        const got = await call(`/notes/${note.id}${suffix}`, "GET", undefined, verb, scoped);
-        expect(got.status).toBe(200);
-        const row = got.body.versions?.[0] ?? got.body;
-        expect(Object.hasOwn(row, "actor")).toBe(!scoped);
-        expect(Object.hasOwn(row, "via")).toBe(!scoped);
-        if (!scoped) expect(row.actor).toBe("HISTORICAL_EDITOR");
-        expect(row.version_ix).toBe(0);
-      }
+    for (const suffix of ["/versions", "/versions/0"]) {
+      const unscoped = await call(`/notes/${note.id}${suffix}`, "GET", undefined, verb, false);
+      expect(unscoped.status).toBe(200);
+      const row = unscoped.body.versions?.[0] ?? unscoped.body;
+      expect(row.actor).toBe("HISTORICAL_EDITOR");
+      expect(row.via).toBe("HISTORICAL_INTERFACE");
+      expect(row.version_ix).toBe(0);
+
+      // T-685 P0: tag-scoped tokens fail closed on version history regardless of verb.
+      const scoped = await call(`/notes/${note.id}${suffix}`, "GET", undefined, verb, true);
+      expect(scoped.status).toBe(403);
+      expect(scoped.body.error_type).toBe("tag_scope_violation");
+      expect(JSON.stringify(scoped.body)).not.toContain("HISTORICAL_EDITOR");
+      expect(JSON.stringify(scoped.body)).not.toContain("before");
     }
   }
   expect((await store.getNoteVersion(note.id, 0))!.actor).toBe("HISTORICAL_EDITOR");

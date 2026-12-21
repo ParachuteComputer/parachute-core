@@ -75,7 +75,7 @@ import {
   type ConformanceReport,
 } from "./conformance.js";
 import type { SearchMode } from "./search-query.js";
-import { runDoctorScan, type DoctorReport, type DoctorScanOpts } from "./doctor.js";
+import { runDoctorScan, type AssetFileEntry, type DoctorReport, type DoctorScanOpts } from "./doctor.js";
 import { EmbeddingError, type EmbeddingProvider } from "./embedding/provider.js";
 import { normalize } from "./embedding/vector-codec.js";
 import { QueryError } from "./query-operators.js";
@@ -251,6 +251,9 @@ export class BunSqliteStore implements Store {
    */
   public releaseAttachmentFile?: (path: string) => void | Promise<void>;
 
+  /** Door-supplied asset-file lister used by `doctor({ deep: true })` to flag unreferenced `assets/` files. */
+  public listAssetFiles?: (max: number) => AssetFileEntry[];
+
   /**
    * Optional background-work registration hook (e.g. Cloudflare Durable Object `ctx.waitUntil`).
    * Used when an async post-commit hook such as {@link releaseAttachmentFile} returns a promise so the host
@@ -267,12 +270,14 @@ export class BunSqliteStore implements Store {
       embeddingDisabledReason?: string;
       onNotification?: NotificationOutbox;
       releaseAttachmentFile?: (path: string) => void | Promise<void>;
+      listAssetFiles?: (max: number) => AssetFileEntry[];
       afterResponse?: (p: Promise<unknown>) => void;
     },
   ) {
     initSchema(db);
     this.onNotification = opts?.onNotification;
     this.releaseAttachmentFile = opts?.releaseAttachmentFile;
+    this.listAssetFiles = opts?.listAssetFiles;
     this.afterResponse = opts?.afterResponse;
     this.historyPolicy = resolveHistoryPolicy(opts?.history);
     this.hooks = opts?.hooks ?? new HookRegistry();
@@ -2518,7 +2523,11 @@ export class BunSqliteStore implements Store {
    * cache invalidation needed since nothing is written.
    */
   async doctor(opts?: DoctorScanOpts): Promise<DoctorReport> {
-    return runDoctorScan(this.db, opts);
+    const merged: DoctorScanOpts | undefined =
+      opts?.deep && opts.assets && !opts.listAssetFiles && this.listAssetFiles
+        ? { ...opts, listAssetFiles: this.listAssetFiles }
+        : opts;
+    return runDoctorScan(this.db, merged);
   }
 
   // ---- Tag Records (post-v14: full identity row) ----
