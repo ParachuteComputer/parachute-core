@@ -55,10 +55,10 @@ type ShareRole = "read" | "member" | "write";
 
 /** How a shared invite's role reads. `write` carries admin (users.ts `vaultVerbsForRole`), so it says so. */
 function shareAccess(role: string): string {
-  if (role === "read") return "read-only";
+  if (role === "read") return "read-only access";
   if (role === "write") return "owner access (read, write & admin)";
   if (role === "member") return "read & write access (no admin)";
-  return `no access (unknown role "${role}")`;
+  return `access with an unknown role "${role}"`;
 }
 
 /** Human label for an invite row's access shape. */
@@ -95,7 +95,7 @@ function prefigSummary(p: Prefiguration): string {
     return `Creates ${who} + ${vault}, as owner.`;
   }
   if (p.vault_name === null) return `Creates ${who} with no vault access yet.`;
-  const access = p.role === "read" ? "read-only access" : shareAccess(p.role);
+  const access = shareAccess(p.role);
   return `Creates ${who} with ${access} to your existing vault "${p.vault_name}".`;
 }
 
@@ -111,7 +111,7 @@ function inviteMessage(p: Prefiguration, url: string, expiresAt: string): string
       ? ` You'll get your own new vault ("${p.vault_name}").`
       : " You'll get your own new vault."
     : p.vault_name !== null
-      ? ` You'll get ${p.role === "read" ? "read-only access" : shareAccess(p.role)} to the vault "${p.vault_name}".`
+      ? ` You'll get ${shareAccess(p.role)} to the vault "${p.vault_name}".`
       : "";
   const expires = new Date(expiresAt).toLocaleDateString();
   return `You're invited to my Parachute. Open this link to set your password and claim your account.${who}${access} The link works once and expires ${expires}: ${url}`;

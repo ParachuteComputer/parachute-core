@@ -452,7 +452,8 @@ export async function handleCreateInvite(req: Request, deps: ApiInvitesDeps): Pr
   //      would leave the new vault permanently un-writable.
   //   2. provision_vault=false + vault_name — SHARED-VAULT invite: redemption
   //      assigns the redeemer to the admin's EXISTING vault at `role` ('read',
-  //      'member' (the default: read + write, no admin) or 'write' (owner, admin)). The vault must exist NOW (services.json) — pinning a
+  //      'member' (the default: read + write, no admin) or 'write' (owner,
+  //      admin)). The vault must exist NOW (services.json) — pinning a
   //      nonexistent name is a typo, not a future reservation. Issuing is
   //      host:admin-gated, the same authority that can already assign any
   //      user to any vault via POST /api/users — the invite only packages

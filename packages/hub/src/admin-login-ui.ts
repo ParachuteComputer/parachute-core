@@ -276,7 +276,7 @@ export function renderInviteSetup(props: InviteSetupProps): string {
           ? "owner (read, write &amp; admin)"
           : role === "member"
             ? "read &amp; write"
-            : "no";
+            : "an unrecognised kind of";
     vaultRow = `
         <label class="field">
           <span class="field-label">Shared vault</span>

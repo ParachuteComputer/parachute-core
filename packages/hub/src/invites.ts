@@ -25,7 +25,8 @@
  *     (always 'write': the sole user of a fresh vault must hold write).
  *   - provision_vault=0 + vault_name — a SHARED-VAULT invite: redemption
  *     assigns the redeemer to the admin's EXISTING vault at `role`
- *     ('read' or 'write'). Issuing is host:admin-gated — the same
+ *     ('read', 'member' — the default: read + write, no admin — or 'write',
+ *     the owner role, with admin). Issuing is host:admin-gated — the same
  *     authority that can already assign any user to any vault via
  *     `POST /api/users` / `PATCH /api/users/:id/vaults` — so the invite
  *     is a delivery mechanism for an admin-authorized assignment, not an
