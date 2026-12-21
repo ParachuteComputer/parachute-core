@@ -1,6 +1,6 @@
 {
   "name": "@openparachute/core",
-  "version": "0.9.1-pre.3",
+  "version": "0.9.1",
   "description": "Parachute Vault core — schema, store, graph operations, MCP tools",
   "type": "module",
   "private": true,

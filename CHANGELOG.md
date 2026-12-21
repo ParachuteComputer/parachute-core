@@ -6,6 +6,11 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## 0.9.1 (2026-12-21)
+
+0.9.1-pre.3 as the stable release, on npm `latest`: nothing changed since it but this section and the version. What
+0.9.1 changes from 0.9.0, how to move a 0.9.0 box and how to go back: `RELEASE-NOTES-0.9.1.md`.
+
 ## 0.9.1-pre.3 (2026-12-18)
 
 No schema change: the vault stays at 35 and hub.db at 24, so going back to 0.9.1-pre.2 is putting the older release
