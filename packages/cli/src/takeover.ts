@@ -1158,8 +1158,9 @@ function plan(d: Detected): string[] {
   const from = handOverUnit(d.units, cut);
   if (from?.manager === "systemd") steps.push(`run it from now on as ${CORE_UNIT}`);
   const refused = handOverRefusal(from);
-  if (refused) steps.push(`refuse, changing nothing: ${refused}`);
-  else if (from?.manager === "launchd") steps.push(`run it from now on as the launchd agent ${CORE_AGENT} (${tilde(coreAgentFile())}, with ${from.name}'s environment)`);
+  // Refused before anything is paused or copied: the plan is only that (and putting back an interrupted run first).
+  if (refused) return [...(back.length ? [steps[0]!] : []), `refuse, changing nothing: ${refused}`];
+  if (from?.manager === "launchd") steps.push(`run it from now on as the launchd agent ${CORE_AGENT} (${tilde(coreAgentFile())}, with ${from.name}'s environment)`);
   steps.push("leave the old programs installed, as they are, and off");
   return steps;
 }
@@ -1851,7 +1852,7 @@ function glob3Component(p: string): ((name: string) => boolean) | null {
 export type From =
   | { manager: "systemd"; name: string }
   /** `unreadable`: why its plist couldn't be read (then `plist` is null). */
-  | { manager: "launchd"; name: string; plist: PlistDict | null; file?: string; unreadable?: string };
+  | { manager: "launchd"; name: string; plist: PlistDict | null; file?: string; unreadable?: string; readError?: boolean };
 
 /**
  * The old unit core's unit takes over from (and takes its environment from): the old hub's, else the first one paused.
@@ -1870,7 +1871,7 @@ function handOverUnit(units: Unit[], cut: Paused[] = []): From | undefined {
   try {
     text = u.file ? readFileSync(u.file, "utf8") : "";
   } catch (err) {
-    return { manager: "launchd", name, plist: null, file: u.file, unreadable: `can't be read (${(err as NodeJS.ErrnoException).code ?? (err as Error).message})` };
+    return { manager: "launchd", name, plist: null, file: u.file, unreadable: `can't be read (${(err as NodeJS.ErrnoException).code ?? (err as Error).message})`, readError: true };
   }
   const plist = readAgentPlist(text);
   if (plist) return { manager: "launchd", name, plist, file: u.file };
@@ -1883,9 +1884,14 @@ function handOverUnit(units: Unit[], cut: Paused[] = []): From | undefined {
  */
 function handOverRefusal(from: From | undefined): string | null {
   if (from?.manager !== "launchd" || from.plist) return null;
-  const file = from.file ? tilde(from.file) : `${from.name}'s plist`;
-  const fix = from.unreadable === "is a binary plist" ? ` Convert it to XML (\`plutil -convert xml1 ${file}\`), then run takeover again.` : " Make it a readable XML plist (`plutil -lint` says what is wrong), then run takeover again.";
-  return `${from.name}'s plist ${file} ${from.unreadable ?? "can't be read"}, so its environment (port, origins, PATH) can't be handed to ${CORE_AGENT}.${fix}`;
+  const file = from.file ? tilde(from.file) : "";
+  const arg = from.file ? `'${from.file.replace(/'/g, `'\\''`)}'` : "<its plist>";
+  const fix = from.readError
+    ? " Check that the file exists and you can read it, then run takeover again."
+    : from.unreadable === "is a binary plist"
+      ? ` Convert it to XML (\`plutil -convert xml1 ${arg}\`), then run takeover again.`
+      : ` Make it a readable XML plist (\`plutil -lint ${arg}\` says what is wrong), then run takeover again.`;
+  return `${from.name}'s plist${file ? ` ${file}` : ""} ${from.unreadable ?? "can't be read"}, so its environment (port, origins, PATH) can't be handed to ${CORE_AGENT}.${fix}`;
 }
 
 function writeCoreUnit(d: Detected, from: string): { path: string; port: number } {

@@ -281,6 +281,8 @@ describe("takeover with launchd agents (macOS)", () => {
     expect(dry.stdout).toContain(`refuse, changing nothing: ${HUB}'s plist`);
     expect(dry.stdout).toContain("is a binary plist");
     expect(dry.stdout).not.toContain(`run it from now on as the launchd agent ${CORE}`);
+    expect(dry.stdout).not.toContain("back up the home to");
+    expect(dry.stdout).not.toContain(`pause ${HUB}`);
 
     const r = await core(m, ["takeover", "--home", m.home, "--yes"]);
     expect(r.code).toBe(1);
