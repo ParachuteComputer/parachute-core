@@ -109,6 +109,39 @@ describe("InvitesSection — form modes", () => {
     );
   });
 
+  it("'Read & write' sends member (no admin); the owner option says admin out loud", async () => {
+    vi.mocked(api.createInvite).mockResolvedValue({
+      invite: invite({
+        username: null,
+        vault_name: "work",
+        role: "member",
+        provision_vault: false,
+      }),
+      token: "raw-token",
+      url: "https://hub.example.com/account/setup/raw-token",
+    });
+    renderSection();
+    await waitFor(() => expect(screen.getByText(/no invites yet/i)).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText(/vault access/i), { target: { value: "share" } });
+    expect(screen.getByRole("option", { name: "Read & write" })).toHaveValue("member");
+    expect(screen.getByRole("option", { name: "Owner: read, write & admin" })).toHaveValue("write");
+    fireEvent.change(screen.getByLabelText("Vault"), { target: { value: "work" } });
+    fireEvent.change(screen.getByLabelText("Role"), { target: { value: "member" } });
+    expect(
+      screen.getByText(/read & write access \(no admin\) to your existing vault "work"/),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Role"), { target: { value: "write" } });
+    expect(
+      screen.getByText(/owner access \(read, write & admin\) to your existing vault "work"/),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Role"), { target: { value: "member" } });
+    fireEvent.click(screen.getByRole("button", { name: /create invite/i }));
+    await waitFor(() => expect(api.createInvite).toHaveBeenCalledTimes(1));
+    expect(api.createInvite).toHaveBeenCalledWith(
+      expect.objectContaining({ vault_name: "work", provision_vault: false, role: "member" }),
+    );
+  });
+
   it("share mode without a picked vault shows an inline error, no API call", async () => {
     const { container } = renderSection();
     await waitFor(() => expect(screen.getByText(/no invites yet/i)).toBeInTheDocument());
@@ -235,11 +268,28 @@ describe("InvitesSection — list rendering", () => {
         provision_vault: false,
       }),
       invite({ id: "h2", username: null, vault_name: null, role: "write", provision_vault: true }),
+      invite({
+        id: "h3",
+        username: "ana",
+        vault_name: "work",
+        role: "member",
+        provision_vault: false,
+      }),
+      // A shared invite minted as 'write' before member existed: it still grants admin, so it says so.
+      invite({
+        id: "h4",
+        username: "ben",
+        vault_name: "work",
+        role: "write",
+        provision_vault: false,
+      }),
     ]);
     renderSection();
     await waitFor(() => expect(screen.getByText("jonathan")).toBeInTheDocument());
     expect(screen.getByText("read-only (shared)")).toBeInTheDocument();
     expect(screen.getByText("owner (new vault)")).toBeInTheDocument();
+    expect(screen.getByText("read & write (shared)")).toBeInTheDocument();
+    expect(screen.getByText("owner: read, write & admin (shared)")).toBeInTheDocument();
     expect(screen.getByText("they choose")).toBeInTheDocument();
     expect(screen.getByText("redeemer chooses")).toBeInTheDocument();
   });
