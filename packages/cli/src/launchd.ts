@@ -2,7 +2,8 @@
 // takeover decides from an agent's plist alone. No plutil and no launchctl here; takeover.ts makes those calls.
 //
 // Only XML plists are read (what Parachute's own agents are, renderManagedLaunchdPlist); a binary one, or anything
-// that isn't a well-formed plist, throws, and takeover treats that agent's home as unknown.
+// that isn't a well-formed plist, throws: takeover treats that agent's home as unknown, and refuses to hand the home
+// over from it (its environment can't be read).
 import { join } from "node:path";
 
 export type PlistValue = string | number | boolean | Uint8Array | PlistValue[] | PlistDict;

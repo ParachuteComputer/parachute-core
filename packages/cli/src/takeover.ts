@@ -1157,7 +1157,9 @@ function plan(d: Detected): string[] {
   ];
   const from = handOverUnit(d.units, cut);
   if (from?.manager === "systemd") steps.push(`run it from now on as ${CORE_UNIT}`);
-  if (from?.manager === "launchd") steps.push(`run it from now on as the launchd agent ${CORE_AGENT} (${tilde(coreAgentFile())}, with ${from.name}'s environment)`);
+  const refused = handOverRefusal(from);
+  if (refused) steps.push(`refuse, changing nothing: ${refused}`);
+  else if (from?.manager === "launchd") steps.push(`run it from now on as the launchd agent ${CORE_AGENT} (${tilde(coreAgentFile())}, with ${from.name}'s environment)`);
   steps.push("leave the old programs installed, as they are, and off");
   return steps;
 }
@@ -1846,7 +1848,10 @@ function glob3Component(p: string): ((name: string) => boolean) | null {
 }
 
 /** The old unit (or agent) core's takes over from, and takes its environment from; an agent's plist as it was read. */
-export type From = { manager: "systemd"; name: string } | { manager: "launchd"; name: string; plist: PlistDict | null };
+export type From =
+  | { manager: "systemd"; name: string }
+  /** `unreadable`: why its plist couldn't be read (then `plist` is null). */
+  | { manager: "launchd"; name: string; plist: PlistDict | null; file?: string; unreadable?: string };
 
 /**
  * The old unit core's unit takes over from (and takes its environment from): the old hub's, else the first one paused.
@@ -1864,8 +1869,23 @@ function handOverUnit(units: Unit[], cut: Paused[] = []): From | undefined {
   let text = "";
   try {
     text = u.file ? readFileSync(u.file, "utf8") : "";
-  } catch {}
-  return { manager: "launchd", name, plist: readAgentPlist(text) };
+  } catch (err) {
+    return { manager: "launchd", name, plist: null, file: u.file, unreadable: `can't be read (${(err as NodeJS.ErrnoException).code ?? (err as Error).message})` };
+  }
+  const plist = readAgentPlist(text);
+  if (plist) return { manager: "launchd", name, plist, file: u.file };
+  return { manager: "launchd", name, plist, file: u.file, unreadable: text.startsWith("bplist") ? "is a binary plist" : "isn't an XML plist this can read" };
+}
+
+/**
+ * Why the home can't be handed from `from` to core's agent, or null. Core's agent takes the old agent's environment
+ * (home, port, origins, PATH) from its plist: without it, core would start on another port with no origins.
+ */
+function handOverRefusal(from: From | undefined): string | null {
+  if (from?.manager !== "launchd" || from.plist) return null;
+  const file = from.file ? tilde(from.file) : `${from.name}'s plist`;
+  const fix = from.unreadable === "is a binary plist" ? ` Convert it to XML (\`plutil -convert xml1 ${file}\`), then run takeover again.` : " Make it a readable XML plist (`plutil -lint` says what is wrong), then run takeover again.";
+  return `${from.name}'s plist ${file} ${from.unreadable ?? "can't be read"}, so its environment (port, origins, PATH) can't be handed to ${CORE_AGENT}.${fix}`;
 }
 
 function writeCoreUnit(d: Detected, from: string): { path: string; port: number } {
@@ -2271,9 +2291,8 @@ async function takeOver(asked: Detected, say: (s: string) => void): Promise<{ ba
   const hubUnit = handOverUnit(d.units);
   // Core's agent takes the old agent's environment (home, port, origins, PATH) from its plist: one this can't read
   // (binary, or not well formed) would be handed over without them, onto another port.
-  if (hubUnit?.manager === "launchd" && !hubUnit.plist) {
-    throw new Exit(EXIT.failed, `${hubUnit.name}'s plist can't be read (binary, or not well formed), so its environment (port, origins, PATH) can't be handed to ${CORE_AGENT}. Convert it to XML (\`plutil -convert xml1 <its plist>\`), then run takeover again. Nothing was changed.`);
-  }
+  const refused = handOverRefusal(hubUnit);
+  if (refused) throw new Exit(EXIT.failed, `${refused} Nothing was changed.`);
   const pausable = new Set(toPause.map((u) => u.name));
   // Stopping or disabling a unit can reach another home: another home's databases in any of its processes, or units
   // a stop or disable would reach (Also=, PropagatesStopTo=, units that require, bind to or are part of it).

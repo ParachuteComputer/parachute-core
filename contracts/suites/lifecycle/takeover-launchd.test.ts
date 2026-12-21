@@ -276,9 +276,17 @@ describe("takeover with launchd agents (macOS)", () => {
     writeFileSync(hubFile, binary);
     const calls = l.calls().length;
 
+    // The dry run says so before anyone confirms: no hand-over promised.
+    const dry = await core(m, ["takeover", "--home", m.home, "--dry-run"]);
+    expect(dry.stdout).toContain(`refuse, changing nothing: ${HUB}'s plist`);
+    expect(dry.stdout).toContain("is a binary plist");
+    expect(dry.stdout).not.toContain(`run it from now on as the launchd agent ${CORE}`);
+
     const r = await core(m, ["takeover", "--home", m.home, "--yes"]);
     expect(r.code).toBe(1);
-    expect(r.stderr).toContain(`${HUB}'s plist can't be read`);
+    expect(r.stderr).toContain(`${HUB}'s plist`);
+    expect(r.stderr).toContain("is a binary plist");
+    expect(r.stderr).toContain("plutil -convert xml1");
     expect(r.stderr).toContain("Nothing was changed.");
     expect(l.calls().slice(calls).filter((c) => !c.startsWith("print "))).toEqual([]);
     expect(l.agent(HUB)).toEqual({ loaded: true, pid: hubPid });
