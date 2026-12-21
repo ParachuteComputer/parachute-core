@@ -184,7 +184,10 @@ export interface InviteSetupProps {
    * Null = the redeemer picks their own.
    */
   pinnedUsername: string | null;
-  /** The `user_vaults` role redemption grants ('read' | 'write') — shown on the shared-vault row. */
+  /**
+   * The `user_vaults` role redemption grants — 'read', 'member' (read + write) or 'write' (owner: read, write and
+   * admin) — shown on the shared-vault row.
+   */
   role: string;
   /** Whether redemption provisions a vault at all (shows the vault row iff true). */
   provisionVault: boolean;
@@ -266,7 +269,14 @@ export function renderInviteSetup(props: InviteSetupProps): string {
   // being given access to, including the role.
   let vaultRow = "";
   if (!provisionVault && pinnedVaultName !== null) {
-    const roleLabel = role === "read" ? "read-only" : "read &amp; write";
+    const roleLabel =
+      role === "read"
+        ? "read-only"
+        : role === "write"
+          ? "owner (read, write &amp; admin)"
+          : role === "member"
+            ? "read &amp; write"
+            : "an unrecognised kind of";
     vaultRow = `
         <label class="field">
           <span class="field-label">Shared vault</span>

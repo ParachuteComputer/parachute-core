@@ -166,6 +166,69 @@ describe("POST /api/invites", () => {
     expect(body.invite.provision_vault).toBe(false);
   });
 
+  // A shared-vault "Read & write" invite grants `member` (read + write, no admin). `write` carries admin
+  // (vaultVerbsForRole), so it is never the silent default for someone joining a vault they don't own.
+  test("shared-vault invite with no role → member (read + write, no admin)", async () => {
+    seedVaultInManifest("team");
+    const bearer = await makeAdminBearer();
+    const res = await handleCreateInvite(
+      withBearer("/api/invites", bearer, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provision_vault: false, vault_name: "team" }),
+      }),
+      deps(),
+    );
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { invite: { role: string; provision_vault: boolean } };
+    expect(body.invite.role).toBe("member");
+    expect(body.invite.provision_vault).toBe(false);
+  });
+
+  test("account-only invite (provision_vault=false, no vault) with no role → member", async () => {
+    const bearer = await makeAdminBearer();
+    const res = await handleCreateInvite(
+      withBearer("/api/invites", bearer, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provision_vault: false }),
+      }),
+      deps(),
+    );
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as { invite: { role: string } }).invite.role).toBe("member");
+  });
+
+  test("shared-vault invite accepts member and an explicit write (owner / admin)", async () => {
+    seedVaultInManifest("team");
+    const bearer = await makeAdminBearer();
+    for (const role of ["member", "write"]) {
+      const res = await handleCreateInvite(
+        withBearer("/api/invites", bearer, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provision_vault: false, vault_name: "team", role }),
+        }),
+        deps(),
+      );
+      expect(res.status).toBe(201);
+      expect(((await res.json()) as { invite: { role: string } }).invite.role).toBe(role);
+    }
+  });
+
+  test("400 rejects role=member with provision_vault=true (a new vault's sole user must hold admin)", async () => {
+    const bearer = await makeAdminBearer();
+    const res = await handleCreateInvite(
+      withBearer("/api/invites", bearer, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provision_vault: true, role: "member" }),
+      }),
+      deps(),
+    );
+    expect(res.status).toBe(400);
+  });
+
   test("400 vault_not_found when the shared vault doesn't exist on this hub", async () => {
     // A pinned-but-nonexistent name is a typo, not a future reservation —
     // fail at mint, not at the invitee's redeem.

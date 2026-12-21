@@ -27,6 +27,7 @@ import { handleAccountSetupGet, handleAccountSetupPost } from "../account-setup.
 import { handleAccountVaultTokenPost } from "../account-vault-token.ts";
 import type { RunResult } from "../admin-vaults.ts";
 import { CSRF_FIELD_NAME, buildCsrfCookie, generateCsrfToken } from "../csrf.ts";
+import { callerCanAdminVault } from "../grant-access.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { consumeInvite, findInviteByRawToken, issueInvite, revokeInvite } from "../invites.ts";
 import { validateAccessToken } from "../jwt-sign.ts";
@@ -833,7 +834,7 @@ describe("POST /account/setup/<token> — cross-tenant: existing-vault rejection
     expect(userCount(harness.db) - before).toBe(1);
   });
 
-  test("shared-vault invite (provision_vault=false + pinned EXISTING name) → assigns at the invite's role, NO provisioning", async () => {
+  test("a role='write' shared-vault invite row (what every pre-member shared invite holds) still redeems as write, NO provisioning", async () => {
     // The supported shared-vault shape: host:admin minted this invite, the
     // same authority that can assign any user to any vault via POST
     // /api/users — the invite just packages that assignment as a link.
@@ -1013,6 +1014,72 @@ describe("POST /account/setup/<token> — the Adam/Jonathan read-only shared-vau
   });
 });
 
+describe("POST /account/setup/<token> — shared-vault read & write is member", () => {
+  test("a shared-vault invite minted with no role redeems as member: read + write mint, admin and grant refused", async () => {
+    await createUser(harness.db, "owner", "owner-strong-password-1", {
+      assignedVaults: ["team"],
+      role: "write",
+    });
+    seedExistingVault("team");
+    const owner = getUserByUsernameCI(harness.db, "owner");
+    const { rawToken } = issueInvite(harness.db, {
+      createdBy: owner?.id ?? "",
+      vaultName: "team",
+      provisionVault: false,
+    });
+    expect(findInviteByRawToken(harness.db, rawToken)?.role).toBe("member");
+    const { token: csrfToken, cookieFragment } = csrfPair();
+    const res = await handleAccountSetupPost(
+      postReq(
+        rawToken,
+        {
+          [CSRF_FIELD_NAME]: csrfToken,
+          username: "friend",
+          password: "friends-strong-pass-1",
+          password_confirm: "friends-strong-pass-1",
+        },
+        cookieFragment,
+      ),
+      rawToken,
+      deps(makeStubRunCommand().run),
+    );
+    expect(res.status).toBe(302);
+    const friend = getUserByUsernameCI(harness.db, "friend");
+    const friendId = friend?.id ?? "";
+    const row = harness.db
+      .query<{ role: string }, [string]>(
+        "SELECT role FROM user_vaults WHERE user_id = ? AND vault_name = 'team'",
+      )
+      .get(friendId);
+    expect(row?.role).toBe("member");
+    expect(vaultVerbsForUserVault(harness.db, friendId, "team")).toEqual(["read", "write"]);
+    // Cannot grant, revoke or list access to the vault (all gated on admin).
+    expect(
+      callerCanAdminVault(
+        harness.db,
+        { userId: friendId, isHubAdmin: false, authKind: "nostr", grant: null },
+        "team",
+      ),
+    ).toBe(false);
+
+    const sessionFragment = (res.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const { token: mintCsrf, cookieFragment: mintCsrfCookie } = csrfPair();
+    const cookie = `${sessionFragment}; ${mintCsrfCookie}`;
+    const mint = (verb: string) =>
+      handleAccountVaultTokenPost(
+        new Request(`${ISSUER}/account/vault-token/team`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+          body: new URLSearchParams({ [CSRF_FIELD_NAME]: mintCsrf, verb }).toString(),
+        }),
+        "team",
+        { db: harness.db, hubOrigin: ISSUER },
+      );
+    expect((await mint("admin")).status).toBe(403);
+    expect((await mint("write")).status).toBe(200);
+  });
+});
+
 describe("POST /account/setup/<token> — pre-named username (ENFORCED)", () => {
   test("the invite's username wins — a different submitted username is ignored", async () => {
     const admin = await createUser(harness.db, "operator", "operator-password-1");
@@ -1098,6 +1165,28 @@ describe("POST /account/setup/<token> — pre-named username (ENFORCED)", () => 
     expect(html).not.toContain('name="username"');
     // Shared-vault invites surface the role.
     expect(html).toContain("read-only");
+  });
+
+  test("GET names a shared invite's access: member reads as read & write, write as owner with admin", async () => {
+    const admin = await createUser(harness.db, "operator", "operator-password-1");
+    seedExistingVault("shared");
+    const page = async (role: string) => {
+      const { rawToken } = issueInvite(harness.db, {
+        createdBy: admin.id,
+        vaultName: "shared",
+        provisionVault: false,
+        role,
+      });
+      return handleAccountSetupGet(
+        new Request(`${ISSUER}/account/setup/${rawToken}`),
+        rawToken,
+        deps(),
+      ).text();
+    };
+    expect(await page("member")).toContain("You're being given read &amp; write access");
+    expect(await page("write")).toContain(
+      "You're being given owner (read, write &amp; admin) access",
+    );
   });
 });
 
