@@ -85,7 +85,9 @@ export function parsePlist(text: string): PlistValue {
       case "integer": {
         const s = t.empty ? "" : body("integer").trim();
         if (!/^[+-]?(0x[0-9a-fA-F]+|\d+)$/.test(s)) throw new Error(`plist: <integer>${s}</integer>`);
-        return Number(s);
+        // Number() reads "0x10" but not "-0x10": the sign apart, so a negative hex value is a number too.
+        const n = Number(s.replace(/^[+-]/, ""));
+        return s.startsWith("-") ? -n : n;
       }
       case "real": {
         const n = Number(t.empty ? "" : body("real").trim());

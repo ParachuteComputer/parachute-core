@@ -267,4 +267,23 @@ describe("takeover with launchd agents (macOS)", () => {
     expect(existsSync(vaultFile)).toBe(true);
     expect(existsSync(join(m.home, "takeover.json"))).toBe(false);
   }, 180_000);
+
+  test("the old hub's agent whose plist can't be read (made binary after it was loaded) is refused before anything changes: its port and origins can't be handed over", async () => {
+    const { m, l, hubFile } = await macBox("tkl-binary");
+    const hubPid = l.agent(HUB).pid;
+    // What `plutil -convert binary1` leaves: the agent still runs as loaded, its plist no longer XML.
+    const binary = "bplist00\u0000\u0001made-up";
+    writeFileSync(hubFile, binary);
+    const calls = l.calls().length;
+
+    const r = await core(m, ["takeover", "--home", m.home, "--yes"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`${HUB}'s plist can't be read`);
+    expect(r.stderr).toContain("Nothing was changed.");
+    expect(l.calls().slice(calls).filter((c) => !c.startsWith("print "))).toEqual([]);
+    expect(l.agent(HUB)).toEqual({ loaded: true, pid: hubPid });
+    expect(readFileSync(hubFile, "utf8")).toBe(binary);
+    expect(existsSync(join(l.agentsDir, `${CORE}.plist`))).toBe(false);
+    expect(existsSync(join(m.home, "takeover.json"))).toBe(false);
+  }, 180_000);
 });

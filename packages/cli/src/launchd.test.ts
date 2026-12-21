@@ -114,6 +114,11 @@ describe("parsePlist", () => {
     expect(parsePlist(text)).toEqual(value);
   });
 
+  test("integers read as launchd reads them, hex and signed hex too (never NaN, which would be written back as <real>NaN</real>)", () => {
+    const d = parsePlist(`<plist><dict><key>A</key><integer>-0x10</integer><key>B</key><integer>0x1f</integer><key>C</key><integer>-7</integer><key>D</key><integer>+3</integer></dict></plist>`);
+    expect(d).toEqual({ A: -16, B: 31, C: -7, D: 3 });
+  });
+
   test("a comment holding '--', backslashes or a quote is still one XML comment, and reads back exactly", () => {
     const note = `written for "/Users/op/odd--home\\-x\\\\y-" -`;
     const text = renderPlist({ Label: "x" }, note);

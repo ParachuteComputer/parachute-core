@@ -1957,10 +1957,6 @@ async function coreUnitUp(port: number, d: Detected, log: (s: string) => void, m
 }
 
 /**
- * Stop core's unit and confirm it: the stop command succeeded, systemd reports it inactive (or failed) with no
- * process, and nothing holds the home's data. Returns what is still wrong, or null when it is stopped.
- */
-/**
  * Stop core's launchd agent and confirm it: unloaded, and nothing holds the home's data. Then its plist (only one this
  * takeover wrote for this home) moves out of ~/Library/LaunchAgents into `aside`, so it doesn't load at login.
  * Returns what is still wrong, or null when it is stopped.
@@ -1983,6 +1979,10 @@ async function stopCoreAgent(home: string, aside: string): Promise<string | null
   return null;
 }
 
+/**
+ * Stop core's unit and confirm it: the stop command succeeded, systemd reports it inactive (or failed) with no
+ * process, and nothing holds the home's data. Returns what is still wrong, or null when it is stopped.
+ */
 async function stopCoreUnit(home: string): Promise<string | null> {
   const r = run(["systemctl", "--user", "disable", "--now", CORE_UNIT]);
   if (r.code !== 0) return `stopping ${CORE_UNIT} failed: ${(r.stderr || r.stdout).trim()}`;
@@ -2269,6 +2269,11 @@ async function takeOver(asked: Detected, say: (s: string) => void): Promise<{ ba
   const toPause = d.units.filter((u) => u.old);
   // The unit core's unit replaces: its environment is the check run's and then core's unit's.
   const hubUnit = handOverUnit(d.units);
+  // Core's agent takes the old agent's environment (home, port, origins, PATH) from its plist: one this can't read
+  // (binary, or not well formed) would be handed over without them, onto another port.
+  if (hubUnit?.manager === "launchd" && !hubUnit.plist) {
+    throw new Exit(EXIT.failed, `${hubUnit.name}'s plist can't be read (binary, or not well formed), so its environment (port, origins, PATH) can't be handed to ${CORE_AGENT}. Convert it to XML (\`plutil -convert xml1 <its plist>\`), then run takeover again. Nothing was changed.`);
+  }
   const pausable = new Set(toPause.map((u) => u.name));
   // Stopping or disabling a unit can reach another home: another home's databases in any of its processes, or units
   // a stop or disable would reach (Also=, PropagatesStopTo=, units that require, bind to or are part of it).
