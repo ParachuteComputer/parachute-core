@@ -274,6 +274,7 @@ they attach beside the stamp, keyed by the whole "by" string, and the stamp itse
   tags?: string[];
   validation_status?: ValidationStatus;  // present when any tag declares fields
   score?: number;  // vault#551 — search results ONLY; higher = more relevant, see "Full-text search" below
+  superseded_by?: { id: string; path?: string }[];  // search results ONLY, and only when another record links here with `supersedes`
   existed?: boolean;  // vault#555 — POST /notes ONLY, and only when that item's if_exists was ignore/update/replace; see "if_exists" above
   broken_links?: { target: string; relationship: string }[];  // vault#555 — only when include_broken_links=true was passed
   ambiguous_links?: { target: string; relationship: string; candidate_count: number }[];  // vault#581 — only when include_ambiguous_links=true was passed
@@ -298,6 +299,7 @@ and a computed `displayTitle`.
   preview: string;   // first ~120 chars, single line
   displayTitle: string | null;  // title axis (ratified 2026-07-17) — first non-empty content line, heading markers stripped, ~120 chars max; null when content is empty. Never stored — computed fresh from content at read time.
   score?: number;    // vault#551 — search results ONLY, carried onto the lean shape too (search's default response IS NoteIndex[])
+  superseded_by?: { id: string; path?: string }[];  // search results ONLY, see `Note`
   broken_links?: { target: string; relationship: string }[];  // vault#555 — only when include_broken_links=true was passed
   ambiguous_links?: { target: string; relationship: string; candidate_count: number }[];  // vault#581 — only when include_ambiguous_links=true was passed
 }
@@ -1377,6 +1379,11 @@ Query params:
     the number is only meaningful as a RELATIVE comparison within one
     result set (different queries have no shared scale). Absent on every
     non-search response.
+  - **`superseded_by` field.** A search result (`search=` in every mode, and
+    `semantic=true`) that another record links to with the relationship
+    `supersedes` says so: `superseded_by: [{id, path}]`, newest first. Absent
+    when nothing replaces it. The order is not changed. A tag-scoped pass is
+    told only of replacements it can see.
   - **Content-title boost (title axis, ratified 2026-07-17).** A SEPARATE
     signal from the `path` bm25 weighting above: literal-mode results
     (`search_mode=advanced` is unaffected — see below) whose `displayTitle`

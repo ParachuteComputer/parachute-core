@@ -90,6 +90,14 @@ export interface Note {
   score?: number;
   /** search_mode "hybrid" (T-461 prototype): which arms found the note, "keyword" and/or "meaning". */
   matched_by?: string[];
+  /** Search rows only: the records that link to this one with `supersedes`, newest first. Absent when none does. */
+  superseded_by?: SupersededBy[];
+}
+
+/** A record that replaces another, as a search row names it. */
+export interface SupersededBy {
+  id: string;
+  path?: string;
 }
 
 // ---- Link ----
@@ -467,6 +475,8 @@ export interface NoteIndex {
    *  (`include_content` is opt-in), so `score` would be invisible in the
    *  common case if it only lived on the full `Note` shape. */
   score?: number;
+  /** See `Note.superseded_by`. */
+  superseded_by?: SupersededBy[];
 }
 
 /** Link with hydrated note summaries. */

@@ -6,6 +6,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (search rows; no schema change)
+- `superseded_by: [{id, path}]` on search rows (`search` in every mode, `semantic`; REST and MCP) for a record another one
+  links to with `supersedes`; newest first, absent when there is none, narrowed to what a scoped caller sees. Ranking unchanged.
+
 ### Added (a history cap per type; no schema change)
 - `types.max_versions` (nullable, added in place; the schema version stays 35), via `PUT /api/types/:name` and
   `manage-types` `update`. Integer 1 to 10000 or null, else 400 `invalid_request`; needs admin; `_default` takes none; built-ins answer

@@ -6,6 +6,13 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: search says more about each hit (no model change, no schema change)
+
+- **A search row says when another record replaces it.** If a record links to a hit with `supersedes`, the hit carries
+  `superseded_by: [{id, path}]`, newest first, over HTTP and MCP, in every search mode. The order of results is the
+  same as before: "what is true now" and "how was it before" both need the older record. A key that sees only some
+  tags is told only of replacements it can see.
+
 ## Unreleased: history caps and new types hold when two writers meet (T-1444; no schema change)
 
 - **A type's history cap is checked under the write lock.** Adding or taking off a type checks the cap in the same
