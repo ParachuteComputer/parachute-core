@@ -1,7 +1,15 @@
 # @openparachute/connect
 
-Sign in with Parachute from a static web app, and keep the app's records in the person's own vault. One ES module,
-no dependencies: `fetch`, `crypto.subtle`, `WebSocket`, IndexedDB and Web Locks.
+Sign in with Parachute from a static web app, and keep the app's records in the person's own vault. ES modules, no
+dependencies: `fetch`, `crypto.subtle`, `WebSocket`, IndexedDB and Web Locks.
+
+| Import | For |
+|---|---|
+| `@openparachute/connect` | signing in, and records |
+| `@openparachute/connect/schema` | what a vault's types look like, and adding what is missing ([below](#types-connectschema)) |
+| `@openparachute/connect/testing` | your tests: a fake door and vault. Its shape will change |
+
+An app ships only what it imports. Everything on this page is in the first unless it says otherwise.
 
 Status: slice 0 of the "bring your own Parachute" design
 (`docs/design/2026-12-19-unified-scoping-namespaced-schemas-and-byop.md`, §5). It works against today's hub (0.9.1)
@@ -76,6 +84,69 @@ last door this browser used.
 Outside a browser (tests, Bun, Node) pass `storage: { session, local }` (Web Storage shape; `MemoryKV` is one),
 `idb: memoryCache` (or an `IDBFactory`), `fetch`, `WebSocket` and `navigate`.
 
+## Types: `/connect/schema`
+
+**What it never does.** It never writes without a yes. It never changes, removes, renames or moves a field, a type or a
+record; the one thing it sends is `PUT /api/types/<name>` with fields the type lacks. It never uses `force`, and never
+asks for admin or for the account. It draws no screen: your app shows the plan, in its own words.
+
+```js
+import { ensure } from "@openparachute/connect/schema";
+
+const declaration = {
+  uses: [{                                              // the person's own types: no domain in the name
+    type: "person", folder: "People/", label: "People", why: "To show and edit the people you know.",
+    fields: { email: { type: "string" }, phones: { type: "string", cardinality: "many" } },
+  }],
+  types: [],                                            // types your app brings, under its domain: type documents
+};
+
+const report = await ensure(session, declaration, (plan, found) => askThePerson(plan, found));
+if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
+```
+
+`ensure` looks, asks, adds, and returns what is there afterwards. The parts are exported too:
+
+- **`inspect(session, declaration)`** sends `GET` only: the type with the fields its parents give it, how many records
+  there are, and the shapes in fifty of them. Each type is `fits`, `notes` (some fields work differently), `missing` or
+  `cannot-write` (a read-only sign-in, or a type this key can't see). Each field is one of:
+
+  | | |
+  |---|---|
+  | `same` | as you expect |
+  | `undeclared` | the type doesn't list it. It works anyway |
+  | `differs` | another type, or one value and not many, or a closed list of values. Also: not listed, and most records hold one value where you expect a list, or the reverse. Read forgivingly |
+  | `refuses` | the vault would reject what you write. Don't write that field. In doubt it says this: for a strict link to a type the field doesn't name (even if that type's parent is named), and a strict list with closed values |
+  | `needed` | a new record must have it, and you don't know it. Ask for it, even if the type has a `default` for it |
+
+- **`plan(report, declaration, { describeFields })`** takes `inspect`'s report on the same declaration, and sends nothing. It
+  defines a type that is missing (unless the use is
+  `optional`), and adds new fields to types your app brings. For a type that is the person's own it adds fields only with
+  `describeFields`: offer that where someone asked for it, not at sign-in, since undeclared fields work.
+- **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
+  moved. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
+  limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. `done` is what was
+  added before that. It throws only when it is stopped before writing anything. A vault wants one
+  meaning per field name: if another type uses one of the names for something else, nothing of that step is added.
+
+`ensure` doesn't ask when there is nothing to add, or when `report.canChangeTypes` is `false`. If the vault refuses
+after the yes, or can't be reached, it throws: `code` is one of `apply`'s reasons and `message` its words. A vault
+that uses the name as a plain tag, not a type, is refused by `inspect` the same way: making it a type is the owner's.
+
+**A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
+`description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,
+`indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So are
+a name with a domain in `uses`, one without in `types`, and, if you pass your manifest's `access` rows along, a use or a
+personal type that only one of the two names.
+
+**Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was reading,
+what is still missing of what they agreed to is added, without asking again. If both add the *same* field in two shapes
+within the same few milliseconds, the last one stays and the other app's report says `differs`: the vault has no
+conditional write for a type yet.
+
+**`session.reach()`**, in the core, says what the sign-in may do, from the granted scope and the access token:
+`{ level, types, owner, applets }`. What nothing says is `"unknown"` or `null`. It is for your words; the vault decides.
+
 ## Threat model, briefly
 
 - **No browser storage is safe from script on the app's own origin.** An XSS in the app can read the tokens wherever
@@ -105,9 +176,12 @@ Outside a browser (tests, Bun, Node) pass `storage: { session, local }` (Web Sto
 ```sh
 bun test ./src          # unit tests (a fake door and vault)
 bun run typecheck
-bun run build           # dist/index.js (minified ESM) and dist/*.d.ts
-bun run size            # minified and gzipped bytes
+bun run build           # dist/: one minified ES module per entry, and *.d.ts
+bun run size            # what an app ships for each entry; CI runs it with --check, which fails over budget
 ```
 
-The end-to-end contract, against a real hub and vault from another origin, is
-`contracts/suites/today/connect-sdk.test.ts`.
+A new entry goes in `scripts/entries.ts` and in `exports`. It imports the core from `./index.ts` only, so the built
+entry shares the core's file (and its one `ConnectError`), and the core never imports it.
+
+The end-to-end contracts, against a real hub and vault, are `contracts/suites/today/connect-sdk.test.ts` (from another
+origin) and `connect-schema.test.ts`.

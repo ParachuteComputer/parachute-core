@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { WebSocketLike } from "./session.ts";
 import { Session, splitConflict } from "./session.ts";
 import { memoryCache } from "./storage.ts";
-import { fakeDoor, signedIn } from "./test-helpers.ts";
+import { fakeDoor, signedIn } from "./testing.ts";
 import { TokenKeeper } from "./tokens.ts";
 
 const T = "dev.example.natal/chart";

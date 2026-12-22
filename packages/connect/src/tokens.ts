@@ -121,11 +121,7 @@ export class TokenKeeper {
         if (!g.refresh) throw this.end("expired");
         let r: Response;
         try {
-          r = await this.f(g.tokenEndpoint, {
-            method: "POST",
-            headers: { "content-type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: g.refresh, client_id: g.clientId }),
-          });
+          r = await this.f(g.tokenEndpoint, form({ grant_type: "refresh_token", refresh_token: g.refresh, client_id: g.clientId }));
         } catch (e) {
           throw new ConnectError("unreachable", `Couldn't reach ${g.door} to renew access: ${(e as Error).message}`);
         }
@@ -163,9 +159,16 @@ export class TokenKeeper {
   }
 }
 
+/** A POST to one of the door's OAuth endpoints. */
+export const form = (fields: Record<string, string>): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams(fields),
+});
+
 export const who = (g: Grant) => `${g.issuer} ${g.vault} ${g.sub}`;
 
-/** The JSON claims of a JWT, unverified (the vault verifies; the SDK only reads `sub`). */
+/** The JSON claims of a JWT, unverified (the vault verifies; the SDK reads who signed in, and what reach() says). */
 export function claimsOf(jwt: string): Record<string, unknown> {
   try {
     const p = jwt.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
