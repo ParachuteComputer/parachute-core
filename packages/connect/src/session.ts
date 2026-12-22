@@ -205,7 +205,7 @@ export class Session {
         await (await db).destroy();
       } catch (e) {
         // Not deleted: keep using it, and a second signOut() tries again. Blocked: it will be, so it stays gone.
-        if ((e as ConnectError).code != "cache_blocked") (this.gone = false), (this.db ??= db);
+        if ((e as ConnectError | undefined)?.code != "cache_blocked") (this.gone = false), (this.db ??= db);
         throw e;
       }
     }

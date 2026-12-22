@@ -85,7 +85,8 @@ last door this browser used.
   stays readable; writes throw `EndedError`. `signOut()` revokes the refresh token at the door (RFC 7009) and
   clears the cache unless `{ keepCache: true }` or a newer session of the same sign-in still uses it. It rejects when
   the cache couldn't be deleted (call it again to retry), and with `cache_blocked` when another tab holds it open: the deletion
-  then still goes ahead once that tab lets go, and this session reads an empty cache meanwhile.
+  then still goes ahead by itself once that tab lets go (calling it again doesn't wait for that), and this session
+  reads an empty cache meanwhile.
 - **Retries**: a change waits in the outbox while the vault is unreachable or busy (429, 502–504), or while the
   door can't renew the token for any reason short of an OAuth refusal (400 or 401, which ends access). Other vault
   answers reject the change and revert the cache. `session.lastError` says why changes are waiting (null once all

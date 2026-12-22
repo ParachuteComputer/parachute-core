@@ -106,6 +106,8 @@ describe("the IndexedDB cache", () => {
     await charts.create({ fields: { n: 1 } });
     await expect(session.signOut()).rejects.toMatchObject({ code: "cache_blocked" });
     expect(await charts.list()).toEqual([]);
+    await session.signOut(); // nothing more to do here: the deletion is already asked for
+    expect(data.size).toBeGreaterThan(0);
     release(); // the other tab lets go
     expect(data.size).toBe(0);
   });
