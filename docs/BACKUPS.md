@@ -10,6 +10,7 @@ parachute backup now                  back up now
 parachute backup status [--json]      ok, never, stale, failed, off, same-disk or degraded, and why
 parachute backup list [--json]        the snapshots kept
 parachute backup verify [<snapshot>]  check one (the newest by default): hashes, integrity, attachment files
+parachute backup decrypt <snapshot> --identity <key file> --to <folder>   open an encrypted one (below)
 parachute backup schedule off         no scheduled backups (`backup now` still works)
 parachute backup schedule on          daily at 03:00 again
 parachute backup schedule 04:30       daily at 04:30
@@ -109,6 +110,64 @@ the home's own disk.
 - **Your folder.** Folders the backup makes are 0700. A `backup.dir` you made yourself keeps its own mode, but
   everything the backup writes in it is 0700/0600.
 
+## Encrypted backups
+
+Off unless you set it. Give the backup an [age](https://age-encryption.org) **public** key and everything it writes from
+then on is encrypted to it:
+
+```
+age-keygen -o parachute-backup.key      # on another machine: your laptop, a USB stick
+parachute config set backup.encrypt_to age1…   # on the box: the public key it printed
+parachute backup now
+```
+
+**Keep the private key off the box.** The box needs only the public key, so it can write backups it can't read, and
+someone who takes the backup disk or the copy in the cloud gets nothing. It also means nobody can open these backups
+without `parachute-backup.key`: keep two copies of it, away from the box and from the backups.
+
+The box needs the `age` program (`apt`, `dnf`, `pacman` or `brew install age`; the longer `age1pq1…` keys need age 1.3
+or newer) and `tar`. If the key is mistyped, `age` isn't there or it fails, the backup fails and `backup status` says why. It is
+never written unencrypted instead.
+
+```
+~/.parachute-backups/
+  files/<random>.age                    each attachment, encrypted once
+  snapshots/2026-12-11T03-00-00.000Z/
+    snapshot.tar.age                    the manifest.json and home/ described above
+    manifest.json                       version 3: what retention needs, in the open
+```
+
+- **What can still be read** in the folder: the vaults' names, how many records and attachments each has, sizes and
+  times, the home's path, and in `last-backup.json` why the last run failed (it names a file that couldn't be read). No
+  note, setting, password hash, key or attachment name.
+- **On the box** each snapshot is put together in the home's `run/` folder, then encrypted, and the plain copy removed,
+  so the home's disk needs free room for about twice its databases while a backup runs, or three times when the backups
+  are on the same disk. The room is checked first.
+- **Backups from before stay as they were.** `backup now` and `backup status` say how many unencrypted snapshots are
+  left. Retention removes them in time (the yearly one last). To be rid of them now, delete their folders under
+  `snapshots/` and run `parachute backup now`, which removes the files only they used. One stays, unencrypted: an
+  attachment the vault still names whose file is gone from the home, since the backup may hold its last copy.
+- **Schedule, retention, `post_hook`, `backup verify`** work as before. `verify` on the box checks that the encrypted
+  files are as they were written; it can't look inside.
+- **A new key** applies from the next backup, which encrypts the attachments again. Older snapshots still need the old one.
+- **Not covered:** the home itself (encrypt the disk for that), and the copies a takeover, an upgrade or a restore leaves
+  beside the home (`parachute-upgrade/`, `<home>.before-restore-…`).
+
+**Opening one.** Where the private key is, with the backup folder (or a copy of it) at hand:
+
+```
+PARACHUTE_BACKUP_DIR=<the backup folder> parachute backup decrypt <snapshot> --identity parachute-backup.key --to opened
+parachute restore opened/snapshots/<snapshot>          # or copy `opened` to the box and restore it there
+```
+
+`decrypt` checks every file on the way in and out, and `opened` is a plain backup folder: restore from it as below, then
+delete it. Restoring an encrypted snapshot directly is refused, saying this. Without Parachute, age and tar are enough:
+
+```sh
+age -d -i parachute-backup.key snapshot.tar.age | tar -x      # manifest.json and home/
+age -d -i parachute-backup.key -o photo.png files/<random>.age   # manifest.json says which file is which
+```
+
 ## Checking a snapshot
 
 `parachute backup verify [<snapshot>] [--json]` checks the newest snapshot, or the one named:
@@ -186,6 +245,7 @@ backup:
   schedule: "03:00"               # or "off"                                 env PARACHUTE_BACKUP_SCHEDULE
   dir: /mnt/second-disk/parachute # the backup folder                        env PARACHUTE_BACKUP_DIR
   post_hook: restic backup "$1"   # run after each backup, with its path     env PARACHUTE_BACKUP_POST_HOOK
+  encrypt_to: age1…               # encrypt every backup to this public key  env PARACHUTE_BACKUP_ENCRYPT_TO
 ```
 
 `parachute config set backup.dir /mnt/second-disk/parachute` sets one.
@@ -217,8 +277,8 @@ rclone sync "$PARACHUTE_BACKUP_DIR" my-crypt-remote:parachute-backups
 rsync -a --delete "$PARACHUTE_BACKUP_DIR/" backup-host:parachute-backups/
 ```
 
-Backups hold password hashes, signing keys and your notes. Anything that leaves the machine should be encrypted (restic
-always is; with rclone use a `crypt` remote).
+Backups hold password hashes, signing keys and your notes. Anything that leaves the machine should be encrypted: set
+`backup.encrypt_to` (above) and any copy is, or use restic (always encrypted) or an rclone `crypt` remote.
 
 ## In a container
 

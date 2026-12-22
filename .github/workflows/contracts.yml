@@ -80,6 +80,8 @@ jobs:
           bun run --cwd packages/cli typecheck
           bun run --cwd packages/vault typecheck
           bun run --cwd packages/hub typecheck
+      - name: age (backup.encrypt_to's tests encrypt with it and open the backup again)
+        run: sudo apt-get update -q && sudo apt-get install -y -q age
       - name: the cli's own tests
         run: bun test ./packages/cli
       - name: the release plan's own tests (what a merge may publish to npm, scripts/release-plan.ts)

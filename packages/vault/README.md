@@ -525,7 +525,7 @@ parachute backup schedule off # or on, or a time such as 04:30
 `parachute-vault backup [status] [--schedule]` still answers, and runs the same home backup. The old tarball backup,
 its `backup:` destinations in `config.yaml`, and the macOS launchd agent are gone; `parachute serve` removes the agent
 at its first start. Where the backups go, what's kept, and how to copy them off the machine (`backup.post_hook` with
-restic, rclone or rsync): [docs/BACKUPS.md](../../docs/BACKUPS.md).
+restic, rclone or rsync), or encrypt them (`backup.encrypt_to`, an age public key): [docs/BACKUPS.md](../../docs/BACKUPS.md).
 
 #### Pull a backup with cron (0.9.3)
 

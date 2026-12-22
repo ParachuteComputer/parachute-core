@@ -19,6 +19,7 @@ backup:                           # the home's nightly backup (docs/BACKUPS.md)
   schedule: "03:00"               # or "off" (env PARACHUTE_BACKUP_SCHEDULE)
   dir: /mnt/second-disk/parachute # default: <home>-backups beside the home; must exist (env PARACHUTE_BACKUP_DIR)
   post_hook: restic backup "$1"   # run after each backup with the snapshot's path (env PARACHUTE_BACKUP_POST_HOOK)
+  encrypt_to: age1…               # encrypt every backup to this age public key; off by default (env PARACHUTE_BACKUP_ENCRYPT_TO)
 ```
 
 ## Which value wins

@@ -10,6 +10,7 @@
 //   backup.schedule             off, or the daily HH:MM the server backs up   env PARACHUTE_BACKUP_SCHEDULE
 //   backup.dir                  the backup folder (beside the home by default) env PARACHUTE_BACKUP_DIR
 //   backup.post_hook            a command run after each backup, with the snapshot's path   env PARACHUTE_BACKUP_POST_HOOK
+//   backup.encrypt_to           an age public key every backup is encrypted to   env PARACHUTE_BACKUP_ENCRYPT_TO
 //   transcription.engine        local | http | off                            env TRANSCRIPTION_ENGINE (legacy TRANSCRIPTION_PROVIDER)
 //   transcription.model         model id for local or http engine             env TRANSCRIPTION_MODEL
 //   transcription.url           base URL for the http engine                  env TRANSCRIPTION_URL (legacy SCRIBE_URL)
@@ -29,6 +30,7 @@
 // only the edited key's own line (and any comment at its end) is rewritten.
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { recipientProblem } from "./backup-age.ts";
 
 export const FILE_NAME = "parachute.yaml";
 export const filePath = (home: string): string => join(home, FILE_NAME);
@@ -43,7 +45,7 @@ export class SettingsError extends Error {
 
 // ── known keys ───────────────────────────────────────────────────────────────────────────────────────────────
 
-type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text" | "schedule" | "path" | "transcription-engine" | "http-url" | "boolean" | "hosts";
+type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text" | "schedule" | "path" | "transcription-engine" | "http-url" | "boolean" | "hosts" | "age-recipient";
 export interface KeyInfo {
   /** `vaults.<name>.description` for every vault. */
   pattern: string;
@@ -67,6 +69,7 @@ const FIXED: Record<string, KeyInfo> = {
   "backup.schedule": { pattern: "backup.schedule", kind: "schedule", env: "PARACHUTE_BACKUP_SCHEDULE", default: "03:00", live: true },
   "backup.dir": { pattern: "backup.dir", kind: "path", env: "PARACHUTE_BACKUP_DIR", default: "(<home>-backups beside the home; a set folder must exist)", live: true },
   "backup.post_hook": { pattern: "backup.post_hook", kind: "text", env: "PARACHUTE_BACKUP_POST_HOOK", default: "(not set)", live: true },
+  "backup.encrypt_to": { pattern: "backup.encrypt_to", kind: "age-recipient", env: "PARACHUTE_BACKUP_ENCRYPT_TO", default: "(not set: backups are not encrypted)", live: true },
   "transcription.engine": { pattern: "transcription.engine", kind: "transcription-engine", env: "TRANSCRIPTION_ENGINE", legacyEnv: "TRANSCRIPTION_PROVIDER", default: "local" },
   "transcription.model": { pattern: "transcription.model", kind: "text", env: "TRANSCRIPTION_MODEL", default: "(not set: default local model)" },
   "transcription.url": { pattern: "transcription.url", kind: "http-url", env: "TRANSCRIPTION_URL", legacyEnv: "SCRIBE_URL", default: "(not set)" },
@@ -157,6 +160,12 @@ export function checkValue(key: string, raw: string | string[]): string | string
     case "path": {
       const v = one();
       if (!v.startsWith("/") && v !== "~" && !v.startsWith("~/")) throw new SettingsError(`${key} must be an absolute path (or start with ~/), not "${v}"`);
+      return v;
+    }
+    case "age-recipient": {
+      const v = one();
+      const problem = recipientProblem(v);
+      if (problem) throw new SettingsError(`${key} ${problem}`);
       return v;
     }
     case "transcription-engine": {
