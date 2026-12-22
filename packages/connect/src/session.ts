@@ -479,14 +479,16 @@ const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** What turns one list of tags into another, as the vault takes it: it ignores a plain list on a PATCH, and answers 200.
- *  Names are compared as it stores them, without a leading "#". */
-function tagOps(from: string[], to: string[]): { add: string[]; remove: string[] } {
-  const [a, b] = [from, to].map((l) => l.map((t) => t.replace(/^[#\s]+/, "").trim())) as [string[], string[]];
-  return { add: b.filter((t) => !a.includes(t)), remove: a.filter((t) => !b.includes(t)) };
+/** What the vault must change for an app that `saw` some tags and wants `to`. A `{add, remove}`: the vault ignores a plain
+ *  list on a PATCH, and answers 200. Names are compared as it stores them, without a leading "#". A tag there that the
+ *  app never saw stays, and so does a type: a copy cached by an earlier version may still have types in `tags`. */
+function tagOps(saw: string[], now: ParachuteRecord, to: string[]): { add: string[]; remove: string[] } {
+  const [was, want] = [saw, to].map((l) => l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean)) as [string[], string[]];
+  return {
+    add: want.filter((t) => !now.tags.includes(t)),
+    remove: now.tags.filter((t) => was.includes(t) && !want.includes(t) && !now.types?.includes(t)),
+  };
 }
-
-const sameTags = (a: string[], b: string[]) => !Object.values(tagOps(a, b)).flat().length;
 
 export function applyPatch(rec: ParachuteRecord, p: Patch): ParachuteRecord {
   const next: ParachuteRecord = { ...rec, fields: { ...rec.fields } };
@@ -497,7 +499,7 @@ export function applyPatch(rec: ParachuteRecord, p: Patch): ParachuteRecord {
 }
 
 /** Split a local patch by what the vault changed between `base` and `now`: the part to send, and the clashes. */
-export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Patch): { free: Patch; clash: Patch; names: string[] } {
+export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Patch, saw = base.tags): { free: Patch; clash: Patch; names: string[] } {
   const free: Patch = {};
   const clash: Patch = {};
   const names: string[] = [];
@@ -513,8 +515,8 @@ export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Pa
     if (base.body !== now.body) (clash.body = p.body), names.push("body");
     else free.body = p.body;
   }
-  if (p.tags && !sameTags(p.tags, now.tags)) {
-    if (!sameTags(base.tags, now.tags)) (clash.tags = p.tags), names.push("tags");
+  if (p.tags && Object.values(tagOps(saw, now, p.tags)).flat().length) {
+    if (!same(base.tags, now.tags)) (clash.tags = p.tags), names.push("tags");
     else free.tags = p.tags;
   }
   return { free, clash, names };
@@ -757,8 +759,7 @@ export class Collection {
     for (let tries = 0; ; tries++) {
       const e = await db.get<Entry>("records", item.id);
       const base = e?.server ?? normalize((await this.mustGet(item.id)).body);
-      // Against what the app saw, so a tag that came to the vault since, unseen, isn't taken off.
-      const tags = patch.tags && tagOps(saw ?? base.tags, patch.tags);
+      const tags = patch.tags && tagOps(saw ?? base.tags, base, patch.tags);
       const r = await this.s.api("PATCH", at, { ...patch, tags, if_updated_at: base.updatedAt });
       later(r);
       if (r.status === 200) {
@@ -772,7 +773,7 @@ export class Collection {
       }
       // Someone else changed it first. Keep both where they touched different things; ask the app where they clash.
       const now = normalize((await this.mustGet(item.id)).body);
-      const { free, clash, names } = splitConflict(base, now, patch);
+      const { free, clash, names } = splitConflict(base, now, patch, saw);
       let decided: Patch | null | undefined = null;
       if (names.length) {
         this.s.asking = true;
@@ -900,9 +901,9 @@ export class Collection {
       return; // "pong"
     }
     if (f.type === "upsert" && f.note) {
-      // A door on 0.9.1 or older may name a new type only in `tags`.
-      if (!f.note.types?.length) f.note.types = f.note.tags?.filter((t: string) => this.s.isType(t));
-      return this.take(normalize(f.note));
+      // A door on 0.9.1 or older names a new type only in `tags`.
+      const { tags = [], types = [] } = f.note;
+      return this.take(normalize({ ...f.note, types: [...types, ...tags.filter((t: string) => !types.includes(t) && this.s.isType(t))] }));
     }
     if (f.type !== "remove" || !f.id) return;
     // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was

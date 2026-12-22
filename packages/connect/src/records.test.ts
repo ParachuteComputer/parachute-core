@@ -834,8 +834,8 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
 
   // The vault takes `tags: {add, remove}` on a PATCH and silently ignores a plain list, as the fake does.
   describe("tags on an update", () => {
-    const start = async (tags: string[], extra: Parameters<typeof signedIn>[0] = {}) => {
-      const { session, door } = await signedIn(extra);
+    const start = async (tags: string[], extra: Parameters<typeof signedIn>[0] = {}, on = fakeDoor()) => {
+      const { session, door } = await signedIn(extra, on);
       const charts = session.records(T, { pathPrefix: "Charts/" });
       const { id } = await charts.create({ fields: { place: "Lisbon" }, tags });
       return { session, door, charts, id, inVault: () => door.records.get(id)! };
@@ -888,10 +888,52 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       expect(inVault()).toMatchObject({ tags: ["draft", "mine", "theirs"], metadata: { place: "Porto" } });
     });
 
+    test("that change lands but its reply is lost: the retry finds it done, and asks nobody", async () => {
+      const asked: string[][] = [];
+      let lose = false;
+      const real = fakeDoor();
+      const lossy = async (u: string, init?: RequestInit) => {
+        const r = await real.fetch(u, init);
+        if (!lose || init?.method !== "PATCH" || !String(init.body).includes('"tags"') || r.status !== 200) return r;
+        lose = false;
+        throw new TypeError("reply lost");
+      };
+      const { session, charts, id, inVault } = await start(["draft"], { fetch: lossy as typeof fetch, onConflict: (c) => (asked.push(c.fields), c.local) }, real);
+      real.failNext(2);
+      await charts.update(id, { fields: { place: "Porto" } });
+      await charts.update(id, { tags: ["draft", "mine"] });
+      real.edit(id, { tags: ["draft", "theirs"] });
+      lose = true;
+      await session.flush();
+      expect([lose, session.lastError?.code]).toEqual([false, "offline"]);
+      await session.flush();
+      expect([asked, inVault().tags, (await session.queued()).size]).toEqual([[], ["draft", "mine", "theirs"], 0]);
+    });
+
+    test("queued behind a change the vault refuses: its tags are all written, not only what it added to the refused one", async () => {
+      const { session, door, charts, id, inVault } = await start(["draft"]);
+      door.failNext(2);
+      await charts.update(id, { tags: ["draft", "a"], fields: { place: "refused" } });
+      await charts.update(id, { tags: ["draft", "a", "b"] });
+      let first = true;
+      door.hooks.intercept = (m) => (m === "PATCH" && first ? ((first = false), Response.json({ error_type: "invalid" }, { status: 422 })) : undefined);
+      await session.flush();
+      expect(inVault().tags).toEqual(["a", "b", "draft"]);
+    });
+
+    test("a copy cached by an earlier version, with the type among its tags: the type stays on", async () => {
+      const { session, charts, id, inVault } = await start(["draft"]);
+      const old = { ...(await charts.get(id))!, tags: [T, "draft"] };
+      await (await session.cache()).put("records", id, { rec: old, server: old });
+      await charts.update(id, { tags: ["done", ""] });
+      expect(inVault()).toMatchObject({ tags: ["done"], types: [T] });
+    });
+
     // A live frame is in the note words: its `tags` name the record's types too.
     test.each([
       ["with its types", [T]],
       ["from a door on 0.9.1 or older, the first of a new type", []],
+      ["from such a door, the first of a new type that has another type too", ["memo"]],
     ])("after a live frame %s: the types aren't tags, and an update doesn't take them off", async (_, types) => {
       FakeWS.all = [];
       const { charts, id, inVault } = await start(["draft"], { WebSocket: FakeWS });
@@ -899,9 +941,9 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
       await Bun.sleep(20);
       const { path, updatedAt } = inVault();
-      FakeWS.all[0]!.frame({ type: "upsert", note: { id, path, content: "", metadata: { place: "live" }, tags: [T, "draft"], types, updatedAt } });
+      FakeWS.all[0]!.frame({ type: "upsert", note: { id, path, content: "", metadata: { place: "live" }, tags: [T, "draft", ...types.filter((t) => t !== T)], types, updatedAt } });
       await until(async () => (await charts.get(id))!.fields.place === "live", "the frame");
-      expect(await charts.get(id)).toMatchObject({ tags: ["draft"], types: [T] });
+      expect(await charts.get(id)).toMatchObject({ tags: ["draft"], types: expect.arrayContaining([T]) });
       await charts.update(id, { tags: ["done"] });
       expect(inVault()).toMatchObject({ tags: ["done"], types: [T] });
     });
