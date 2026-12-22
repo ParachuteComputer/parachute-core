@@ -10,6 +10,8 @@
 //   - /health and the vault's info say the embedder is ready;
 //   - the same bundle without @huggingface/transformers (what 0.8.0-pre.1 shipped): /health says the embedder is
 //     failing, and the vault's info names why, without waiting for a note to be written.
+//   - with an outside embeddings server (EMBEDDING_API_URL) that is down, /health never says ready: it says failing, the
+//     vault's info names why, and it turns ready by itself when the server answers (0.9.1 said ready all along).
 // Red on 0.8.0-pre.3 (no embedding stack in the bundle, nothing on /health). The npm package gets the same check from
 // harness/npm-package.ts (a fresh `npm i -g` of the packed .tgz).
 import { describe, expect, test } from "bun:test";
@@ -129,4 +131,47 @@ describe("embedded/embeddings", () => {
       rmSync(scratch, { recursive: true, force: true });
     }
   }, 180_000);
+
+  test("an outside embeddings server that is down is never called ready; it is failing, and ready once the server answers", async () => {
+    const home = newHome("outside");
+    const vault = `os${randomBytes(3).toString("hex")}`;
+    const [port] = await ports(1);
+    const env = { ...ON, EMBEDDING_API_URL: `http://127.0.0.1:${port}/v1`, EMBEDDING_MODEL: "made-up-model" };
+    const e = await embeddedHome(home, { vault, env });
+    let server: ReturnType<typeof Bun.serve> | undefined;
+    try {
+      const { token } = await mint(home, `vault:${vault}:write`, [], env);
+      const api = `${e.vault}/vault/${vault}/api`;
+      const seen = new Set<string>();
+      const state = async () => {
+        const s = (await getJson(`${e.vault}/health`)).body?.embeddings?.state as string;
+        seen.add(s);
+        return s;
+      };
+      const failed = await until(async () => (await state()) === "failing", 30_000, 250);
+      must(failed && !seen.has("ready"), `/health with nothing at EMBEDDING_API_URL said ${[...seen].join(", ")}`);
+      const info = await getJson(`${api}/vault`, token);
+      expect(info.body.embeddings).toMatchObject({ enabled: false, state: "failing", provider: "external-api", model: "made-up-model" });
+      expect(String(info.body.embeddings.error).length).toBeGreaterThan(0);
+      const w = await safeFetch(`${api}/notes`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ path: "Made up/Waiting", content: "Made up: written while the server was down." }) });
+      must(w.status === 201, `writing answered ${w.status}`);
+
+      // The server comes up (made up: every text gets the same vector). Nobody writes or searches.
+      server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: port!,
+        fetch: async (req) => Response.json({ data: ((await req.json()) as { input: string[] }).input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }),
+      });
+      must(await until(async () => (await state()) === "ready", 60_000, 1000), `the server is up and /health still says ${await state()}\n--- serve log ---\n${tail(e.log(), 1500)}`);
+      let last: any;
+      const found = await until(async () => {
+        last = await getJson(`${api}/notes?semantic=true&near_text=anything`, token);
+        return last.status === 200 && Array.isArray(last.body) && last.body[0]?.path === "Made up/Waiting";
+      }, 40_000, 1000);
+      must(found, `the record written meanwhile was never embedded: ${last?.status} ${JSON.stringify(last?.body).slice(0, 300)}`);
+    } finally {
+      server?.stop(true);
+      await e.stop();
+    }
+  }, 200_000);
 });

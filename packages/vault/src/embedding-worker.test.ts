@@ -2,8 +2,11 @@ import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../core/src/store.ts";
 import { HookRegistry } from "../core/src/hooks.ts";
+import { ExternalApiEmbeddingProvider } from "./embedding/external-api.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
-import { getNoteVectorRows } from "../core/src/embedding/vectors.ts";
+import { getNoteVectorRows, upsertNoteVector } from "../core/src/embedding/vectors.ts";
+import { DEFAULT_TARGET_CHARS } from "../core/src/embedding/chunker.ts";
+import { contentHash } from "../core/src/embedding/staleness.ts";
 import type { EmbeddingProvider, EmbedInput, EmbedResult, ProviderAvailability } from "../core/src/embedding/provider.ts";
 
 const MODEL = "test-model";
@@ -80,14 +83,14 @@ describe("EmbeddingWorker.embedNote", () => {
     note = await store.updateNote(note.id, { content: "changed content" });
     await worker.embedNote(store, note);
     expect(provider.calls.length).toBe(2);
-    expect(provider.calls[1]).toEqual(["changed content"]);
+    expect(provider.calls[1]).toEqual(["n\n\nchanged content"]);
   });
 
   it("leaves the chunk stale (no throw) when the provider is unavailable", async () => {
     provider.available_ = false;
     provider.reason_ = "not configured";
     const note = await store.createNote("hello world", { path: "n" });
-    await expect(worker.embedNote(store, note)).resolves.toBeUndefined();
+    await expect(worker.embedNote(store, note)).resolves.toBe(true);
     expect(getNoteVectorRows(db, note.id)).toEqual([]);
     expect(provider.calls.length).toBe(0);
   });
@@ -95,7 +98,7 @@ describe("EmbeddingWorker.embedNote", () => {
   it("swallows an embed() failure (logs, doesn't throw) — retried on the next call", async () => {
     provider.failNext = true;
     const note = await store.createNote("hello world", { path: "n" });
-    await expect(worker.embedNote(store, note)).resolves.toBeUndefined();
+    await expect(worker.embedNote(store, note)).resolves.toBe(false);
     expect(getNoteVectorRows(db, note.id)).toEqual([]);
 
     // Next attempt succeeds (failNext was consumed).
@@ -129,7 +132,7 @@ describe("EmbeddingWorker.embedNote", () => {
       logger: silentLogger,
     });
     const note = await store.createNote("hello world", { path: "n" });
-    await expect(offWorker.embedNote(store, note)).resolves.toBeUndefined();
+    await expect(offWorker.embedNote(store, note)).resolves.toBe(true);
     expect(getNoteVectorRows(db, note.id)).toEqual([]);
     expect(provider.calls.length).toBe(0); // the shared FakeProvider from beforeEach was never touched
   });
@@ -156,6 +159,71 @@ describe("EmbeddingWorker.embedNote", () => {
     const emptied = await store.updateNote(note.id, { content: "" });
     await worker.embedNote(store, emptied);
     expect(getNoteVectorRows(db, note.id)).toEqual([]);
+  });
+});
+
+describe("a record's name is embedded with its body", () => {
+  /** A made-up model that knows one word: a text holding the invoice number points one way, any other text the other. */
+  class NumberProvider extends FakeProvider {
+    override async embed(input: EmbedInput): Promise<EmbedResult> {
+      this.calls.push([...input.texts]);
+      return { vectors: input.texts.map((t) => new Float32Array(t.includes("INV-2025-0417") ? [1, 0, 0, 0] : [0, 1, 0, 0])), model: this.model, dims: 4 };
+    }
+  }
+  const askFor = async (p: FakeProvider) => (await new SqliteStore(db, { embeddingProvider: p }).semanticSearch("INV-2025-0417")).notes;
+  const workerOn = (p: FakeProvider) => new EmbeddingWorker({ provider: p, vaultList: () => ["default"], getStore: () => store, logger: silentLogger });
+
+  it("a code that is only in the name is found by meaning search", async () => {
+    const p = new NumberProvider();
+    await store.createNote("Something else entirely.", { path: "Billing/Reminder" });
+    const invoice = await store.createNote("Two boxes of stoneware clay, paid by card.", { path: "Billing/INV-2025-0417" });
+    await workerOn(p).sweepOnce();
+    const [first] = await askFor(p);
+    expect(first!.id).toBe(invoice.id);
+    expect(first!.similarity).toBeCloseTo(1, 5);
+  });
+
+  it("every section of a long record gets the name (the last path segment); a record with no name is embedded as before", async () => {
+    const long = Array.from({ length: 3 }, (_, i) => `## Part ${i}\n\n${"words ".repeat(250)}`).join("\n\n");
+    await worker.embedNote(store, await store.createNote(long, { path: "Projects/2025/Kiln plan" }));
+    expect(provider.calls[0]!.length).toBe(3);
+    expect(provider.calls[0]!.every((t, i) => t.startsWith(`Kiln plan\n\n## Part ${i}`))).toBe(true);
+    // The name takes its room from the section: together they stay within what a section may be.
+    const paras = Array.from({ length: 40 }, () => "x".repeat(98)).join("\n\n");
+    await worker.embedNote(store, await store.createNote(paras, { path: "N".repeat(90) }));
+    expect(Math.max(...provider.calls[1]!.map((t) => t.length))).toBeLessThanOrEqual(DEFAULT_TARGET_CHARS);
+    await worker.embedNote(store, await store.createNote("just a thought"));
+    expect(provider.calls[2]).toEqual(["just a thought"]);
+  });
+
+  it("a rename embeds again; moving to another folder doesn't; a blank record stays out", async () => {
+    const note = await store.createNote("body", { path: "A/First" });
+    await worker.embedNote(store, note);
+    await worker.embedNote(store, await store.updateNote(note.id, { path: "B/First" }));
+    expect(provider.calls.length).toBe(1);
+    await worker.embedNote(store, await store.updateNote(note.id, { path: "B/Second" }));
+    expect(provider.calls[1]).toEqual(["Second\n\nbody"]);
+    await worker.embedNote(store, await store.createNote("  ", { path: "Only a name" }));
+    expect(provider.calls.length).toBe(2);
+  });
+
+  it("upgrade: a vector made from the body alone keeps answering, the sweep leaves it, and the next save replaces it", async () => {
+    const p = new NumberProvider();
+    const w = workerOn(p);
+    const body = "Two boxes of stoneware clay, paid by card.";
+    const note = await store.createNote(body, { path: "Billing/INV-2025-0417" });
+    upsertNoteVector(db, note.id, { ix: 0, text: body }, new Float32Array([0, 1, 0, 0]), MODEL, contentHash(body)); // as 0.9.1 wrote it
+    expect((await w.sweepOnce()).processed).toBe(0);
+    expect((await askFor(p)).map((n) => n.id)).toEqual([note.id]);
+
+    const failing = new FakeProvider();
+    failing.failNext = true;
+    const edited = await store.updateNote(note.id, { metadata: { paid: true } });
+    await workerOn(failing).embedNote(store, edited); // a failed embed keeps the old vector
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
+    await w.embedNote(store, edited);
+    expect((await askFor(p))[0]!.similarity).toBeCloseTo(1, 5);
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
   });
 });
 
@@ -248,6 +316,87 @@ describe("EmbeddingWorker.sweepOnce", () => {
     expect(result.totalCandidates).toBe(1); // only the real note is a candidate
     expect(result.pendingCount).toBe(0);
   });
+});
+
+describe("a provider that is failing (an outside server that is down)", () => {
+  /** A provider that reports what its last embed did, as external-api does. */
+  class OutsideProvider extends FakeProvider {
+    down = true;
+    last: string | undefined;
+    override async embed(input: EmbedInput): Promise<EmbedResult> {
+      this.calls.push([...input.texts]);
+      this.last = this.down ? "connection refused" : undefined;
+      if (this.down) throw new Error("connection refused");
+      return { vectors: input.texts.map(() => new Float32Array([1, 0, 0, 0])), model: this.model, dims: 4 };
+    }
+    async warm(): Promise<ProviderAvailability> {
+      try {
+        await this.embed({ texts: ["probe"] });
+        return { ok: true };
+      } catch {
+        return { ok: false, reason: this.last };
+      }
+    }
+    failing() {
+      return this.last;
+    }
+  }
+
+  it("the sweep asks it once with a probe, not once per waiting record, and picks up by itself when it is back", async () => {
+    const p = new OutsideProvider();
+    const w = new EmbeddingWorker({ provider: p, vaultList: () => ["default"], getStore: () => store, logger: silentLogger });
+    const a = await store.createNote("one", { path: "a" });
+    await store.createNote("two", { path: "b" });
+    await p.warm(); // what start() does
+    p.calls = [];
+    expect((await w.sweepOnce()).processed).toBe(0);
+    expect(p.calls).toEqual([["probe"]]);
+
+    p.down = false;
+    expect((await w.sweepOnce()).processed).toBe(2);
+    expect(p.failing()).toBeUndefined();
+    expect(getNoteVectorRows(db, a.id).length).toBe(1);
+
+    await store.createNote("three", { path: "c" });
+    await store.createNote("four", { path: "d" });
+    p.down = true; // it goes down between sweeps: one record finds out, one word confirms, the rest wait
+    p.calls = [];
+    expect((await w.sweepOnce()).processed).toBe(0);
+    expect(p.calls.length).toBe(2);
+    expect(p.calls[1]).toEqual(["probe"]);
+    p.down = false;
+    expect((await w.sweepOnce()).processed).toBe(2);
+
+    p.calls = [];
+    await w.sweepOnce(); // working and nothing waiting: no probe
+    expect(p.calls).toEqual([]);
+  });
+
+  // With the real client: whatever way one text fails, the records after it are embedded and the server stays ready.
+  for (const [how, answer] of [
+    ["times out", (init: RequestInit) => new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(new Error("aborted"))))],
+    ["gets an empty vector", async () => Response.json({ data: [{ index: 0, embedding: [] }] })],
+    ["gets a 500", async () => new Response("no", { status: 500 })],
+  ] as [string, (init: RequestInit) => Promise<Response>][]) {
+    it(`one record whose text ${how} doesn't hold up the records after it`, async () => {
+      const p = new ExternalApiEmbeddingProvider({
+        url: "http://x/v1",
+        model: MODEL,
+        timeoutMs: 200,
+        fetchImpl: (async (_: unknown, init: RequestInit) => {
+          const input = (JSON.parse(String(init.body)) as { input: string[] }).input;
+          return input.some((t) => t.includes("bad text")) ? answer(init) : Response.json({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0, 0] })) });
+        }) as unknown as typeof fetch,
+      });
+      const w = new EmbeddingWorker({ provider: p, vaultList: () => ["default"], getStore: () => store, logger: silentLogger });
+      const bad = await store.createNote("bad text", { path: "a" });
+      const good = [await store.createNote("one", { path: "b" }), await store.createNote("two", { path: "c" })];
+      await w.sweepOnce();
+      expect(getNoteVectorRows(db, bad.id).length).toBe(0);
+      for (const n of good) expect(getNoteVectorRows(db, n.id).length).toBe(1);
+      expect(p.failing()).toBeUndefined();
+    });
+  }
 });
 
 describe("registerEmbeddingHook", () => {

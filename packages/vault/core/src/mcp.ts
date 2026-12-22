@@ -2007,6 +2007,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           for (const n of output) n.linkCount = counts.get(n.id) ?? 0;
         }
 
+        // A search row says which records replace it (`supersedes` links); the ranking is untouched.
+        if (params.search || params.semantic) linkOps.markSuperseded(db, output, ambiguityVisible);
+
         // --- Hydrate links/attachments/broken-links per note if requested ---
         if (params.include_links || params.include_attachments || params.include_broken_links || params.include_ambiguous_links) {
           // Links hydrate for the WHOLE page in a constant number of

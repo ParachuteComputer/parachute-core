@@ -6,6 +6,25 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: search says more about each hit (no model change, no schema change)
+
+- **A search row says when another record replaces it.** If a record links to a hit with `supersedes`, the hit carries
+  `superseded_by: [{id, path}]`, the 5 newest, newest first, over HTTP and MCP, in every search mode. The order of results is the
+  same as before: "what is true now" and "how was it before" both need the older record. A key that sees only some
+  tags is told only of replacements it can see.
+- **Meaning search knows a record's name.** The name (not the folder) is embedded with the body, so a code or title that
+  is only in the name, such as an invoice number, can be found by meaning. Nothing to do on upgrade: vectors already
+  made keep answering as they did, and each record gets its name in the next time it is saved. There is no bulk
+  re-embed, so upgrading costs no model time. Going back to 0.9.1 is safe too: it embeds a record from its body again
+  when that record is next saved.
+- **`/health` tells the truth about an outside embeddings server.** With `EMBEDDING_API_URL` set, `embeddings.state` said
+  `ready` even when nothing answered there, and searches by meaning failed. Now it is `loading` until the server has
+  embedded one word, asked at start; `failing` when it can't, with the reason in `/vault/<name>/api/health` and the
+  vault's info; and `ready` again within about 30 seconds of the server coming back, with no restart.
+- **A hit found by meaning says how close it is.** `similarity` (cosine, -1 to 1) is on the hits of a meaning search and
+  of a hybrid one, over HTTP and MCP. Hybrid's `score` is made from ranks, so it said nothing about how good the best
+  hit was. There is no "no strong match" warning yet: where to draw that line depends on the embedding model.
+
 ## Unreleased: history caps and new types hold when two writers meet (T-1444; no schema change)
 
 - **A type's history cap is checked under the write lock.** Adding or taking off a type checks the cap in the same

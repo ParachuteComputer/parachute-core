@@ -1,5 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { ExternalApiEmbeddingProvider } from "./external-api.ts";
+import { resolveEmbeddingCapability } from "./capability.ts";
 import { EmbeddingError } from "../../core/src/embedding/provider.ts";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -150,5 +151,87 @@ describe("ExternalApiEmbeddingProvider.embed — error mapping", () => {
     const { fetchImpl } = recordingFetch(jsonResponse({ data: [{ embedding: [1], index: 0 }] }));
     const p = new ExternalApiEmbeddingProvider({ url: "http://x", model: "m", fetchImpl });
     await expect(p.embed({ texts: ["a", "b"] })).rejects.toThrow();
+  });
+});
+
+// The server is outside the process, so a URL in the settings proves nothing: say what embedding with it did last.
+describe("ExternalApiEmbeddingProvider: ready only once an embed has worked", () => {
+  const good = () => jsonResponse({ data: [{ embedding: [1, 2, 3], index: 0 }] });
+  const state = async (p: ExternalApiEmbeddingProvider) => (await resolveEmbeddingCapability(p)).state;
+  function server(answer: () => Response): { provider: ExternalApiEmbeddingProvider; set: (a: () => Response) => void } {
+    let now = answer;
+    return { provider: new ExternalApiEmbeddingProvider({ url: "http://x/v1", model: "m", fetchImpl: (async () => now()) as unknown as typeof fetch }), set: (a) => (now = a) };
+  }
+  const refused = () => {
+    throw new Error("Unable to connect");
+  };
+
+  test("untried: loading. Tried and refused: failing, with the reason. Back up: ready", async () => {
+    const { provider, set } = server(refused);
+    expect(await state(provider)).toBe("loading");
+    expect(await provider.warm()).toEqual({ ok: false, reason: expect.stringContaining("Unable to connect") });
+    expect(await resolveEmbeddingCapability(provider)).toEqual({ enabled: false, state: "failing", provider: "external-api", model: "m", error: expect.stringContaining("Unable to connect") });
+    set(good);
+    expect(await provider.warm()).toEqual({ ok: true });
+    expect(await state(provider)).toBe("ready");
+  });
+
+  test("an embed for a record or a question counts too, both ways", async () => {
+    const { provider, set } = server(good);
+    await provider.embed({ texts: ["hello"] });
+    expect(await state(provider)).toBe("ready");
+    set(() => jsonResponse({ error: "bad key" }, 401));
+    await provider.embed({ texts: ["hello"] }).catch(() => {});
+    await provider.warm(); // the one-word check the failure started
+    expect(await state(provider)).toBe("failing");
+    set(good);
+    await provider.embed({ texts: ["hello"] });
+    expect(await state(provider)).toBe("ready");
+  });
+
+  test("one text the server won't take doesn't make a working server failing, whatever it answers for it", async () => {
+    let refuseAll = false;
+    for (const status of [400, 413, 422, 429, 500]) {
+      const provider = new ExternalApiEmbeddingProvider({
+        url: "http://x/v1",
+        model: "m",
+        fetchImpl: (async (_: unknown, init: RequestInit) => (refuseAll || String(init.body).includes("very long") ? jsonResponse({ error: "no" }, status) : good())) as unknown as typeof fetch,
+      });
+      refuseAll = false;
+      await provider.warm();
+      // Read at the moment it fails, before the one-word check can answer: not failing even then.
+      const then = await provider.embed({ texts: ["a very long text"] }).then(() => "worked", () => provider.failing() ?? "not failing");
+      expect({ status, then }).toEqual({ status, then: "not failing" });
+      await provider.warm(); // the one-word check the failure started
+      expect({ status, state: await state(provider) }).toEqual({ status, state: "ready" });
+      refuseAll = true; // now it refuses one short word too: it can't embed at all
+      await provider.embed({ texts: ["short"] }).catch(() => {});
+      await provider.warm();
+      expect({ status, state: await state(provider) }).toEqual({ status, state: "failing" });
+    }
+  });
+
+  test("a check that fails late doesn't undo an embed that worked meanwhile", async () => {
+    let refuse!: (e: Error) => void;
+    let answer: () => Response | Promise<Response> = () => new Promise<Response>((_, reject) => (refuse = reject));
+    const provider = new ExternalApiEmbeddingProvider({ url: "http://x/v1", model: "m", fetchImpl: (async () => answer()) as unknown as typeof fetch });
+    const slow = provider.warm();
+    answer = good;
+    await provider.embed({ texts: ["hello"] });
+    refuse(new Error("timed out"));
+    expect(await slow).toEqual({ ok: true });
+    expect(await state(provider)).toBe("ready");
+  });
+
+  test("an answer with an empty vector is not a working embed", async () => {
+    const { provider } = server(() => jsonResponse({ data: [{ embedding: [], index: 0 }] }));
+    expect((await provider.warm()).ok).toBe(false);
+    expect(await state(provider)).toBe("failing");
+  });
+
+  test("failing doesn't latch: `available()` still lets a search or an embed try the server", async () => {
+    const { provider } = server(refused);
+    await provider.warm();
+    expect(await provider.available()).toEqual({ ok: true });
   });
 });

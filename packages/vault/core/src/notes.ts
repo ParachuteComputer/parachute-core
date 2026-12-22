@@ -2999,6 +2999,7 @@ export function semanticSearchNotes(
     const note = byId.get(t.id);
     if (!note) continue; // defensive: row vanished between the two queries
     note.score = scoreById.get(t.id);
+    note.similarity = note.score; // hybrid replaces `score` with its rank score; the cosine stays here
     notes.push(note);
   }
 
@@ -4138,6 +4139,7 @@ export function toNoteIndex(note: Note): NoteIndex {
     preview,
     displayTitle: computeDisplayTitle(note.content),
     ...(note.score !== undefined ? { score: note.score } : {}),
+    ...(note.similarity !== undefined ? { similarity: note.similarity } : {}),
     ...(note.matched_by ? { matched_by: note.matched_by } : {}),
   };
 }

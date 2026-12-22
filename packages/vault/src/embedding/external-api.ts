@@ -64,6 +64,12 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   private readonly apiKey: string | undefined;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  /** What the last embed did. The server is outside this process, so nothing else says whether it works. */
+  private last: ProviderAvailability | undefined;
+  /** How many requests have worked. */
+  private worked = 0;
+  /** The one-word check in flight, if any. */
+  private probe: Promise<ProviderAvailability> | undefined;
 
   constructor(opts: ExternalApiEmbeddingProviderOpts) {
     this.url = opts.url?.trim() ? opts.url.trim().replace(/\/$/, "") : undefined;
@@ -77,7 +83,9 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   /**
    * Availability is purely "is a URL configured" — no network round-trip
    * (mirrors `ScribeHttpProvider.available()`; the capability flag reads
-   * this on every `GET /api/vault`, so it must stay cheap).
+   * this on every `GET /api/vault`, so it must stay cheap). It stays ok while
+   * the server is down, so a search or an embed still tries it; `loading()`
+   * and `failing()` say whether it works.
    */
   async available(): Promise<ProviderAvailability> {
     if (!this.url) {
@@ -90,15 +98,61 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
     return { ok: true };
   }
 
+  /**
+   * Embed one word now and record whether that worked, so a server that is down or refuses us is known before any record
+   * or question needs it. Calls that overlap share one request.
+   */
+  warm(): Promise<ProviderAvailability> {
+    const since = this.worked;
+    this.probe ??= this.request({ texts: ["hello"] })
+      .then(() => this.succeeded(), (err) => this.failed(err, since))
+      .finally(() => (this.probe = undefined));
+    return this.probe;
+  }
+
+  private succeeded(): ProviderAvailability {
+    this.worked++;
+    return (this.last = { ok: true });
+  }
+
+  /** `since`: `worked` when the request began. A request that fails after a later one worked says nothing about now. */
+  private failed(err: unknown, since: number): ProviderAvailability {
+    if (this.last && this.worked !== since) return this.last;
+    return (this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) });
+  }
+
+  /** True until an embed has worked or failed: a server nobody has asked yet is not "ready". */
+  loading(): boolean {
+    return this.last === undefined;
+  }
+
+  /** Why the last embed failed; undefined once one works, the one-word check after a failure included. */
+  failing(): string | undefined {
+    return this.last?.ok === false ? this.last.reason : undefined;
+  }
+
   async embed(input: EmbedInput): Promise<EmbedResult> {
+    if (this.url && input.texts.length === 0) return { vectors: [], model: this.model, dims: this.dims };
+    const since = this.worked;
+    try {
+      const result = await this.request(input);
+      this.succeeded();
+      return result;
+    } catch (err) {
+      // It may have been this text only (too long, say): one word tells, without holding up whoever asked. A server
+      // that answered with an error keeps its state until then; one that didn't answer is failing now.
+      if (!(err instanceof EmbeddingError)) this.failed(err, since);
+      void this.warm();
+      throw err;
+    }
+  }
+
+  private async request(input: EmbedInput): Promise<EmbedResult> {
     if (!this.url) {
       throw new EmbeddingError("no embedding API URL configured", {
         code: "missing_provider",
         retriable: false,
       });
-    }
-    if (input.texts.length === 0) {
-      return { vectors: [], model: this.model, dims: this.dims };
     }
 
     const controller = new AbortController();
@@ -137,6 +191,7 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
           `embedding API returned ${vectors.length} vector(s) for ${input.texts.length} input text(s)`,
         );
       }
+      if (vectors.some((v) => v.length === 0)) throw new Error("embedding API returned an empty vector");
       if (vectors[0]) this.dims = vectors[0].length;
       return { vectors, model: this.model, dims: this.dims };
     } finally {

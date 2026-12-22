@@ -9,7 +9,7 @@
  *   - **Event path (hot):** a note create/update dispatches the
  *     `HookRegistry`'s "created"/"updated" event. `registerEmbeddingHook`
  *     calls `worker.kick(vault, note)`, which chunks the note
- *     (`chunkNoteContent`), diffs against existing `note_vectors` rows
+ *     (`chunkNoteForEmbedding`: its name with each section), diffs against existing `note_vectors` rows
  *     (`planStaleness`), prunes anything obsolete (the note shrank, or the
  *     model changed), and embeds ONLY the stale chunks. A no-op edit
  *     (identical content, same model) makes ZERO provider calls — the
@@ -35,7 +35,7 @@ import type { Store, Note } from "../core/src/types.ts";
 import type { HookRegistry, NoteHookPayload } from "../core/src/hooks.ts";
 import { isNoEmbedNote } from "../core/src/notifications.ts";
 import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
-import { chunkNoteContent } from "../core/src/embedding/chunker.ts";
+import { chunkNoteForEmbedding } from "../core/src/embedding/chunker.ts";
 import { planStaleness, contentHash } from "../core/src/embedding/staleness.ts";
 import { getNoteVectorRows, deleteObsoleteVectorRows, upsertNoteVector, getNotesPendingEmbedding } from "../core/src/embedding/vectors.ts";
 import { normalize } from "../core/src/embedding/vector-codec.ts";
@@ -94,17 +94,19 @@ export class EmbeddingWorker {
    * the drain contract's off switch (see `EmbeddingWorkerOpts.provider`).
    *
    * Empty-content chunks (a blank note, or a note whose content is only
-   * whitespace) are filtered out of the staleness plan before it reaches
+   * whitespace) are left out by `chunkNoteForEmbedding` before the plan reaches
    * the provider — an empty chunk is never meaningfully embeddable, and
    * without this filter a blank note would re-enter `getNotesPendingEmbedding`
    * every sweep forever (nothing to write makes it "pending" again next
    * pass), hammering a provider that may reject empty input outright.
+   *
+   * Resolves false only when the provider was asked and failed.
    */
-  async embedNote(store: Store, note: Note): Promise<void> {
-    if (!this.provider) return; // off switch — see EmbeddingWorkerOpts.provider
-    if (typeof note.content !== "string") return;
+  async embedNote(store: Store, note: Note): Promise<boolean> {
+    if (!this.provider) return true; // off switch — see EmbeddingWorkerOpts.provider
+    if (typeof note.content !== "string") return true;
     const db = store.db;
-    const chunks = chunkNoteContent(note.content).filter((c) => c.text.trim().length > 0);
+    const chunks = chunkNoteForEmbedding({ path: note.path, content: note.content });
     const existing = getNoteVectorRows(db, note.id);
     const plan = planStaleness(existing, chunks, this.provider.model);
 
@@ -115,14 +117,14 @@ export class EmbeddingWorker {
     // prunes any leftover rows from before the note went empty.
     deleteObsoleteVectorRows(db, note.id, plan.obsoleteIxs);
 
-    if (plan.stale.length === 0) return; // no-op edit (or nothing embeddable) — zero provider calls
+    if (plan.stale.length === 0) return true; // no-op edit (or nothing embeddable) — zero provider calls
 
     const avail = await this.provider.available();
-    if (!avail.ok || this.stopped) return; // not configured/ready — leave stale, retried later
+    if (!avail.ok || this.stopped) return true; // not configured/ready — leave stale, retried later
 
     try {
       const { vectors } = await this.provider.embed({ texts: plan.stale.map((c) => c.text) });
-      if (this.stopped) return; // stopped while the provider worked: its store may be closed now
+      if (this.stopped) return true; // stopped while the provider worked: its store may be closed now
       for (let i = 0; i < plan.stale.length; i++) {
         const chunk = plan.stale[i]!;
         const vector = vectors[i];
@@ -131,9 +133,11 @@ export class EmbeddingWorker {
       }
     } catch (err) {
       this.logger.error(`[embedding] embed failed for note ${note.id}:`, err);
-      // Leave stale — idempotent: the next edit (or the sweep) re-derives
-      // the same plan and retries.
+      // Leave stale. A record with no vector is retried by the sweep; one that has vectors keeps them, and is
+      // retried when it is next saved.
+      return false;
     }
+    return true;
   }
 
   /** Event-path entry point — called from the registered `onNote` hook. */
@@ -174,6 +178,12 @@ export class EmbeddingWorker {
   private async sweepVaults(provider: EmbeddingProvider): Promise<{ processed: number; vaults: number }> {
     let processed = 0;
     const vaults = this.vaultList();
+    // An outside server that was down: ask it once, with one word, before trying every waiting record. This is also how
+    // /health learns that it is back when nobody writes or searches.
+    if (provider.failing?.() !== undefined && provider.warm) {
+      if (!(await provider.warm()).ok) return { processed, vaults: vaults.length };
+      this.logger.log?.(`[embedding] ${provider.name} (${provider.model}) is answering again`);
+    }
     for (const vaultName of vaults) {
       if (this.stopped) break;
       const store = this.getStore(vaultName);
@@ -182,7 +192,10 @@ export class EmbeddingWorker {
         if (this.stopped) break;
         const note = await store.getNote(row.id);
         if (!note) continue; // deleted between the scan and now
-        await this.embedNote(store, note);
+        // A failed embed is either this record's text or the server: one word tells. If the server is down, the rest
+        // wait for the next sweep; if not, they don't wait for this record.
+        const embedded = await this.embedNote(store, note);
+        if (!embedded && !this.stopped && provider.warm && !(await provider.warm()).ok) return { processed, vaults: vaults.length };
         processed++;
       }
     }
@@ -190,8 +203,8 @@ export class EmbeddingWorker {
   }
 
   /**
-   * Start the recurring sweep. No-op if already started. With a provider that loads a model, the model is loaded now
-   * (in the background), so a model that can't load is said once, loudly, at start, and /health says "failing"
+   * Start the recurring sweep. No-op if already started. A provider that loads a model, or asks an outside server, does
+   * it once now (in the background), so one that can't is said once, loudly, at start, and /health says "failing"
    * before any note is written (T-418), rather than one quiet log line per note.
    */
   start(): void {

@@ -50,8 +50,8 @@ under 0.7 failed every embed after the takeover with nothing but a log line per 
 `embeddings: failing` when the model can't load. Left out: `onnxruntime-web` (the browser runtime) and other
 platforms' binaries. The cost: the linux-x64 tarball went from about 62 MB to 118 MB (243 MB unpacked). The bundles
 built today are linux-x64 and darwin-arm64; onnxruntime-node 1.24 has no Intel-Mac (darwin-x64) binary, so there
-semantic search would say `failing`. The external API (`EMBEDDING_API_URL`) still only says `ready` once configured:
-it has no load to check at start, so a wrong URL shows in each embed's log line.
+semantic search would say `failing`. The external API (`EMBEDDING_API_URL`) is asked for one word at start: a wrong
+URL or a server that is down says `failing` too, until it answers.
 
 ## Install for a person
 

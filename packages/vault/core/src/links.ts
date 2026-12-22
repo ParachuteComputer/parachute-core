@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import type { Link, NoteSummary, HydratedLink } from "./types.js";
+import type { Link, NoteSummary, HydratedLink, SupersededBy } from "./types.js";
 import { getNoteTagsForNotes, getNoteTypesForNotes } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
 import { isExternalUri } from "./wikilinks.js";
@@ -433,6 +433,33 @@ export function getLinkCounts(
   }
 
   return counts;
+}
+
+/** The most replacements a search row names; one record can be replaced over and over. */
+const MAX_SUPERSEDED_BY = 5;
+
+/** The relationship a record uses to say it replaces another: A `supersedes` B. */
+export const SUPERSEDES_RELATIONSHIP = "supersedes";
+
+/**
+ * Mark each search row that another record replaces: `superseded_by: [{id, path}]`, the 5 newest, newest first, absent when
+ * nothing does. A mark only: the order stays as ranked, since "how was it before" wants the older record. `visible` (a scoped
+ * caller): a replacement it can't see is not named. One query per page of rows.
+ */
+export function markSuperseded(db: Database, rows: { id: string; superseded_by?: SupersededBy[] }[], visible?: (noteId: string) => boolean): void {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  for (const chunk of chunkForInClause([...byId.keys()])) {
+    const found = db.prepare(
+      `SELECT l.target_id AS old, n.id AS id, n.path AS path FROM links l JOIN notes n ON n.id = l.source_id
+       WHERE l.target_id IN (${chunk.map(() => "?").join(", ")}) AND l.relationship = ? AND l.source_id <> l.target_id
+       GROUP BY l.target_id, n.id ORDER BY n.created_at DESC, n.id DESC`,
+    ).all(...chunk, SUPERSEDES_RELATIONSHIP) as { old: string; id: string; path: string | null }[];
+    for (const { old, id, path } of found) {
+      if (visible && !visible(id)) continue;
+      const named = (byId.get(old)!.superseded_by ??= []);
+      if (named.length < MAX_SUPERSEDED_BY) named.push({ id, ...(path ? { path } : {}) });
+    }
+  }
 }
 
 /** Lift both has_links polarities from SQL under scope (vault#714). */

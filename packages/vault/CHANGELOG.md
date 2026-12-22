@@ -6,6 +6,26 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (what is embedded; no schema change)
+- Each embedded section starts with the record's name (the last segment of `path`, at most 120 characters), then a blank line, within the same size.
+  `content_hash` is over that text. Existing vectors are neither dropped nor swept: they answer until their record is next
+  saved (any field), which embeds it again; an embed that fails keeps the old one until the next save after that. A rename embeds again, a move to
+  another folder doesn't. A record with no path, and one with a blank body, are as before.
+  New in core for other hosts' drains: `chunkNoteForEmbedding` (`embedding/chunker.ts`).
+
+### Fixed (an outside embeddings server; no schema change)
+- `external-api` (`EMBEDDING_API_URL`): `embeddings` on `/health`, `/vault/<name>/api/health` and `GET /api/vault` was
+  `{enabled: true, state: "ready"}` whenever a URL was set. The state now follows the last embed: `loading` before the first,
+  `failing` (`enabled: false`, `error` for a caller with a pass) after one fails, `ready` after one works. The start embeds
+  one word; while failing, the 30 s sweep asks again with one word before it tries waiting records. After any failed embed
+  one word decides whether it was that text or the server; a sweep goes on past a bad text and stops for a server that is down. `available()` is unchanged, so searches still try.
+
+### Added (search rows; no schema change)
+- `similarity` (cosine of the best section, -1 to 1) on hits found by meaning: `semantic`, and `search_mode: "hybrid"` (also
+  when auto picks it), REST and MCP. Absent on a hit only the keyword arm found. `score` is unchanged.
+- `superseded_by: [{id, path}]` on search rows (`search` in every mode, `semantic`; REST and MCP) for a record another one
+  links to with `supersedes`; the 5 newest, newest first, absent when there is none, narrowed to what a scoped caller sees. Ranking unchanged.
+
 ### Added (a history cap per type; no schema change)
 - `types.max_versions` (nullable, added in place; the schema version stays 35), via `PUT /api/types/:name` and
   `manage-types` `update`. Integer 1 to 10000 or null, else 400 `invalid_request`; needs admin; `_default` takes none; built-ins answer

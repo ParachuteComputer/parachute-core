@@ -857,6 +857,7 @@ async function handleNotesInner(
             const counts = linkOps.getLinkCounts(db, output.map((n: any) => n.id), parseLinkCountDirection(url), ambiguityVisibilityFor(db, tagScope));
             for (const n of output) n.linkCount = counts.get(n.id) ?? 0;
           }
+          linkOps.markSuperseded(db, output, ambiguityVisibilityFor(db, tagScope));
           return jsonWithWarnings(output, semanticWarnings);
         } catch (e: any) {
           if (e && e.name === "QueryError") {
@@ -1120,6 +1121,7 @@ async function handleNotesInner(
           );
           for (const n of output) n.linkCount = counts.get(n.id) ?? 0;
         }
+        linkOps.markSuperseded(db, output, ambiguityVisibilityFor(db, tagScope));
         return jsonWithWarnings(output, searchWarnings);
       }
 

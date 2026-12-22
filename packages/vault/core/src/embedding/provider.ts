@@ -79,11 +79,21 @@ export interface EmbeddingProvider {
   /**
    * Optional: load now whatever `embed()` would load on first use (a model), and report the result. The vault calls
    * it once at start, so a provider that can't work says so on /health and the vault's info before any note is
-   * written, instead of failing each note in a log line (T-418). Never throws.
+   * written, instead of failing each note in a log line (T-418). The embedding worker calls it again while `failing()`
+   * gives a reason, to notice a server that is back, and after a failed embed in a sweep: not ok ends the sweep. So a
+   * second call must be cheap, and must really ask a server that can go down. Never throws.
    */
   warm?(): Promise<ProviderAvailability>;
-  /** Optional: true until a lazily loaded model has loaded (or failed), so an untried model never reads as ready. */
+  /**
+   * Optional: true until a lazily loaded model has loaded (or failed), or an outside server has answered (or not), so an
+   * untried provider never reads as ready.
+   */
   loading?(): boolean;
+  /**
+   * Optional: why the last `embed()` failed, for a provider that can come back by itself (an outside server). It is
+   * reported as state "failing", but unlike `available()` it stops nothing: a search or an embed still tries.
+   */
+  failing?(): string | undefined;
 }
 
 /**

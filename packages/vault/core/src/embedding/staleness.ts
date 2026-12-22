@@ -1,7 +1,7 @@
 /**
  * Freshness gate for `note_vectors` (V2 — see `SEMANTIC-MVP-PLAN.md` §3,
  * "Staleness hook"). Pure diffing logic: given a note's CURRENT chunks
- * (from `chunkNoteContent`) and the vector rows already on disk, decide
+ * (from `chunkNoteForEmbedding`) and the vector rows already on disk, decide
  * which chunk indices need (re-)embedding and which existing rows are
  * obsolete (the note shrank, or the configured model changed) and should
  * be pruned.
