@@ -441,4 +441,19 @@ describe("another connection, between a check and the write", () => {
     expect((await Promise.all(ids.map(kept))).map((v) => v.length)).toEqual([12, 9]);
   });
 
+  test("write access can't add a type that was capped after the check passed", async () => {
+    const write = { skillAuthority: "caller-may-not" as const, standing: { admin: false, actor: "me", via: "key:w" } };
+    await store.upsertTagRecord("run", { kind: "type" });
+    const ids = [await record([], 12), await record([], 12), await record([], 12)];
+    for (const [i, add] of [
+      (id: string) => store.tagNote(id, ["run"], write),
+      (id: string) => store.typeNote(id, ["run"], write),
+      (id: string) => store.batchTag([id], ["run"], write),
+    ].entries()) {
+      armed = () => theirCap("run", 1);
+      await expect(add(ids[i]!)).rejects.toThrow("needs admin");
+      expect((await store.getNote(ids[i]!))!.types ?? []).toEqual([]);
+      await theirCap("run", null);
+    }
+  });
 });

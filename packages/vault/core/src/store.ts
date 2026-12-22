@@ -2186,8 +2186,11 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
-    this.assertTypeChangeKeepsHistory(noteId, { add: tags, newTypes: opts?.newTypes }, opts);
-    noteOps.tagNote(this.db, noteId, tags, opts?.newTypes);
+    // The cap check and the write under one lock: a cap another connection sets meanwhile is the one checked.
+    this.transaction(() => {
+      this.assertTypeChangeKeepsHistory(noteId, { add: tags, newTypes: opts?.newTypes }, opts);
+      noteOps.tagNote(this.db, noteId, tags, opts?.newTypes);
+    });
   }
 
   async untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
@@ -2213,8 +2216,10 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
-    this.assertTypeChangeKeepsHistory(noteId, { remove: tags }, opts);
-    noteOps.untagNote(this.db, noteId, tags);
+    this.transaction(() => {
+      this.assertTypeChangeKeepsHistory(noteId, { remove: tags }, opts);
+      noteOps.untagNote(this.db, noteId, tags);
+    });
   }
 
   async typeNote(noteId: string, types: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
@@ -2236,8 +2241,10 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
-    this.assertTypeChangeKeepsHistory(noteId, { add: types }, opts);
-    noteOps.typeNote(this.db, noteId, types);
+    this.transaction(() => {
+      this.assertTypeChangeKeepsHistory(noteId, { add: types }, opts);
+      noteOps.typeNote(this.db, noteId, types);
+    });
   }
 
   async untypeNote(noteId: string, types: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
@@ -2260,8 +2267,10 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
-    this.assertTypeChangeKeepsHistory(noteId, { remove: types }, opts);
-    noteOps.untypeNote(this.db, noteId, types);
+    this.transaction(() => {
+      this.assertTypeChangeKeepsHistory(noteId, { remove: types }, opts);
+      noteOps.untypeNote(this.db, noteId, types);
+    });
   }
 
   async expandTagsWithDescendants(tags: string[]): Promise<Set<string>> {
@@ -2489,8 +2498,10 @@ export class BunSqliteStore implements Store {
         refuseAppletWrite({ wasTags, tags: [...wasTags, ...tags] }, false);
       }
     }
-    for (const noteId of noteIds) this.assertTypeChangeKeepsHistory(noteId, { add: tags }, opts);
-    return noteOps.batchTag(this.db, noteIds, tags);
+    return this.transaction(() => {
+      for (const noteId of noteIds) this.assertTypeChangeKeepsHistory(noteId, { add: tags }, opts);
+      return noteOps.batchTag(this.db, noteIds, tags);
+    });
   }
 
   async batchUntag(noteIds: string[], tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<number> {
@@ -2505,8 +2516,10 @@ export class BunSqliteStore implements Store {
         refuseAppletWrite({ wasTags, tags: nextTags }, false);
       }
     }
-    for (const noteId of noteIds) this.assertTypeChangeKeepsHistory(noteId, { remove: tags }, opts);
-    return noteOps.batchUntag(this.db, noteIds, tags);
+    return this.transaction(() => {
+      for (const noteId of noteIds) this.assertTypeChangeKeepsHistory(noteId, { remove: tags }, opts);
+      return noteOps.batchUntag(this.db, noteIds, tags);
+    });
   }
 
   // ---- Deeper Link Queries ----
