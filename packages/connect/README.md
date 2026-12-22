@@ -92,8 +92,9 @@ Outside a browser (tests, Bun, Node) pass `storage: { session, local }` (Web Sto
 - **Each browser registers the app at each door** (again after an abandoned sign-in there); the registration lands
   `pending`, and the signed-in person's visit to the consent screen approves it, so consent is the only screen. Client ID Metadata Documents (slice 4) will replace registration; the SDK already
   uses the manifest URL as the client id when a door says `client_id_metadata_document_supported`.
-- **Live updates filter by folder, not type**: today's socket carries a record's type in `tags` with `types: []`, so a
-  `?type=` subscription never matches; the SDK subscribes by folder (or to the whole vault) and filters by type itself.
+- **Live updates filter by folder, not type**: a door on 0.9.1 or older announces the first record of a new type
+  untyped (its name only in `tags`), so a `?type=` subscription there misses it. The SDK works with those doors too: it
+  subscribes by folder (or to the whole vault) and filters by type itself.
 - **Localhost**: `http://localhost` doors work from `http://localhost` pages; from an `https` page, Chromium and Firefox
   allow it and Safari may not. A door on the tailnet works only from a browser on the tailnet.
 - **Offline**: changes wait in the outbox while the page is open and go out on the next sync, socket open or `online`

@@ -41,7 +41,7 @@ import {
 import { generateUlid, ULID_REGEX } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
-import { tagKinds, typeNamesAmong } from "./tag-kind.js";
+import { becomesType, tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
 import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
 import type { SchemaField } from "./schema-defaults.js";
@@ -3135,11 +3135,10 @@ export function untypeNote(db: Database, noteId: string, types: string[]): void 
 }
 
 /**
- * Attach names to a note. If a name already exists in `types`, its membership lands in `record_types`
+ * Attach names to a note. If a name is in `types`, or this write names it as one, its membership lands in `record_types`
  * (preserving one-name-one-space and 0.8 note-door compat); otherwise it lands in `tags` + `note_tags`.
  */
 export function tagNote(db: Database, noteId: string, tags: string[]): void {
-  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
   const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
@@ -3147,7 +3146,7 @@ export function tagNote(db: Database, noteId: string, tags: string[]): void {
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
-    if (isTypeStmt.get(tag)) {
+    if (becomesType(db, tag)) {
       insertRecordType.run(noteId, tag);
     } else {
       insertTag.run(tag);
@@ -4648,7 +4647,6 @@ export function createNotes(db: Database, inputs: BulkNoteInput[]): Note[] {
 }
 
 export function batchTag(db: Database, noteIds: string[], tags: string[]): number {
-  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
   const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
@@ -4657,7 +4655,7 @@ export function batchTag(db: Database, noteIds: string[], tags: string[]): numbe
 
   transaction(db, () => {
     const typeFlags = bareTags.map((tag) => {
-      const isT = !!isTypeStmt.get(tag);
+      const isT = becomesType(db, tag);
       if (!isT) insertTag.run(tag);
       return isT;
     });

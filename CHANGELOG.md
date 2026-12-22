@@ -26,6 +26,9 @@ the wire-level detail.
   interrupted upload leaves.
 - `POST /api/records/:id/attachments` refuses a `path` with a NUL byte or another control character (400
   `invalid_path`), as record paths already were.
+- **A live socket on `/api/subscribe?type=…` hears the first record of a new type.** The write that makes a type now
+  stores the record typed before announcing it. Before, that event said `types: []` with the name only in `tags`, so a
+  `?type=` subscription missed the record.
 
 ## 0.9.1 (2026-12-21)
 

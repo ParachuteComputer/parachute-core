@@ -17,6 +17,7 @@ import { SqliteStore } from "../core/src/store.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { vaultDir, writeVaultConfig, type VaultConfig } from "./config.ts";
 import type { AuthResult } from "./auth.ts";
+import { handleNotes } from "./routes.ts";
 import { SubscriptionManager } from "./subscriptions.ts";
 import { createSubscribeWsBinding, isWebSocketUpgrade, type SubscribeWsData } from "./ws-server.ts";
 
@@ -958,6 +959,51 @@ describe("WS live-query — full-snapshot ceiling & include_body=false (T-700 Pa
     expect(m.type).toBe("upsert");
     expect(m.note.content).toBeUndefined();
     expect(m.note.displayTitle).toBe("Second");
+    h.close();
+  });
+});
+
+describe("WS live-query — ?type= and the write that makes the type", () => {
+  const write = (body: unknown) =>
+    handleNotes(new Request("http://vault.test/api/notes", { method: "POST", body: JSON.stringify(body) }), store, "", VAULT);
+  const open = async (query: string, token: string) => {
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?snapshot=none&${query}`);
+    await h.ready();
+    h.send({ type: "auth", token });
+    await h.readSnapshot();
+    return h;
+  };
+
+  it("delivers the first record of a type, typed, and not another type's", async () => {
+    const h = await open("type=com.example/chart", "good");
+    expect((await write({ content: "other", types: ["com.example/map"] })).status).toBe(201);
+    expect((await write({ content: "first", types: ["com.example/chart"], tags: ["pinned"] })).status).toBe(201);
+    const m = await h.nextMessage();
+    expect([m.type, m.note.content, m.note.types]).toEqual(["upsert", "first", ["com.example/chart"]]);
+    h.close();
+  });
+
+  it("a plain tag that shares no type never matches, and a tag-scoped socket gets no record outside its tags", async () => {
+    const all = await open("type=com.example/chart", "good");
+    const scoped = await open("type=com.example/chart", "scoped-eng");
+    expect((await write({ content: "tag only", tags: ["com.example/charts"] })).status).toBe(201);
+    expect((await write({ content: "outside", types: ["com.example/chart"], tags: ["work/sales"] })).status).toBe(201);
+    expect((await write({ content: "inside", types: ["com.example/chart"], tags: ["work/eng"] })).status).toBe(201);
+    expect([(await all.nextMessage()).note.content, (await all.nextMessage()).note.content]).toEqual(["outside", "inside"]);
+    const only = await scoped.nextMessage();
+    expect([only.note.content, only.note.tags]).toEqual(["inside", ["work/eng"]]); // the type's name is outside its tags too
+    all.close();
+    scoped.close();
+  });
+
+  it("a refused batch makes no type and announces nothing", async () => {
+    const h = await open("type=com.example/chart", "good");
+    const refused = await write({ notes: [{ content: "a", path: "Same", types: ["com.example/chart"] }, { content: "b", path: "Same" }] });
+    expect(refused.status).toBe(409);
+    expect(store.db.prepare("SELECT 1 FROM types WHERE name = 'com.example/chart'").get()).toBeNull();
+    expect((await write({ content: "after", types: ["com.example/chart"] })).status).toBe(201);
+    expect((await h.nextMessage()).note.content).toBe("after");
     h.close();
   });
 });

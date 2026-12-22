@@ -751,8 +751,8 @@ export class Collection {
 
   private openSocket(): void {
     if (!this.live || this.s.ended) return;
-    // Filtered by folder only: today's live fan-out carries a record's type in `tags` with `types: []`, so a
-    // `?type=` socket never matches (vault live-match.ts reads note.types). The type is checked here, by has().
+    // Filtered by folder only: a door on 0.9.1 or older announces the first record of a new type with `types: []` and
+    // the name in `tags`, so a `?type=` socket there misses it. The type is checked here, by has().
     const q = new URLSearchParams({ snapshot: "none" });
     if (this.pathPrefix) q.set("path_prefix", this.pathPrefix);
     let ws: WebSocketLike;

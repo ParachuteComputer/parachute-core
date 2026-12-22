@@ -105,7 +105,7 @@ import {
 import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
 import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
-import { attachNameWarnings, attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds, translateTagNames, type LegacyNameWarning } from "./tag-kind.js";
+import { attachNameWarnings, attachNearTypeWarnings, foldTypeFilter, holdTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds, translateTagNames, type LegacyNameWarning } from "./tag-kind.js";
 import { allowsSkillWrite, AppletWriteError, hasAppletType, isSkillTags, refuseAppletWrite, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { computeSkillsRev, isValidIfSkillsRev, SkillsConflictError, skillsHiddenForPin, withSerializedAsyncTxn } from "./skills-rev.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
@@ -4440,8 +4440,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       ...(impl.resultContent ? { resultContent: impl.resultContent } : {}),
     });
   }
-  // T-318 §8a: `types` on create-note / update-note. Validated and merged into the tags before the write; marked
-  // as types only after it succeeded, so a refused or rolled-back write (a batch included) leaves no type record.
+  // T-318 §8a: `types` on create-note / update-note. Validated and merged into the tags before the write; made
+  // types as their first record is stored, in its transaction (tag-kind.ts becomesType), so a refused or rolled-back
+  // write (a batch included) leaves no type record.
   for (const [name, mode] of [["create-note", "create"], ["update-note", "update"]] as const) {
     const tool = tools.find((t) => t.name === name);
     if (!tool) continue;
@@ -4461,7 +4462,6 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       try {
         const out = await execute(prepared.params);
         if (!prepared.types.length) return attachNameWarnings(hint(out), nameWarnings);
-        markTypes(db, prepared.types);
         const declared = opts?.declareTypeFields === true && opts?.member !== true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
         return attachNameWarnings(hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared)), nameWarnings);
       } finally {

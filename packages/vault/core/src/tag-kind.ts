@@ -10,6 +10,7 @@
 import { chunkForInClause } from "./sql-in.js";
 import type { Database } from "bun:sqlite";
 import { nearestName, stripTagHash } from "./tag-hierarchy.js";
+import { transaction } from "./txn.js";
 import {
   OLD_PLAIN_PLATFORM_NAMES,
   isBuiltinType,
@@ -203,34 +204,7 @@ export function validateTypes(
   return out;
 }
 
-/**
- * Ensure each newly-written type name lives in `types` + `record_types` (never in `tags` + `note_tags`).
- * Only creates rows for names that actually have a membership (or already exist), so a refused/ignored write
- * leaves no empty type behind.
- */
-export function markTypes(db: Database, names: string[]): void {
-  const now = new Date().toISOString();
-  const insertType = db.prepare(
-    "INSERT OR IGNORE INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
-  );
-  for (const raw of new Set(names)) {
-    const name = stripTagHash(raw);
-    if (!name) continue;
-    // Move any memberships that landed in note_tags into record_types
-    const ntRows = db
-      .prepare("SELECT note_id FROM note_tags WHERE tag_name = ?")
-      .all(name) as { note_id: string }[];
-    if (ntRows.length > 0) {
-      insertType.run(name, now, now);
-      const insRT = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
-      for (const r of ntRows) insRT.run(r.note_id, name);
-      db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
-      db.prepare("DELETE FROM tags WHERE name = ?").run(name);
-    }
-  }
-}
-
-/** Types writes in flight are making, per database: counted as types by validateTypes until committed. */
+/** Types writes in flight are making, per database: types to validateTypes, and to {@link becomesType} as they land. */
 const PENDING = new WeakMap<Database, Map<string, number>>();
 
 /** Hold `names` as pending types for the length of a write; returns the release. */
@@ -249,6 +223,28 @@ export function holdTypes(db: Database, names: string[]): () => void {
       else map!.delete(n);
     }
   };
+}
+
+/**
+ * Is `name` a type for a membership being written now? Yes if `types` has it, or if a write in flight named it in
+ * `types` ({@link holdTypes}): then its row is made here, in that write's own transaction. So the record is typed
+ * before anything hears of it (live events, triggers), and a refused or rolled-back write leaves no type behind.
+ * One name, one space: a plain tag of that name made meanwhile moves over with its records.
+ */
+export function becomesType(db: Database, name: string): boolean {
+  if (db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) return true;
+  if (!PENDING.get(db)?.has(name)) return false;
+  transaction(db, () => {
+    const now = new Date().toISOString();
+    db.prepare(
+      "INSERT INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+    ).run(name, now, now);
+    if (!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name)) return;
+    db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+  });
+  return true;
 }
 
 /**
@@ -827,7 +823,7 @@ function assertNoBatchLevelTypes(item: Record<string, unknown>): void {
   }
 }
 
-/** After markTypes: refresh `types` on notes returned by a write. */
+/** Refresh `types` on notes returned by a write. */
 export function refreshTypes<T>(db: Database, out: T): T {
   const fix = (n: unknown): unknown => {
     if (Array.isArray(n)) return n.map(fix);

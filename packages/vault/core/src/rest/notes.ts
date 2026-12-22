@@ -106,7 +106,6 @@ import {
   attachNameWarnings,
   attachNearTypeWarnings,
   holdTypes,
-  markTypes,
   mergeTypesIntoTags,
   nearTypeWarnings,
   prepareCallTypes,
@@ -444,7 +443,7 @@ async function withNameWarnings(req: Request, res: Response): Promise<Response> 
   return new Response(JSON.stringify(body), { status: res.status, headers });
 }
 
-/** Types a REST write named, marked once it succeeded (T-318 §8a). */
+/** Types a REST write named, held while it runs so its records land typed (T-318 §8a, tag-kind.ts becomesType). */
 const PENDING_TYPES = new WeakMap<Request, { names: string[]; near: NearTypeWarning[]; release: () => void }>();
 
 /**
@@ -471,8 +470,8 @@ function foldRestTypes(
     const merged = mergeTypesIntoTags(body as Record<string, unknown>, mode);
     const notes = Array.isArray(merged.notes) ? (merged.notes as Record<string, unknown>[]).map((i) => mergeTypesIntoTags(i, mode)) : null;
     // For a tag-scoped caller, a type outside its scope makes no record and reveals no kind: only the merge goes
-    // on, and the scope checks below refuse it. Otherwise types are validated now and marked once the write
-    // has succeeded (handleNotes), so a refused write makes nothing.
+    // on, and the scope checks below refuse it. Otherwise types are validated now and made as
+    // their first record is stored, in its transaction, so a refused write makes nothing.
     const added = [merged, ...(notes ?? [])].flatMap((i) => {
       const t = i.tags as string[] | { add?: string[] } | undefined;
       return Array.isArray(t) ? t : (t?.add ?? []);
@@ -616,13 +615,12 @@ async function handleNotesBase(
     if (!pending) return res;
     pending.release();
     if (res.status >= 300) return res;
-    markTypes(store.db, pending.names);
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped caller.
     // Nor for a member (type-write.ts): the fields a type declares are its owner's.
     if (tagScope.raw === null && writeCtx.member !== true) {
       await store.declareFieldsOfNewTypes(pending.names, { by: writeCtx.actor, via: writeCtx.via });
     }
-    // The body was built before the marking: read its notes' types again.
+    // The reply says each note's types as they stand now.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = attachNearTypeWarnings(refreshTypes(store.db, await res.json()), pending.near);
     const headers = new Headers(res.headers);
