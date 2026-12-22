@@ -1100,6 +1100,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
   /** Approving with a linked key instead of typing the password. */
   const [approving, setApproving] = useState(false);
   const [approvalJson, setApprovalJson] = useState("");
+  const [awaitingApproval, setAwaitingApproval] = useState(false);
 
   // Every new key needs the step-up. Only proving a key that is already linked
   // doesn't; when the list failed to load, ask (the hub ignores the extra).
@@ -1193,6 +1194,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
     if (!nostr || !approvalTemplate) return;
     setErr(null);
     setBusy(true);
+    setAwaitingApproval(true);
     try {
       const signed = await nostr.signEvent({
         ...approvalTemplate,
@@ -1204,6 +1206,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
+      setAwaitingApproval(false);
     }
   }
 
@@ -1480,7 +1483,8 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
                 <div data-testid="account-pubkey-approval">
                   <p>
                     Sign this with a key that is <strong>already linked</strong> to your account.
-                    {nip07 ? " Switch your extension to that key first." : null}
+                    {nip07 ? " Switch your extension to that key first." : null} Finish by{" "}
+                    <code>{formatDate(link.challenge.expires_at)}</code>, or start over.
                   </p>
                   <pre
                     className="statement-box"
@@ -1498,7 +1502,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
                         onClick={() => void onApproveWithExtension()}
                         data-testid="account-pubkey-approval-nip07"
                       >
-                        Sign with browser extension
+                        {awaitingApproval ? "Waiting for signer…" : "Sign with browser extension"}
                       </button>
                     </div>
                   ) : null}
@@ -1573,7 +1577,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
               )}
               <div className="actions">
                 <button type="submit" disabled={busy} data-testid="account-pubkey-verify">
-                  {busy ? "Verifying…" : "Link key"}
+                  {busy && !awaitingApproval ? "Verifying…" : "Link key"}
                 </button>
                 <button
                   type="button"
