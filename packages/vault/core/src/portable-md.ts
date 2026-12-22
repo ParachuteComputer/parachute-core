@@ -82,7 +82,7 @@ import { basename, join, relative, extname, dirname, posix, resolve as resolvePa
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { Store, Note, Link, Attachment } from "./types.js";
 import type { TagRecord } from "./tag-schemas.js";
-import { getPlainTag, listPlainTags, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
+import { getPlainTag, listPlainTags, maxVersionsProblem, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
 import { normalizePath } from "./paths.js";
 import { IndexedFieldLimitError, pruneOrphanedIndexedFields } from "./indexed-fields.js";
 import {
@@ -1821,6 +1821,7 @@ export async function exportVault(
     if (tag.parent_names !== undefined && tag.parent_names.length > 0) doc.parent_names = tag.parent_names;
     if (format >= 3) {
       if (tag.hidden === true) doc.hidden = true;
+      if (tag.max_versions !== undefined) doc.max_versions = tag.max_versions;
     } else if (isBareType(tag, recordedTypes)) {
       doc.kind = "type";
     }
@@ -3131,6 +3132,9 @@ async function importVaultReplay(
       continue;
     }
     const parentNames = (frontmatter.parent_names as string[] | null | undefined) ?? null;
+    const maxVersions = frontmatter.max_versions;
+    const badCap = maxVersionsProblem(tagName, maxVersions) !== null;
+    if (badCap) console.warn("[import] a max_versions that a type cannot take (not a whole number from 1 to 10000, or on _default): imported without it");
     const patch = {
       description: (frontmatter.description as string | null | undefined) ?? null,
       fields: (frontmatter.fields as Record<string, unknown> | null | undefined) as any ?? null,
@@ -3140,6 +3144,7 @@ async function importVaultReplay(
       // with `kind: type`, or by declaring fields or parents.
       ...(fromTypesDir || frontmatter.kind === "type" ? { kind: "type" as const } : {}),
       ...(frontmatter.hidden === true ? { hidden: true } : {}),
+      ...(typeof maxVersions === "number" && !badCap ? { max_versions: maxVersions } : {}),
     };
     // Retries until the schema lands. Each retry drops one thing, so it ends.
     let attempt: typeof patch = patch;

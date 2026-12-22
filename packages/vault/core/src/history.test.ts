@@ -50,6 +50,21 @@ describe("vault#524 history retention and blob integrity", () => {
       .get(n.id) as { n: number };
     expect(size.n).toBeLessThan(1024);
   });
+  it("pruning compacted history leaves no base behind", async () => {
+    const n = await store.createNote("line of text\n".repeat(1500));
+    for (let i = 0; i < 100; i++) await store.updateNote(n.id, { append: `edit ${i}\n` });
+    expect(store.compactNote(n.id).blobs_deltified).toBeGreaterThan(80);
+    const pruned = history!.pruneVersions(db, n.id, history!.resolveHistoryPolicy({ min_versions: 5, max_versions: 5 }));
+    expect(pruned.versionsDeleted).toBe(95);
+    const stranded = db.prepare(
+      `SELECT hash FROM note_blobs b WHERE NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.content_hash = b.hash)
+        AND NOT EXISTS (SELECT 1 FROM note_blobs d WHERE d.delta_of = b.hash)`,
+    ).all();
+    expect(stranded).toEqual([]);
+    for (const v of await store.listNoteVersions(n.id)) {
+      expect((await store.getNoteVersion(n.id, v.version_ix))!.content).toEndWith(`edit ${v.version_ix - 1}\n`);
+    }
+  });
   for (const [edits, age, expected, minIx] of [
     [4, 1, 4, 0],
     [8, 1, 5, 3],

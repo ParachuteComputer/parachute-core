@@ -634,6 +634,7 @@ async function handleNotesBase(
       e &&
       (e.code === "SKILL_NEEDS_ADMIN" ||
         e.code === "APPLET_NEEDS_ADMIN" ||
+        e.code === "HISTORY_NEEDS_ADMIN" ||
         e.code === "SKILLS_CHANGED" ||
         e instanceof BuiltinTypeLockedError ||
         e instanceof BuiltinRecordError)
@@ -1855,6 +1856,7 @@ async function handleNotesInner(
         // gate. "replace" always sets content+metadata, so it was unaffected.
         const hasLinkMutation = item.links !== undefined;
         let result: Note = existingNote;
+        store.assertTypeChangeKeepsHistory(existingNote.id, { add: incomingTags, newTypes: PENDING_TYPES.get(req)?.names }, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         if (Object.keys(updates).length > 0 || incomingTags.length > 0 || hasLinkMutation) {
           result = await store.updateNote(existingNote.id, {
             ...updates,
@@ -3492,6 +3494,7 @@ async function handleNotesInner(
         isSkillTags(body.tags?.add, skillTypesBeforePatch) ||
         isSkillTags(body.tags?.remove, skillTypesBeforePatch);
       refuseNotificationSideChanges(note, { tags: body.tags, links: body.links });
+      store.assertTypeChangeKeepsHistory(note.id, { ...body.tags, newTypes: PENDING_TYPES.get(req)?.names }, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
       // R3-P1-01/02: the update, its tag/type changes and its links are several store writes; the `updated` event
       // waits for the last of them and fires once, carrying the note as it then stands (store.holdUpdated). Without
       // this a subscriber heard the new body with the old tags and, when a watched tag or type was removed, never

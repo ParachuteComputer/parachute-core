@@ -6,6 +6,30 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (a history cap per type; no schema change)
+- `types.max_versions` (nullable, added in place; the schema version stays 35), via `PUT /api/types/:name` and
+  `manage-types` `update`. Integer 1 to 10000 or null, else 400 `invalid_request`; needs admin; `_default` takes none; built-ins answer
+  `builtin_type_locked`. The answer to setting or clearing one carries `over_limit: {records, versions}`. A write pass also can't
+  bring existing records under a cap by re-parent, rename or merge, nor its own type's under a smaller one.
+- A record write without admin that would lower the record's effective ceiling by changing its types answers
+  403 `insufficient_scope` (`required_scope: "vault:admin"`), whole: `PATCH`, `if_exists` update/replace, batches; MCP
+  `update-record`/`create-record` refuse with `insufficient_scope`. So does a restore, or a create with a deleted record's
+  id, under a smaller cap than its delete recorded (also when an admin capped its type since), or one its kept versions
+  are over. Checked in the store: `assertTypeChangeKeepsHistory`, which both doors call before the body is written, and
+  `assertRecreateKeepsHistory`.
+- A record's cap is its type's, else the nearest ancestor's; with several types it applies only when all have one, and
+  the largest wins. Effective ceiling `min(history.max_versions, cap)` and floor `min(history.min_versions, cap)`.
+  Version numbers are never reused.
+- `compactHistory` (vault open, `POST /history/compact`) first trims records over their cap, within `budget_ms` and
+  `max_notes`, also when `compact_enabled` is false, and reports `remaining_over_limit`.
+- Rename copies the cap, merge keeps the target's; the portable export carries an optional `max_versions` (format stays 4).
+- `doctor`: `history_by_type` (top five types by versions, unscoped runs) and a warning finding of the same name.
+
+### Fixed
+- `pruneVersions` and the per-note byte ceiling deleted a freed delta's blob but not the base only it used, which stayed
+  in `note_blobs`. All pruning now shares the pass `eraseNoteVersions` had. Bases stranded earlier go at the next full
+  blob sweep (`gcBlobs`).
+
 ### Added (`grant` on `GET /api/vault`; no schema change)
 - A caller under a grant gets `grant: {id, types, deny, expires_at}`: its own, and no one else's. A whole-vault caller
   gets no `grant` field. In core, a door must pass the token's grant id as `handleVault`'s

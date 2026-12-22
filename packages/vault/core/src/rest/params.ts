@@ -343,6 +343,7 @@ export const PUT_TYPE_BODY_KEYS: ReadonlySet<string> = new Set([
   "relationships",
   "parent_names",
   "hidden",
+  "max_versions",
   "replace_fields",
   "kind",
   // Kept for callers that send `force` in the body as MCP's manage-types takes it (the door contracts do,

@@ -1610,20 +1610,22 @@ export interface SavedMembership {
   via: "membership";
   types: string[];
   tags: string[];
+  /** The history cap those types gave the record then (history.ts `historyCapOf`); absent when none. */
+  cap?: number;
 }
 
-/** The types and plain tags `noteId` carries now, as the entry its delete version keeps. */
-export function snapshotMembership(db: Database, noteId: string): SavedMembership {
+/** The types and plain tags `noteId` carries now, and the `cap` they give it, as the entry its delete version keeps. */
+export function snapshotMembership(db: Database, noteId: string, cap: number | null = null): SavedMembership {
   const types = (db.prepare("SELECT type_name FROM record_types WHERE note_id = ? ORDER BY type_name").all(noteId) as { type_name: string }[]).map((r) => r.type_name);
   const tags = (db.prepare("SELECT tag_name FROM note_tags WHERE note_id = ? ORDER BY tag_name").all(noteId) as { tag_name: string }[]).map((r) => r.tag_name);
-  return { via: "membership", types, tags };
+  return { via: "membership", types, tags, ...(cap !== null ? { cap } : {}) };
 }
 
 /**
  * The types and plain tags a deleted record's delete version kept (the latest delete, or the one at `versionIx`), or
  * null when it kept none: deleted before they were kept, or with no history captured.
  */
-export function deletedMembership(db: Database, noteId: string, versionIx?: number): { types: string[]; tags: string[] } | null {
+export function deletedMembership(db: Database, noteId: string, versionIx?: number): { types: string[]; tags: string[]; cap?: number } | null {
   const row = (versionIx === undefined
     ? db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND op = 'delete' ORDER BY version_ix DESC LIMIT 1").get(noteId)
     : db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND version_ix = ?").get(noteId, versionIx)) as { links: string | null } | null;
@@ -1638,5 +1640,5 @@ export function deletedMembership(db: Database, noteId: string, versionIx?: numb
   const m = saved.find((s) => s && typeof s === "object" && (s as { via?: unknown }).via === "membership") as Partial<SavedMembership> | undefined;
   if (!m) return null;
   const names = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : []);
-  return { types: names(m.types), tags: names(m.tags) };
+  return { types: names(m.types), tags: names(m.tags), ...(typeof m.cap === "number" ? { cap: m.cap } : {}) };
 }

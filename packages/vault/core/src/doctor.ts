@@ -73,7 +73,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { BUILTINS, builtinOf, validateBuiltinRecord } from "./builtin-types.js";
+import { BUILTINS, builtinOf, isBuiltinType, validateBuiltinRecord } from "./builtin-types.js";
 import { historyTablesPresent, deletedHistoryStats, historyStorageStats, topNotesByHistoryBytes, readBlobContent, HistoryDeltaOrphanError } from "./history.js";
 import { readCompactStates, type CompactState } from "./history-compact-state.js";
 import { loadTagHierarchy, findHierarchyCycles, nearName } from "./tag-hierarchy.js";
@@ -147,6 +147,7 @@ export type DoctorFindingType =
   | "history_delta_orphan"
   | "history_content_audit"
   | "history_compact_state_drift"
+  | "history_by_type"
   | "tag_used_like_type"
   | "mixed_type_field"
   | "declared_reference_gap"
@@ -204,6 +205,12 @@ export interface DoctorReport {
    */
   indexed_fields?: { count: number; limit: number };
   history_audit?: HistoryAuditPage;
+  /**
+   * The five types whose records hold the most past versions, most first. `max_versions` is the cap those records
+   * follow (the type's own or an ancestor's), null for none. A record with two types counts under both. Unscoped runs
+   * only, and only when a typed record has a version.
+   */
+  history_by_type?: { type: string; records: number; versions: number; max_versions: number | null }[];
 }
 
 export interface DoctorScanOpts {
@@ -438,6 +445,8 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
   // dead-tag metadata references, field stats, and reference-gap inputs.
   const noteScan = scanNotesSinglePass(db, allowedTags, tags, indexedFields, scope);
 
+  const byType = allowedTags === null ? historyByType(db, tags.schemas) : null;
+
   const findings: DoctorFinding[] = [
     ...scanDanglingParentNames(db, allowedTags),
     ...scanParentNamesCycles(db, allowedTags),
@@ -445,6 +454,7 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
     ...scanOrphanedIndexedFieldDeclarers(db, allowedTags),
     ...buildDeadTagMetadataFindings(noteScan.deadMeta),
     ...(allowedTags === null ? scanHistoryHealth(db) : []),
+    ...(byType ? buildHistoryByTypeFindings(byType) : []),
     ...(allowedTags === null ? scanTagsUsedLikeTypes(db) : []),
     ...buildMixedTypeFieldFindings(noteScan.fieldStats, indexedFields, tags.declared, allowedTags),
     ...buildReferenceGapFindings(noteScan, tags.declared, scope.noteTypes, allowedTags),
@@ -483,6 +493,7 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
 
   return { findings, summary, scanned_at: new Date().toISOString(),
     ...(indexedCount !== null ? { indexed_fields: { count: indexedCount, limit: INDEXED_FIELD_LIMIT } } : {}),
+    ...(byType && byType.types.length > 0 ? { history_by_type: byType.types } : {}),
     ...(audit ? { history_audit: audit } : {}) };
 }
 
@@ -802,6 +813,39 @@ function scanHistoryHealth(db: Database): DoctorFinding[] {
   if (!historyTablesPresent(db)) return [];
   const s = historyStorageStats(db);
   return [...scanDeletedNoteHistory(db), ...scanHistoryStorage(db, s), ...scanDeltaOrphans(s), ...scanCompactStateDrift(db)];
+}
+
+type HistoryByType = { types: NonNullable<DoctorReport["history_by_type"]>; total: number };
+
+/** Which types hold the vault's past versions, in one query. Caps come from the schemas doctor already read. */
+function historyByType(db: Database, schemas: ResolvedSchemas): HistoryByType {
+  if (!historyTablesPresent(db)) return { types: [], total: 0 };
+  const rows = db.prepare(
+    `SELECT rt.type_name AS type, COUNT(*) AS records, SUM(v.n) AS versions, (SELECT COUNT(*) FROM note_versions) AS total
+       FROM (SELECT note_id, COUNT(*) AS n FROM note_versions GROUP BY note_id) v
+       JOIN record_types rt ON rt.note_id = v.note_id
+      GROUP BY rt.type_name ORDER BY versions DESC, rt.type_name LIMIT 5`,
+  ).all() as { type: string; records: number; versions: number; total: number }[];
+  return {
+    types: rows.map(({ total: _t, ...r }) => ({ ...r, max_versions: schemas.historyCaps.get(r.type) ?? null })),
+    total: rows[0]?.total ?? 0,
+  };
+}
+
+/** A type with no cap that holds this many versions, and more than half of the vault's, is worth a cap. */
+const UNCAPPED_TYPE_VERSIONS = 10_000;
+
+function buildHistoryByTypeFindings({ types, total }: HistoryByType): DoctorFinding[] {
+  return types
+    // A built-in type takes no cap, so there would be nothing to do about it.
+    .filter((t) => t.max_versions === null && !isBuiltinType(t.type) && t.versions > UNCAPPED_TYPE_VERSIONS && t.versions * 2 > total)
+    .map((t) => ({
+      type: "history_by_type",
+      severity: "warning",
+      subject: t.type,
+      detail: `Records of type "${t.type}" hold ${t.versions} of the vault's ${total} past versions (${t.records} record(s)), and the type sets no max_versions.`,
+      remedy: `If old versions of these records aren't worth keeping (a run log, a sync mirror), cap them with manage-types {action: "update", name: "${t.type}", max_versions: 5}: later writes and REST \`POST /api/history/compact\` then drop the older ones for good. Setting it ${NEEDS_ADMIN}.`,
+    }));
 }
 
 function scanCompactStateDrift(db: Database): DoctorFinding[] {

@@ -78,9 +78,22 @@ nothing in the call lands.
 Everything destructive, lossy, or crossing a security fence stays **admin**: deleting a non-empty type/tag, dropping a
 field (`fields: null` or `field: null`), `replace_fields: true`, changing a field's type or `enum` when existing records
 would lose data or fail to resolve, `force: true` past key tag-scopes / `private_tags` / `publish`, `prune`,
-`relationships`, `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
+`relationships`, `max_versions` (a history cap deletes old versions; so does bringing existing records under one by
+re-parenting, renaming or merging types, or under a smaller one by changing a record's own types: below), `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
 `erase_history`. A refused call changes nothing and says so: "needs `vault:<name>:admin`", with what write access may
 do instead. A refused lossy kind change names the non-matching values and points to `manage-types {action: "migrate"}`.
+
+**A record's types and its history (Aaron, 2026-12-21).** Write may give, change and take off a record's types, except
+where the record would then keep fewer past versions than it does now: that needs admin, since the next version saved
+would delete the rest for good. What counts is the cap the record follows before and after (its types' largest, or the
+vault's own when it has no type or one without a cap). So these are refused: a capped type on a record that had none, a smaller cap in place of a
+larger one, and taking off the type whose larger cap, or lack of one, held. These are not: editing a capped record,
+adding a capped type beside a type that keeps more, raising or taking off a cap, and a new record of a capped type. A
+deleted record brought back, by a restore or a create with its id, is refused when it would follow a smaller cap
+than the one it was under when it was deleted, whatever has become of its types since (so also when an admin capped its type
+meanwhile), or one its history is over. The refusal is `403 insufficient_scope` with `required_scope: "vault:admin"` (MCP: `insufficient_scope`),
+and nothing in the call lands. Every record write checks it in the store (`assertTypeChangeKeepsHistory`). Pinned by
+`contracts/suites/compat/type-history-limit.test.ts`.
 
 ## A new type declares the fields its records carry
 
@@ -106,7 +119,7 @@ write key there makes a type at the vault's own address, the one the app's Conne
 `POST /api/types/:name/rename`, `POST /api/types/merge`, `POST /api/types/:name/migrate`, and `DELETE /api/types/:name`
 with write and not admin may do exactly what `manage-types` may (the rule above, 1 to 6). Everything else answers 403
 "needs admin" with what write may do instead (lossy retype, dropping an in-use enum value, non-empty delete,
-`replace_fields`, `fields: null`, `relationships`, `kind: "tag"`, or `?force=true` past a scoped-key / `private_tags` /
+`replace_fields`, `fields: null`, `relationships`, `max_versions`, `kind: "tag"`, or `?force=true` past a scoped-key / `private_tags` /
 `publish` fence); a malformed payload answers 400 and nothing lands. Pinned by
 `contracts/suites/compat/types-write-rest.test.ts`.
 

@@ -757,6 +757,7 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
     }
     try {
       const result: any = await orig(params);
+      if (result && typeof result === "object") delete result.over_limit; // counts records the session can't see
       // 0.9.2 near_name warnings come from core's vault-wide name lists: keep a
       // type warning only when the existing type is in scope, a field warning
       // only when a type the caller may see declares the field.

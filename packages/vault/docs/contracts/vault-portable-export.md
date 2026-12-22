@@ -136,6 +136,10 @@ relationships:
 
 Just-a-name tags (no schema content) don't get a file. Tag names containing `/` (sub-tag hierarchy) get `/` replaced with `__` in the filename only — the canonical name lives inside the file's `name:` key, so the round-trip recovers the slash form.
 
+A type with a history cap also carries `max_versions: <1 to 10000>`; the key is left out when there is none. Import sets
+it, keeps the vault's own cap when the file has no key, and warns and skips a value that isn't valid. An importer that
+doesn't know the key ignores it. The export holds no version history, so the cap governs what is written after import.
+
 ## What round-trips losslessly
 
 Exporting a vault, blowing it away, and re-importing the export reproduces byte-equivalent vault state across:

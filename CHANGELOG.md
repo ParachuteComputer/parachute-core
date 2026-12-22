@@ -42,6 +42,21 @@ the wire-level detail.
   `?type=` subscription missed the record. A socket on a parent (`?type=com.example`) also hears a type made under it
   later (`com.example/chart`), and `?exclude_type=com.example` leaves it out, as a list does.
 
+### A type can keep less history
+
+- **`max_versions` on a type caps how many past versions each of its records keeps** (1 to 10000, admin only). Use it for
+  run logs and other records that are rewritten all day; 5 is plenty there. Set it with `PUT /api/types/:name` or
+  `manage-types`. Subtypes follow it; a record with several types is capped only when all of them are, by the largest.
+  No type has a cap until you set one, and nothing else changes for your vaults.
+- A write key can use capped types and edit their records, but can't change an existing record's types so that it keeps
+  fewer versions: that needs admin, like setting the cap.
+- Setting a cap deletes nothing right away: the answer says how many records and versions are over it. They are trimmed
+  when a write next saves a version of them, when the vault opens, or with `POST /api/history/compact`, repeated until `remaining_over_limit`
+  is 0. Trimmed versions are gone for good.
+- `doctor` shows the five types holding the most history (`history_by_type`), and warns when one without a cap holds more
+  than 10,000 versions and over half of the vault's.
+- Fixed: dropping old versions of a compacted record could leave stored text behind that nothing pointed to.
+
 ## 0.9.1 (2026-12-21)
 
 0.9.1-pre.3 as the stable release, on npm `latest`: nothing changed since it but this section and the version. What

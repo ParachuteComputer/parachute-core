@@ -256,8 +256,8 @@ export function toolHelp(name: string, toolNames: readonly string[], doorTool?: 
 }
 
 const MAX_TYPE_BATCH = 500;
-const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden"] as const;
-const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden", "force"] as const;
+const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden", "max_versions"] as const;
+const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden", "max_versions", "force"] as const;
 const NAME_ALIAS_ACTIONS = new Set(["update", "promote", "delete", "migrate", "rename"]);
 
 /** Normalize `name` as an alias for `tag` on manage-types; refuse cleanly when both are provided and differ. */

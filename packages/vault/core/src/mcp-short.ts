@@ -473,7 +473,8 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
       {
         action: { type: "string", enum: ["update", "promote", "rename", "merge", "delete", "prune", "migrate"] },
         name: str("Type or tag name"),
-        // `tag` (name's old word) is still taken, not listed: the 400-token budget (T-678).
+        // `tag` (name's old word) is still taken, not listed: the 400-token budget (T-678). So is `max_versions` (admin
+        // only; the tool's help and doctor's remedy name it).
         types: { type: "array", items: { type: "object" }, description: "Batch update items" },
         kind: { type: "string", enum: ["type", "tag", "relationship"], description: "type (fields), tag (label), relationship (merge)" },
         hidden: bool(),

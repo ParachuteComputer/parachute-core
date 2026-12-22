@@ -1916,8 +1916,12 @@ Versions are **not** full-text searchable.
   `history.deleted_retention_days`.
 
 - `POST /vault/{name}/api/history/compact` requires **`vault:admin`** and
-  returns a compaction summary, including `remaining_candidates` and
-  `notes_failed`. Optional JSON `{note_id, budget_ms, max_notes}` restricts the
+  returns a compaction summary, including `remaining_candidates`,
+  `remaining_over_limit` and `notes_failed`. It first trims records that hold more versions than their type's
+  `max_versions` allows (even with `compact_enabled: false`; trimmed versions count in `versions_dropped`), then
+  compacts. After setting a cap on a large type, repeat the call, for example with `{"budget_ms": 500}`, until
+  `remaining_over_limit` is 0. A call trims at least one record unless trimming fails (`notes_failed`), so stop when a
+  call leaves `remaining_over_limit` unchanged. Optional JSON `{note_id, budget_ms, max_notes}` restricts the
   run; absent bounds mean unbounded, while explicit zero bounds are 400
   `invalid_request`. Tag-scoped callers and every other method receive 404.
 
@@ -1995,6 +1999,13 @@ pruning. `history.deleted_retention_days: null` retains deleted-note history
 until explicit erasure; a number enables sweeping on open. A `history:`
 config change in the vault's **`vault.yaml`** takes effect at the next daemon
 restart.
+
+**A type may keep fewer versions.** `max_versions` on a type (`PUT /api/types/{name}`, below) lowers the ceiling for
+its records, and the floor with it: a record keeps at most `min(history.max_versions, cap)` versions. A type without
+its own cap follows its nearest ancestor's. A record with several types is capped only when all of them are, by the
+largest cap; untyped records and built-in types follow the vault. Version numbers never restart: after trimming, the
+oldest kept version may be 40, and a trimmed one answers 404. Delete tombstones and deleted records' history stay
+under `deleted_retention_days`. Changing a record's types so that it keeps fewer versions needs admin.
 
 Compaction adds these `history:` defaults:
 
@@ -3025,6 +3036,26 @@ closed). MCP takes `force: true` on the same tools. A name counts with every nam
 guard. Tag-scoped callers: every source AND the target must be in the
 caller's allowlist.
 
+#### `PUT /vault/{name}/api/types/{name}` `max_versions` — `vault:admin`
+Besides the keys a tag takes, a type takes `max_versions`: how many past versions each of its records keeps, an
+integer from 1 to 10000, or `null` for no cap of its own (a parent's then holds, if it has one). For example `{"max_versions": 5}` suits a run log, whose
+records are rewritten often and rarely read back. No type has a cap unless an admin sets one. MCP: `manage-types
+{action: "update", name, max_versions}`.
+
+Setting or clearing a cap deletes nothing in that request. The answer carries `over_limit: {records, versions}`, what is over it
+now (left out for a tag-scoped caller). Each such record is trimmed when a write next saves a version of it, when the vault opens
+(within the compaction budget), or by `POST /api/history/compact`. **Trimmed versions are gone for good**; raising or
+clearing the cap brings none back.
+
+Any other value, or a cap on `_default`, is `400 invalid_request`; a write pass gets 403; a built-in type answers `builtin_type_locked`;
+`PUT /api/tags/{name}` answers `use_types_endpoint`. A rename carries the cap along, a merge keeps the target's, and a
+portable export and import keep it. A write pass can't put existing records under a cap by re-parenting,
+renaming or merging types, nor under a smaller one by changing a record's own types: a write that would leave the record keeping fewer past
+versions than it does now is `403 insufficient_scope` (`required_scope: "vault:admin"`), and nothing in it lands. That
+holds for `PATCH`, a create with `if_exists`, a batch, and bringing back a deleted record, by restore or by a create with
+its id, under a smaller cap than it had when it was deleted (also when its type was capped since) or one its history is over. A write pass may still edit a capped record, give it types that keep as much or
+more, take its cap off, and create records of a capped type.
+
 #### `GET /vault/{name}/api/doctor` — `vault:read`
 Read-only integrity scan across the tag/metadata taxonomy (vault#552) —
 run after any bulk tag reorg (rename/merge/delete/subtree move) to confirm
@@ -3039,6 +3070,10 @@ where each finding is `{ type, severity, subject, detail, remedy, heuristic? }`.
 `indexed_fields` (0.9.2) is `{ count, limit }`: the vault's indexed fields
 against the limit of 88 every Parachute holds (see `indexed_field_limit` in
 the error table); unscoped runs only, since the count is vault-wide.
+`history_by_type` is the five types whose records hold the most past versions,
+`[{type, records, versions, max_versions}]` (`max_versions` is the cap they
+follow, null for none; a record with two types counts under both); unscoped
+runs only, and only when a typed record has a version.
 
 - `dangling_parent_name` (`warning`) — a `parent_names` entry naming a tag
   with no identity row.
@@ -3073,6 +3108,9 @@ the error table); unscoped runs only, since the count is vault-wide.
   another record (its path in any case, `[[path]]`, or its id) in more than
   half of the records holding text in it, and that no type declares a
   `reference`. The remedy names the `manage-types` call.
+- `history_by_type` (`warning`): a type with no `max_versions` holds more than
+  10,000 past versions and more than half of the vault's. The remedy names the
+  `manage-types` call that caps it. Unscoped runs only.
 - `near_names` (`info`, 0.9.2) — two type names, or two field names, one
   edit apart (case aside). A series (`item1`/`item2`, `phase-a`/`phase-b`)
   is left out; at most 25 pairs, most used first. Advice: both may be meant.

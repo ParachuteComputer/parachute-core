@@ -163,7 +163,15 @@ export async function upsertTranscriptNote(
     // (the engine treats tag mutation as a separate op). tagNote upserts
     // existing tags (no duplicates), so it's safe to call even when tags
     // are unchanged from the prior write.
-    await store.tagNote(existing.id, built.tags, { skillAuthority: "caller-may-not" });
+    for (const tag of built.tags) {
+      try {
+        await store.tagNote(existing.id, [tag], { skillAuthority: "caller-may-not" });
+      } catch (err) {
+        // A type someone took off, whose history cap would now trim this record: only an admin puts it back.
+        if ((err as { code?: unknown }).code !== "HISTORY_NEEDS_ADMIN") throw err;
+        console.warn(`[transcript] left "${tag}" off ${existing.id}: its max_versions would trim the record's history`);
+      }
+    }
     const updated = await store.getNote(existing.id);
     return updated ?? existing;
   }

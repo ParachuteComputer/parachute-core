@@ -383,7 +383,9 @@ export function getVaultStore(name: string): SqliteStore {
       // Synchronous like the sweep: bounds are checked between notes, so one
       // note may overshoot. Cached opens do not repeat this maintenance pass.
       const summary = store.compactHistory();
-      if (summary.notes_scanned > 0 || summary.remaining_candidates > 0) console.error(`[vault] history compaction for ${name}: scanned ${summary.notes_scanned}, compacted ${summary.notes_compacted}, failed ${summary.notes_failed}, deltified ${summary.blobs_deltified}, ${summary.bytes_before}->${summary.bytes_after} bytes in ${summary.duration_ms}ms (stopped_by ${summary.stopped_by}, ${summary.remaining_candidates} candidate(s) remaining)`);
+      // Only a vault that dropped versions, or still has records over a type's cap, says so.
+      const capped = summary.versions_dropped > 0 || summary.remaining_over_limit > 0 ? `; dropped ${summary.versions_dropped} old version(s), ${summary.remaining_over_limit} record(s) still over their type's cap` : "";
+      if (capped || summary.notes_scanned > 0 || summary.remaining_candidates > 0) console.error(`[vault] history compaction for ${name}: scanned ${summary.notes_scanned}, compacted ${summary.notes_compacted}, failed ${summary.notes_failed}, deltified ${summary.blobs_deltified}, ${summary.bytes_before}->${summary.bytes_after} bytes in ${summary.duration_ms}ms (stopped_by ${summary.stopped_by}, ${summary.remaining_candidates} candidate(s) remaining)${capped}`);
     } catch (error) { console.warn(`[vault] history compaction failed for ${name}:`, error); }
 
   }

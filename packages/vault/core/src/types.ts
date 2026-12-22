@@ -653,6 +653,12 @@ export interface Store {
   ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number }>;
 
   // Tags
+  /**
+   * Refuse (HistoryCapError) a type change that would make a record keep fewer past versions, unless the caller has
+   * admin. `tagNote`, `untagNote`, `typeNote` and `untypeNote` check it themselves; a door that writes the body first
+   * calls it before that, so a refused call changes nothing.
+   */
+  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null; newTypes?: readonly string[] }, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): void;
   tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   /**
@@ -822,9 +828,11 @@ export interface Store {
       relationships?: TagRelationshipMap | null;
       parent_names?: string[] | null;
       hidden?: boolean;
+      /** How many past versions each record of the type keeps; null takes the cap off. Setting one deletes nothing. */
+      max_versions?: number | null;
       kind?: "type" | "tag";
     },
-  ): Promise<TagRecord>;
+  ): Promise<TagRecord & { /** With `max_versions` in the patch: what is over it now. */ over_limit?: { records: number; versions: number } }>;
 
   /**
    * Conformance check (vault#283) — count existing notes carrying `tag`

@@ -88,6 +88,13 @@ export interface ResolvedSchemas {
   tagToFields: Map<string, Record<string, SchemaField>>;
   /** Per-tag `parent_names` (only entries with at least one parent declared). */
   tagToParents: Map<string, string[]>;
+  /**
+   * The history cap each type's records follow: its own `max_versions`, else its nearest ancestor's (two as near: the
+   * larger). Only types that have one; empty when no type in the vault sets a cap.
+   */
+  historyCaps: Map<string, number>;
+  /** The types' own caps (`max_versions`), before inheritance. */
+  ownHistoryCaps: Map<string, number>;
 }
 
 export interface ValidationWarning {
@@ -214,9 +221,10 @@ export function loadSchemaConfig(db: Database): ResolvedSchemas {
   const allTags = new Set<string>();
   const tagToFields = new Map<string, Record<string, SchemaField>>();
   const tagToParents = new Map<string, string[]>();
+  const ownCaps = new Map<string, number>();
   const rows = db.prepare(
-    `SELECT name, fields, parents AS parent_names, origin FROM types`,
-  ).all() as { name: string; fields: string | null; parent_names: string | null; origin: string | null }[];
+    `SELECT name, fields, parents AS parent_names, origin, max_versions FROM types`,
+  ).all() as { name: string; fields: string | null; parent_names: string | null; origin: string | null; max_versions: number | null }[];
   for (const row of rows) {
     if (!row.name) continue;
     allTags.add(row.name);
@@ -232,8 +240,34 @@ export function loadSchemaConfig(db: Database): ResolvedSchemas {
     }
     const parents = parseParentsJson(row.parent_names);
     if (parents.length > 0) tagToParents.set(row.name, parents);
+    if (row.max_versions !== null && !b) ownCaps.set(row.name, row.max_versions);
   }
-  return { allTags, tagToFields, tagToParents };
+  return { allTags, tagToFields, tagToParents, historyCaps: inheritHistoryCaps(allTags, tagToParents, ownCaps), ownHistoryCaps: ownCaps };
+}
+
+/** Each type's effective history cap ({@link ResolvedSchemas.historyCaps}) from the types' own: walks up level by level, so the nearest cap decides. */
+export function inheritHistoryCaps(names: Iterable<string>, parentsOf: ReadonlyMap<string, string[]>, own: ReadonlyMap<string, number>): Map<string, number> {
+  const out = new Map<string, number>();
+  if (own.size === 0) return out;
+  for (const name of names) {
+    const seen = new Set([name]);
+    for (let level = [name]; level.length > 0; ) {
+      const caps = level.flatMap((n) => own.get(n) ?? []);
+      if (caps.length > 0) {
+        out.set(name, Math.max(...caps));
+        break;
+      }
+      const above: string[] = [];
+      for (const p of level.flatMap((n) => parentsOf.get(n) ?? [])) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          above.push(p);
+        }
+      }
+      level = above;
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

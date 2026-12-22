@@ -281,12 +281,14 @@ describe("v5 and v18 against each state of the path indexes", () => {
 /** sha256 of SCHEMA_SQL as of SCHEMA_VERSION 32 with T-412 (idx_notes_path left out of it) and 0.9's `kind` on tags, 0.9.1's `via_kind` on revisions, 0.9.3's field values in search (notes_fts_source, notes_field_text, three-column notes_fts; its insert trigger clears a leftover field-text row). */
 /** Schema 35 (T-655 Phase 2): one `links` table with a state per row (link-schema.ts), `note_versions.links`. */
 /** T-701 C8: attachment transcripts in search (notes_attachment_text, four-column notes_fts, triggers on attachments); its fast-path case: search-attachment-transcripts.test.ts, "backfills existing transcripts on open, once". */
-const SCHEMA_SQL_HASH_AT_35 = "c103152a6a53c764d333359a1e739410c25ee4267257315c8e69fd3703fd324b";
+/** `types.max_versions`, a type's history cap (ensureTypeHistoryCap; its fast-path case: type-history-cap.test.ts, "a vault an engine without the column opened last"). */
+const SCHEMA_SQL_HASH_AT_35 = "b8314493ea622ac6eb018a909e3a10b5e4908ea5316d81e8238dd910c9d8f4d5";
 
 /** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields (now ensureFtsColumns), T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
 /** Schema 35 (T-655 Phase 2): migrateToV35 after migrateToV34. */
 /** T-701 C8: ensureFtsFields becomes ensureFtsColumns, and the fast path checks for the `transcripts` column. */
-const INIT_SCHEMA_HASH_AT_35 = "8df529123c57a68c0989f538efbd1628d41e7c39c86ee1a732889bb1b3663fa4";
+/** ensureTypeHistoryCap (`types.max_versions`), and its check in the fast path. */
+const INIT_SCHEMA_HASH_AT_35 = "019755acb88bd614e8022a7ff8df5710547f8ca735eb260f3833fa4beaf0dfb1";
 
 describe("the fast path's promise", () => {
   // initSchema skips SCHEMA_SQL and every migration on a vault stamped SCHEMA_VERSION (with the path index). So a

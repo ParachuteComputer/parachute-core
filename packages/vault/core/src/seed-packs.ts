@@ -601,7 +601,7 @@ access you may add a field to any type (required, strict, a default or a new
 index only where every record of the type is yours) and add values to a field's
 \`enum\` (send the field's whole definition, every old value kept); on a type you
 made, a text field may get its first list; changing or removing a field or its kind,
-\`parent_names\` and \`relationships\` need admin.
+\`parent_names\`, \`relationships\` and \`max_versions\` (a history cap) need admin.
 
 A record made with a new type, one that declares no fields yet, declares the
 fields it carries: each kind is read off its value (text, number, date, yes/no;
