@@ -14,7 +14,7 @@
  * declares the field and the values fit, its kind (and index) is followed, since one field name is one kind of value
  * across the vault.
  *
- * Callers: every write that names `types`, after the write (and markTypes): core mcp.ts (create-note/update-note
+ * Callers: every write that names `types`, after the write: core mcp.ts (create-note/update-note
  * and so create-record/update-record), the box's REST notes and records, Cloud's REST notes. Not for a tag-scoped
  * writer: types sit above every tag scope, so a scoped writer's types stay the admin's to define.
  */

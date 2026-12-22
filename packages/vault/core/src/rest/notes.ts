@@ -105,8 +105,6 @@ import { stripTagHash } from "../tag-hierarchy.js";
 import {
   attachNameWarnings,
   attachNearTypeWarnings,
-  holdTypes,
-  markTypes,
   mergeTypesIntoTags,
   nearTypeWarnings,
   prepareCallTypes,
@@ -444,8 +442,8 @@ async function withNameWarnings(req: Request, res: Response): Promise<Response> 
   return new Response(JSON.stringify(body), { status: res.status, headers });
 }
 
-/** Types a REST write named (T-318 §8a): made as a record gets them (notes.ts `tagNote`), the rest marked once it succeeded. */
-const PENDING_TYPES = new WeakMap<Request, { names: string[]; near: NearTypeWarning[]; release: () => void }>();
+/** Types a REST write named (T-318 §8a): its records are stored typed (`newTypes`, tag-kind.ts becomesType). */
+const PENDING_TYPES = new WeakMap<Request, { names: string[]; near: NearTypeWarning[] }>();
 
 /**
  * REST's half of "writes accept both" (T-318 §8a): fold a body's `types` (and
@@ -471,8 +469,8 @@ function foldRestTypes(
     const merged = mergeTypesIntoTags(body as Record<string, unknown>, mode);
     const notes = Array.isArray(merged.notes) ? (merged.notes as Record<string, unknown>[]).map((i) => mergeTypesIntoTags(i, mode)) : null;
     // For a tag-scoped caller, a type outside its scope makes no record and reveals no kind: only the merge goes
-    // on, and the scope checks below refuse it. Otherwise types are validated now and marked once the write
-    // has succeeded (handleNotes), so a refused write makes nothing.
+    // on, and the scope checks below refuse it. Otherwise types are validated now and made as
+    // their first record is stored, so a refused create or batch makes nothing.
     const added = [merged, ...(notes ?? [])].flatMap((i) => {
       const t = i.tags as string[] | { add?: string[] } | undefined;
       return Array.isArray(t) ? t : (t?.add ?? []);
@@ -482,7 +480,7 @@ function foldRestTypes(
     if (prepared.types.length) {
       // 0.9.2: computed before the write (afterwards the new name exists); a scoped caller is named only types it may see.
       const near = nearTypeWarnings(db, prepared.types, visible ?? undefined);
-      PENDING_TYPES.set(req, { names: prepared.types, near, release: holdTypes(db, prepared.types) });
+      PENDING_TYPES.set(req, { names: prepared.types, near });
     }
     return prepared.params;
   } catch (err) {
@@ -614,22 +612,19 @@ async function handleNotesBase(
     }
     const pending = PENDING_TYPES.get(req);
     if (!pending) return res;
-    pending.release();
     if (res.status >= 300) return res;
-    markTypes(store.db, pending.names);
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped caller.
     // Nor for a member (type-write.ts): the fields a type declares are its owner's.
     if (tagScope.raw === null && writeCtx.member !== true) {
       await store.declareFieldsOfNewTypes(pending.names, { by: writeCtx.actor, via: writeCtx.via });
     }
-    // The body was built before the marking: read its notes' types again.
+    // The reply says each note's types as they stand now.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = attachNearTypeWarnings(refreshTypes(store.db, await res.json()), pending.near);
     const headers = new Headers(res.headers);
     headers.delete("content-length");
     return new Response(JSON.stringify(body), { status: res.status, headers });
   } catch (e: any) {
-    PENDING_TYPES.get(req)?.release();
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;
     // T-679: a malformed `created_at`, or an id a record already has, on any create (PATCH `if_missing: "create"`).
@@ -1861,7 +1856,7 @@ async function handleNotesInner(
         // gate. "replace" always sets content+metadata, so it was unaffected.
         const hasLinkMutation = item.links !== undefined;
         let result: Note = existingNote;
-        store.assertTypeChangeKeepsHistory(existingNote.id, { add: incomingTags }, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
+        store.assertTypeChangeKeepsHistory(existingNote.id, { add: incomingTags, newTypes: PENDING_TYPES.get(req)?.names }, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         if (Object.keys(updates).length > 0 || incomingTags.length > 0 || hasLinkMutation) {
           result = await store.updateNote(existingNote.id, {
             ...updates,
@@ -1882,7 +1877,7 @@ async function handleNotesInner(
         }
 
         if (incomingTags.length > 0) {
-          await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
+          await store.tagNote(result.id, incomingTags, { newTypes: PENDING_TYPES.get(req)?.names, skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
           // Redundant with the outer batch loop's applySchemaDefaults (this
           // note isn't in `noMutateIds` — only "ignore" hits are), but harmless
           // (idempotent) — kept so the update/replace branch is self-contained.
@@ -1962,6 +1957,7 @@ async function handleNotesInner(
               id: item.id,
               path: item.path,
               tags: item.tags,
+              newTypes: PENDING_TYPES.get(req)?.names,
               metadata: createMeta,
               created_at: item.created_at,
               ...(extension !== undefined ? { extension } : {}),
@@ -3109,7 +3105,7 @@ async function handleNotesInner(
           }, tagScope);
           const createWasSkill = isSkillTags(tagsArr, skillTypeNames(db));
           const { result: created, skills_rev_after: upsertRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, createWasSkill, async () => {
-            const c = await store.createNote(content, { ...createOpts, ...linkOptFor(db, host, tagScope), skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
+            const c = await store.createNote(content, { ...createOpts, newTypes: PENDING_TYPES.get(req)?.names, ...linkOptFor(db, host, tagScope), skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
             if (tagsArr.length > 0) {
               await applySchemaDefaults(store, db, [c.id], tagsArr, callerSkillAuthority);
             }
@@ -3498,7 +3494,7 @@ async function handleNotesInner(
         isSkillTags(body.tags?.add, skillTypesBeforePatch) ||
         isSkillTags(body.tags?.remove, skillTypesBeforePatch);
       refuseNotificationSideChanges(note, { tags: body.tags, links: body.links });
-      store.assertTypeChangeKeepsHistory(note.id, body.tags ?? {}, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
+      store.assertTypeChangeKeepsHistory(note.id, { ...body.tags, newTypes: PENDING_TYPES.get(req)?.names }, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
       // R3-P1-01/02: the update, its tag/type changes and its links are several store writes; the `updated` event
       // waits for the last of them and fires once, carrying the note as it then stands (store.holdUpdated). Without
       // this a subscriber heard the new body with the old tags and, when a watched tag or type was removed, never
@@ -3521,7 +3517,7 @@ async function handleNotesInner(
 
         // Tags
         if (body.tags?.add?.length) {
-          await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
+          await store.tagNote(note.id, body.tags.add, { newTypes: PENDING_TYPES.get(req)?.names, skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
           await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
         }
         if (body.tags?.remove?.length) {

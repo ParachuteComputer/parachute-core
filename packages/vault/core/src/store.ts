@@ -11,7 +11,7 @@ import * as noteOps from "./notes.js";
 import * as linkOps from "./links.js";
 import { applyLinkRemovals, mergeRelationships as mergeLinkRelationships, type LinkEditPlan, type MergeRelationshipsResult } from "./link-writes.js";
 import * as tagSchemaOps from "./tag-schemas.js";
-import { isHeldType, recordedTypeNames } from "./tag-kind.js";
+import { recordedTypeNames } from "./tag-kind.js";
 import * as indexedFieldOps from "./indexed-fields.js";
 import {
   pruneOrphanedIndexedFields,
@@ -913,7 +913,7 @@ export class BunSqliteStore implements Store {
    * `syncWikilinks` recomputes a note's wikilink rows, unresolved and ambiguous
    * rows from scratch, so the final pass gives the same result.
    */
-  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
     const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
@@ -2132,16 +2132,16 @@ export class BunSqliteStore implements Store {
     return historyPolicyForTypes(types, this.historyPolicy, this.getSchemaConfig().historyCaps).max_versions;
   }
 
-  /** Those of `names` that are types, or that a write in flight is making types. */
-  private typesAmong(names: Iterable<string>): string[] {
+  /** Those of `names` that are types, or that this write makes types (`newTypes`, tag-kind.ts becomesType). */
+  private typesAmong(names: Iterable<string>, newTypes: readonly string[] = []): string[] {
     const isType = this.db.prepare("SELECT 1 FROM types WHERE name = ?");
-    return [...new Set(names)].filter((n) => isBuiltinType(n) || !!isType.get(n) || isHeldType(this.db, n));
+    return [...new Set(names)].filter((n) => isBuiltinType(n) || !!isType.get(n) || newTypes.includes(n));
   }
 
-  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null }, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): void {
+  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null; newTypes?: readonly string[] }, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): void {
     if (this.mayDropHistory(opts)) return;
     const now = this.typesAmong(noteOps.getNoteTags(this.db, noteId));
-    const added = [...new Set([...now, ...this.typesAmong((change.add ?? []).map(stripTagHash))])];
+    const added = [...new Set([...now, ...this.typesAmong((change.add ?? []).map(stripTagHash), change.newTypes)])];
     const gone = new Set((change.remove ?? []).map(stripTagHash));
     this.assertHistoryKept([now, added, added.filter((t) => !gone.has(t))], opts);
   }
@@ -2161,7 +2161,7 @@ export class BunSqliteStore implements Store {
     if (over) throw new HistoryCapError(true);
   }
 
-  async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+  async tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     const existing = noteOps.getNote(this.db, noteId);
     const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
     if (!allowsSkillWrite(opts?.skillAuthority)) {
@@ -2183,8 +2183,8 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
-    this.assertTypeChangeKeepsHistory(noteId, { add: tags }, opts);
-    noteOps.tagNote(this.db, noteId, tags);
+    this.assertTypeChangeKeepsHistory(noteId, { add: tags, newTypes: opts?.newTypes }, opts);
+    noteOps.tagNote(this.db, noteId, tags, opts?.newTypes);
   }
 
   async untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {

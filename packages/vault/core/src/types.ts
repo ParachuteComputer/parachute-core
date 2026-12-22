@@ -499,7 +499,7 @@ export interface Store {
   // Notes. `actor` / `via` carry write-attribution (vault#298) — the
   // principal + interface stamped onto created_by/created_via (and mirrored
   // into the last_updated_* pair on create). Omitted → attribution NULL.
-  createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; /** Bulk import only; see SqliteStore.createNote. */ deferWikilinkSync?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** T-641 K0: required caller standing for skill writes (no default). */ skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
+  createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; /** Of `tags`, the names this write makes types (tag-kind.ts becomesType). */ newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; /** Bulk import only; see SqliteStore.createNote. */ deferWikilinkSync?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** T-641 K0: required caller standing for skill writes (no default). */ skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
   getNote(id: string): Promise<Note | null>;
   /**
    * Look up a note by path. Pass `extension` to disambiguate when
@@ -658,8 +658,8 @@ export interface Store {
    * admin. `tagNote`, `untagNote`, `typeNote` and `untypeNote` check it themselves; a door that writes the body first
    * calls it before that, so a refused call changes nothing.
    */
-  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null }, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): void;
-  tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
+  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null; newTypes?: readonly string[] }, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): void;
+  tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   /**
    * Expand a set of tag names to the union of `{tag} ∪ descendants(tag)` for

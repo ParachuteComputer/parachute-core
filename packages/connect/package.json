@@ -1,0 +1,28 @@
+{
+  "name": "@openparachute/connect",
+  "version": "0.0.1",
+  "description": "Sign in with Parachute: a zero-dependency browser module that lets a static web app keep its user's data in their own Parachute vault.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ParachuteComputer/parachute-core.git",
+    "directory": "packages/connect"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "bun build ./src/index.ts --target=browser --format=esm --minify --outfile=dist/index.js && ../../node_modules/.bin/tsc -p tsconfig.build.json",
+    "size": "bun run build && bun scripts/size.ts",
+    "test": "bun test ./src",
+    "typecheck": "../../node_modules/.bin/tsc -p tsconfig.json"
+  }
+}
