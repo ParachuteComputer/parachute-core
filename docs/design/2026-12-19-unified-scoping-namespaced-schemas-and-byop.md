@@ -1,7 +1,7 @@
 # Bring your own Parachute: one scoping model, namespaced types, and `@openparachute/connect`
 
-Uni, 2026-12-19. A design for after the 0.9.1 beta. Nothing here is built and nothing in the code, the contracts or
-`docs/SPEC-1.0-grants.md` is changed by this document. Read against core `next` at `45f11bf7`.
+Uni, 2026-12-19. A design for after the 0.9.1 beta. Slice 0 (§6) is built: `packages/connect` and its
+`today` contract. Nothing else here is, and `docs/SPEC-1.0-grants.md` is not changed by this document. Read against core `next` at `45f11bf7`.
 
 **What is judged here.** Three proposals and the order to build them in: (1) one permission model, types *and*
 folders, for OAuth consent and applet approval alike; (2) a naming rule for types so an app's schema never collides
