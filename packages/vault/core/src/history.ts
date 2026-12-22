@@ -97,8 +97,29 @@ export function capHistoryPolicy(policy: HistoryPolicy, cap: number | null): His
 export function historyPolicyFor(db: Database, noteId: string, policy: HistoryPolicy, caps: ReadonlyMap<string, number>): HistoryPolicy {
   if (caps.size === 0) return policy;
   const types = db.prepare("SELECT type_name FROM record_types WHERE note_id = ?").all(noteId) as { type_name: string }[];
-  if (types.length === 0 || types.some((t) => !caps.has(t.type_name))) return policy;
-  return capHistoryPolicy(policy, Math.max(...types.map((t) => caps.get(t.type_name)!)));
+  return historyPolicyForTypes(types.map((t) => t.type_name), policy, caps);
+}
+/** {@link historyPolicyFor}, for a record of these types. */
+export function historyPolicyForTypes(types: readonly string[], policy: HistoryPolicy, caps: ReadonlyMap<string, number>): HistoryPolicy {
+  if (types.length === 0 || types.some((t) => !caps.has(t))) return policy;
+  return capHistoryPolicy(policy, Math.max(...types.map((t) => caps.get(t)!)));
+}
+/**
+ * Refused: a write without admin that changes a record's types so that it keeps fewer past versions than it did
+ * (store.ts `assertHistoryKept`). Those versions would be deleted for good, which only admin may do. It names no type
+ * and no number: a tag-scoped key may not see the type that holds the record's cap.
+ */
+export class HistoryCapError extends Error {
+  readonly code = "HISTORY_NEEDS_ADMIN";
+  readonly error_type = "insufficient_scope";
+  readonly required_scope = "vault:admin";
+  readonly field = "types";
+  readonly hint =
+    "Ask the vault's owner, or use an admin key. Types that let the record keep as many versions as it does now need no admin.";
+  constructor() {
+    super("Changing this record's types so that it keeps fewer past versions needs admin: the versions over the types' max_versions would be deleted for good. Nothing was changed.");
+    this.name = "HistoryCapError";
+  }
 }
 /**
  * The records that keep more versions than their types' cap allows, and by how many (`over`: what pruning would drop

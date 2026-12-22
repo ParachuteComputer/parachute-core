@@ -33,6 +33,8 @@ the wire-level detail.
   run logs and other records that are rewritten all day; 5 is plenty there. Set it with `PUT /api/types/:name` or
   `manage-types`. Subtypes follow it; a record with several types is capped only when all of them are, by the largest.
   No type has a cap until you set one, and nothing else changes for your vaults.
+- A write key can use capped types and edit their records, but can't change an existing record's types so that it keeps
+  fewer versions: that needs admin, like setting the cap.
 - Setting a cap deletes nothing right away: the answer says how many records and versions are over it. They are trimmed
   when a write next saves a version of them, when the vault opens, or with `POST /api/history/compact`, repeated until `remaining_over_limit`
   is 0. Trimmed versions are gone for good.

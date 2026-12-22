@@ -2269,6 +2269,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // sets content+metadata, so it was never affected.
           const hasLinkMutation = item.links !== undefined;
           let result: Note = existingNote;
+          store.assertTypeChangeKeepsHistory(existingNote.id, { add: incomingTags }, { skillAuthority: callerSkillAuthority, standing: writeStanding });
           if (Object.keys(updates).length > 0 || incomingTags.length > 0 || hasLinkMutation) {
             result = await store.updateNote(existingNote.id, {
               ...updates,
@@ -3138,6 +3139,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
 
             let result: Note;
             refuseNotificationSideChanges(note, { tags: item.tags as { add?: string[]; remove?: string[] } | undefined, links: item.links as { add?: unknown; remove?: unknown } | undefined });
+            store.assertTypeChangeKeepsHistory(note.id, (item.tags as { add?: string[]; remove?: string[] } | undefined) ?? {}, { skillAuthority: callerSkillAuthority, standing: writeStanding });
             if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
               // Write-attribution (vault#298): stamp the most-recent-write
               // columns on the same UPDATE that bumps `updated_at`. Only set when

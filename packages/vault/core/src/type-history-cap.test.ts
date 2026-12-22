@@ -211,6 +211,70 @@ describe("write access can't bring a cap onto others' records", () => {
   });
 });
 
+describe("write access can't change a record's types so that it keeps fewer versions", () => {
+  const write = { skillAuthority: "caller-may-not" as const, standing: { admin: false, actor: "me", via: "key:w" } };
+  const admin = { skillAuthority: "caller-may-not" as const, standing: { admin: true, scoped: true } }; // a tag-scoped admin
+  const types = async (id: string) => ((await store.getNote(id))!.types ?? []).slice().sort();
+  beforeEach(async () => {
+    await cap("run", 5);
+    await cap("sync", 10);
+    await cap("run/sub", null, { parent_names: ["run"] });
+    await store.upsertTagRecord("essay", { kind: "type" });
+  });
+
+  test("every store write that changes types checks it; admin and the owner below the door pass", async () => {
+    const id = await record(["essay"], 12);
+    for (const t of ["run", "run/sub"]) {
+      const both = await record(["essay", t], 0);
+      await expect(store.untagNote(both, ["essay"], write)).rejects.toThrow("needs admin");
+      await expect(store.untypeNote(both, ["essay"], write)).rejects.toThrow("needs admin");
+      await expect(store.batchUntag([id, both], ["essay"], write)).rejects.toThrow("needs admin");
+      expect(await types(both)).toEqual(["essay", t]);
+    }
+    const bare = await record([], 12);
+    await expect(store.tagNote(bare, ["#run"], write)).rejects.toMatchObject({ error_type: "insufficient_scope", required_scope: "vault:admin" });
+    await expect(store.typeNote(bare, ["run"], write)).rejects.toThrow("needs admin");
+    await expect(store.batchTag([bare], ["run"], write)).rejects.toThrow("needs admin");
+    await expect(store.tagNote(bare, ["run"], { skillAuthority: "caller-may-not" })).rejects.toThrow("needs admin");
+    expect(await types(bare)).toEqual([]);
+    await store.tagNote(bare, ["run"], admin);
+    await store.untagNote(id, ["essay"], write); // none left: the vault's own setting
+    await store.tagNote(id, ["run"], { skillAuthority: "owner-below-door" });
+    expect([await types(bare), await types(id)]).toEqual([["run"], ["run"]]);
+  });
+
+  test("a cap at or over the vault's own ceiling lowers nothing", async () => {
+    store = new BunSqliteStore(db, { history: { min_versions: 2, max_versions: 5 } });
+    const id = await record([], 8);
+    await store.tagNote(id, ["run"], write);
+    expect(await types(id)).toEqual(["run"]);
+  });
+
+  test("a deleted record can't come back under a cap its history is over, whatever became of its types meanwhile", async () => {
+    const id = await record(["essay"], 12);
+    await store.deleteNote(id, own);
+    const all = await kept(id);
+    await store.upsertTagRecord("essay", { parent_names: ["run"] });
+    await expect(store.restoreNoteVersion(id, 11, write)).rejects.toThrow("needs admin");
+    await expect(store.createNote("again", { id, types: ["run"], ...write })).rejects.toThrow("needs admin");
+    await expect(store.createNotes([{ content: "again", id, tags: ["run"] }], { skillAuthority: "caller-may-not" })).rejects.toThrow("needs admin");
+    expect([await store.getNote(id), await kept(id)]).toEqual([null, all]);
+    expect((await store.restoreNoteVersion(id, 11, admin)).types).toEqual(["essay"]);
+  });
+
+  test("its own type can't take its records under a smaller cap, by a parent or a merge", async () => {
+    const me = { by: "me", via: "key:w" };
+    const problem = (name: string) => writeTypeProblem(db, name, { parent_names: ["run"] }, me, false);
+    await store.createNote("x", { types: ["mine"], actor: "me", via: "key:w", ...own });
+    expect(problem("mine")?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["mine"], "run", me, false)?.needsAdmin).toBe(true);
+    await cap("mini", 3);
+    await store.createNote("x", { types: ["mini"], actor: "me", via: "key:w", ...own });
+    expect(writeMergeProblem(db, ["mini"], "run", me, false)).toBeNull(); // 3 to 5
+    expect(problem("unused")).toBeNull();
+  });
+});
+
 describe("export and import", () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "type-cap-")); });

@@ -2005,7 +2005,7 @@ its records, and the floor with it: a record keeps at most `min(history.max_vers
 its own cap follows its nearest ancestor's. A record with several types is capped only when all of them are, by the
 largest cap; untyped records and built-in types follow the vault. Version numbers never restart: after trimming, the
 oldest kept version may be 40, and a trimmed one answers 404. Delete tombstones and deleted records' history stay
-under `deleted_retention_days`.
+under `deleted_retention_days`. Changing a record's types so that it keeps fewer versions needs admin.
 
 Compaction adds these `history:` defaults:
 
@@ -3049,9 +3049,12 @@ clearing the cap brings none back.
 
 Any other value, or a cap on `_default`, is `400 invalid_request`; a write pass gets 403; a built-in type answers `builtin_type_locked`;
 `PUT /api/tags/{name}` answers `use_types_endpoint`. A rename carries the cap along, a merge keeps the target's, and a
-portable export and import keep it. A write pass can't put existing records under a cap by re-parenting, renaming or
-merging types. It can still give a record it may edit a capped type; that record then follows the cap like any other,
-from the next write that saves a version.
+portable export and import keep it. A write pass can't put existing records under a smaller cap by re-parenting,
+renaming or merging types, nor by changing a record's own types: a write that would leave the record keeping fewer past
+versions than it does now is `403 insufficient_scope` (`required_scope: "vault:admin"`), and nothing in it lands. That
+holds for `PATCH`, a create with `if_exists`, a batch, and bringing back a deleted record whose history is over the cap,
+by restore or by a create with its id. A write pass may still edit a capped record, give it types that keep as much or
+more, take its cap off, and create records of a capped type.
 
 #### `GET /vault/{name}/api/doctor` — `vault:read`
 Read-only integrity scan across the tag/metadata taxonomy (vault#552) —

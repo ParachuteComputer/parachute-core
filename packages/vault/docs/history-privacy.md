@@ -14,7 +14,7 @@ including administrators, read it in full. An empty tag list keeps its unrestric
 
 A type's `max_versions` is for size, not privacy. It drops a record's oldest versions for good, but the newest ones
 stay, and so do deleted records' history and copies in exports and backups. To remove something written by mistake,
-erase the record's history. Only an admin sets a cap, since it deletes. Which types hold the most history
+erase the record's history. Only an admin sets a cap, or changes a record's types so that it follows a smaller one, since that deletes. Which types hold the most history
 (`history_by_type` in `doctor`) and how much a new cap reaches (`over_limit`) are told to unrestricted sessions only.
 
 Policy approved by Aaron on 2026-09-17 (vault#736); reversed by T-685 round 5b, pending his sign-off.

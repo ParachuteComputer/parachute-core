@@ -4,14 +4,14 @@ import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
 import type { Store, Note, Link, Attachment, QueryOpts, QueryNotesPage, AggregateRow, SemanticSearchResult } from "./types.js";
-import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, historyPolicyFor, recordsOverHistoryCap, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
+import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, HistoryCapError, historyPolicyFor, historyPolicyForTypes, recordsOverHistoryCap, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
 import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
 import * as linkOps from "./links.js";
 import { applyLinkRemovals, mergeRelationships as mergeLinkRelationships, type LinkEditPlan, type MergeRelationshipsResult } from "./link-writes.js";
 import * as tagSchemaOps from "./tag-schemas.js";
-import { recordedTypeNames } from "./tag-kind.js";
+import { isHeldType, recordedTypeNames } from "./tag-kind.js";
 import * as indexedFieldOps from "./indexed-fields.js";
 import {
   pruneOrphanedIndexedFields,
@@ -963,6 +963,7 @@ export class BunSqliteStore implements Store {
       }
       const created = noteOps.createNote(this.db, content, opts);
       // Explicit IDs may recreate a deleted note with retained history.
+      this.assertRecreateKeepsHistory(created.id, opts);
       refreshCompactState(this.db, created.id);
       if (liveNotification) this.onNotification?.(noticeEvent(created));
       return created;
@@ -1567,6 +1568,7 @@ export class BunSqliteStore implements Store {
         extension: v.extension ?? undefined, created_at: v.created_at ?? tomb.superseded_at,
         actor: opts.actor ?? null, via: opts.via ?? null,
       });
+      this.assertRecreateKeepsHistory(id, opts);
       appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicyFor(id));
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
@@ -2108,6 +2110,43 @@ export class BunSqliteStore implements Store {
 
   // ---- Tags & Types ----
 
+  /**
+   * The one check behind every write that changes a record's types: without admin, it may not make the record keep fewer
+   * past versions (history.ts `historyPolicyForTypes`), since the next version saved would delete the rest for good.
+   * `steps` are the record's types before the write and after each part of it. Judged by the cap, whether or not the
+   * record is over it yet.
+   */
+  private assertHistoryKept(steps: readonly (readonly string[])[], opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
+    if (opts?.skillAuthority === "owner-below-door" || (opts?.standing?.admin ?? opts?.skillAuthority === "caller-may")) return;
+    const caps = this.getSchemaConfig().historyCaps;
+    if (caps.size === 0) return;
+    const keeps = steps.map((types) => historyPolicyForTypes(types, this.historyPolicy, caps).max_versions);
+    if (keeps.some((n, i) => i > 0 && n < keeps[i - 1]!)) throw new HistoryCapError();
+  }
+
+  /** Those of `names` that are types, or that a write in flight is making types. */
+  private typesAmong(names: Iterable<string>): string[] {
+    const isType = this.db.prepare("SELECT 1 FROM types WHERE name = ?");
+    return [...new Set(names)].filter((n) => isBuiltinType(n) || !!isType.get(n) || isHeldType(this.db, n));
+  }
+
+  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null }, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): void {
+    if (this.getSchemaConfig().historyCaps.size === 0) return;
+    const now = this.typesAmong(noteOps.getNoteTags(this.db, noteId));
+    const added = [...new Set([...now, ...this.typesAmong((change.add ?? []).map(stripTagHash))])];
+    const gone = new Set((change.remove ?? []).map(stripTagHash));
+    this.assertHistoryKept([now, added, added.filter((t) => !gone.has(t))], opts);
+  }
+
+  /**
+   * The same for a record made again under a deleted one's id, by a restore or a create. A deleted record's history is
+   * under no cap, and what its types were may have changed since, so this asks what the types it has now would trim.
+   */
+  private assertRecreateKeepsHistory(noteId: string, opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
+    if (recordsOverHistoryCap(this.db, this.historyPolicy, this.getSchemaConfig().historyCaps, { noteId }).length === 0) return;
+    this.assertHistoryKept([[], this.typesAmong(noteOps.getNoteTags(this.db, noteId))], opts);
+  }
+
   async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     const existing = noteOps.getNote(this.db, noteId);
     const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
@@ -2130,6 +2169,7 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
+    this.assertTypeChangeKeepsHistory(noteId, { add: tags }, opts);
     noteOps.tagNote(this.db, noteId, tags);
   }
 
@@ -2156,6 +2196,7 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
+    this.assertTypeChangeKeepsHistory(noteId, { remove: tags }, opts);
     noteOps.untagNote(this.db, noteId, tags);
   }
 
@@ -2178,6 +2219,7 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
+    this.assertTypeChangeKeepsHistory(noteId, { add: types }, opts);
     noteOps.typeNote(this.db, noteId, types);
   }
 
@@ -2201,6 +2243,7 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
+    this.assertTypeChangeKeepsHistory(noteId, { remove: types }, opts);
     noteOps.untypeNote(this.db, noteId, types);
   }
 
@@ -2398,7 +2441,11 @@ export class BunSqliteStore implements Store {
       const normalized = normalizeDateFields(schemaConfig, { tags: input.tags, metadata: input.metadata });
       return normalized !== input.metadata ? { ...input, metadata: normalized } : input;
     });
-    const notes = noteOps.createNotes(this.db, normalizedInputs);
+    const notes = this.transaction(() => {
+      const made = noteOps.createNotes(this.db, normalizedInputs);
+      for (const note of made) this.assertRecreateKeepsHistory(note.id, opts);
+      return made;
+    });
     for (const note of notes) {
       // Bulk path needs the same config-cache invalidation as singleton
       // createNote — without it, a batch that includes `_tags/*` notes
@@ -2425,6 +2472,7 @@ export class BunSqliteStore implements Store {
         refuseAppletWrite({ wasTags, tags: [...wasTags, ...tags] }, false);
       }
     }
+    for (const noteId of noteIds) this.assertTypeChangeKeepsHistory(noteId, { add: tags }, opts);
     return noteOps.batchTag(this.db, noteIds, tags);
   }
 
@@ -2440,6 +2488,7 @@ export class BunSqliteStore implements Store {
         refuseAppletWrite({ wasTags, tags: nextTags }, false);
       }
     }
+    for (const noteId of noteIds) this.assertTypeChangeKeepsHistory(noteId, { remove: tags }, opts);
     return noteOps.batchUntag(this.db, noteIds, tags);
   }
 

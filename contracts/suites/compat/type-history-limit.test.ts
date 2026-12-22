@@ -7,6 +7,8 @@
 //   and `POST /history/compact` trims the ones nobody writes any more, in steps, until `remaining_over_limit` is 0;
 // - a record with several types is capped only when all of them are, by the most generous;
 // - it drops history for good, so only admin sets it, like every other way to erase history;
+// - for the same reason a write key may not change a record's types so that it keeps fewer versions than it did (Aaron,
+//   2026-12-21, on pull request 333); it may write, retype and create records as before otherwise;
 // - it is part of the type: a rename, an export and an import keep it.
 // Decided by Aaron, 2026-12-21. Red before this change: `max_versions` was an unknown parameter.
 import { beforeAll, describe, expect, test } from "bun:test";
@@ -168,6 +170,159 @@ describe("compat/type-history-limit: a type caps its records' past versions", ()
     expect([locked.status, locked.body.error_type]).toEqual([403, "builtin_type_locked"]);
     expect((await op.put(`/types/${enc(t)}`, { max_versions: null })).status).toBe(200);
     expect((await op.get(`/types/${enc(t)}`)).body).not.toHaveProperty("max_versions");
+  });
+});
+
+describe("compat/type-history-limit: only admin may change a record's types so that it keeps fewer versions", () => {
+  let writer: ReturnType<typeof rest>;
+  let token: string;
+  let five: string, ten: string, twenty: string, two: string, none: string;
+  beforeAll(async () => {
+    token = await pass({ level: "write" });
+    writer = rest(s.vaultViaHub, token);
+    [five, ten, twenty, two, none] = [await type(5), await type(10), await type(20), await type(2), await type()];
+  });
+  const typesOf = async (id: string) => ((await op.get(`/records/${id}`)).body.types as string[]).slice().sort();
+  const bodyOf = async (id: string) => {
+    const r = (await op.get(`/records/${id}`)).body;
+    return r.body ?? r.content;
+  };
+  /** The write is refused as other admin-only changes are, and the record is as it was: types, body and every version. */
+  async function refused(id: string, write: () => Promise<{ status: number; body: any }>) {
+    const was = [await typesOf(id), await bodyOf(id), await kept(id)];
+    const r = await write();
+    expect([r.status, r.body.error_type, r.body.required_scope]).toEqual([403, "insufficient_scope", "vault:admin"]);
+    expect([await typesOf(id), await bodyOf(id), await kept(id)]).toEqual(was as any);
+  }
+
+  test("PATCH: a capped type on a record without one is refused, whole, and its history stays; admin may", async () => {
+    for (const types of [[], [none]]) {
+      const id = await record(types, 12);
+      const change = { body: "made up, retyped", types: { add: [five], remove: types }, force: true };
+      await refused(id, () => writer.patch(`/records/${id}`, change));
+      // The next save trims nothing either.
+      expect((await writer.patch(`/records/${id}`, { body: "made up, by the writer", force: true })).status).toBe(200);
+      expect(await kept(id)).toHaveLength(13);
+      expect((await op.patch(`/records/${id}`, change)).status).toBe(200);
+      expect(await typesOf(id)).toEqual([five]);
+      expect((await other.patch(`/records/${id}`, { body: "made up, once more", force: true })).status).toBe(200);
+      expect(await kept(id)).toHaveLength(5);
+    }
+  });
+
+  test("of several caps the largest counts: a smaller one beside it is fine, losing the largest is not", async () => {
+    const id = await record([five, twenty], 12);
+    // Adding 10 or even 2 leaves it at 20, and so does taking 5 off.
+    for (const types of [{ add: [ten] }, { add: [two] }, { remove: [ten, five] }]) {
+      expect((await writer.patch(`/records/${id}`, { types, force: true })).status).toBe(200);
+    }
+    expect(await typesOf(id)).toEqual([two, twenty].sort());
+    await refused(id, () => writer.patch(`/records/${id}`, { types: { remove: [twenty] }, force: true }));
+    await refused(id, () => writer.patch(`/records/${id}`, { types: { add: [ten], remove: [twenty] }, force: true }));
+    // Nor a type without a cap, which is what kept everything.
+    const free = await record([five, none], 12);
+    await refused(free, () => writer.patch(`/records/${free}`, { types: { remove: [none] }, force: true }));
+  });
+
+  test("a write key still edits a capped record, raises or takes off its cap, and makes new capped records", async () => {
+    const made = await writer.post("/records", { path: runId("rec"), body: "made up, edit 0", types: [five] });
+    expect(made.status).toBe(201);
+    const id = made.body.id as string;
+    await edit(id, 1, 6);
+    expect(await kept(id)).toHaveLength(5);
+    const ok = async (change: object) => expect((await writer.patch(`/records/${id}`, { ...change, force: true })).status).toBe(200);
+    await ok({ body: "made up, still capped", types: { add: [five] } });
+    await ok({ types: { add: [ten], remove: [five] } });
+    expect(await typesOf(id)).toEqual([ten]);
+    // A type nobody has made yet sets no cap, also in the call that makes it.
+    await ok({ types: { add: [runId("fresh")], remove: [ten] } });
+    const bare = await record([five], 1);
+    expect((await writer.patch(`/records/${bare}`, { types: { remove: [five] }, force: true })).status).toBe(200);
+    expect(await typesOf(bare)).toEqual([]);
+  });
+
+  test("the other ways to retype a record: a create onto its path, a batch, making it again and restoring it", async () => {
+    const path = runId("rec");
+    const id = (await op.post("/records", { path, body: "made up, edit 0" })).body.id as string;
+    await edit(id, 1, 12);
+    for (const if_exists of ["update", "replace"]) {
+      await refused(id, () => writer.post("/records", { path, body: "made up, over it", types: [five], if_exists }));
+    }
+    const beside = runId("rec");
+    await refused(id, () => writer.post("/records", { records: [{ path: beside, body: "made up" }, { path, types: [five], if_exists: "update" }] }));
+    expect((await op.get(`/records/${enc(beside)}`)).status).toBe(404);
+
+    // Deleted, its history stays; a sync that makes its record again, by an id of its own, takes that history up.
+    const key = runId("sync").toLowerCase();
+    const again = (types: string[]) => ({ if_missing: "create", body: "made up, again", types: { add: types } });
+    expect((await op.patch(`/records/${key}`, again([]))).body.id).toBe(key);
+    await edit(key, 1, 12);
+    expect((await op.del(`/records/${key}`)).status).toBe(200);
+    const before = await kept(key);
+    expect(before.length).toBeGreaterThan(12);
+    const r = await writer.patch(`/records/${key}`, again([five]));
+    expect([r.status, r.body.error_type]).toEqual([403, "insufficient_scope"]);
+    expect([(await op.get(`/records/${key}`)).status, await kept(key)]).toEqual([404, before]);
+    expect((await op.patch(`/records/${key}`, again([five]))).status).toBeLessThan(300);
+
+    // A capped record comes back as it was, made again or restored: its history is not over the cap.
+    expect((await op.del(`/records/${key}`)).status).toBe(200);
+    const small = runId("sync").toLowerCase();
+    expect((await writer.patch(`/records/${small}`, again([five]))).body.id).toBe(small);
+    await edit(small, 1, 7);
+    for (const back of [() => writer.patch(`/records/${small}`, again([five])), () => writer.post(`/records/${small}/restore`, { version_ix: 6 })]) {
+      expect((await op.del(`/records/${small}`)).status).toBe(200);
+      const res = await back();
+      expect([res.status < 300, res.body.error_type]).toEqual([true, undefined]);
+      expect(await typesOf(small)).toEqual([five]);
+    }
+
+    // One restored without the type that kept everything (its rules changed since, and the old fields break them).
+    const strict = await type();
+    const lost = await record([five, strict], 12);
+    expect((await op.del(`/records/${lost}`)).status).toBe(200);
+    expect((await op.put(`/types/${enc(strict)}`, { fields: { due: { type: "date", required: true, strict: true } } })).status).toBe(200);
+    const restore = await writer.post(`/records/${lost}/restore`, { version_ix: 11 });
+    expect([restore.status, restore.body.error_type]).toEqual([403, "insufficient_scope"]);
+    expect((await op.get(`/records/${lost}`)).status).toBe(404);
+    expect((await op.post(`/records/${lost}/restore`, { version_ix: 11 })).status).toBe(200);
+    expect(await typesOf(lost)).toEqual([five]);
+  });
+
+  test("MCP: update-record, alone and in a batch, and create-record onto a taken path", async () => {
+    const id = await record([], 12);
+    const path = (await op.get(`/records/${id}`)).body.path as string;
+    const sibling = await record([five], 1);
+    const was = await kept(id);
+    const asWriter = await mcp(`${s.vaultViaHub}/mcp`, token);
+    try {
+      for (const [tool, args] of [
+        ["update-record", { id, body: "made up, retyped", types: { add: [five] }, force: true }],
+        ["update-record", { records: [{ id: sibling, body: "made up, in a batch", force: true }, { id, types: { add: [five] }, force: true }] }],
+        ["create-record", { path, body: "made up, over it", types: [five], if_exists: "update" }],
+      ] as const) {
+        expect((await asWriter.refused(tool, args as any))?.error_type).toBe("insufficient_scope");
+      }
+      expect([await typesOf(id), await bodyOf(id), await kept(id)]).toEqual([[], "made up, edit 12", was]);
+      expect(await bodyOf(sibling)).toBe("made up, edit 1");
+      await asWriter.call("update-record", { id: sibling, types: { add: [ten], remove: [five] }, force: true });
+      expect(await typesOf(sibling)).toEqual([ten]);
+    } finally {
+      await asWriter.close();
+    }
+  });
+
+  test("nor by its own type: a type a write key made can't take its records under a smaller cap", async () => {
+    const mine = runId("mine");
+    const made = await writer.post("/records", { path: runId("rec"), body: "made up", types: [mine] });
+    expect(made.status).toBe(201);
+    const under = await writer.put(`/types/${enc(mine)}`, { parent_names: [five] });
+    expect([under.status, under.body.error_type]).toEqual([403, "insufficient_scope"]);
+    const merged = await writer.post("/types/merge", { sources: [mine], target: five });
+    expect([merged.status, merged.body.error_type]).toEqual([403, "insufficient_scope"]);
+    expect(await typesOf(made.body.id)).toEqual([mine]);
+    // One no record carries yet may start under a capped parent.
+    expect((await writer.put(`/types/${enc(runId("mine"))}`, { kind: "type", parent_names: [five] })).status).toBe(200);
   });
 });
 

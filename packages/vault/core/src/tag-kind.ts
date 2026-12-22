@@ -251,6 +251,11 @@ export function holdTypes(db: Database, names: string[]): () => void {
   };
 }
 
+/** Is a write in flight making `name` a type (its memberships are plain tags until {@link markTypes})? */
+export function isHeldType(db: Database, name: string): boolean {
+  return PENDING.get(db)?.has(name) === true;
+}
+
 /**
  * For a query's `type` filter: a plain tag is refused with the fix; an absent old plain platform name is
  * refused with the fix (§5.1); an old `parachute-*` name is translated with a warning.

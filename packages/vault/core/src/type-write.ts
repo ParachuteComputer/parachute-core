@@ -17,7 +17,8 @@
  * when existing values would lose data or fail to resolve, adding binding constraints (`required`, `strict`, `default`,
  * new `indexed`) on types with others' records or subtypes, `force: true` past key tag-scopes / `private_tags` /
  * `published`, `prune`, `relationships`, `kind: "tag"`, `_default` / `_` / `skill` / `published`, keys/grants/sharing,
- * a type's history cap (`max_versions`, which deletes old versions), vault delete, and `erase_history`.
+ * a type's history cap (`max_versions`, which deletes old versions; so a record's types can't be changed to lower the
+ * cap it follows either: store.ts `assertTypeChangeKeepsHistory`), vault delete, and `erase_history`.
  *
  * One rule for both doors: MCP `manage-types` (mcp-surface.ts) and REST `/api/types/*`, the record door's
  * (src/routing.ts, src/routes.ts). REST's `/api/tags/*` stays admin (Prism's compat suite pins it).
@@ -340,10 +341,12 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
  * The first type whose records would keep fewer past versions once `parents` replaces a type's parents, or the `gone`
  * types are removed, in words; or null. Taking a parent away can do it as well as adding one: of two equally near caps
  * the larger holds, and without it the smaller does. Only admin may lower how much history is kept.
+ * `carriedOnly`: only types some record carries count (the caller's own type, which it may shape before its first record).
  */
-function capFalls(db: Database, change: { parents?: [name: string, parents: string[]]; gone?: string[] }): { tag: string; why: string } | null {
+function capFalls(db: Database, change: { parents?: [name: string, parents: string[]]; gone?: string[] }, carriedOnly = false): { tag: string; why: string } | null {
   const now = loadSchemaConfig(db);
   if (now.ownHistoryCaps.size === 0) return null;
+  const carried = db.prepare("SELECT 1 FROM record_names WHERE name = ? LIMIT 1");
   const names = new Set(now.allTags), parents = new Map(now.tagToParents), own = new Map(now.ownHistoryCaps);
   if (change.parents) {
     names.add(change.parents[0]);
@@ -352,7 +355,7 @@ function capFalls(db: Database, change: { parents?: [name: string, parents: stri
   for (const g of change.gone ?? []) for (const m of [names, parents, own]) m.delete(g);
   for (const [tag, cap] of inheritHistoryCaps(names, parents, own)) {
     const before = now.historyCaps.get(tag);
-    if (before === undefined || cap < before) return { tag, why: `records of "${tag}" would keep only ${cap} past version${cap === 1 ? "" : "s"}${before === undefined ? "" : `, not ${before}`}` };
+    if ((before === undefined || cap < before) && (!carriedOnly || carried.get(tag))) return { tag, why: `records of "${tag}" would keep only ${cap} past version${cap === 1 ? "" : "s"}${before === undefined ? "" : `, not ${before}`}` };
   }
   return null;
 }
@@ -453,9 +456,9 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
       );
     }
   }
-  if (change.parent_names !== undefined && !mayBind) {
+  if (change.parent_names !== undefined) {
     const next = ((change.parent_names ?? []) as string[]).map((p) => stripTagHash(p)).filter(Boolean);
-    const falls = capFalls(db, { parents: [name, next] });
+    const falls = capFalls(db, { parents: [name, next] }, mayBind);
     if (falls) return needs(`Changing the parents of "${name}" (${falls.why})`);
   }
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
@@ -646,6 +649,15 @@ export function writeMergeProblem(
           ` That would bind records that aren't all yours (or another type's): merge into a type without binding fields, or use admin.`,
         );
       }
+    }
+  }
+  // The sources' records take the target's cap, whoever made them.
+  const caps = loadSchemaConfig(db).historyCaps;
+  const cap = caps.get(target) ?? caps.get(stripTagHash(target));
+  if (cap !== undefined) {
+    for (const src of sources) {
+      if (typeof src !== "string" || src === target || (caps.get(src) ?? Infinity) <= cap || !tagInUse(db, src)) continue;
+      return needs(`Merging "${stripTagHash(src)}" into "${stripTagHash(target)}" (its records would keep only ${cap} past version${cap === 1 ? "" : "s"})`);
     }
   }
   // A merged source is gone, and the types that named it as a parent lose the cap it passed down.

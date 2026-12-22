@@ -10,7 +10,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `types.max_versions` (nullable, added in place; the schema version stays 35), via `PUT /api/types/:name` and
   `manage-types` `update`. Integer 1 to 10000 or null, else 400 `invalid_request`; needs admin; `_default` takes none; built-ins answer
   `builtin_type_locked`. The answer to setting or clearing one carries `over_limit: {records, versions}`. A write pass also can't
-  bring existing records under a cap by re-parent, rename or merge.
+  bring existing records under a smaller cap by re-parent, rename or merge, its own type's included.
+- A record write without admin that would lower the record's effective ceiling by changing its types answers
+  403 `insufficient_scope` (`required_scope: "vault:admin"`), whole: `PATCH`, `if_exists` update/replace, batches, MCP
+  `update-record`/`create-record`. So does a restore, or a create with a deleted record's id, whose kept versions are
+  over the cap. One check in the store, `assertTypeChangeKeepsHistory`; both doors call it before the body is written.
 - A record's cap is its type's, else the nearest ancestor's; with several types it applies only when all have one, and
   the largest wins. Effective ceiling `min(history.max_versions, cap)` and floor `min(history.min_versions, cap)`.
   Version numbers are never reused.

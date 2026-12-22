@@ -653,6 +653,12 @@ export interface Store {
   ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number }>;
 
   // Tags
+  /**
+   * Refuse (HistoryCapError) a type change that would make a record keep fewer past versions, unless the caller has
+   * admin. `tagNote`, `untagNote`, `typeNote` and `untypeNote` check it themselves; a door that writes the body first
+   * calls it before that, so a refused call changes nothing.
+   */
+  assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null }, opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): void;
   tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   /**
