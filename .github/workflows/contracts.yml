@@ -84,6 +84,8 @@ jobs:
         run: bun test ./packages/cli
       - name: the release plan's own tests (what a merge may publish to npm, scripts/release-plan.ts)
         run: bun test ./scripts
+      - name: what an app ships for each @openparachute/connect entry stays in budget, and the core holds no other entry's text
+        run: bun run --cwd packages/connect size --check
       - name: the vault's own tests
         working-directory: packages/vault
         run: |
@@ -163,6 +165,9 @@ jobs:
       - name: build the previous release (0.8, pins.json previous_core) for lifecycle/upgrade
         id: previous
         run: bun run build:previous --out "$RUNNER_TEMP/previous"
+      - name: build the release a host may go back to (0.9.1, pins.json rollback_core) for lifecycle/narrowed-app
+        id: rollback
+        run: bun run build:rollback --out "$RUNNER_TEMP/rollback"
       - name: the contracts, against exactly that build
         env:
           CANDIDATE_DIR: ${{ steps.unpack.outputs.dir }}
@@ -170,6 +175,7 @@ jobs:
           CANDIDATE_SHA256: ${{ steps.build.outputs.sha256 }}
           OLD_STOCK_SHA256: ${{ steps.stock.outputs.sha256 }}
           PREVIOUS_CORE_DIR: ${{ steps.previous.outputs.dir }}
+          ROLLBACK_CORE_DIR: ${{ steps.rollback.outputs.dir }}
         run: bun run candidate -- --v1 2>&1 | tee "$RUNNER_TEMP/candidate.log"; test "${PIPESTATUS[0]}" -eq 0
         shell: bash
       - name: the run reported the hash this job built, before and after
@@ -349,6 +355,8 @@ jobs:
       - *stock
       - name: build the previous release (0.8) where the suites look for it; lifecycle/upgrade's mutants run on it
         run: bun run build:previous
+      - name: build the release a host may go back to (0.9.1); lifecycle/narrowed-app's mutants run on it
+        run: bun run build:rollback
       - name: each mutant caught, each flip flipped (this shard's share)
         env:
           OLD_STOCK_SHA256: ${{ steps.stock.outputs.sha256 }}

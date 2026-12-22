@@ -1,7 +1,7 @@
 // A signed-in session: authorised calls to the vault, the record collections (§5.4), and the end of access.
 import { ConnectError, EndedError } from "./errors.ts";
 import { scratchCache, type CacheDB, type CacheFactory } from "./storage.ts";
-import { who, type Grant, type TokenKeeper } from "./tokens.ts";
+import { claimsOf, form, who, type Grant, type TokenKeeper } from "./tokens.ts";
 import { ulid } from "./ulid.ts";
 import { tryLock, withLock, type LockManagerLike } from "./lock.ts";
 
@@ -42,6 +42,18 @@ export interface UpdateResult {
   record: ParachuteRecord;
   /** What of the local change was not written (the vault's value was kept). Null when all of it was. */
   rejected: Patch | null;
+}
+
+/** What this sign-in may do, as far as it says. Never a guess: what nothing says is "unknown" or null. */
+export interface Reach {
+  /** The highest the granted scope names for this vault. */
+  level: "read" | "write" | "admin" | "unknown";
+  /** The types a limited key is held to, "all" when it isn't, "unknown" when the key doesn't say. */
+  types: string[] | "all" | "unknown";
+  /** false: a member of someone else's vault. null: can't tell. */
+  owner: boolean | null;
+  /** Can it read applets. null: can't tell. */
+  applets: boolean | null;
 }
 
 export interface WebSocketLike {
@@ -170,11 +182,7 @@ export class Session {
     const g = k.check();
     if (g?.revocationEndpoint && g.refresh) {
       await this.o
-        .fetch(g.revocationEndpoint, {
-          method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({ token: g.refresh, token_type_hint: "refresh_token", client_id: g.clientId }),
-        })
+        .fetch(g.revocationEndpoint, form({ token: g.refresh, token_type_hint: "refresh_token", client_id: g.clientId }))
         .catch(() => {});
     }
     if (g) k.end("signed_out");
@@ -213,6 +221,20 @@ export class Session {
     const c = new Collection(this, type, opts.pathPrefix);
     this.collections.add(c);
     return c;
+  }
+
+  /** What was granted, read from the scope and the access token. The vault decides; this is for the app's words. */
+  reach(): Reach {
+    const { access, scope, vault } = this.o.keeper.own!;
+    const { sub, member, permissions: p } = claimsOf(access) as { sub?: unknown; member?: unknown; permissions?: { scoped_tags?: string[]; grant?: unknown } };
+    const types = p?.scoped_tags?.length ? p.scoped_tags : sub && !p?.grant ? "all" : "unknown";
+    const named = scope.replaceAll(`vault:${vault}:`, "vault:").split(" ");
+    return {
+      level: (["admin", "write", "read"] as const).find((l) => named.includes(`vault:${l}`)) ?? "unknown",
+      types,
+      owner: [member].flat().some((m) => m === true || m === vault) ? false : null,
+      applets: Array.isArray(types) ? types.includes("parachute/applet") : types === "all" || null,
+    };
   }
 
   /** An authorised call to the vault: renews the token before expiry and once on a 401; ends access when refused. */

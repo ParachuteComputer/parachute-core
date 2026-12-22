@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { connect } from "./connect.ts";
 import { doorOrigin } from "./door.ts";
 import { MemoryKV } from "./storage.ts";
-import { APP, DOOR, fakeDoor, REDIRECT, signedIn } from "./test-helpers.ts";
+import { APP, DOOR, fakeDoor, REDIRECT, signedIn } from "./testing.ts";
 
 function setup(door = fakeDoor()) {
   const storage = { session: new MemoryKV(), local: new MemoryKV() };

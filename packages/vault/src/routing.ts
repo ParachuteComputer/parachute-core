@@ -1625,7 +1625,7 @@ export async function route(
       descriptionForbidden,
       // When the last full export went out and to which key: an admin's view, and not a tag-scoped one.
       hasScopeForVault(auth.scopes, vaultName, "admin") && tagScope.raw === null ? readLastExport(vaultName) : null,
-      { member: auth.member === true },
+      { member: auth.member === true, grant: auth.grant ?? null },
     );
   }
   if (apiPath === "/unresolved-wikilinks") return handleUnresolvedWikilinks(req, store, tagScope);

@@ -6,6 +6,9 @@
 // The source is a detached worktree of this repo at that commit in .cache/previous-core-src (its build reads files
 // through git), fetched first (CI's checkout is shallow), then its own
 // `bun install --frozen-lockfile` and its own `build:core --no-pack`.
+//
+//   bun run build:rollback [--out <dir>]     the same for pins.json `rollback_core` (0.9.1, for lifecycle/narrowed-app);
+//                                            default .cache/candidate-rollback, CI passes ROLLBACK_CORE_DIR to the run
 import { appendFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import pins from "../pins.json";
@@ -25,9 +28,9 @@ function arg(name: string): string | undefined {
   return i > 0 ? process.argv[i + 1] : undefined;
 }
 
-export async function buildPreviousCore(out: string): Promise<{ sha256: string; dir: string }> {
-  const { commit, version } = pins.previous_core;
-  const src = join(CONTRACTS, ".cache", "previous-core-src");
+export async function buildPreviousCore(out: string, pin: "previous_core" | "rollback_core" = "previous_core"): Promise<{ sha256: string; dir: string }> {
+  const { commit, version } = pins[pin];
+  const src = join(CONTRACTS, ".cache", pin === "previous_core" ? "previous-core-src" : "rollback-core-src");
   // A shallow checkout (CI's) may name the commit without holding its tree: fetch it there, one commit deep. A full
   // clone fetches only if it lacks the commit, and never with --depth, which would make the clone shallow.
   const shallow = (await sh(["git", "rev-parse", "--is-shallow-repository"], REPO)).out.trim() === "true";
@@ -50,7 +53,8 @@ export async function buildPreviousCore(out: string): Promise<{ sha256: string; 
 }
 
 if (import.meta.main) {
-  const out = resolve(arg("--out") ?? join(CONTRACTS, ".cache", "candidate-previous"));
-  const { sha256, dir } = await buildPreviousCore(out);
+  const rollback = process.argv.includes("--rollback");
+  const out = resolve(arg("--out") ?? join(CONTRACTS, ".cache", rollback ? "candidate-rollback" : "candidate-previous"));
+  const { sha256, dir } = await buildPreviousCore(out, rollback ? "rollback_core" : "previous_core");
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${sha256}\ndir=${dir}\n`);
 }

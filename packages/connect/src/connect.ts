@@ -5,7 +5,7 @@ import type { LockManagerLike } from "./lock.ts";
 import { randomToken, s256 } from "./pkce.ts";
 import { Session, type ConflictHandler, type WebSocketLike } from "./session.ts";
 import { indexedDbCache, memoryCache, MemoryKV, readJSON, writeJSON, type CacheFactory, type KV } from "./storage.ts";
-import { claimsOf, TokenKeeper, who, type Grant } from "./tokens.ts";
+import { claimsOf, form, TokenKeeper, who, type Grant } from "./tokens.ts";
 
 export interface ConnectOptions {
   /** The app's manifest URL, e.g. https://natal.example/.well-known/parachute-app.json. Its origin is the app's. */
@@ -207,11 +207,7 @@ export function connect(opts: ConnectOptions): Connector {
     if (!code) throw new ConnectError("no_code", "The sign-in reply has no code");
     let r: Response;
     try {
-      r = await f(p.tokenEndpoint, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: p.clientId, redirect_uri: p.redirectUri, code_verifier: p.verifier }),
-      });
+      r = await f(p.tokenEndpoint, form({ grant_type: "authorization_code", code, client_id: p.clientId, redirect_uri: p.redirectUri, code_verifier: p.verifier }));
     } catch (e) {
       throw new ConnectError("unreachable", `Couldn't reach ${p.door}: ${(e as Error).message}`);
     }

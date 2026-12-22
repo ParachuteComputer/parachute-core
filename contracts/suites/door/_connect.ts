@@ -48,8 +48,12 @@ const setCookie = (r: Response, name: string) => {
   for (const c of r.headers.getSetCookie()) if (c.startsWith(`${name}=`)) return c.split(";")[0]!.slice(name.length + 1);
 };
 
+/** A form's fields; one with several values (a set of checkboxes) is a list. */
+export type Fields = Record<string, string | string[]>;
+const fields = (f: Fields): [string, string][] => Object.entries(f).flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x): [string, string] => [k, x]));
+
 /** The person approves the app on the door's own consent screen. Returns where the door sends the browser. */
-export async function approve(authorizeEndpoint: string, params: Record<string, string>, form: Record<string, string> = {}): Promise<string> {
+export async function approve(authorizeEndpoint: string, params: Record<string, string>, form: Fields = {}): Promise<string> {
   const d = door();
   if (d.signIn.how !== "cookie") throw new Error("approve: this door's owner signs in with a key; the consent screen needs a browser session");
   const first = await safeFetch(`${authorizeEndpoint}?${new URLSearchParams(params)}`, { headers: { cookie: d.signIn.cookie } });
@@ -62,16 +66,16 @@ export async function approve(authorizeEndpoint: string, params: Record<string, 
     const consent = await safeFetch(authorizeEndpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", cookie: `parachute_hub_session=${session}; parachute_hub_csrf=${csrf}` },
-      body: new URLSearchParams({ ...params, __action: "consent", __csrf: csrfIn(html) ?? csrf, approve: "yes", vault_pick: d.vault, ...form }),
+      body: new URLSearchParams(fields({ ...params, __action: "consent", __csrf: csrfIn(html) ?? csrf, approve: "yes", vault_pick: d.vault, ...form })),
     });
-    expect(consent.status, (await consent.clone().text()).slice(0, 300)).toBe(302);
+    expect(consent.status, `${consent.headers.get("location") ?? ""} ${(await consent.clone().text()).slice(0, 300)}`).toBe(302);
     return consent.headers.get("location")!;
   }
   // Cloud-style: the consent form posts back to the same origin, which answers with a bridge page (or a redirect).
   const consent = await safeFetch(authorizeEndpoint, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", origin: d.issuer, cookie: d.signIn.cookie },
-    body: new URLSearchParams({ ...params, __action: "consent", __csrf: d.signIn.csrf, decision: "approve", ...form }),
+    body: new URLSearchParams(fields({ ...params, __action: "consent", __csrf: d.signIn.csrf, decision: "approve", ...form })),
   });
   const body = await consent.text();
   const bridged = body.match(/location\.replace\((.*)\);<\/script>/)?.[1];
@@ -136,22 +140,30 @@ async function approveAsDrawn(authorizeEndpoint: string, params: Record<string, 
   return loc;
 }
 
-/**
- * Everything a consumer app does to connect, given only the MCP URL and the person's approval. `asDrawn`: the person
- * presses Approve on the page as the door draws it, rather than the contract naming the approval's fields.
- */
-export async function connect(opts: { scope?: (vault: string) => string; appName: string; asDrawn?: boolean }): Promise<Connected & Discovery> {
-  const d = door();
-  const disc = await discover();
-  const { as } = disc;
-  const reg = await safeFetch(as.registration_endpoint, {
+/** Register an app dynamically (RFC 7591), as a public client; its client id. */
+export async function register(registrationEndpoint: string, appName: string): Promise<string> {
+  const reg = await safeFetch(registrationEndpoint, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ client_name: opts.appName, redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }),
+    body: JSON.stringify({ client_name: appName, redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }),
   });
   expect([200, 201]).toContain(reg.status);
   const clientId = (await reg.json()).client_id;
   expect(clientId).toBeString();
+  return clientId;
+}
+
+/**
+ * Everything a consumer app does to connect, given only the MCP URL and the person's approval. `asDrawn`: the person
+ * presses Approve on the page as the door draws it, rather than the contract naming the approval's fields. `types`: the
+ * types the app asks to be held to; `form`: what the person changes on the page before approving. `clientId`: an app
+ * that registered before, asking again.
+ */
+export async function connect(opts: { scope?: (vault: string) => string; appName: string; asDrawn?: boolean; types?: readonly string[]; form?: Fields; clientId?: string }): Promise<Connected & Discovery> {
+  const d = door();
+  const disc = await discover();
+  const { as } = disc;
+  const clientId = opts.clientId ?? (await register(as.registration_endpoint, opts.appName));
 
   const verifier = randomBytes(32).toString("base64url");
   const state = randomBytes(8).toString("hex");
@@ -165,8 +177,9 @@ export async function connect(opts: { scope?: (vault: string) => string; appName
     scope,
     state,
     resource: mcpUrl(),
+    ...(opts.types ? { types: opts.types.join(" ") } : {}),
   };
-  const back = new URL(await (opts.asDrawn ? approveAsDrawn(as.authorization_endpoint, params) : approve(as.authorization_endpoint, params)));
+  const back = new URL(await (opts.asDrawn ? approveAsDrawn(as.authorization_endpoint, params) : approve(as.authorization_endpoint, params, opts.form)));
   expect(`${back.origin}${back.pathname}`).toBe(REDIRECT);
   expect(back.searchParams.get("state")).toBe(state);
   const code = back.searchParams.get("code");

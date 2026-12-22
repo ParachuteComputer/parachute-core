@@ -67,6 +67,9 @@ owner gives an AI a key held to some types, and sees and ends everything that re
 | S8 | **The two bearer-only routes answer any origin** (`*`, never credentials): they read no cookie. | new |
 | S9 | **Still open from this slice:** a token revoked another way (`/api/auth/revoke-token`, the CLI, admin pages) is refused by the hub at once and by the vault within its revocation list's minute, but the vault's grant row isn't marked ended. One helper should end it wherever a typed key is revoked. | follow-up |
 | S10 | **A member is one row** of the list (T-476, one list): id `person:<their key>` (a key's name holds no colon, so the two never meet), `kind: "person"`, `by: "self"`, `grantee` their key, the name they were invited by. Their sign-ins (apps they signed in with by OAuth) are in their row, not beside it (§5.1: one key is one member); a key or token they made is a row of its own naming them (`person: {id, name}`; §5.2 keeps their agents their own rows). `DELETE …/statements/person:<their key>` ends the membership as `revoke-access` does, every credential of theirs naming the vault with it. | new |
+| S11 | **An app asks to be held to types with `types` on the authorize request** (names separated by spaces, beside `vault:read` / `vault:write` of one vault; BYOP slice 1). The page shows them, the person may untick some or leave the app at read, and Allow files a door grant (S2, S3) that ends in a year. Refused, never widened: no type or a bad one, an admin or account scope beside it. No remembered consent: the page is always shown. The app's stored `permissions` are copied into each token unread. Without `types` nothing changes. | §7.3 |
+| S12 | **A vault made at Allow:** where the page asks which vault, the hub's owner may pick a new one and name it. It is made before anything is granted; a name in use is refused, except the vault this app's own Allow made in the last 15 minutes (a retry). | new |
+| S13 | **`GET /vault/<name>/api/vault` carries `grant`** (§7.1) for a caller under a grant, and no such field for one with the whole vault. | §7.1 |
 
 **Decided 11-13: A, the freeze.** Fixed for good: the five event numbers (37440 grant, 7440 revoke, 37441 link, 37442
 claim, 37443 the vault's own record); §2.1's grant layout (the meaning in canonical JSON content, the grant frame
@@ -801,6 +804,8 @@ that the signed-in owner agreed.
   grant born narrow at 1.0 never has a 0.9 row; and a signed member is never written into the 0.9 role tables.
   Otherwise a rollback to 0.9 would hand the same app or person the whole vault.
 - At 1.0 the consent screen offers types and verbs, and says what the connection will see [decided, SPEC §3.4].
+  Built for an app that asks (S11): types, at read or at read and change. A person holding an app that didn't ask,
+  and verbs per type, are not built.
 
 ### 7.4 Refusals
 
@@ -887,7 +892,7 @@ since an id is one signer's for good, and with `was` so each grantee keeps what 
 A **rollback** from 1.0 to the last 0.9.x locks narrow grantees out and lets no one in wider, by two rules. 0.9
 ignores the statements table and refuses any token carrying `permissions.grant`. And a credential that was
 narrowed at 1.0 no longer exists in a form 0.9 can mint from (§7.3). Whole-vault keys and connectors go on working
-as they did. A `lifecycle/` contract holds this when the upgrade is built.
+as they did. For an app narrowed at consent, `lifecycle/narrowed-app` holds this against the real 0.9.1.
 
 ## 10. From 0.9 to 1.0
 
@@ -955,7 +960,7 @@ behaviour works. They run on any door: `bun run doors -- --doors box,personal su
 | `custodial.test.ts` | a `names` grant stamps its prefix; the header without it is refused; a link shows as the person's only after their own key confirms | §6 |
 | `leaks.test.ts` | a narrow grant learns nothing of a hidden type by search, links, counts, type lists, history or a file ticket | §4.1 |
 | `move.test.ts` | the export holds every statement word for word, the vault's id, and no credential | §9 |
-| `../door/typed-keys.test.ts` (built, the first slice) | a door grant for a key held to types: it reaches only those types at REST and MCP (id, path, search, links, counts, history, writes); every credential is a row in the list, an OAuth app by the name it registered; ending one fails its next REST and MCP request, closes its live socket and spends no file ticket it was given; a vault's admin manages its own vault and no other | §4.1, §7.1, §7.3 |
+| `../door/typed-keys.test.ts` (built, the first slice) | a door grant for a key, or an app at consent, held to types: it reaches only those types at REST and MCP (id, path, search, links, counts, history, writes); every credential is a row in the list, an OAuth app by the name it registered; ending one fails its next REST and MCP request, closes its live socket and spends no file ticket it was given; a vault's admin manages its own vault and no other | §4.1, §7.1, §7.3 |
 
 Not held by a contract yet, and why: the live socket and MCP under a *signed* grant (for a door grant both are held in
 `suites/door/typed-keys.test.ts`, which carries a small socket client); the `carried`

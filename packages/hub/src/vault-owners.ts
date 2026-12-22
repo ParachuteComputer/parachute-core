@@ -5,6 +5,8 @@
  * says they own and nobody else is a member of; a vault with no row (made before this table, or by the CLI with no
  * person behind it) is never erased on its own: an admin names it with `--also-vault`.
  *
+ * `made_for_client` names the app whose Allow made it, when one did (BYOP slice 1).
+ *
  * Keyed by vault name, like `vault_caps`, with no FK (vaults live in services.json). The table is created at start-up
  * (`ensureVaultOwners` in hub-db.ts), so hub.db stays at schema 24 and an older hub simply ignores it.
  */
@@ -19,8 +21,22 @@ export function recordVaultOwner(
 ): void {
   db.prepare(
     `INSERT INTO vault_owners (vault_name, owner_user_id, created_at) VALUES (?, ?, ?)
-     ON CONFLICT (vault_name) DO UPDATE SET owner_user_id = excluded.owner_user_id, created_at = excluded.created_at`,
+     ON CONFLICT (vault_name) DO UPDATE SET owner_user_id = excluded.owner_user_id, created_at = excluded.created_at, made_for_client = NULL`,
   ).run(vaultName, ownerUserId, now.toISOString());
+}
+
+/** Mark a vault just made at Allow (oauth-handlers.ts) as made for this app: its next sign-in starts on it. */
+export function recordVaultMadeFor(db: Database, vaultName: string, clientId: string): void {
+  db.prepare("UPDATE vault_owners SET made_for_client = ? WHERE vault_name = ?").run(clientId, vaultName);
+}
+
+/** The vaults this person made for this app at Allow, newest first, each with when. */
+export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: string): { name: string; at: string }[] {
+  return db
+    .query<{ name: string; at: string }, [string, string]>(
+      "SELECT vault_name AS name, created_at AS at FROM vault_owners WHERE owner_user_id = ? AND made_for_client = ? ORDER BY created_at DESC, vault_name",
+    )
+    .all(ownerUserId, clientId);
 }
 
 /** The owner's user id, or null for an unowned vault. */

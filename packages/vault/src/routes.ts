@@ -163,7 +163,7 @@ export async function handleVault(
   descriptionForbidden: ((what?: string) => Response) | null = (what) =>
     descriptionNeedsAdmin(vaultConfig.name, [], what),
   lastExport: { last_export_at: string | null; last_export_by: string | null } | null = null,
-  _who: { member?: boolean } = {},
+  who: { member?: boolean; grant?: string | null } = {},
 ): Promise<Response> {
   const host = createBoxDoorHost(store, {
     vault: vaultConfig.name,
@@ -173,7 +173,7 @@ export async function handleVault(
     resolveEmbeddingCap,
     lastExport,
   });
-  return handleVaultCore(req, { store, host, tagScope, writeCtx: NO_WRITE_CTX }, { descriptionForbidden });
+  return handleVaultCore(req, { store, host, tagScope, writeCtx: NO_WRITE_CTX }, { descriptionForbidden, grantId: who.grant ?? null });
 }
 
 // ---------------------------------------------------------------------------
