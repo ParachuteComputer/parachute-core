@@ -6,6 +6,17 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: history caps and new types hold when two writers meet (T-1444; no schema change)
+
+- **A type's history cap is checked under the write lock.** Adding or taking off a type checks the cap in the same
+  transaction as the change, and a maintenance pass reads the caps again for each record. A cap someone sets or takes
+  off meanwhile is the one that counts. `maxNotes` on a maintenance pass now counts trimmed and compacted records
+  together [#343].
+- **A new type whose name became a plain tag meanwhile is refused** with the usual "is a plain tag" fix. Before, the
+  tag was turned into the type and lost its description [#343].
+- **The hub keeps an app's grant while its first token is being signed**, even if the code's minute ran out during
+  the signing [#343].
+
 ## Unreleased: an app may ask for some types only, or get a vault of its own (BYOP slice 1; no schema change)
 
 - **An app can ask to be held to some types when it connects** (`types=task project` on the authorize request). The
