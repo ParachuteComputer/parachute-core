@@ -72,7 +72,7 @@ import { canonicalAssetPath, confineAssetPath } from "@openparachute/vault/src/a
 import core from "../../../package.json" with { type: "json" };
 import { isLockBusy, takeFileLock } from "./file-lock.ts";
 import { schemaOf } from "./home.ts";
-import { encryptFile, findAge, recipientProblem, runTool, SEALED_ARCHIVE, SEALED_VERSION, sealedName, shortKey } from "./backup-age.ts";
+import { encryptFile, findAge, recipientProblem, runTool, SEALED_ARCHIVE, SEALED_NAME, SEALED_VERSION, sealedName, shortKey } from "./backup-age.ts";
 import { loadSettings, parse, readText, setSetting, unsetSetting } from "./parachute-yaml.ts";
 import { decryptCommand, verifyCommand } from "./restore.ts";
 
@@ -250,7 +250,7 @@ export interface LastBackup {
   encrypted_to?: string;
   /** With `encrypted_to`: the snapshots still in the folder from before, which are not encrypted. */
   plain_snapshots?: number;
-  /** The last backup was encrypted and this one, with no key set, is not. */
+  /** This backup, with no key set, is not encrypted, and the folder holds ones that are. */
   encryption_ended?: true;
   /** The last run that ended ok (this one, or carried from before). */
   last_ok_at?: string;
@@ -386,7 +386,7 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
     ...(last?.last_ok_at ? { last_ok_at: last.last_ok_at } : {}),
     ...missingMeta,
   };
-  if (s.schedule === "off") return { ...base, status: "off", detail: "scheduled backups are off: `parachute backup schedule on` turns them on, `parachute backup now` runs one" };
+  if (s.schedule === "off") return { ...base, status: "off", detail: `scheduled backups are off: \`parachute backup schedule on\` turns them on, ${s.encryptProblem ? `and \`parachute backup now\` fails: ${s.encryptProblem}` : "`parachute backup now` runs one"}` };
   if (s.dirProblem ?? s.encryptProblem) return { ...base, status: "failed", detail: (s.dirProblem ?? s.encryptProblem)! };
   if (!last) return { ...base, status: "never", detail: `no backup yet; the server backs up at ${s.schedule} daily and at its start, or run \`parachute backup now\`` };
   if (last.result === "failed") return { ...base, status: "failed", detail: `the backup at ${last.at} failed: ${last.error ?? "unknown error"}` };
@@ -759,7 +759,6 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
   try {
     if (s.dirProblem) throw new BackupError(s.dirProblem);
     if (s.encryptProblem) throw new BackupError(`${s.encryptProblem}. Nothing was backed up`);
-    if (!s.encryptTo && prev?.encrypted_to) result.encryption_ended = true;
     const seal = s.encryptTo ? { to: s.encryptTo, age: ageFor(s.encryptTo, env, opts.findAge) } : undefined;
     if (!existsSync(join(home, "hub.db")) && homeVaults(home).length === 0) throw new BackupError(`${home} has no hub.db and no vault: nothing to back up`);
     // A folder this makes is 0700; one the person chose and made is left as they made it (what goes in it is 0700/0600).
@@ -881,8 +880,9 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
 
     // 3. Files: every attachment path the copied databases name, into files/<vault>/ once.
     const indexPath = join(s.dir, "files", "index.json");
-    const index: Index = seal ? readSealedIndex(home, seal.to) : (readJson(indexPath) ?? {});
-    const saveIndex = () => (seal ? writeJsonAtomic(join(home, SEALED_INDEX), { encrypted_to: seal.to, files: index }) : writeJsonAtomic(indexPath, index));
+    const sealed = seal ? readSealed(home, s.dir, seal.to) : undefined;
+    const index: Index = sealed?.files ?? readJson(indexPath) ?? {};
+    const saveIndex = () => (seal ? writeSealed(home, s.dir, seal.to, sealed!) : writeJsonAtomic(indexPath, index));
     const plan: { vault: string; path: string; key: string; src: string; size: number; mtime: number }[] = [];
     for (const v of copied) {
       const root = assetsRoot(home, v, env);
@@ -1010,12 +1010,12 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     result.pruned = prune(s.dir, now, RETENTION, held);
     if (held.length) result.held = held; // `backup now` says which and why
     // A damaged vault's files are named only by earlier snapshots and its unreadable database: none is removed.
-    const sweep = damaged.length ? { removed: 0, skipped: `the vault${damaged.length > 1 ? "s" : ""} ${damaged.join(", ")} can't be read (vault.db damaged)` } : sweepFiles(home, s.dir, env, seal ? index : undefined);
-    if (seal) {
-      saveIndex(); // the sweep takes out what is gone
-      const plain = listSnapshots(s.dir).filter((n) => (readJson(join(s.dir, "snapshots", n, "manifest.json")) as Manifest | undefined)?.version !== SEALED_VERSION).length;
-      if (plain) result.plain_snapshots = plain;
-    }
+    const sweep = damaged.length ? { removed: 0, skipped: `the vault${damaged.length > 1 ? "s" : ""} ${damaged.join(", ")} can't be read (vault.db damaged)` } : sweepFiles(home, s.dir, env, sealed);
+    if (seal) saveIndex(); // the sweep takes out what is gone
+    const kept = listSnapshots(s.dir);
+    const locked = kept.filter((n) => (readJson(join(s.dir, "snapshots", n, "manifest.json")) as Manifest | undefined)?.version === SEALED_VERSION).length;
+    if (seal && locked < kept.length) result.plain_snapshots = kept.length - locked;
+    if (!seal && locked) result.encryption_ended = true;
     result.swept = sweep.removed;
     if (sweep.skipped) result.sweep_skipped = sweep.skipped;
 
@@ -1053,16 +1053,31 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
 /** files/index.json: `<vault>/<path>` -> the copy of its current content (size and mtime as last seen, to skip it). */
 type Index = Record<string, { size: number; mtime_ms?: number; sha256: string; file?: string; /** The encrypted copy itself. */ sealed?: { size: number; sha256: string } }>;
 
+/** What the home knows of the encrypted copies in one backup folder. */
+interface Sealed {
+  files: Index;
+  /** Copies already there when the index was lost (a restored home): which attachment each is can't be told. */
+  unknown: string[];
+}
+type SealedIndex = { folders?: Record<string, Sealed & { encrypted_to: string }> };
+
 /**
- * The home's index of encrypted copies. Their names are random, so it holds in a backup folder that moved, and names
- * nothing in another one. Made for another key than `to`, its entries lose their time, so each file is encrypted again;
- * one whose file is gone from the home keeps its old copy (sweepFiles).
+ * The index of the encrypted copies in `dir`: the folder's own entry, or, for a folder that moved, the entry whose files
+ * are there. Made for another key than `to`, its entries lose their time, so each file is encrypted again; one whose
+ * file is gone from the home keeps its old copy (sweepFiles).
  */
-function readSealedIndex(home: string, to?: string): Index {
-  const v = readJson(join(home, SEALED_INDEX)) as { encrypted_to?: string; files?: Index } | undefined;
-  if (!v?.files) return {};
+function readSealed(home: string, dir: string, to?: string): Sealed {
+  const there = (f: string) => existsSync(join(dir, "files", f));
+  const folders = (readJson(join(home, SEALED_INDEX)) as SealedIndex | undefined)?.folders ?? {};
+  const v = folders[real(dir)] ?? Object.values(folders).find((x) => Object.values(x.files).some((e) => e.file && there(e.file)));
+  if (!v) return { files: {}, unknown: existsSync(join(dir, "files")) ? readdirSync(join(dir, "files")).filter((n) => SEALED_NAME.test(n)) : [] };
   if (to !== undefined && v.encrypted_to !== to) for (const e of Object.values(v.files)) delete e.mtime_ms;
-  return v.files;
+  return { files: v.files, unknown: v.unknown.filter(there) };
+}
+
+function writeSealed(home: string, dir: string, to: string, sealed: Sealed): void {
+  const folders = (readJson(join(home, SEALED_INDEX)) as SealedIndex | undefined)?.folders ?? {};
+  writeJsonAtomic(join(home, SEALED_INDEX), { folders: { ...folders, [real(dir)]: { encrypted_to: to, ...sealed } } });
 }
 
 /** The `age` program, once it has taken this key (an old age doesn't know the post-quantum kind); else why not. */
@@ -1386,7 +1401,7 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
  * goes once no snapshot names it. But a copy of a file missing from the home, plain or encrypted, may be the last one:
  * it stays while a live vault names it.
  */
-export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = process.env, sealed?: Index): { removed: number; skipped?: string } {
+export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = process.env, sealed?: Sealed): { removed: number; skipped?: string } {
   const named = new Set<string>();
   for (const snap of listSnapshots(dir)) {
     const m = readJson(join(dir, "snapshots", snap, "manifest.json")) as Manifest | undefined;
@@ -1396,7 +1411,8 @@ export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = p
   const filesDir = join(dir, "files");
   const indexPath = join(filesDir, "index.json");
   const index: Index = readJson(indexPath) ?? {};
-  const encrypted = sealed ?? readSealedIndex(home);
+  const encrypted = sealed ?? readSealed(home, dir);
+  let lost = false; // a file missing from the home whose copy isn't known
   for (const v of homeVaults(home)) {
     const root = assetsRoot(home, v, env);
     let paths: Map<string, boolean>;
@@ -1413,10 +1429,12 @@ export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = p
       const src = confineAssetPath(root, c);
       const missing = !released && !(src && existsSync(src)); // a released file was let go on purpose
       if (!sealed || missing) named.add(index[key]?.file ?? key);
-      const copy = encrypted[key]?.file;
+      const copy = encrypted.files[key]?.file;
       if (copy && (sealed || missing)) named.add(copy);
+      if (missing && !copy && !existsSync(join(filesDir, index[key]?.file ?? key))) lost = true;
     }
   }
+  if (lost) for (const f of encrypted.unknown) named.add(f); // it may be one of these
   let removed = 0;
   for (const rel of filesUnder(filesDir, (rel) => !rel.includes(sep) && (rel === "index.json" || rel.startsWith(".")))) {
     const file = rel.split(sep).join("/");
@@ -1432,7 +1450,7 @@ export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = p
       }
     }
   }
-  for (const ix of sealed ? [index, sealed] : [index]) for (const [key, e] of Object.entries(ix)) if (!existsSync(join(filesDir, e.file ?? key))) delete ix[key];
+  for (const ix of sealed ? [index, sealed.files] : [index]) for (const [key, e] of Object.entries(ix)) if (!existsSync(join(filesDir, e.file ?? key))) delete ix[key];
   if (sealed && !Object.keys(index).length) rmSync(indexPath, { force: true }); // it names files: gone with the last plain one
   else if (existsSync(filesDir)) writeJsonAtomic(indexPath, index);
   return { removed };
@@ -1620,7 +1638,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     else if (r.result === "ok") {
       out(`Backed up: ${r.snapshot} (${mb(r.bytes)} written; ${plural(r.files_copied, "file")} copied, ${r.files_reused} already there${r.files_missing ? `, ${r.files_missing} missing on disk` : ""}${r.pruned ? `; ${plural(r.pruned, "old snapshot")} removed` : ""})`);
       if (r.encrypted_to) out(`Encrypted to ${shortKey(r.encrypted_to)}. Only its private key opens it.`);
-      if (r.encryption_ended) err("parachute backup: WARNING: the last backup was encrypted and this one is not: no backup.encrypt_to is set here. If only the service has it (an env var), set it in parachute.yaml, so every backup reads it");
+      if (r.encryption_ended) err(`parachute backup: WARNING: ${ENDED}`);
       if (r.plain_snapshots) err(`parachute backup: WARNING: ${plainLeft(r.plain_snapshots)}`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
       for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back.`);
@@ -1659,6 +1677,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       if (h.encrypt_to) out(`  encrypted to: ${shortKey(h.encrypt_to)}`);
       const plain = h.encrypt_to ? readLastBackup(home, h.dir)?.plain_snapshots : undefined;
       if (plain) out(`  WARNING: ${plainLeft(plain)}`);
+      if (readLastBackup(home, h.dir)?.encryption_ended) out(`  WARNING: ${ENDED}`);
       for (const w of h.warnings ?? []) out(`  WARNING: ${w}`);
       const legacy = legacyVaultBackup(home);
       if (legacy) out(`  note: ${legacy}`);
@@ -1735,6 +1754,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
   return 2;
 }
 
+const ENDED = "the last backup is not encrypted, and older ones in this folder are: no backup.encrypt_to was set for it. If only the service has the key (an env var), set it in parachute.yaml, so every backup reads it";
 const plainLeft = (n: number) =>
   `${plural(n, "snapshot")} in this folder from before backup.encrypt_to ${n === 1 ? "is" : "are"} not encrypted. Retention removes them in time; to be rid of them now, delete their folders under snapshots/ and run \`parachute backup now\` (\`parachute restore\` says which)`;
 

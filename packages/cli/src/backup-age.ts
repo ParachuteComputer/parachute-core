@@ -76,4 +76,5 @@ export function encryptFile(age: string, to: string, src: string, dest: string):
 }
 
 /** A name for an encrypted attachment that says nothing about it. */
+export const SEALED_NAME = /^[0-9a-f]{32}\.age$/;
 export const sealedName = (): string => `${randomBytes(16).toString("hex")}.age`;

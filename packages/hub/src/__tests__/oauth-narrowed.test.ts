@@ -345,6 +345,15 @@ describe("an app that names no types (Claude, ChatGPT), held to some by the pers
     expect(box(await get(claude(id)).text(), "only_types", "1")).toBe(false);
   });
 
+  test("held to some types in one vault and given all of another since: an ask that names no vault still starts ticked", async () => {
+    const id = app("ChatGPT");
+    const ask = asks(id);
+    const first = await pick(id, [["only_types", "1"], ["vault_pick", "work"]], ask);
+    await redeem(id, await allow(first.next, [["granted_type", "task"]]));
+    await redeem(id, await allow(ask, [["vault_pick", "default"]]));
+    expect(box(await get(ask).text(), "only_types", "1")).toBe(true);
+  });
+
   test("a vault with more types than one app may have lists them all; too many ticked asks again", async () => {
     vaultHas = Array.from({ length: 70 }, (_, i) => `t${i}`);
     const id = app("Claude");

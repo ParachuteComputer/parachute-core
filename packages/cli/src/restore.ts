@@ -343,7 +343,7 @@ export function decryptSnapshot(snap: Snapshot, identity: string, to: string, en
   const age = findAge(env);
   if (!age) throw new RestoreError(EXIT.failed, "the `age` program isn't on this machine's PATH; install it (https://age-encryption.org) and run this again");
   if (!existsSync(identity)) throw new RestoreError(EXIT.failed, `no key file at ${identity}`);
-  if (existsSync(to)) throw new RestoreError(EXIT.failed, `${to} is there already; name a new folder`);
+  if (existsSync(to)) throw new RestoreError(EXIT.failed, `${to} is there already; name a new folder. If it is what an interrupted decrypt left, it is not encrypted: delete it`);
   const whole = verifySnapshot(snap);
   if (!whole.ok) throw new RestoreError(EXIT.failed, `the encrypted snapshot is damaged (${whole.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}); nothing was decrypted`);
   const key = readIdentity(age, identity, env);

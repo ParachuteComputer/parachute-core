@@ -1705,7 +1705,9 @@ function checkBackup(): CheckResult[] {
         ? "parachute backup schedule on"
         : b.status === "ok"
           ? undefined
-          : "parachute backup now";
+          : /encrypt_to/i.test(b.detail) && !b.detail.startsWith("the backup at")
+            ? "parachute config set backup.encrypt_to <an age public key> (docs/BACKUPS.md)"
+            : "parachute backup now";
   return [{ name: "backup", title: `Home backup: ${b.status}`, status, detail: `${b.detail} (folder ${b.dir})`, ...(fix ? { fix } : {}) }];
 }
 

@@ -212,9 +212,10 @@ describe("encrypted", () => {
     expect(runBackup(h.home, { now: day(3), env: { PARACHUTE_BACKUP_ENCRYPT_TO: key(`next-${seq}`).to } })).toMatchObject({ files_copied: 1 });
     expect(kept().length).toBe(3);
     prune(h.dir, day(3), { daily: 1, weekly: 0, monthly: 0, yearly: 0 });
-    const index = JSON.parse(readFileSync(join(h.home, SEALED_INDEX), "utf8")).files;
-    expect(sweepFiles(h.home, h.dir, env, index)).toEqual({ removed: 2 });
-    expect(kept()).toEqual([Object.values<{ file: string }>(index)[0]!.file]);
+    const [sealed] = Object.values<{ files: Record<string, { file: string }>; unknown: string[] }>(JSON.parse(readFileSync(join(h.home, SEALED_INDEX), "utf8")).folders);
+    const index = sealed!.files;
+    expect(sweepFiles(h.home, h.dir, env, sealed as Parameters<typeof sweepFiles>[3])).toEqual({ removed: 2 });
+    expect(kept()).toEqual([Object.values(index)[0]!.file]);
   });
 
   withAge("turned on over plain backups: it says those stay plain, and once they go so do their files and names", () => {
@@ -251,8 +252,32 @@ describe("encrypted", () => {
     expect(runBackup(h2.home, { now: day(1), env: to(key(`later-${seq}`).to) })).toMatchObject({ result: "ok", swept: 0 });
     expect(runBackup(h2.home, { now: day(2), env: {} })).toMatchObject({ result: "ok", swept: 0 });
     expect(files(join(h2.dir, "files"))).toContain(only!);
-    expect(run(["now"], h2.home, to(mine.to)).said).not.toContain("this one is not");
-    expect(run(["now"], h2.home).said).toContain("the last backup was encrypted and this one is not");
+    expect(run(["now"], h2.home, to(mine.to)).said).not.toContain("no backup.encrypt_to was set");
+    expect(run(["now"], h2.home).said).toContain("no backup.encrypt_to was set");
+    expect(run(["status"], h2.home).said).toContain("no backup.encrypt_to was set");
+  });
+
+  withAge("a home whose index is lost (a restored one) keeps the copies it can't place while an attachment is missing", () => {
+    const h = makeHome();
+    const env = { PARACHUTE_BACKUP_ENCRYPT_TO: mine.to };
+    runBackup(h.home, { now: day(0), env });
+    const [only] = files(join(h.dir, "files"));
+    rmSync(h.photo);
+    rmSync(join(h.home, "run"), { recursive: true });
+    for (const n of listSnapshots(h.dir)) rmSync(join(h.dir, "snapshots", n), { recursive: true });
+    for (const d of [1, 2]) expect(runBackup(h.home, { now: day(d), env })).toMatchObject({ result: "ok", swept: 0 });
+    expect(files(join(h.dir, "files"))).toEqual([only!]);
+    writeFileSync(h.photo, "made-up image bytes"); // found again: nothing is missing, so the stray copy goes
+    expect(runBackup(h.home, { now: day(3), env })).toMatchObject({ files_copied: 1, swept: 1 });
+  });
+
+  withAge("two backup folders in turn: each keeps its own copies, encrypted once", () => {
+    const h = makeHome();
+    const usb = join(root, `usb-${seq}`);
+    mkdirSync(usb);
+    const env = { PARACHUTE_BACKUP_ENCRYPT_TO: mine.to };
+    const copied = [h.dir, usb, h.dir, usb].map((dir, i) => runBackup(h.home, { now: day(i), env: { ...env, ...(dir === usb ? { PARACHUTE_BACKUP_DIR: usb } : {}) } }).files_copied);
+    expect(copied).toEqual([1, 1, 0, 0]);
   });
 
   withAge("room is checked for all it holds at once: the copy, its tar and the archive on one disk", () => {
