@@ -31,6 +31,7 @@ import {
 import { AdminAuthError, adminAuthErrorResponse, requireScope } from "./admin-auth.ts";
 import { recordLoginUnlock } from "./admin-lock.ts";
 import { renderTotpChallenge } from "./admin-login-ui.ts";
+import type { ProvisionVaultResult } from "./admin-vaults.ts";
 import {
   AuthCodeExpiredError,
   AuthCodeNotFoundError,
@@ -93,9 +94,26 @@ import {
   KeyNameTakenError,
 } from "./jwt-sign.ts";
 import {
+  type AppGrant,
+  askedTypes,
+  endAppGrants,
+  fileAppGrant,
+  grantEnd,
+  grantOfRow,
+  narrowApp,
+  narrowedUntil,
+  storedPermissions,
+  takeAbandoned,
+  typesAskProblem,
+} from "./oauth-narrowed.ts";
+import {
   type AuthorizeFormParams,
+  type CardError,
   VAULT_PICK_ACCOUNT,
+  VAULT_PICK_NEW,
+  type VaultPicker,
   canonicalConsentScope,
+  isCardError,
   renderApprovePending,
   renderConsent,
   renderError,
@@ -154,7 +172,9 @@ import {
   vaultVerbsForUserVault,
   verifyPassword,
 } from "./users.ts";
+import { validateVaultName } from "./vault-name.ts";
 import { listVaultNames } from "./vault-names.ts";
+import { recordVaultMadeFor, vaultsMadeFor } from "./vault-owners.ts";
 import { isVaultEntry, shortName, vaultInstanceNameFor } from "./well-known.ts";
 import { familyKeyName, keyClaim, nextKeyName } from "./keys.ts";
 
@@ -303,6 +323,10 @@ export interface OAuthDeps {
    * Absent → the bound set alone.
    */
   knownIssuers?: () => readonly string[];
+  /** The hub's own vault proxy: files and ends the grant of an app held to types (oauth-narrowed.ts). */
+  forward?: (req: Request) => Promise<Response | undefined>;
+  /** Make a vault owned by this person, for "a new vault" on the consent page. Absent: the page doesn't offer it. */
+  createVault?: (name: string, ownerUserId: string) => Promise<ProvisionVaultResult>;
 }
 
 export interface ServicesCatalogEntry {
@@ -933,8 +957,12 @@ function parseAuthorizeFormParams(url: URL): AuthorizeFormParams | { error: stri
     // RFC 8707 resource indicator (optional). When present and resolvable to
     // a per-vault MCP resource, drives the narrow-consent + named-scope path.
     resource: url.searchParams.get("resource"),
+    types: oneTypesParam(url.searchParams.getAll("types")),
   };
 }
+
+/** The `types` ask as sent. Sent twice, it is not one ask: the empty list, which `typesAskProblem` refuses. */
+const oneTypesParam = (all: readonly unknown[]): string | null => (all.length === 0 ? null : all.length === 1 ? String(all[0]) : "");
 
 /**
  * "App not yet approved" page (#74) for /oauth/authorize. When the request
@@ -1028,6 +1056,7 @@ function pendingClientResponse(
     session &&
     sameOrigin &&
     client.clientName &&
+    !authorizeUrl.searchParams.has("types") &&
     requestedScopes.length > 0 &&
     !requestedScopes.some(forcesExplicitConsent) &&
     isCoveredByGrantForClientName(
@@ -1415,6 +1444,14 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     );
   }
 
+  // An app that asks to be held to types (oauth-narrowed.ts): an ask that can't be held is refused here, before the
+  // client is approved, and one that can is always shown to the person (the skips below).
+  const typesAsked = parsed.types != null;
+  if (typesAsked) {
+    const problem = typesAskProblem(parsed.types ?? "", parsed.scope.split(" ").filter((s) => s.length > 0));
+    if (problem) return oauthErrorRedirect(parsed.redirectUri, "invalid_request", problem, parsed.state);
+  }
+
   if (client.status !== "approved") {
     // Single-consent change (2026-05-29): the separate operator "approve this
     // client" gate is retired — the user's OAuth consent IS the authorization.
@@ -1458,6 +1495,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     if (
       isSameOriginRequest(req, resolveBoundOrigins(deps)) &&
       client.clientName &&
+      !typesAsked &&
       earlyRequested.length > 0 &&
       !earlyRequested.some(forcesExplicitConsent) &&
       isCoveredByGrantForClientName(
@@ -1614,6 +1652,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     ? null
     : perVaultGrantCovering(db, session.userId, client.clientId, requestedScopes);
   if (
+    !typesAsked &&
     !hasStaleAssignment &&
     userHasVaultPosture &&
     ((!hasUnnamedVault && isCoveredByGrant(db, session.userId, client.clientId, requestedScopes, isAnyVaultAdminScope)) ||
@@ -1722,6 +1761,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
   const hasExplicitConsentScope = requestedScopes.some(forcesExplicitConsent);
   if (
     client.sameHub &&
+    !typesAsked &&
     !hasExplicitConsentScope &&
     !hasUnnamedVault &&
     !hasStaleAssignment &&
@@ -1742,31 +1782,100 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     return issueAuthCodeRedirect(db, parsed, requestedScopes, session.userId, deps);
   }
 
+  const cardError = url.searchParams.get("card");
   return htmlResponse(
-    renderConsent(
-      consentProps(
+    renderConsent({
+      ...consentProps(
         client,
         parsed,
         vaultNames,
         csrf.token,
         assignedVaults,
         userIsAdmin,
-        grantableExtraScopes(db, session.userId, {
-          userIsAdmin,
-          requested: parsed.scope.split(" ").filter((s) => s.length > 0),
-          vaultName: assignedVaults.length === 1 ? assignedVaults[0] : undefined,
-        }),
+        // held to types, an app takes nothing beside them
+        typesAsked
+          ? []
+          : grantableExtraScopes(db, session.userId, {
+              userIsAdmin,
+              requested: parsed.scope.split(" ").filter((s) => s.length > 0),
+              vaultName: assignedVaults.length === 1 ? assignedVaults[0] : undefined,
+            }),
         requestedScopes.some(isAccountVaultsConnectionScope)
           ? [...perVaultOffer(db, session.userId, userIsAdmin, assignedVaults, vaultNames)].map(([vault, max]) => ({ vault, max }))
           : undefined,
         resolveBoundOrigins(deps),
         url.searchParams.get("nothing_ticked") === "1",
         ungrantableScopes,
+        userIsAdmin && deps.createVault ? ownVaultOffer(db, session.userId, client, vaultNames, url) : undefined,
       ),
-    ),
+      ...(typesAsked ? { types: { names: askedTypes(parsed.types), until: grantEnd(deps.now?.() ?? new Date()) } } : {}),
+      ...(isCardError(cardError) ? { cardError } : {}),
+    }),
     200,
     extra,
   );
+}
+
+/** The name an app's own vault starts with: the app's, made a vault name nobody has, else a plain one. */
+function suggestVaultName(clientName: string | null, taken: readonly string[]): string {
+  const slug = (clientName ?? "").normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28).replace(/-+$/, "");
+  const base = validateVaultName(slug).ok ? slug : "my-app";
+  for (let i = 1; ; i++) {
+    const name = i === 1 ? base : `${base}-${i}`;
+    if (!taken.includes(name)) return name;
+  }
+}
+
+/**
+ * "A new vault" on the consent page (BYOP §3.6), for the hub's owner: the name it starts with, and what the picker
+ * starts on. An app that got its own vault here before starts on that vault. After an Allow that couldn't go through,
+ * the page keeps what the person had chosen and typed.
+ */
+function ownVaultOffer(db: Database, userId: string, client: OAuthClient, vaultNames: readonly string[], url: URL): { name: string; chosen?: string } {
+  const typed = url.searchParams.get("new_vault");
+  const picked = url.searchParams.get("picked");
+  const chosen =
+    typed !== null
+      ? VAULT_PICK_NEW
+      : picked !== null && vaultNames.includes(picked)
+        ? picked
+        : vaultsMadeFor(db, userId, client.clientId).find((v) => vaultNames.includes(v.name))?.name;
+  return { name: typed ?? suggestVaultName(client.clientName, vaultNames), ...(chosen ? { chosen } : {}) };
+}
+
+/** One making of a vault at a time per name, in this process: a second Allow waits and finds the first one's vault. */
+const makingVault = new Map<string, Promise<unknown>>();
+/** A vault this app's Allow just made is still that Allow's, for a retry or a double press. Later, its name is taken. */
+const SAME_ALLOW_MS = 15 * 60_000;
+
+/** Make the vault the person named for this app. Only a vault that is there and theirs comes back as null. */
+async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string): Promise<CardError | null> {
+  const create = deps.createVault;
+  if (!create) return "vault_failed";
+  if (!validateVaultName(name).ok) return "vault_name";
+  const making = (makingVault.get(name) ?? Promise.resolve()).then(async (): Promise<CardError | null> => {
+    const made = await create(name, userId);
+    if (!made.ok) {
+      console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} was not made: ${made.status} ${made.message}`);
+      return made.status === 409 ? "vault_taken" : made.status === 400 ? "vault_name" : "vault_failed";
+    }
+    if (made.created) {
+      recordVaultMadeFor(db, name, clientId);
+      return null;
+    }
+    const mine = vaultsMadeFor(db, userId, clientId).find((v) => v.name === name);
+    return mine && Date.now() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
+  });
+  const settled = making.catch(() => undefined);
+  makingVault.set(name, settled);
+  try {
+    return await making;
+  } catch (err) {
+    console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} was not made: ${err instanceof Error ? err.message : String(err)}`);
+    return "vault_failed";
+  } finally {
+    if (makingVault.get(name) === settled) makingVault.delete(name);
+  }
 }
 
 /**
@@ -2359,6 +2468,54 @@ function issueAuthCodeRedirect(
 }
 
 /**
+ * Allow, for an app held to types (oauth-narrowed.ts). The same cap as any mint, then: file the grant at the vault, and
+ * only once it is there, in one synchronous step, end what the app held there before and write its code. A vault that
+ * doesn't take the grant, or a person who lost the access meanwhile, leaves nothing granted and nothing recorded.
+ */
+async function allowHeldToTypes(
+  db: Database,
+  deps: OAuthDeps,
+  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[] },
+): Promise<Response | { error: CardError }> {
+  const { params, client, userId, types } = ask;
+  const cap = () => [...new Set(capScopesToUserAuthority(db, userId, ask.scopes, { userIsAdmin: isHubAdmin(db, userId) }))];
+  const scopes = cap();
+  const vault = scopes[0]?.split(":")[1];
+  if (!vault) return oauthErrorRedirect(params.redirectUri, "invalid_scope", "You can grant only the access you hold on this vault.", params.state);
+  await endAppGrants(db, deps, takeAbandoned(db, deps.now?.() ?? new Date()));
+  const filed = await fileAppGrant(db, deps, { clientName: client.clientName, vault, scopes, types });
+  if ("error" in filed) return filed;
+  let ended: AppGrant[];
+  let code: string;
+  try {
+    [ended, code] = db.transaction((): [AppGrant[], string] => {
+      if (getClient(db, client.clientId)?.status !== "approved" || cap().join(" ") !== scopes.join(" ")) throw new GrantChangedError();
+      const was = narrowApp(db, { userId, clientId: client.clientId, vault, scopes, types }, deps.now?.() ?? new Date());
+      const issued = issueAuthCode(db, {
+        clientId: client.clientId,
+        userId,
+        redirectUri: params.redirectUri,
+        scopes,
+        codeChallenge: params.codeChallenge,
+        codeChallengeMethod: params.codeChallengeMethod,
+        narrowed: { permissions: JSON.stringify({ grant: filed.id }), types },
+        now: deps.now,
+      });
+      return [was, issued.code];
+    })();
+  } catch (err) {
+    await endAppGrants(db, deps, [{ vault, id: filed.id }]);
+    if (err instanceof GrantChangedError) return { error: "grant_failed" };
+    throw err;
+  }
+  await endAppGrants(db, deps, ended);
+  const u = new URL(params.redirectUri);
+  u.searchParams.set("code", code);
+  if (params.state) u.searchParams.set("state", params.state);
+  return redirectResponse(u.toString());
+}
+
+/**
  * POST /oauth/authorize — handles two distinct submissions:
  *   - login form: `__action=login` with username + password. On success,
  *     create a session, set the cookie, redirect back to GET /oauth/authorize
@@ -2592,6 +2749,15 @@ async function handleConsentSubmit(
       params.state,
     );
   }
+  // The page again, for the request as it was drawn, saying why nothing was granted and keeping what was chosen.
+  const cardAgain = (error: CardError): Response => {
+    const u = new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), "http://placeholder");
+    u.searchParams.set("card", error);
+    const pick = String(form.get("vault_pick") ?? "");
+    if (pick === VAULT_PICK_NEW) u.searchParams.set("new_vault", String(form.get("new_vault") ?? "").slice(0, 64));
+    else if (pick) u.searchParams.set("picked", pick);
+    return new Response(null, { status: 303, headers: { location: `${u.pathname}${u.search}` } });
+  };
   let scopes = params.scope.split(" ").filter((s) => s.length > 0);
   // Scopes the USER ticked in the "additional access" section — access the
   // client didn't request but the consenting user chose to grant. Unioned in
@@ -2674,6 +2840,17 @@ async function handleConsentSubmit(
       params.state,
     );
   }
+  // An app that asked for types gets those the person left ticked, of the ones it asked for, and nothing beside them.
+  let types: string[] | null = null;
+  if (params.types != null) {
+    const problem = typesAskProblem(params.types, scopes);
+    if (problem) return htmlError("Access not allowed", `${problem}.`, 400);
+    const asked = askedTypes(params.types);
+    const ticked = [...new Set(form.getAll("granted_type").map(String))];
+    if (ticked.some((t) => !asked.includes(t))) return htmlError("Access not allowed", "This app didn't ask for one of these types.", 400);
+    if (ticked.length === 0) return cardAgain("types_none");
+    types = ticked;
+  }
   // Multi-user Phase 2 PR 2: non-admin users are pinned to a list of one
   // or more vaults via `user_vaults`. The consent screen renders the
   // picker narrowed to that list and any named scopes (`vault:<name>:
@@ -2735,7 +2912,18 @@ async function handleConsentSubmit(
         400,
       );
     }
-    if (pickedVault === VAULT_PICK_ACCOUNT) {
+    if (pickedVault === VAULT_PICK_ACCOUNT && types) {
+      return htmlError("Pick a vault", "An app held to some types reaches one vault. Pick which.", 400);
+    }
+    if (pickedVault === VAULT_PICK_NEW) {
+      // A vault of the app's own (BYOP §3.6), for the hub's owner. Made before anything is granted: if it can't be, the
+      // page comes back and nothing is.
+      if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
+      const name = String(form.get("new_vault") ?? "").trim();
+      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
+      if (problem) return cardAgain(problem);
+      scopes = narrowVaultScopes(scopes, name);
+    } else if (pickedVault === VAULT_PICK_ACCOUNT) {
       // Whole-account sentinel. Not a vault name (colon is outside the
       // charset). A zero-vault non-admin cannot mint this — they have
       // nothing to cover. Friends with assignments can: account-MCP
@@ -2923,6 +3111,10 @@ async function handleConsentSubmit(
     scopes = applied.scopes;
   }
 
+  if (types) {
+    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types });
+    return "error" in allowed ? cardAgain(allowed.error) : allowed;
+  }
   return issueAuthCodeRedirect(db, params, scopes, session.userId, deps, askedHere);
 }
 
@@ -3133,6 +3325,7 @@ function paramsFromForm(form: Awaited<ReturnType<Request["formData"]>>): Authori
     codeChallengeMethod: String(form.get("code_challenge_method") ?? "S256"),
     state: (form.get("state") as string | null) ?? null,
     resource: (form.get("resource") as string | null) ?? null,
+    types: oneTypesParam(form.getAll("types")),
   };
 }
 
@@ -3150,6 +3343,7 @@ function authorizeParamsToQuery(p: AuthorizeFormParams): Record<string, string> 
   // the resource-bound narrowing survives a sign-in (it re-enters GET
   // /oauth/authorize with the original params).
   if (p.resource) q.resource = p.resource;
+  if (p.types != null) q.types = p.types;
   return q;
 }
 
@@ -3351,13 +3545,19 @@ async function handleTokenAuthorizationCode(
   );
   if ("errorResponse" in audienceResolution) return audienceResolution.errorResponse;
   const audience = audienceResolution.audience;
+  // An app held to types: its tokens carry the stored permissions, and its key is the grant's name (oauth-narrowed.ts).
+  const permissions = redeemed.permissions === null ? undefined : storedPermissions(redeemed.permissions);
+  const grantId = permissions?.grant;
+  if (redeemed.permissions !== null && typeof grantId !== "string") {
+    return jsonResponse({ error: "invalid_grant", error_description: "this authorization can't be used here; authorize again" }, 400);
+  }
   try {
     // The write stamp (ROADMAP 0.9.1): an approved app is a key named for its client, one per grant (refresh
     // family), so the vault stamps its writes `via key:<name>`. Named before signing; the family's key gets it.
     let access!: Awaited<ReturnType<typeof signAccessToken>>;
     let refresh!: ReturnType<typeof signRefreshToken>;
     for (let attempt = 1; ; attempt++) {
-      const appKeyName = nextKeyName(db, { subject: null, user_id: redeemed.userId, client_id: redeemed.clientId, created_via: "oauth_refresh" });
+      const appKeyName = typeof grantId === "string" ? grantId : nextKeyName(db, { subject: null, user_id: redeemed.userId, client_id: redeemed.clientId, created_via: "oauth_refresh" });
       const appKey = appKeyClaims(db, keyClaim(appKeyName, "app"), redeemed.clientId);
       access = await signAccessToken(db, {
         sub: redeemed.userId,
@@ -3365,7 +3565,7 @@ async function handleTokenAuthorizationCode(
         audience,
         clientId: redeemed.clientId,
         issuer: deps.issuer,
-        ...("key" in appKey ? { extraClaims: appKey } : {}),
+        ...("key" in appKey || permissions ? { extraClaims: { ...appKey, ...(permissions ? { permissions } : {}) } } : {}),
         // vault_scope claim — Phase 2 per-user vault pin (Phase 1 had a single
         // `assigned_vault` column; Phase 2 PR 2 generalized to `assigned_vaults`
         // via `user_vaults`). Non-empty list for non-admin users with at least
@@ -3395,6 +3595,7 @@ async function handleTokenAuthorizationCode(
           clientId: redeemed.clientId,
           scopes: redeemed.scopes,
           ...("key" in appKey ? { keyName: appKeyName } : {}),
+          ...(redeemed.permissions !== null ? { permissions: redeemed.permissions, types: redeemed.grantTypes ?? [] } : {}),
           // Re-read from the code's row after signing: a narrowing that landed meanwhile has bumped the generation
           // (and left this code behind unless the new choice covers it), so nothing is inserted or returned.
           artifactGeneration: () => authCodeGeneration(db, code),
@@ -3403,7 +3604,7 @@ async function handleTokenAuthorizationCode(
         break;
       } catch (err) {
         // Another grant took the predicted name between signing and recording: nothing was kept; sign again.
-        if (err instanceof KeyNameTakenError && attempt < 5) continue;
+        if (err instanceof KeyNameTakenError && attempt < 5 && !permissions) continue;
         throw err;
       }
     }
@@ -3540,7 +3741,8 @@ async function refreshRevokedRow(
   }
   // Genuine theft (or a too-late replay): revoke every descendant so the
   // attacker can't keep refreshing, and force re-authorization.
-  revokeFamily(db, row.familyId, now);
+  const grant = grantOfRow(db, row);
+  if (revokeFamily(db, row.familyId, now) > 0 && grant) await endAppGrants(db, deps, [grant]);
   return jsonResponse(
     { error: "invalid_grant", error_description: "refresh_token revoked" },
     400,
@@ -3597,6 +3799,14 @@ async function rotateAndRespond(
     );
   }
   const audience = audienceResolution.audience;
+  // An app held to types: what is stored goes into the next token whole, and the same text stays beside its refresh
+  // token (oauth-narrowed.ts). Not read here: a limit this release doesn't know is for the vault to refuse, not for the
+  // hub to drop. What isn't a claim at all mints nothing.
+  const permissions = row.permissions === null ? undefined : storedPermissions(row.permissions);
+  const until = row.permissions === null ? undefined : narrowedUntil(db, row.familyId);
+  if (permissions === null || until === null || (until && until <= now)) {
+    return jsonResponse({ error: "invalid_grant", error_description: "this authorization has ended; authorize again" }, 400);
+  }
   try {
     // The write stamp: the grant keeps its one key through rotation, so its writes keep its name.
     const familyKey = row.familyId ? familyKeyName(db, row.familyId) : null;
@@ -3607,7 +3817,7 @@ async function rotateAndRespond(
       audience,
       clientId: row.clientId,
       issuer: deps.issuer,
-      ...("key" in appKey ? { extraClaims: appKey } : {}),
+      ...("key" in appKey || permissions ? { extraClaims: { ...appKey, ...(permissions ? { permissions } : {}) } } : {}),
       // vault_scope claim — re-derived from the user's *current*
       // `assigned_vaults` at refresh time (not snapshotted onto the refresh-
       // token row). An admin who changes a user's vault assignments between
@@ -3636,6 +3846,7 @@ async function rotateAndRespond(
           clientId: row.clientId,
           scopes: row.scopes,
           familyId: row.familyId,
+          ...(row.permissions !== null && until ? { permissions: row.permissions, notAfter: until } : {}),
           // The rotated row's generation, read now (after the await), not the copy read before it: a narrowing that
           // covers this family moved it to the new generation; one that doesn't left it behind.
           artifactGeneration: () => refreshRowGeneration(db, row.jti),
@@ -3732,7 +3943,7 @@ async function rotateAndRespond(
 export async function handleRevoke(
   db: Database,
   req: Request,
-  _deps: OAuthDeps,
+  deps: OAuthDeps,
 ): Promise<Response> {
   const form = await req.formData();
   const token = String(form.get("token") ?? "");
@@ -3775,11 +3986,15 @@ export async function handleRevoke(
     // RFC 7009 §2.1: revoking a refresh token may also end the authorization grant behind it. The grant keeps only
     // the vault scopes a live token of this (user, client) still holds, so a scope the app gave back is asked for
     // again (T-476, `releaseGrantScopes`). Only a row this revoke ended: one already revoked changes nothing.
+    // An app held to types has no remembered consent to trim; its grant at the vault ends instead.
     const target = row;
-    db.transaction(() => {
-      const ended = revokeTokenByJti(db, target.jti, now);
-      if (ended && target.userId) releaseGrantScopes(db, target.userId, target.clientId, target.scopes, now);
+    const grant = grantOfRow(db, target);
+    const ended = db.transaction(() => {
+      const did = revokeTokenByJti(db, target.jti, now);
+      if (did && target.userId && !grant) releaseGrantScopes(db, target.userId, target.clientId, target.scopes, now);
+      return did;
     })();
+    if (ended && grant) await endAppGrants(db, deps, [grant]);
   }
   return new Response(null, { status: 200 });
 }
@@ -4086,6 +4301,8 @@ function consentProps(
   nothingTicked = false,
   // Requested scopes this user's vault role cannot grant (NEW-5).
   ungrantableScopes: Readonly<Record<string, string>> = {},
+  // A new vault may be made for this app at Allow (`ownVaultOffer`); never for Parachute's own app, which makes its own.
+  ownVault?: { name: string; chosen?: string },
 ) {
   const requestedScopes = params.scope.split(" ").filter((s) => s.length > 0);
   const parachuteApp = parachuteAppHome(client.clientName, client.redirectUris, hubOrigins);
@@ -4169,7 +4386,7 @@ function consentProps(
   //     business consenting to. The consent-submit gate refuses any
   //     vault-scoped POST from a zero-vault non-admin (defense in depth);
   //     this branch keeps the picker UI honest.
-  let vaultPicker: VaultPickerProps | undefined;
+  let vaultPicker: VaultPicker | undefined;
   if (unnamedVerbs.length > 0) {
     if (hasStaleAssignment) {
       vaultPicker = { unnamedVerbs, availableVaults: [] };
@@ -4192,6 +4409,13 @@ function consentProps(
       // depth — see `handleConsentSubmit`).
       vaultPicker = { unnamedVerbs, availableVaults: [], emptyReason: "no-assignments" };
     }
+  }
+  if (vaultPicker) {
+    if (ownVault && !parachuteApp) {
+      vaultPicker.newVault = { name: ownVault.name };
+      if (ownVault.chosen) vaultPicker.chosen = ownVault.chosen;
+    }
+    if (params.types != null) vaultPicker.oneVaultOnly = true;
   }
   // Named-scope display: substitute unnamed `vault:<verb>` rows with the
   // resolved form the operator will actually consent to.
@@ -4241,13 +4465,6 @@ function consentProps(
     grantableExtras,
     ...(vaultLevels ? { vaultLevels } : {}),
   };
-}
-
-interface VaultPickerProps {
-  unnamedVerbs: string[];
-  availableVaults: string[];
-  lockedVault?: string;
-  emptyReason?: "no-assignments" | "no-vaults-on-hub";
 }
 
 /**

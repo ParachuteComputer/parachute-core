@@ -8,6 +8,7 @@
 
 import { SCHEMA_VERSION } from "../schema.js";
 import { effectiveHybridAuto } from "../hybrid.js";
+import { getGrant } from "../grants.js";
 import { getVaultMap } from "../notes.js";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "../type-write.js";
 import { isDiarizeHint } from "../transcription/segments.js";
@@ -97,6 +98,17 @@ export interface HandleVaultOpts {
    *   otherwise `descriptionNeedsAdmin(...)`, failing closed when `ctx.auth` is absent).
    */
   descriptionForbidden?: ((what?: string) => Response) | null;
+  /**
+   * The grant the caller's token is under (`permissions.grant`), already checked by the door; absent for a whole-vault
+   * caller. GET then says what it covers, so an app never guesses (docs/SPEC-1.0-grants.md §7.1).
+   */
+  grantId?: string | null;
+}
+
+/** What the caller was given, and only that: whose grant it is, who else has one and when it was filed stay out. */
+function callerGrant(db: Parameters<typeof getGrant>[0], id: string | null | undefined): Record<string, unknown> | null {
+  const g = id ? getGrant(db, id) : null;
+  return g ? { id: g.id, types: g.types, deny: g.deny, expires_at: g.expires_at } : null;
 }
 
 export async function handleVault(
@@ -127,6 +139,8 @@ export async function handleVault(
     // self-host is unmetered). This is the field Notes gates the mic on.
     const lastExport = host.lastExport ? await host.lastExport() : null;
     if (lastExport) Object.assign(result, lastExport);
+    const grant = callerGrant(store.db, opts?.grantId);
+    if (grant) result.grant = grant;
     if (host.transcriptionCapability) {
       result.transcription = await host.transcriptionCapability();
     }

@@ -159,7 +159,8 @@ beforeAll(async () => {
   app.twin = await register(names.held);
   for (const c of [app.held, app.twin]) {
     const a = newAsk(c);
-    await tokens(await redeem(a, await allow(a)), "the app's first code");
+    if (c === app.held) await tokens(await redeem(a, await allow(a)), "the app's first code");
+    else must((await shown(a)) === "skipped", "setup: an app of a remembered name is let in without the page");
   }
   const h = newAsk(app.held, "recipe");
   held = await tokens(await redeem(h, await allow(h)), "the held app's code");

@@ -92,6 +92,8 @@ export function assertMintedUnderCurrentGrant(
   if (scopesBeyondRole(db, opts.userId, opts.scopes).length > 0) {
     throw new GrantChangedError("this access was taken away or narrowed on the hub; authorize again");
   }
+  // The code it came from was taken away while it was signing (oauth-narrowed.ts narrowApp).
+  if (opts.artifactGeneration < 0) throw new GrantChangedError();
   if (!opts.scopes.some(isAccountDoorChoiceScope)) return;
   if (opts.artifactGeneration !== currentGrantGeneration(db, opts.userId, opts.clientId)) throw new GrantChangedError();
 }

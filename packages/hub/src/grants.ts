@@ -362,7 +362,11 @@ export function userHasExternalAiGrant(db: Database, userId: string, vaultName: 
       if (m && m[1] === vaultName) return true;
     }
   }
-  return false;
+  // An app held to types keeps no consent row (oauth-narrowed.ts): its live token says it is connected.
+  const held = db
+    .prepare("SELECT scopes FROM tokens WHERE user_id = ? AND permissions IS NOT NULL AND refresh_token_hash IS NOT NULL AND revoked_at IS NULL")
+    .all(userId) as { scopes: string }[];
+  return held.some((t) => t.scopes.split(" ").some((s) => VAULT_SCOPE_PREFIX_RE.exec(s)?.[1] === vaultName));
 }
 
 /**
@@ -432,7 +436,9 @@ export function revokeGrant(db: Database, userId: string, clientId: string): boo
  *
  * Live is what `liveFamilyRefreshRows` means: not revoked, not expired, a
  * refresh row. An auth code not yet redeemed doesn't count; at worst its scopes
- * are asked for once more.
+ * are asked for once more. Nor does the row of an app held to types
+ * (`permissions`, oauth-narrowed.ts): it has the scope's name, not its reach,
+ * and a whole-vault consent must not outlive on it.
  */
 export function releaseGrantScopes(
   db: Database,
@@ -447,7 +453,7 @@ export function releaseGrantScopes(
   if (!grant) return;
   const live = db
     .query<{ scopes: string }, [string, string, string]>(
-      "SELECT scopes FROM tokens WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL AND refresh_token_hash IS NOT NULL AND expires_at > ?",
+      "SELECT scopes FROM tokens WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL AND refresh_token_hash IS NOT NULL AND permissions IS NULL AND expires_at > ?",
     )
     .all(userId, clientId, now.toISOString());
   for (const row of live) for (const s of row.scopes.split(" ")) released.delete(s);

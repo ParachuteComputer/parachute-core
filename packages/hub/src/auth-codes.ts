@@ -21,6 +21,12 @@ import { currentGrantGeneration } from "./grant-generation.ts";
 
 export const AUTH_CODE_TTL_SECONDS = 60;
 
+/**
+ * The PKCE method on the code of an app held to types (oauth-narrowed.ts): S256, under a name a 0.9 hub refuses. That
+ * hub knows nothing of the `permissions` beside it and would redeem the code for the whole vault.
+ */
+export const NARROWED_PKCE = "S256-grant";
+
 export interface AuthCode {
   code: string;
   clientId: string;
@@ -34,6 +40,10 @@ export interface AuthCode {
   createdAt: string;
   /** The grant generation (grant-generation.ts) the code was minted under. */
   grantGeneration: number;
+  /** An app held to types: the `permissions` its tokens will carry, as text; null for any other code. */
+  permissions: string | null;
+  /** With `permissions`: the types, for its key. */
+  grantTypes: string[] | null;
 }
 
 export class AuthCodeNotFoundError extends Error {
@@ -83,6 +93,8 @@ interface Row {
   used_at: string | null;
   created_at: string;
   grant_generation: number;
+  permissions: string | null;
+  grant_types: string | null;
 }
 
 function rowToAuthCode(r: Row): AuthCode {
@@ -98,6 +110,8 @@ function rowToAuthCode(r: Row): AuthCode {
     usedAt: r.used_at,
     createdAt: r.created_at,
     grantGeneration: r.grant_generation,
+    permissions: r.permissions,
+    grantTypes: r.grant_types ? (JSON.parse(r.grant_types) as string[]) : null,
   };
 }
 
@@ -108,6 +122,8 @@ export interface IssueAuthCodeOpts {
   scopes: string[];
   codeChallenge: string;
   codeChallengeMethod: string;
+  /** An app held to types: what its tokens will carry, and the types. The code then gets `NARROWED_PKCE`. */
+  narrowed?: { permissions: string; types: readonly string[] };
   now?: () => Date;
 }
 
@@ -119,10 +135,13 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
   // Stamped with the (user, client)'s current grant generation, read here, in the same synchronous step as the grant
   // write that precedes every call (issueAuthCodeRedirect): a later narrowing bumps it and this code stops minting.
   const grantGeneration = currentGrantGeneration(db, opts.userId, opts.clientId);
+  const method = opts.narrowed ? NARROWED_PKCE : opts.codeChallengeMethod;
+  const permissions = opts.narrowed?.permissions ?? null;
+  const grantTypes = opts.narrowed ? [...opts.narrowed.types] : null;
   db.prepare(
     `INSERT INTO auth_codes
-     (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, used_at, created_at, grant_generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+     (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, used_at, created_at, grant_generation, permissions, grant_types)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
   ).run(
     code,
     opts.clientId,
@@ -130,10 +149,12 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     opts.redirectUri,
     opts.scopes.join(" "),
     opts.codeChallenge,
-    opts.codeChallengeMethod,
+    method,
     expiresAt,
     createdAt,
     grantGeneration,
+    permissions,
+    grantTypes ? JSON.stringify(grantTypes) : null,
   );
   return {
     code,
@@ -142,11 +163,13 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     redirectUri: opts.redirectUri,
     scopes: opts.scopes,
     codeChallenge: opts.codeChallenge,
-    codeChallengeMethod: opts.codeChallengeMethod,
+    codeChallengeMethod: method,
     expiresAt,
     usedAt: null,
     createdAt,
     grantGeneration,
+    permissions,
+    grantTypes,
   };
 }
 
@@ -184,7 +207,7 @@ export function redeemAuthCode(db: Database, opts: RedeemAuthCodeOpts): AuthCode
 }
 
 export function verifyPkce(challenge: string, method: string, verifier: string): boolean {
-  if (method === "S256") {
+  if (method === "S256" || method === NARROWED_PKCE) {
     const computed = createHash("sha256").update(verifier).digest("base64url");
     return timingSafeEqualString(computed, challenge);
   }

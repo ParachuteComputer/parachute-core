@@ -672,4 +672,31 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
       await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
     }
   });
+
+  test("an app that asks for types gets a grant in the vault made for it, and the same name again right after is the same vault", async () => {
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Held garden ${runId("a")}`);
+    const name = `own-${runId("v")}`;
+    const before = await vaults();
+    try {
+      for (const round of [1, 2]) {
+        const verifier = randomBytes(32).toString("base64url");
+        const page = await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" });
+        expect(page.status).toBe(200);
+        page.params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+        const r = await post(page, { new_vault: name, granted_type: "plant" });
+        expect(r.status, `round ${round}: ${r.headers.get("location")}`).toBe(302);
+        const code = new URL(r.headers.get("location")!).searchParams.get("code")!;
+        const tok = await form(as.token_endpoint, { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
+        expect(tok.status).toBe(200);
+        const body: any = await tok.json();
+        const v = await reply(await safeFetch(`${vaultUrl(name)}/api/vault`, { headers: { authorization: `Bearer ${body.access_token}` } }));
+        expect(v.status).toBe(200);
+        expect(v.body.grant.types).toEqual({ plant: ALL });
+      }
+      expect(await vaults()).toEqual([...before, name].sort());
+    } finally {
+      await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
+    }
+  });
 });

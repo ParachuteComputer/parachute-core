@@ -78,6 +78,11 @@ export interface AuthorizeFormParams {
    * sign-in redirect. Null when the client sent no `resource` param.
    */
   resource: string | null;
+  /**
+   * The types the app asks to be held to, space-separated as it sent them (oauth-narrowed.ts); null or absent when it
+   * asked for none. Carried like `resource`, so the ask survives a sign-in and is never widened on the way.
+   */
+  types?: string | null;
 }
 
 export interface LoginViewProps {
@@ -208,7 +213,23 @@ export interface ConsentViewProps {
    * scope is ungrantable, Approve renders disabled.
    */
   ungrantableScopes?: Readonly<Record<string, string>>;
+  /** The app asks to be held to these types (oauth-narrowed.ts): the page lists them, ticked, and until when. */
+  types?: { names: readonly string[]; until: Date };
+  /** Allow couldn't go through and granted nothing: why, above the form. */
+  cardError?: CardError;
 }
+
+/** Why the consent page came back. Named in the address, worded here, so an address can't put its own words on it. */
+const CARD_ERRORS = {
+  types_none: "No type was ticked, so nothing was granted. Tick at least one, then Approve, or Deny.",
+  types_refused: "The vault can't hold an app to one of these types, so nothing was granted.",
+  vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
+  vault_taken: "There is already a vault with that name, so nothing was granted. Choose another name, or pick that vault.",
+  vault_failed: "The vault couldn't be made, so nothing was granted. Try again.",
+  grant_failed: "The vault didn't answer, so nothing was granted. Try again.",
+} as const;
+export type CardError = keyof typeof CARD_ERRORS;
+export const isCardError = (v: string | null): v is CardError => v !== null && Object.hasOwn(CARD_ERRORS, v);
 
 /**
  * Radio value for "all assigned vaults". Colon is outside
@@ -217,6 +238,8 @@ export interface ConsentViewProps {
  * is a legal vault name.
  */
 export const VAULT_PICK_ACCOUNT = ":account:";
+/** Radio value for "a new vault", named in the `new_vault` field beside it. Not a vault name, for the same reason. */
+export const VAULT_PICK_NEW = ":new:";
 
 export interface VaultPicker {
   /** Verbs (`read`, `write`, `admin`) requested in unnamed shape. */
@@ -246,6 +269,12 @@ export interface VaultPicker {
    * `availableVaults.length === 0`.
    */
   emptyReason?: "no-assignments" | "no-vaults-on-hub";
+  /** The person may have a new vault made for the app at Allow; the name the field starts with. */
+  newVault?: { name: string };
+  /** The app is held to types, which reach one vault: "all assigned vaults" isn't offered. */
+  oneVaultOnly?: boolean;
+  /** The option to start on: a vault name or `VAULT_PICK_NEW`. Absent: the page's own default. */
+  chosen?: string;
 }
 
 export interface ErrorViewProps {
@@ -429,6 +458,8 @@ export function renderConsent(props: ConsentViewProps): string {
     parachuteApp,
     nothingTicked,
     ungrantableScopes,
+    types,
+    cardError,
   } = props;
   // Substitute unnamed `vault:<verb>` rows with the resolved named form so
   // the operator sees the scope shape that will appear in the token. Raw
@@ -491,6 +522,7 @@ export function renderConsent(props: ConsentViewProps): string {
     ? ""
     : renderGrantableExtras(grantableExtras ?? [], extrasExpanded);
   const pickerSection = vaultPicker && !allRequestedUngrantable ? renderVaultPicker(vaultPicker) : "";
+  const typesSection = types && !allRequestedUngrantable ? renderTypes(types) : "";
   const levelsSection = vaultLevels ? renderVaultLevels(vaultLevels) : "";
   // Approve is disabled when the picker can't yield a valid vault. The
   // empty-vault branch (no vaults registered) is the original case. A
@@ -515,6 +547,7 @@ export function renderConsent(props: ConsentViewProps): string {
   const approveDisabled =
     (vaultPicker &&
       vaultPicker.lockedVault === undefined &&
+      vaultPicker.newVault === undefined &&
       vaultPicker.availableVaults.length === 0) ||
     blockApproveForStaleAssignment === true ||
     (vaultLevels !== undefined && vaultLevels.length === 0) ||
@@ -617,6 +650,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${uniqueScopes.length > 0 ? `<input type="hidden" name="granted_scope_present" value="1" />` : ""}
         ${drawnUnticked ? `<input type="hidden" name="drawn_unticked" value="1" />` : ""}
         ${nothingTicked ? `<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted. Tick what this app may do, then Approve, or Deny.</p>` : ""}
+        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
           <ul class="scope-list">${scopeRows}</ul>
@@ -625,6 +659,7 @@ export function renderConsent(props: ConsentViewProps): string {
         <input type="hidden" name="__action" value="consent" />
         ${renderCsrfHiddenInput(csrfToken)}
         ${renderHiddenInputs(params)}
+        ${typesSection}
         ${pickerSection}
         ${levelsSection}
         ${extrasExpanded ? extrasSection : ""}
@@ -674,6 +709,45 @@ function renderVaultLevels(levels: ReadonlyArray<{ vault: string; max: "read" | 
         </section>`;
 }
 
+/**
+ * What an app that asked for types reaches: each type ticked, for the person to untick (never to add), at the one level
+ * the permissions above give. Posts `granted_type`.
+ */
+function renderTypes({ names, until }: { names: readonly string[]; until: Date }): string {
+  const rows = names
+    .map(
+      (t) => `
+            <label class="vault-option">
+              <input type="checkbox" name="granted_type" value="${escapeHtml(t)}" checked />
+              <span class="vault-option-name"><code>${escapeHtml(t)}</code></span>
+            </label>`,
+    )
+    .join("");
+  const day = until.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  return `
+        <section class="vault-picker reaches">
+          <h2 class="scopes-title">What it reaches</h2>
+          <p class="picker-help">Only records of these types, and types under them. Nothing else in the vault.</p>
+          <div class="vault-options">${rows}
+          </div>
+          <p class="picker-help reaches-until">Until ${day}, or when you end it under who reaches this vault.</p>
+        </section>`;
+}
+
+/** A vault of the app's own: made when the person approves, named here. The name field shows once it is chosen. */
+function renderNewVaultOption(v: NonNullable<VaultPicker["newVault"]>, checked: boolean): string {
+  return `
+            <label class="vault-option vault-option-new">
+              <input type="radio" name="vault_pick" value="${escapeHtml(VAULT_PICK_NEW)}"${checked ? " checked" : ""} required />
+              <span class="vault-option-name">A new vault</span>
+            </label>
+            <label class="new-vault-name">
+              <span class="field-label">Name</span>
+              <input type="text" name="new_vault" value="${escapeHtml(v.name)}" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" />
+              <span class="picker-help">Made empty when you approve. It holds only what is put there.</span>
+            </label>`;
+}
+
 function renderAccountVaultOption(checked: boolean): string {
   return `
             <label class="vault-option vault-option-account">
@@ -691,6 +765,7 @@ function renderVaultNameOption(name: string, checked: boolean): string {
 }
 
 function renderVaultPicker(picker: VaultPicker): string {
+  const { newVault, oneVaultOnly, chosen } = picker;
   const verbList = picker.unnamedVerbs.map((v) => `<code>vault:${escapeHtml(v)}</code>`).join(", ");
 
   // Multi-user Phase 1: non-admin users with exactly one assigned vault
@@ -704,7 +779,7 @@ function renderVaultPicker(picker: VaultPicker): string {
         <section class="vault-picker vault-picker-locked">
           <h2 class="scopes-title">Vault</h2>
           <p class="picker-help">
-            ${verbList} apply to the vault you select, or to all assigned vaults.
+            ${verbList} apply to ${oneVaultOnly ? "this vault" : "the vault you select, or to all assigned vaults"}.
           </p>
           <div class="vault-options">
             <label class="vault-option">
@@ -712,16 +787,20 @@ function renderVaultPicker(picker: VaultPicker): string {
               <span class="vault-option-name"><code>${locked}</code></span>
               <span class="vault-locked-badge">Assigned</span>
             </label>
-            ${renderAccountVaultOption(false)}
+            ${oneVaultOnly ? "" : renderAccountVaultOption(false)}
           </div>
-          <p class="vault-locked-note">
+          ${
+            oneVaultOnly
+              ? ""
+              : `<p class="vault-locked-note">
             Assigned vault is the default (admin-managed). All assigned vaults
             covers every vault this account can access.
-          </p>
+          </p>`
+          }
         </section>`;
   }
 
-  if (picker.availableVaults.length === 0) {
+  if (picker.availableVaults.length === 0 && !newVault) {
     // Phase 2 PR 2 reviewer fold: differentiate "no vaults on the hub"
     // (admin-fixable) from "non-admin user has no vault assignments yet"
     // (user has to wait for an admin to assign them). Default to the
@@ -741,15 +820,19 @@ function renderVaultPicker(picker: VaultPicker): string {
   // Free picker (admin, or friend with 2+ assigned vaults): whole-account
   // is the default. Catalog-copy of root PRM still asks unnamed `vault:*`;
   // the picker is the XOR, not a second advertised scope family.
+  // An app held to types reaches one vault: no "all", and with several vaults none is chosen for the person.
+  const only = newVault ? undefined : picker.availableVaults.length === 1 ? picker.availableVaults[0] : undefined;
+  const start = chosen ?? (picker.availableVaults.length === 0 ? VAULT_PICK_NEW : oneVaultOnly ? only : VAULT_PICK_ACCOUNT);
   const options = [
-    renderAccountVaultOption(true),
-    ...picker.availableVaults.map((name) => renderVaultNameOption(name, false)),
+    ...(oneVaultOnly || picker.availableVaults.length === 0 ? [] : [renderAccountVaultOption(start === VAULT_PICK_ACCOUNT)]),
+    ...picker.availableVaults.map((name) => renderVaultNameOption(name, name === start)),
+    ...(newVault ? [renderNewVaultOption(newVault, start === VAULT_PICK_NEW)] : []),
   ].join("");
   return `
         <section class="vault-picker">
           <h2 class="scopes-title">Pick a vault</h2>
           <p class="picker-help">
-            ${verbList} apply to the vault you select, or to all assigned vaults.
+            ${verbList} apply to the vault you select${oneVaultOnly || picker.availableVaults.length === 0 ? "" : ", or to all assigned vaults"}.
           </p>
           <div class="vault-options">${options}
           </div>
@@ -1468,6 +1551,7 @@ export function renderHiddenInputs(p: AuthorizeFormParams): string {
   // the resource-bound vault narrowing survives the POST (the consent submit
   // path re-derives the bound vault from it).
   if (p.resource) fields.push(["resource", p.resource]);
+  if (p.types != null) fields.push(["types", p.types]);
   return fields
     .map(([k, v]) => `<input type="hidden" name="${k}" value="${escapeHtml(v)}" />`)
     .join("\n        ");
@@ -1932,6 +2016,11 @@ const STYLES = `
     font-weight: 600;
   }
   .vault-option .vault-locked-badge { margin-left: auto; }
+  .vault-option-new .vault-option-name { font-weight: 600; }
+  .new-vault-name { display: block; padding: 0.1rem 0.1rem 0; }
+  .new-vault-name .picker-help { display: block; margin: 0.35rem 0 0; }
+  .vault-options:not(:has(input[value="${VAULT_PICK_NEW}"]:checked)) .new-vault-name { display: none; }
+  .reaches-until { margin: 0.6rem 0 0; }
   .vault-picker-empty .picker-help { color: ${PALETTE.danger}; }
   .vault-picker-empty .picker-help code { color: ${PALETTE.fg}; }
   .vault-picker-locked .picker-help { color: ${PALETTE.fgMuted}; }
