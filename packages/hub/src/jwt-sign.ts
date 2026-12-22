@@ -237,8 +237,24 @@ export interface SignRefreshTokenOpts {
    * The new row carries this generation.
    */
   artifactGeneration: () => number;
+  /**
+   * An app held to types (oauth-narrowed.ts): the `permissions` its tokens carry, stored as this very text. Its row's
+   * hash gets `NARROWED_HASH_PREFIX`, so a hub that would mint without them doesn't find it.
+   */
+  permissions?: string;
+  /** With `permissions`: the types, for the lists (kept on the family's key; a rotation leaves them as they are). */
+  types?: readonly string[];
+  /** With `permissions`: when the grant ends; the refresh token never outlives it. */
+  notAfter?: Date;
   now?: () => Date;
 }
+
+/**
+ * Before the hash of a refresh token whose app is held to types. A 0.9 hub looks a refresh token up by the bare hash
+ * and signs its next token without `permissions`, which is the whole vault: it must find nothing (SPEC-1.0-grants §7.3,
+ * the rollback rule).
+ */
+export const NARROWED_HASH_PREFIX = "grant:";
 
 /**
  * Provenance of a `tokens` row — which mint path wrote it. Drives the
@@ -296,7 +312,7 @@ export type TokenCreatedVia =
 export interface SignedRefreshToken {
   /** Opaque token to return to the client. NOT recoverable from the DB. */
   token: string;
-  /** SHA-256 hex digest of `token`, stored in `tokens.refresh_token_hash`. */
+  /** SHA-256 hex digest of `token`, stored in `tokens.refresh_token_hash` (prefixed for a narrowed app's). */
   refreshTokenHash: string;
   /** Family identifier (new UUID for initial issuance, inherited on rotation). */
   familyId: string;
@@ -333,9 +349,10 @@ export class TokenMintPrincipalGoneError extends Error {
 export function signRefreshToken(db: Database, opts: SignRefreshTokenOpts): SignedRefreshToken {
   assertVaultNamesAvailable(db, opts.scopes, opts.now?.() ?? new Date());
   const token = randomBytes(32).toString("base64url");
-  const refreshTokenHash = createHash("sha256").update(token).digest("hex");
+  const hash = createHash("sha256").update(token).digest("hex");
+  const refreshTokenHash = opts.permissions === undefined ? hash : `${NARROWED_HASH_PREFIX}${hash}`;
   const now = opts.now?.() ?? new Date();
-  const expiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_MS).toISOString();
+  const expiresAt = new Date(Math.min(now.getTime() + REFRESH_TOKEN_TTL_MS, opts.notAfter?.getTime() ?? Number.POSITIVE_INFINITY)).toISOString();
   const familyId = opts.familyId ?? randomUUID();
   // Phase-1b attribution snapshot (hub#833). Additive: NULL when the user has
   // no linked key, which is every user until they run the linkage ceremony.
@@ -348,8 +365,8 @@ export function signRefreshToken(db: Database, opts: SignRefreshTokenOpts): Sign
     assertMintedUnderCurrentGrant(db, { userId: opts.userId, clientId: opts.clientId, scopes: opts.scopes, artifactGeneration: grantGeneration });
     try {
       db.prepare(
-        `INSERT INTO tokens (jti, user_id, client_id, scopes, refresh_token_hash, family_id, expires_at, created_at, created_via, subject_pubkey, grant_generation)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'oauth_refresh', ?, ?)`,
+        `INSERT INTO tokens (jti, user_id, client_id, scopes, refresh_token_hash, family_id, expires_at, created_at, created_via, subject_pubkey, grant_generation, permissions)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'oauth_refresh', ?, ?, ?)`,
       ).run(
         opts.jti,
         opts.userId,
@@ -361,6 +378,7 @@ export function signRefreshToken(db: Database, opts: SignRefreshTokenOpts): Sign
         now.toISOString(),
         subjectPubkey,
         grantGeneration,
+        opts.permissions ?? null,
       );
     } catch (err) {
       throw new RefreshTokenInsertError(
@@ -369,6 +387,7 @@ export function signRefreshToken(db: Database, opts: SignRefreshTokenOpts): Sign
       );
     }
     keyForMint(db, opts.jti, familyId, opts.keyName);
+    if (opts.types) db.prepare("UPDATE keys SET types = ? WHERE jti = ?").run(JSON.stringify(opts.types), opts.jti);
   };
   // The check, the row and its key in one step, or nothing (a name another grant took meanwhile → KeyNameTakenError,
   // and the caller signs again under the next name). Inside a caller's transaction (rotation) this is a savepoint;
@@ -1092,8 +1111,8 @@ function rowToRefreshToken(row: TokenRowDb): RefreshTokenRow {
 export function findRefreshToken(db: Database, plaintext: string): RefreshTokenRow | null {
   const refreshTokenHash = createHash("sha256").update(plaintext).digest("hex");
   const row = db
-    .query<TokenRowDb, [string]>("SELECT * FROM tokens WHERE refresh_token_hash = ? LIMIT 1")
-    .get(refreshTokenHash);
+    .query<TokenRowDb, [string, string]>("SELECT * FROM tokens WHERE refresh_token_hash IN (?, ?) LIMIT 1")
+    .get(refreshTokenHash, `${NARROWED_HASH_PREFIX}${refreshTokenHash}`);
   return row ? rowToRefreshToken(row) : null;
 }
 

@@ -14,9 +14,9 @@
 // moved here by the change that made them pass.
 import { describe, expect, test } from "bun:test";
 import { declareType, ids, must, records, statements } from "../door-v1/_grants.ts";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { accountToken, door, enc, lacks, mcp, rest, runId, safeFetch, token, vaultUrl, type Reply } from "./_door.ts";
-import { connect } from "./_connect.ts";
+import { connect, discover, REDIRECT, register } from "./_connect.ts";
 
 const owner = records("write");
 
@@ -439,5 +439,271 @@ describe("who reaches the vault, and ending it", () => {
     expect(((await list()).body.grants as { id: string; kind: string }[]).find((r) => r.id === multi)?.kind).toBe("agent");
     // anything else is refused, never read as an app
     expect((await account("POST", "/account/keys", { name: `door-x-${runId("k")}`, vault: door().vault, can: "read", kind: "person" })).status).toBe(400);
+  });
+});
+
+// BYOP slice 1: the same grant, asked for by an app at consent. The app names the types it needs in the authorize
+// request (`types`, space-separated, beside `scope=vault:read vault:write`); the page shows them, the person may untick
+// some or leave the app at read, and Allow files a door grant exactly as a typed key does. `GET /api/vault` tells the
+// caller what it was given (`grant`, spec §7.1), so an app never has to guess.
+const form = (url: string, body: Record<string, string>) =>
+  safeFetch(url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body) });
+const about = async (bearer: string) => reply(await safeFetch(`${vaultUrl()}/api/vault`, { headers: { authorization: `Bearer ${bearer}` } }));
+const ALL = ["read", "create", "update", "delete"];
+
+/** The consent page an app would be shown for this ask: its status and its words (or where it was sent instead). */
+async function consentPage(ask: { clientId: string; types?: string; scope?: string }): Promise<{ status: number; location: string | null; html: string; params: Record<string, string>; authorize: string }> {
+  const d = door();
+  if (d.signIn.how !== "cookie") throw new Error("consentPage: this door has no consent page");
+  const { as } = await discover();
+  const params: Record<string, string> = {
+    client_id: ask.clientId,
+    redirect_uri: REDIRECT,
+    response_type: "code",
+    code_challenge: createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url"),
+    code_challenge_method: "S256",
+    scope: ask.scope ?? `vault:${d.vault}:read vault:${d.vault}:write`,
+    ...(ask.types === undefined ? {} : { types: ask.types }),
+  };
+  const r = await safeFetch(`${as.authorization_endpoint}?${new URLSearchParams(params)}`, { redirect: "manual", headers: { cookie: d.signIn.cookie } });
+  return { status: r.status, location: r.headers.get("location"), html: await r.text(), params, authorize: as.authorization_endpoint };
+}
+
+describe("GET /api/vault says what the caller was given", () => {
+  test("a typed key reads its own grant: its id, its types, no denies, its end; nothing of anyone else's", async () => {
+    const w = await theWorld();
+    const mine = await typedKey([w.R], "read");
+    const theirs = await typedKey([w.J]);
+    const r = await about(mine.token);
+    expect(r.status).toBe(200);
+    expect(r.body.grant).toEqual({ id: mine.name, types: { [w.R]: ["read"] }, deny: [], expires_at: expect.any(String) });
+    expect(Date.parse(r.body.grant.expires_at)).toBeGreaterThan(Date.now());
+    expect(r.text).not.toContain(theirs.name);
+    expect(r.text).not.toContain(w.J);
+  });
+
+  test("a whole-vault credential has no `grant`: the owner's, and a key made without types", async () => {
+    const admin = await rest("admin").get("/vault");
+    expect(admin.status).toBe(200);
+    expect("grant" in admin.body).toBe(false);
+    const whole = await account("POST", "/account/keys", { name: `whole-${runId("k")}`, vault: door().vault, can: "write" });
+    expect("grant" in (await about(whole.body.token)).body).toBe(false);
+  });
+});
+
+describe.skipIf(lacks("oauth-approval"))("an app that asks for some types at consent", () => {
+  test("reaches those types and nothing else, before and after a refresh; the list names it; ending it stops it", async () => {
+    const w = await theWorld();
+    const appName = `Recipe box ${runId("a")}`;
+    const app = await connect({ appName, types: [w.R], asDrawn: true });
+    expect(app.scope.split(" ").sort()).toEqual([`vault:${door().vault}:read`, `vault:${door().vault}:write`]);
+    const check = async (bearer: string) => {
+      const ai = records({ bearer });
+      expect((await ai.get(w.r1)).status).toBe(200);
+      expect((await ai.make({ types: [w.R], body: "from the app" })).status).toBe(201);
+      expect((await ai.get(w.j1)).status).toBe(404);
+      expect(ids(await ai.list({ search: w.word }))).toEqual([]);
+      expect((await ai.make({ types: [w.J], body: "not mine to write" })).status).toBeGreaterThanOrEqual(400);
+      const v = await about(bearer);
+      expect(v.body.grant.types).toEqual({ [w.R]: ALL });
+      return v.body.grant.id as string;
+    };
+    const id = await check(app.access);
+    const next = await form(app.tokenEndpoint, { grant_type: "refresh_token", refresh_token: app.refresh!, client_id: app.clientId });
+    expect(next.status).toBe(200);
+    const rotated: any = await next.json();
+    // the same grant, never a second one
+    expect(await check(rotated.access_token)).toBe(id);
+    const rows = (await list()).body.grants.filter((x: any) => x.app === appName);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id, origin: "door", state: "in_force", types: { [w.R]: ALL } });
+    expect((await rest("admin").get("/grants")).body.grants.filter((g: any) => g.id === id)).toHaveLength(1);
+
+    expect((await end(id)).status).toBe(200);
+    expect((await about(rotated.access_token)).status).toBe(401);
+    expect((await rest("admin").get(`/grants/${enc(id)}`)).body.state).toBe("revoked");
+    const after = await form(app.tokenEndpoint, { grant_type: "refresh_token", refresh_token: rotated.refresh_token, client_id: app.clientId });
+    expect(after.status).toBe(400);
+    expect((await after.json()).error).toBe("invalid_grant");
+  });
+
+  test("the page shows the types; the person may untick one and leave the app at read, and never give more than was asked", async () => {
+    const w = await theWorld();
+    const d = door();
+    const read = `vault:${d.vault}:read`;
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Two types ${runId("a")}`);
+    const page = await consentPage({ clientId, types: `${w.R} ${w.J}` });
+    expect(page.status).toBe(200);
+    for (const t of [w.R, w.J]) expect(page.html).toMatch(new RegExp(`<input[^>]*name="granted_type"[^>]*value="${t}"[^>]*checked`));
+
+    const app = await connect({ appName: "", clientId, types: [w.R, w.J], form: { granted_scope_present: "1", granted_scope: read, granted_type: w.R } });
+    expect(app.scope).toBe(read);
+    const given = await about(app.access);
+    expect(given.body.grant.types).toEqual({ [w.R]: ["read"] });
+    const ai = records({ bearer: app.access });
+    expect((await ai.get(w.r1)).status).toBe(200);
+    expect((await ai.make({ types: [w.R], body: "read only" })).status).toBe(403);
+    expect((await ai.get(w.j1)).status).toBe(404);
+
+    // Nothing ticked, or a type it never asked for: the page comes back, and nothing new reaches the vault.
+    const before = (await list()).body.grants.length;
+    const refused = async (types: string[]) => {
+      if (d.signIn.how !== "cookie") throw new Error("no session");
+      const again = await consentPage({ clientId, types: w.R });
+      const csrf = again.html.match(/name="__csrf"\s+value="([^"]+)"/)![1]!;
+      const body = new URLSearchParams({ ...again.params, __action: "consent", __csrf: csrf, approve: "yes", granted_scope_present: "1", granted_scope: read });
+      for (const t of types) body.append("granted_type", t);
+      return safeFetch(again.authorize, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded", cookie: d.signIn.cookie }, body });
+    };
+    for (const types of [[], [w.R, w.J]]) {
+      const r = await refused(types);
+      expect(r.headers.get("location") ?? "", `granted_type=${types.join(",")}`).not.toContain("code=");
+    }
+    expect((await list()).body.grants.length).toBe(before);
+  });
+
+  test("a held app is asked again every time it asks: no page skipped, no grant filed unseen, and a wider ask is a new Allow", async () => {
+    const w = await theWorld();
+    const appName = `Asks again ${runId("a")}`;
+    const app = await connect({ appName, types: [w.R], asDrawn: true });
+    const grants = async () => (await rest("admin").get("/grants")).body.grants.map((g: any) => `${g.id} ${g.state}`).sort();
+    const before = await grants();
+    for (const types of [w.R, undefined, `${w.R} ${w.J}`]) {
+      const page = await consentPage({ clientId: app.clientId, ...(types === undefined ? {} : { types }) });
+      expect(page.status, `asking ${types ?? "for the whole vault"}`).toBe(200);
+      expect(page.html).toContain('value="consent"');
+    }
+    expect(await grants()).toEqual(before);
+    expect((await about(app.access)).status).toBe(200);
+  });
+
+  test("narrowing an app that had the whole vault ends what it had: its old token and its remembered consent", async () => {
+    const w = await theWorld();
+    const appName = `Was whole ${runId("a")}`;
+    const whole = await connect({ appName });
+    expect((await records({ bearer: whole.access }).get(w.j1)).status).toBe(200);
+    expect("grant" in (await about(whole.access)).body, "an app that asks for no types is whole-vault, as before").toBe(false);
+    const held = await connect({ appName, clientId: whole.clientId, types: [w.R], asDrawn: true });
+    expect((await about(whole.access)).status).toBe(401);
+    const old = await form(whole.tokenEndpoint, { grant_type: "refresh_token", refresh_token: whole.refresh!, client_id: whole.clientId });
+    expect(old.status).toBe(400);
+    expect((await consentPage({ clientId: whole.clientId })).status, "the whole vault again is a page, not a skip").toBe(200);
+    expect((await about(held.access)).status).toBe(200);
+  });
+
+  test("an ask the door can't hold is refused, never widened: no types, a bad name, admin, or the whole account", async () => {
+    const w = await theWorld();
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Bad asks ${runId("a")}`);
+    const v = door().vault;
+    for (const [what, ask] of [
+      ["an empty list", { types: "" }],
+      ["*", { types: "*" }],
+      ["a type twice", { types: `${w.R} ${w.R}` }],
+      ["the root of the built-in types", { types: "parachute" }],
+      ["with admin", { types: w.R, scope: `vault:${v}:read vault:${v}:admin` }],
+      ["with the account", { types: w.R, scope: "account:vaults" }],
+      ["with no vault access", { types: w.R, scope: "" }],
+    ] as const) {
+      const r = await consentPage({ clientId, ...ask });
+      expect(r.status, what).toBe(302);
+      const back = new URL(r.location!);
+      expect(`${back.origin}${back.pathname}`, what).toBe(REDIRECT);
+      expect(back.searchParams.get("error"), what).toMatch(/^invalid_(request|scope)$/);
+    }
+  });
+});
+
+describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", () => {
+  const post = async (page: Awaited<ReturnType<typeof consentPage>>, fields: Record<string, string>) => {
+    const d = door();
+    if (d.signIn.how !== "cookie") throw new Error("no session");
+    const csrf = page.html.match(/name="__csrf"\s+value="([^"]+)"/)![1]!;
+    return safeFetch(page.authorize, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: d.signIn.cookie },
+      body: new URLSearchParams({ ...page.params, __action: "consent", __csrf: csrf, approve: "yes", vault_pick: ":new:", ...fields }),
+    });
+  };
+  const vaults = async () => ((await account("GET", "/account/vaults")).body.vaults as { name: string }[]).map((v) => v.name).sort();
+
+  test("the page offers it; Allow makes an empty vault and gives the app that one; a name in use or not a name makes nothing", async () => {
+    const { as } = await discover();
+    const appName = `Garden ${runId("a")}`;
+    const clientId = await register(as.registration_endpoint, appName);
+    const name = `own-${runId("v")}`;
+    const verifier = randomBytes(32).toString("base64url");
+    const ask = async () => {
+      const page = await consentPage({ clientId, scope: "vault:read vault:write" });
+      page.params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+      return page;
+    };
+    const page = await ask();
+    expect(page.status).toBe(200);
+    expect(page.html).toMatch(/<input[^>]*name="vault_pick"[^>]*value=":new:"/);
+
+    const before = await vaults();
+    for (const bad of [door().vault, "Not A Name", "admin", ""]) {
+      const r = await post(await ask(), { new_vault: bad, granted_scope_present: "1", granted_scope: "vault:read" });
+      expect(r.headers.get("location"), `new_vault=${bad}`).toBeNull();
+      // the page itself, with why, and as the person left it
+      expect(r.status).toBe(400);
+      const again = await r.text();
+      expect(again).toContain('role="alert"');
+      expect(again).toMatch(new RegExp(`<input[^>]*name="new_vault"[^>]*value="${bad}"`));
+      expect(again).toMatch(/<input[^>]*name="granted_scope"[^>]*value="vault:read"[^>]*checked/);
+      expect(again).not.toMatch(/<input[^>]*name="granted_scope"[^>]*value="vault:write"[^>]*checked/);
+    }
+    expect(await vaults()).toEqual(before);
+
+    try {
+      const r = await post(await ask(), { new_vault: name });
+      expect(r.status, (await r.clone().text()).slice(0, 300)).toBe(302);
+      const back = new URL(r.headers.get("location")!);
+      const tok = await form(as.token_endpoint, { grant_type: "authorization_code", code: back.searchParams.get("code")!, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
+      expect(tok.status).toBe(200);
+      const body: any = await tok.json();
+      expect(body.vault).toBe(name);
+      expect(body.scope.split(" ").sort()).toEqual([`vault:${name}:read`, `vault:${name}:write`]);
+      expect(await vaults()).toEqual([...before, name].sort());
+      const first = await safeFetch(`${vaultUrl(name)}/api/notes`, { method: "POST", headers: { authorization: `Bearer ${body.access_token}`, "content-type": "application/json" }, body: JSON.stringify({ content: "the first one" }) });
+      expect(first.status).toBe(201);
+      expect((await about(body.access_token)).status, "and no other vault").toBeGreaterThanOrEqual(401);
+      // a second app can't take that vault by naming it
+      const other = await register(as.registration_endpoint, `Other ${runId("a")}`);
+      const theirs = await post(await consentPage({ clientId: other, scope: "vault:read vault:write" }), { new_vault: name });
+      expect(theirs.headers.get("location") ?? "").not.toContain("code=");
+    } finally {
+      await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
+    }
+  });
+
+  test("an app that asks for types gets a grant in the vault made for it, and the same name again right after is the same vault", async () => {
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Held garden ${runId("a")}`);
+    const name = `own-${runId("v")}`;
+    const before = await vaults();
+    try {
+      for (const round of [1, 2]) {
+        const verifier = randomBytes(32).toString("base64url");
+        const page = await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" });
+        expect(page.status).toBe(200);
+        page.params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+        const r = await post(page, { new_vault: name, granted_type: "plant" });
+        expect(r.status, `round ${round}: ${r.headers.get("location")}`).toBe(302);
+        const code = new URL(r.headers.get("location")!).searchParams.get("code")!;
+        const tok = await form(as.token_endpoint, { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
+        expect(tok.status).toBe(200);
+        const body: any = await tok.json();
+        const v = await reply(await safeFetch(`${vaultUrl(name)}/api/vault`, { headers: { authorization: `Bearer ${body.access_token}` } }));
+        expect(v.status).toBe(200);
+        expect(v.body.grant.types).toEqual({ plant: ALL });
+      }
+      expect(await vaults()).toEqual([...before, name].sort());
+    } finally {
+      await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
+    }
   });
 });

@@ -326,6 +326,7 @@ import {
   handleCreateVault,
   handleDeleteVault,
   handleRenameVault,
+  provisionVault,
 } from "./admin-vaults.ts";
 import { handleApiAccount } from "./api-account-2fa.ts";
 import {
@@ -429,6 +430,7 @@ import { resolveHubIssuer } from "./hub-issuer.ts";
 import { handleNostrLogin } from "./nostr-login.ts";
 import { isLegacyNotesPath, logNotesRedirect, maybeRedirectNotes } from "./notes-redirect.ts";
 import {
+  type OAuthDeps,
   authorizationServerMetadata,
   handleApproveClientPost,
   handleAuthorizeGet,
@@ -2608,6 +2610,17 @@ export function hubFetch(
     };
   };
 
+  // What the consent page and the token endpoint also need (BYOP slice 1): the vault proxy, to file and end the grant of
+  // an app held to types, and a way to make the vault a person names at Allow.
+  const oauthFlowDeps = (req: Request, db: Database, peerAddr: string | null): OAuthDeps => {
+    const o = oauthDeps(req);
+    return {
+      ...o,
+      forward: (fwd) => throughKeyDoor(fwd, () => db, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
+      createVault: (name, ownerUserId) => provisionVault(name, { db, issuer: o.issuer, manifestPath, ownerUserId }),
+    };
+  };
+
   const pushDeps = (req: Request, db: Database): PushRoutesDeps => {
     const o = oauthDeps(req);
     return {
@@ -3588,10 +3601,10 @@ export function hubFetch(
         if (req.method === "GET") {
           // handleAuthorizeGet is sync (returns Response, not Promise<Response>).
           // handleAuthorizePost is async — keep the await on POST only.
-          return applyCorsHeaders(req, handleAuthorizeGet(getDb(), req, oauthDeps(req)));
+          return applyCorsHeaders(req, handleAuthorizeGet(getDb(), req, oauthFlowDeps(req, getDb(), peerAddr)));
         }
         if (req.method === "POST") {
-          return applyCorsHeaders(req, await handleAuthorizePost(getDb(), req, oauthDeps(req)));
+          return applyCorsHeaders(req, await handleAuthorizePost(getDb(), req, oauthFlowDeps(req, getDb(), peerAddr)));
         }
         return applyCorsHeaders(req, new Response("method not allowed", { status: 405 }));
       }
@@ -3613,7 +3626,7 @@ export function hubFetch(
         if (req.method !== "POST") {
           return applyCorsHeaders(req, new Response("method not allowed", { status: 405 }));
         }
-        return applyCorsHeaders(req, await handleToken(getDb(), req, oauthDeps(req)));
+        return applyCorsHeaders(req, await handleToken(getDb(), req, oauthFlowDeps(req, getDb(), peerAddr)));
       }
 
       if (pathname === "/oauth/register") {
@@ -3629,7 +3642,7 @@ export function hubFetch(
         if (req.method !== "POST") {
           return applyCorsHeaders(req, new Response("method not allowed", { status: 405 }));
         }
-        return applyCorsHeaders(req, await handleRevoke(getDb(), req, oauthDeps(req)));
+        return applyCorsHeaders(req, await handleRevoke(getDb(), req, oauthFlowDeps(req, getDb(), peerAddr)));
       }
 
       // RFC 7592 client deregistration: DELETE /oauth/clients/<id> (hub#640).

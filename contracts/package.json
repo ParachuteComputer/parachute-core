@@ -9,6 +9,7 @@
     "build:stock": "bun run harness/build-stock-candidate.ts",
     "build:core": "bun run harness/build-core-candidate.ts",
     "build:previous": "bun run harness/build-previous-core.ts",
+    "build:rollback": "bun run harness/build-previous-core.ts --rollback",
     "candidate": "bun run harness/run-candidate.ts",
     "prism-compat": "bun run harness/prism-compat.ts",
     "npm-package": "bun run harness/npm-package.ts",

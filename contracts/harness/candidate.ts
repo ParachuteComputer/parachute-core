@@ -50,6 +50,9 @@ export interface CandidateInfo {
   /** The release before this one (pins.json previous_core, 0.8), for lifecycle/upgrade: PREVIOUS_CORE_DIR or
    *  .cache/candidate-previous (`bun run build:previous`). */
   previousCoreDir: string;
+  /** The 0.9 a home may be rolled back to (pins.json rollback_core), for lifecycle/narrowed-app: ROLLBACK_CORE_DIR or
+   *  .cache/candidate-rollback (`bun run build:rollback`). */
+  rollbackCoreDir: string;
   profile: CandidateManifest["profile"];
   processModel: CandidateManifest["process_model"];
   sha256: string;
@@ -443,6 +446,7 @@ export function prepareInfo(dir: string, manifest: CandidateManifest, sha256: st
     scratch,
     oldStockDir: resolve(process.env.OLD_STOCK_DIR ?? (manifest.profile === "stock-0.7" ? d : join(import.meta.dir, "..", ".cache", "candidate-stock"))),
     previousCoreDir: resolve(process.env.PREVIOUS_CORE_DIR ?? join(import.meta.dir, "..", ".cache", "candidate-previous")),
+    rollbackCoreDir: resolve(process.env.ROLLBACK_CORE_DIR ?? join(import.meta.dir, "..", ".cache", "candidate-rollback")),
     profile: manifest.profile,
     processModel: manifest.process_model,
     sha256,

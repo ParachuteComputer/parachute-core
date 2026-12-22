@@ -1,0 +1,395 @@
+/**
+ * An app held to types at consent, and a vault made for it at Allow (oauth-narrowed.ts, oauth-handlers.ts): what the
+ * hub does when something is refused or goes wrong, which the black-box suites can't bring about. The vault is a stub
+ * here that keeps the grants it is given; contracts/suites/door/typed-keys.test.ts runs the same flow on the real one.
+ */
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ProvisionVaultResult } from "../admin-vaults.ts";
+import { getClient, registerClient } from "../clients.ts";
+import { CSRF_COOKIE_NAME } from "../csrf.ts";
+import { findGrant, recordGrant } from "../grants.ts";
+import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { setSetting } from "../hub-settings.ts";
+import { findRefreshToken, validateAccessToken } from "../jwt-sign.ts";
+import { type OAuthDeps, handleAuthorizeGet, handleAuthorizePost, handleRevoke, handleToken } from "../oauth-handlers.ts";
+import { typesAskProblem } from "../oauth-narrowed.ts";
+import { CARD_ERRORS, type CardError } from "../oauth-ui.ts";
+import { buildSessionCookie, createSession } from "../sessions.ts";
+import { rotateSigningKey } from "../signing-keys.ts";
+import { createUser, setUserVaults } from "../users.ts";
+import { recordVaultOwner } from "../vault-owners.ts";
+
+const ISSUER = "https://hub.example";
+const HOME = "https://app.example/cb";
+const verifier = randomBytes(32).toString("base64url");
+const challenge = createHash("sha256").update(verifier).digest("base64url");
+
+let dir: string;
+let db: Database;
+let userId: string;
+let cookie: string;
+let vaults: string[];
+/** The stub vault: its grants by `<vault>/<id>`, and what it answers a PUT with. */
+let grants: Map<string, { types: Record<string, string[]>; expires_at: string }>;
+let putStatus: number;
+let created: string[];
+let create: (name: string) => Promise<ProvisionVaultResult>;
+let deps: OAuthDeps;
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "phub-narrowed-"));
+  db = openHubDb(hubDbPath(dir));
+  rotateSigningKey(db);
+  userId = (await createUser(db, "owner", "pw")).id;
+  cookie = `${CSRF_COOKIE_NAME}=t; ${buildSessionCookie(createSession(db, { userId }).id, 86400)}`;
+  vaults = ["default", "work"];
+  grants = new Map();
+  putStatus = 201;
+  created = [];
+  create = async (name) => {
+    if (vaults.includes(name)) return { ok: true, created: false, entry: {} as never, createJson: null };
+    vaults.push(name);
+    created.push(name);
+    recordVaultOwner(db, name, userId);
+    return { ok: true, created: true, entry: {} as never, createJson: null };
+  };
+  deps = {
+    issuer: ISSUER,
+    loadServicesManifest: () => ({
+      services: [{ name: "parachute-vault", port: 1940, paths: vaults.map((v) => `/vault/${v}`), health: "/health", version: "0.9.0" }],
+    }),
+    forward: async (req) => {
+      const m = /^\/vault\/([^/]+)\/api\/grants\/([^/]+)$/.exec(new URL(req.url).pathname);
+      if (!m) return undefined;
+      const at = `${m[1]}/${m[2]}`;
+      if (req.method === "DELETE") return new Response(null, { status: grants.delete(at) ? 200 : 404 });
+      if (putStatus === 201) grants.set(at, (await req.json()) as never);
+      return Response.json({}, { status: putStatus });
+    },
+    createVault: (name) => create(name),
+  };
+});
+afterEach(() => {
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const app = (name = "Reader") => registerClient(db, { redirectUris: [HOME], clientName: name }).client.clientId;
+const asks = (clientId: string, over: Record<string, string> = {}) => ({
+  client_id: clientId,
+  redirect_uri: HOME,
+  response_type: "code",
+  scope: "vault:read vault:write",
+  code_challenge: challenge,
+  code_challenge_method: "S256",
+  state: "s",
+  ...over,
+});
+const get = (params: Record<string, string>) =>
+  handleAuthorizeGet(db, new Request(`${ISSUER}/oauth/authorize?${new URLSearchParams(params)}`, { headers: { cookie } }), deps);
+const allow = (params: Record<string, string>, form: [string, string][]) =>
+  handleAuthorizePost(
+    db,
+    new Request(`${ISSUER}/oauth/authorize`, {
+      method: "POST",
+      body: new URLSearchParams([...Object.entries(params), ["__action", "consent"], ["__csrf", "t"], ["approve", "yes"], ...form]),
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie, origin: ISSUER },
+    }),
+    deps,
+  );
+const token = (fields: Record<string, string>) => handleToken(db, new Request(`${ISSUER}/oauth/token`, { method: "POST", body: new URLSearchParams(fields) }), deps);
+const redeem = async (clientId: string, res: Response) => {
+  const code = new URL(res.headers.get("location") ?? "").searchParams.get("code") ?? "";
+  const got = await token({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: HOME, code_verifier: verifier });
+  return { status: got.status, body: (await got.json()) as { access_token: string; refresh_token: string; scope: string } };
+};
+const back = (res: Response) => new URL(res.headers.get("location") ?? "", ISSUER);
+/** The page came back in answer to the Allow, saying this. */
+const saysAgain = async (res: Response, why: CardError): Promise<string> => {
+  expect(res.status).toBe(400);
+  const html = await res.text();
+  expect(html).toContain(`role="alert">${CARD_ERRORS[why]}`);
+  return html;
+};
+const box = (html: string, name: string, value: string) => new RegExp(`name="${name}" value="${value}"( checked)?`).exec(html)?.[1] === " checked";
+/** Nothing granted: no code, no token, no remembered consent. */
+const nothingKept = (clientId: string) => {
+  expect(db.prepare("SELECT count(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
+  expect(db.prepare("SELECT count(*) AS n FROM tokens WHERE client_id = ?").get(clientId)).toEqual({ n: 0 });
+  expect(findGrant(db, userId, clientId)).toBeNull();
+};
+const WORK: [string, string][] = [["vault_pick", "work"], ["granted_type", "task"]];
+
+describe("what an app may ask to be held to", () => {
+  const RW = ["vault:read", "vault:write"];
+  test("type names on one vault's read and write", () => {
+    expect(typesAskProblem("task project/note", RW)).toBeNull();
+    expect(typesAskProblem("task", ["vault:work:read"])).toBeNull();
+  });
+  test.each([
+    ["nothing named", "  ", RW],
+    ["the same twice", "task task", RW],
+    ["every type", "task *", RW],
+    ["a name that isn't printable", "ta\u0007sk", RW],
+    ["admin beside them", "task", ["vault:read", "vault:admin"]],
+    ["the whole account beside them", "task", ["vault:read", "account:vaults:read"]],
+    ["two vaults", "task", ["vault:work:read", "vault:default:read"]],
+    ["no vault at all", "task", ["profile"]],
+    ["too many", Array.from({ length: 65 }, (_, i) => `t${i}`).join(" "), RW],
+  ])("%s is refused, never widened", (_why, types, scopes) => {
+    expect(typesAskProblem(types, scopes)).toBeString();
+  });
+});
+
+describe("Allow, for an app held to types", () => {
+  test("files the types left ticked at the vault, for the picked level, and the token carries only the grant's id", async () => {
+    const id = app();
+    const got = await redeem(id, await allow(asks(id, { types: "task project", scope: "vault:read" }), WORK));
+    expect(got.status).toBe(200);
+    const at = [...grants.keys()][0] as string;
+    expect(grants.get(at)?.types).toEqual({ task: ["read"] });
+    const { payload } = await validateAccessToken(db, got.body.access_token, ISSUER);
+    expect(`work/${(payload.permissions as { grant: string }).grant}`).toBe(at);
+    expect(payload.scope).toBe("vault:work:read");
+    // a 0.9 hub looks for the bare hash; the row isn't under it
+    const row = db.prepare("SELECT refresh_token_hash AS h FROM tokens WHERE client_id = ?").get(id) as { h: string };
+    expect(row.h).not.toBe(createHash("sha256").update(got.body.refresh_token).digest("hex"));
+  });
+
+  test.each([401, 404, 500])("a vault that answers %i to the grant leaves nothing granted, and the page says so", async (status) => {
+    const id = app();
+    putStatus = status;
+    const res = await allow(asks(id, { types: "task" }), WORK);
+    await saysAgain(res, "grant_failed");
+    nothingKept(id);
+  });
+
+  test("a vault name still reserved after a rename brings the page back too", async () => {
+    const id = app();
+    setSetting(db, "vault_rename_reserved:work" as never, new Date(Date.now() + 60_000).toISOString());
+    await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed");
+    nothingKept(id);
+  });
+
+  test("an app unapproved while its Allow was running isn't approved again by the page", async () => {
+    const id = app();
+    const forward = deps.forward;
+    deps.forward = async (req) => {
+      if (req.method === "PUT") db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id);
+      return forward?.(req);
+    };
+    expect((await allow(asks(id, { types: "task" }), WORK)).status).toBe(403);
+    expect(getClient(db, id)?.status).toBe("pending");
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test("a type the vault itself won't grant comes back as that", async () => {
+    putStatus = 400;
+    await saysAgain(await allow(asks(app(), { types: "task" }), WORK), "types_refused");
+  });
+
+  test("a type the app didn't ask for is refused; none ticked asks again", async () => {
+    const id = app();
+    expect((await allow(asks(id, { types: "task" }), [["vault_pick", "work"], ["granted_type", "diary"]])).status).toBe(400);
+    await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "work"]]), "types_none");
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test("access asked beside the types can't ride in on the form", async () => {
+    const id = app();
+    const res = await allow(asks(id, { types: "task" }), [...WORK, ["extra_scope", "vault:admin"]]);
+    expect(res.status).toBe(400);
+    expect(grants.size).toBe(0);
+  });
+
+  test("the whole vault it held before ends: tokens, remembered consent, and the like-named app's consent", async () => {
+    const id = app();
+    const twin = app();
+    const whole = await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+    recordGrant(db, userId, twin, ["vault:work:read"]);
+    expect(findGrant(db, userId, id)).not.toBeNull();
+
+    await redeem(id, await allow(asks(id, { types: "task" }), WORK));
+    expect((await token({ grant_type: "refresh_token", refresh_token: whole.body.refresh_token, client_id: id })).status).toBe(400);
+    expect(findGrant(db, userId, id)).toBeNull();
+    expect(findGrant(db, userId, twin)).toBeNull();
+  });
+
+  test("its refresh keeps what is stored beside it to the letter; text that isn't a claim mints nothing", async () => {
+    const id = app();
+    const first = await redeem(id, await allow(asks(id, { types: "task" }), WORK));
+    const grant = [...grants.keys()][0]?.split("/")[1];
+    const later = `{"grant":"${grant}", "paths":["/a"]}`;
+    db.prepare("UPDATE tokens SET permissions = ? WHERE client_id = ? AND refresh_token_hash IS NOT NULL").run(later, id);
+    const res = await token({ grant_type: "refresh_token", refresh_token: first.body.refresh_token, client_id: id });
+    const next = (await res.json()) as { access_token: string; refresh_token: string };
+    expect((await validateAccessToken(db, next.access_token, ISSUER)).payload.permissions).toEqual({ grant, paths: ["/a"] });
+    expect(findRefreshToken(db, next.refresh_token)?.permissions).toBe(later);
+
+    db.prepare("UPDATE tokens SET permissions = '[]' WHERE client_id = ? AND refresh_token_hash IS NOT NULL").run(id);
+    expect((await token({ grant_type: "refresh_token", refresh_token: next.refresh_token, client_id: id })).status).toBe(400);
+  });
+
+  test("giving the token back ends the grant at the vault", async () => {
+    const id = app();
+    const got = await redeem(id, await allow(asks(id, { types: "task" }), WORK));
+    expect(grants.size).toBe(1);
+    await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+    expect(grants.size).toBe(0);
+  });
+
+  test("a code nobody redeemed: its grant is taken away at the next Allow, and a redeemed one's stays", async () => {
+    const id = app();
+    await allow(asks(id, { types: "task" }), WORK);
+    const left = [...grants.keys()][0] as string;
+    const other = app("Other");
+    await redeem(other, await allow(asks(other, { types: "task" }), WORK));
+    const kept = [...grants.keys()][1] as string;
+    db.prepare("UPDATE auth_codes SET expires_at = '2020-01-01T00:00:00.000Z'").run();
+    await allow(asks(app("Third"), { types: "task" }), WORK);
+    expect(grants.has(left)).toBe(false);
+    expect(grants.has(kept)).toBe(true);
+  });
+
+  test("a member can hold an app to types on a vault they have, and not past their role", async () => {
+    const bob = (await createUser(db, "bob", "pw", { allowMulti: true })).id;
+    setUserVaults(db, bob, ["work"]);
+    cookie = `${CSRF_COOKIE_NAME}=t; ${buildSessionCookie(createSession(db, { userId: bob }).id, 86400)}`;
+    const id = app();
+    expect((await allow(asks(id, { types: "task" }), [["vault_pick", "default"], ["granted_type", "task"]])).headers.get("location") ?? "").not.toContain("code=");
+    expect(grants.size).toBe(0);
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), WORK))).status).toBe(200);
+    // making a vault is the owner's
+    expect((await allow(asks(id), [["vault_pick", ":new:"], ["new_vault", "bobs"]])).status).toBe(403);
+    expect(created).toEqual([]);
+  });
+});
+
+describe("a vault of the app's own, made at Allow", () => {
+  const NEW = (name: string): [string, string][] => [["vault_pick", ":new:"], ["new_vault", name], ["granted_type", "task"]];
+
+  test.each([
+    ["an existing vault's name", "work", "vault_taken"],
+    ["a name with a slash", "a/../b", "vault_name"],
+    ["capitals", "Work", "vault_name"],
+    ["no name", " ", "vault_name"],
+  ] as [string, string, CardError][])("%s: nothing is made or granted, and the page keeps what was typed", async (_why, name, card) => {
+    const id = app();
+    const res = await allow(asks(id, { types: "task" }), NEW(name));
+    expect(await saysAgain(res, card)).toContain(`name="new_vault" value="${name}"`);
+    expect(created).toEqual([]);
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test.each([
+    ["refuses", async (): Promise<ProvisionVaultResult> => ({ ok: false, status: 500, message: "disk full" })],
+    ["throws", async (): Promise<ProvisionVaultResult> => Promise.reject(new Error("no vault running"))],
+  ])("a making that %s grants nothing, with or without types", async (_how, broken) => {
+    create = broken;
+    const id = app();
+    for (const over of [{ types: "task" }, {}] as Record<string, string>[]) {
+      await saysAgain(await allow(asks(id, over), NEW("fresh")), "vault_failed");
+    }
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test("an app unapproved while its vault was being made gets no code", async () => {
+    const id = app();
+    const made = create;
+    create = (name) => (db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id), made(name));
+    expect((await allow(asks(id), NEW("fresh"))).status).toBe(403);
+    nothingKept(id);
+  });
+
+  test("pressed twice, one vault is made and both answers are for it", async () => {
+    const id = app();
+    const both = await Promise.all([allow(asks(id, { types: "task" }), NEW("fresh")), allow(asks(id, { types: "task" }), NEW("fresh"))]);
+    expect(both.map((r) => r.status)).toEqual([302, 302]);
+    expect(created).toEqual(["fresh"]);
+    const redeemed = await Promise.all(both.map((r) => redeem(id, r)));
+    expect(redeemed.some((r) => r.status === 200)).toBe(true);
+    for (const r of redeemed.filter((x) => x.status === 200)) expect(r.body.scope).toBe("vault:fresh:read vault:fresh:write");
+  });
+
+  test("made, but the vault didn't take the grant: Allow again uses the vault just made", async () => {
+    const id = app();
+    putStatus = 503;
+    const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
+    await saysAgain(res, "grant_failed");
+    nothingKept(id);
+    putStatus = 201;
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    expect(created).toEqual(["fresh"]);
+    // another app can't take it by naming it
+    await saysAgain(await allow(asks(app("Other"), { types: "task" }), NEW("fresh")), "vault_taken");
+  });
+});
+
+describe("the page", () => {
+  test("drawn again, it keeps what the person unticked and picked", async () => {
+    const id = app();
+    const left: [string, string][] = [["granted_scope_present", "1"], ["granted_scope", "vault:read"], ["granted_type", "task"]];
+    const html = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", ":new:"], ["new_vault", "work"], ...left]), "vault_taken");
+    expect([box(html, "granted_type", "task"), box(html, "granted_type", "diary")]).toEqual([true, false]);
+    expect([box(html, "granted_scope", "vault:read"), box(html, "granted_scope", "vault:write")]).toEqual([true, false]);
+    // none ticked comes back none ticked, as the message says
+    const none = await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "work"]]), "types_none");
+    expect(box(none, "granted_type", "task")).toBe(false);
+    // access added beyond the ask stays ticked
+    const added: [string, string][] = [["vault_pick", ":new:"], ["new_vault", "work"], ["granted_scope_present", "1"], ["granted_scope", "vault:write"], ["extra_scope", "account:self:admin"]];
+    const more = await saysAgain(await allow(asks(id), added), "vault_taken");
+    expect(box(more, "extra_scope", "account:self:admin")).toBe(true);
+    expect(box(more, "granted_scope", "vault:read")).toBe(false);
+    // so does a scope the hub has no words for, left off
+    const odd = await saysAgain(await allow(asks(id, { scope: "vault:read odd:thing" }), [["vault_pick", ":new:"], ["new_vault", "work"], ["granted_scope_present", "1"], ["granted_scope", "vault:read"]]), "vault_taken");
+    expect(box(odd, "granted_scope", "odd:thing")).toBe(false);
+    putStatus = 500;
+    const again = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", "work"], ...left]), "grant_failed");
+    expect([box(again, "vault_pick", "work"), box(again, "vault_pick", "default")]).toEqual([true, false]);
+  });
+
+  test("an app can't pick the vault or show an error through its link", async () => {
+    const html = await get(asks(app(), { types: "task", picked: "work", new_vault: "mine", card: "grant_failed" })).text();
+    expect(html).not.toContain('role="alert"');
+    expect(html).not.toContain('value="mine"');
+    expect(box(html, "vault_pick", "work")).toBe(false);
+  });
+
+  test("Parachute's own app isn't held to types, so a link can't take its standing away; another app called Notes may be", () => {
+    const notes = (sameHub: boolean) => registerClient(db, { redirectUris: [HOME], clientName: "Notes", sameHub }).client.clientId;
+    expect(back(get(asks(notes(true), { types: "task" }))).searchParams.get("error")).toBe("invalid_request");
+    expect(get(asks(notes(false), { types: "task" })).status).toBe(200);
+    const own = registerClient(db, { redirectUris: ["http://127.0.0.1/cb"], clientName: "Parachute", sameHub: true }).client.clientId;
+    expect(back(get({ ...asks(own, { types: "task" }), redirect_uri: "http://127.0.0.1/cb" })).searchParams.get("error")).toBe("invalid_request");
+  });
+
+  test("shows the types, escaped, even where the app would be let in without asking", async () => {
+    const id = app();
+    await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+    const named = asks(id, { scope: "vault:work:read" });
+    expect(get(named).status).toBe(302); // no types: let in, as before
+    db.prepare("UPDATE clients SET same_hub = 1 WHERE client_id = ?").run(id);
+    const res = get({ ...named, types: `task <img/src=x>` });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('name="granted_type" value="task"');
+    expect(html).not.toContain("<img/src=x>");
+    expect(html).not.toContain("whole vault");
+  });
+
+  test("an ask it can't hold goes back to the app as an error, before the app is approved", () => {
+    const id = registerClient(db, { redirectUris: [HOME], clientName: "Wide", status: "pending" }).client.clientId;
+    const res = get(asks(id, { types: "task", scope: "vault:read vault:admin" }));
+    expect(back(res).searchParams.get("error")).toBe("invalid_request");
+    expect(getClient(db, id)?.status).toBe("pending");
+  });
+});

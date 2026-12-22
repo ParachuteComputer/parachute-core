@@ -991,6 +991,7 @@ export function migrate(db: Database): void {
   // T-751 Step 6: resumable person-erasure marker table. Additive, keeps schema 24 so code-only rollbacks work.
   ensureErasures(db);
   ensureVaultOwners(db);
+  ensureNarrowedApps(db);
 }
 
 /**
@@ -1198,5 +1199,32 @@ export function ensureVaultOwners(db: Database): void {
       );
       CREATE INDEX IF NOT EXISTS vault_owners_owner ON vault_owners (owner_user_id);
     `);
+  }).immediate();
+}
+
+/**
+ * Apps held to types at consent, and vaults made for an app at Allow (BYOP slice 1; oauth-narrowed.ts,
+ * vault-owners.ts). Not a numbered migration, for the same reason as `keys`: nullable columns an older hub ignores, and
+ * hub.db keeps schema 24 so code-only rollbacks still open it. What an older hub does with such rows is held by
+ * contracts/suites/lifecycle/narrowed-app.test.ts.
+ *
+ *   auth_codes.permissions        the `permissions` claim the code's tokens will carry, as text
+ *   auth_codes.grant_types        JSON array of the types, for the app's key
+ *   vault_owners.made_for_client  the client_id whose Allow made this vault
+ *
+ * Idempotent at every open: checked with a read, then the write lock (IMMEDIATE), as `ensureKeys` does.
+ */
+export function ensureNarrowedApps(db: Database): void {
+  const missing = () =>
+    (
+      [
+        ["auth_codes", "permissions"],
+        ["auth_codes", "grant_types"],
+        ["vault_owners", "made_for_client"],
+      ] as const
+    ).filter(([table, col]) => !(db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col));
+  if (missing().length === 0) return;
+  db.transaction(() => {
+    for (const [table, col] of missing()) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
   }).immediate();
 }
