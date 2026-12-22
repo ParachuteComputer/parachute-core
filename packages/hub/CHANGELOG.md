@@ -16,6 +16,19 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   The "Linked …" notice also clears when you unlink. What a key can do is unchanged. **If you linked someone else's key or an agent's because
   of the old text, unlink it.**
 
+### Added (an app held to some types at consent, and a vault of its own; hub.db stays at 24)
+- `GET /oauth/authorize` takes `types` (type names separated by spaces) beside `vault:read` / `vault:write` of one
+  vault. The consent page lists them, the person may untick some, and Allow files a door grant at the vault
+  (`permissions.grant`), as a key made with `types` has. `invalid_request` when it can't be held: no type, a bad or
+  repeated one, a type of Parachute's own, or any other scope beside it. A request without `types` is answered as before.
+- Such an app is always shown the page; no consent is remembered for it, and what it held in that vault before ends.
+  Its refresh rows and codes are kept in a form 0.9.1 and earlier can't mint from, so going back never gives it the
+  whole vault. `POST /oauth/revoke` ends the grant at the vault too.
+- The consent page's vault picker offers the hub's owner a new vault for the app. It is made before anything is
+  granted; a name in use, a bad name or a failure brings the page back with the reason and grants nothing.
+- Three nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
+  `vault_owners.made_for_client`. Older releases ignore them.
+
 ### Changed (shared-vault invites: "Read & write" no longer hides admin)
 - An invite to an existing vault (`POST /api/invites` with `provision_vault: false`) now defaults to `role: "member"`
   (read and write, no admin) instead of `"write"`, which carries admin (`vaultVerbsForRole`). `"member"` joins

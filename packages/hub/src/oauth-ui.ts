@@ -501,7 +501,7 @@ export function renderConsent(props: ConsentViewProps): string {
             }
             return levelsDecide(wire)
               ? `${renderScopeRow(wire, displayed, false)}<input type="hidden" name="granted_scope" value="${escapeHtml(wire)}" />`
-              : renderScopeRow(wire, displayed);
+              : renderScopeRow(wire, displayed, true, !!types);
           })
           .join("\n");
   // 0.9.1 (SPEC §3.4): a vault grant reaches the whole vault at its level, and what the app reads leaves the box.
@@ -727,10 +727,10 @@ function renderTypes({ names, until }: { names: readonly string[]; until: Date }
   return `
         <section class="vault-picker reaches">
           <h2 class="scopes-title">What it reaches</h2>
-          <p class="picker-help">Only records of these types, and types under them. Nothing else in the vault.</p>
+          <p class="picker-help">Only records of these types and the types under them.</p>
           <div class="vault-options">${rows}
           </div>
-          <p class="picker-help reaches-until">Until ${day}, or when you end it under who reaches this vault.</p>
+          <p class="picker-help reaches-until">Until ${day}, or sooner if you end it.</p>
         </section>`;
 }
 
@@ -744,7 +744,7 @@ function renderNewVaultOption(v: NonNullable<VaultPicker["newVault"]>, checked: 
             <label class="new-vault-name">
               <span class="field-label">Name</span>
               <input type="text" name="new_vault" value="${escapeHtml(v.name)}" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" />
-              <span class="picker-help">Made empty when you approve. It holds only what is put there.</span>
+              <span class="picker-help">Made empty when you approve.</span>
             </label>`;
 }
 
@@ -1336,7 +1336,7 @@ function renderUngrantableScopeRow(displayScope: string, reason: string): string
  * missed it by omitting `displayVault`, so no substitution occurred and the two
  * forms happened to coincide.
  */
-function renderScopeRow(scope: string, displayScope: string = scope, interactive = true): string {
+function renderScopeRow(scope: string, displayScope: string = scope, interactive = true, heldToTypes = false): string {
   // Special-case the `<TBD>` placeholder substituted by `canonicalConsentScope`
   // when the consent picker hasn't bound a vault yet — `explainScope` doesn't
   // match it because `<` / `>` aren't in the vault-name charset, but the
@@ -1363,6 +1363,12 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
       ${name}
     </li>`;
   }
+  // An app held to types reads and changes those, never "the whole vault" the scope alone says.
+  const label = !heldToTypes
+    ? explanation.label
+    : explanation.level === "write"
+      ? "Read, create, change and delete records of the types below."
+      : "Read records of the types below.";
   const risk = riskForExplanation(explanation);
   // Two classes: `scope-<level>` keeps every existing style working, and
   // `risk-<tier>` carries the colour. They're separate because a scope's verb
@@ -1407,7 +1413,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
             ${scopeHeading}
             ${badge}
           </span>
-          <span class="scope-label">${escapeHtml(explanation.label)}</span>
+          <span class="scope-label">${escapeHtml(label)}</span>
           ${riskNote}
           ${pendingNote}
         </span>

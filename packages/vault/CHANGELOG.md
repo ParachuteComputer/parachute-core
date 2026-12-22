@@ -6,6 +6,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (`grant` on `GET /api/vault`; no schema change)
+- A caller under a grant gets `grant: {id, types, deny, expires_at}`: its own, and no one else's. A whole-vault caller
+  gets no `grant` field. In core, a door passes it as `handleVault`'s `opts.grantId`.
+
 ### Security (T-685 round 5b: tag-scoped keys read no history; no schema change)
 - REST `GET /notes|records/:id/versions`, `/versions/:ix`, `/imports/:ix` and `POST /restore` answer
   `403 {error_type: "tag_scope_violation", message, hint, scoped_tags}` when `tagScope.allowed` is set and no grant or

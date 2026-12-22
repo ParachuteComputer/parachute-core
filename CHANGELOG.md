@@ -6,6 +6,17 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: an app may ask for some types only, or get a vault of its own (BYOP slice 1; no schema change)
+
+- **An app can ask to be held to some types when it connects** (`types=task project` on the authorize request). The
+  consent page lists them, you may untick some or leave it at read, and after Allow it sees and changes those types
+  and nothing else, for a year or until you end it in the list of who reaches the vault. An app that doesn't ask is
+  answered as before.
+- **You can give an app a new vault at Allow.** Where the page asks which vault, the hub's owner may name a new one.
+- `GET /vault/<name>/api/vault` tells an app what it was given: `grant: {id, types, deny, expires_at}`, absent for one
+  with the whole vault.
+- **Going back to 0.9.1** gives such an app nothing: it is locked out until you go forward again or allow it anew.
+
 ## Unreleased: a tag-scoped key reads no history; clearer HTTP, CLI and doctor answers (T-685 round 5b; no schema change) [#319]
 
 - **A key limited to some tags can no longer read or restore a record's earlier versions.** Versions don't record the
