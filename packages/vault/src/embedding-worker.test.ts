@@ -312,6 +312,51 @@ describe("EmbeddingWorker.sweepOnce", () => {
   });
 });
 
+describe("a provider that is failing (an outside server that is down)", () => {
+  /** A provider that reports what its last embed did, as external-api does. */
+  class OutsideProvider extends FakeProvider {
+    down = true;
+    last: string | undefined;
+    override async embed(input: EmbedInput): Promise<EmbedResult> {
+      this.calls.push([...input.texts]);
+      this.last = this.down ? "connection refused" : undefined;
+      if (this.down) throw new Error("connection refused");
+      return { vectors: input.texts.map(() => new Float32Array([1, 0, 0, 0])), model: this.model, dims: 4 };
+    }
+    async warm(): Promise<ProviderAvailability> {
+      try {
+        await this.embed({ texts: ["probe"] });
+        return { ok: true };
+      } catch {
+        return { ok: false, reason: this.last };
+      }
+    }
+    failing() {
+      return this.last;
+    }
+  }
+
+  it("the sweep asks it once with a probe, not once per waiting record, and picks up by itself when it is back", async () => {
+    const p = new OutsideProvider();
+    const w = new EmbeddingWorker({ provider: p, vaultList: () => ["default"], getStore: () => store, logger: silentLogger });
+    const a = await store.createNote("one", { path: "a" });
+    await store.createNote("two", { path: "b" });
+    await p.warm(); // what start() does
+    p.calls = [];
+    expect((await w.sweepOnce()).processed).toBe(0);
+    expect(p.calls).toEqual([["probe"]]);
+
+    p.down = false;
+    expect((await w.sweepOnce()).processed).toBe(2);
+    expect(p.failing()).toBeUndefined();
+    expect(getNoteVectorRows(db, a.id).length).toBe(1);
+
+    p.calls = [];
+    await w.sweepOnce(); // working and nothing waiting: no probe
+    expect(p.calls).toEqual([]);
+  });
+});
+
 describe("registerEmbeddingHook", () => {
   it("kicks the worker on note created/updated via the HookRegistry", async () => {
     const hooks = new HookRegistry({ concurrency: 4, logger: silentLogger });

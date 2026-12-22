@@ -17,6 +17,10 @@ the wire-level detail.
   made keep answering as they did, and each record gets its name in the next time it is saved. There is no bulk
   re-embed, so upgrading costs no model time. Going back to 0.9.1 is safe too: it embeds a record from its body again
   when that record is next saved.
+- **`/health` tells the truth about an outside embeddings server.** With `EMBEDDING_API_URL` set, `embeddings.state` said
+  `ready` even when nothing answered there, and searches by meaning failed. Now it is `loading` until the server has
+  embedded one word, asked at start; `failing` when it can't, with the reason in `/vault/<name>/api/health` and the
+  vault's info; and `ready` again within about 30 seconds of the server coming back, with no restart.
 - **A hit found by meaning says how close it is.** `similarity` (cosine, -1 to 1) is on the hits of a meaning search and
   of a hybrid one, over HTTP and MCP. Hybrid's `score` is made from ranks, so it said nothing about how good the best
   hit was. There is no "no strong match" warning yet: where to draw that line depends on the embedding model.

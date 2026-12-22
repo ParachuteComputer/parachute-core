@@ -64,6 +64,8 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   private readonly apiKey: string | undefined;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  /** What the last embed did. The server is outside this process, so nothing else says whether it works. */
+  private last: { ok: boolean; reason?: string } | undefined;
 
   constructor(opts: ExternalApiEmbeddingProviderOpts) {
     this.url = opts.url?.trim() ? opts.url.trim().replace(/\/$/, "") : undefined;
@@ -77,7 +79,9 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   /**
    * Availability is purely "is a URL configured" — no network round-trip
    * (mirrors `ScribeHttpProvider.available()`; the capability flag reads
-   * this on every `GET /api/vault`, so it must stay cheap).
+   * this on every `GET /api/vault`, so it must stay cheap). It stays ok while
+   * the server is down, so a search or an embed still tries it; `loading()`
+   * and `failing()` say whether it works.
    */
   async available(): Promise<ProviderAvailability> {
     if (!this.url) {
@@ -90,15 +94,48 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
     return { ok: true };
   }
 
+  /** Embed one word now, so a server that is down or refuses us is known before any record or question needs it. */
+  async warm(): Promise<ProviderAvailability> {
+    try {
+      await this.embed({ texts: ["hello"] });
+      return { ok: true };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.last = { ok: false, reason }; // even a 400: a server that refuses one word can't embed
+      return { ok: false, reason };
+    }
+  }
+
+  /** True until an embed has worked or failed: a server nobody has asked yet is not "ready". */
+  loading(): boolean {
+    return this.last === undefined;
+  }
+
+  /** Why the last embed failed; undefined once one works. */
+  failing(): string | undefined {
+    return this.last?.ok === false ? this.last.reason : undefined;
+  }
+
   async embed(input: EmbedInput): Promise<EmbedResult> {
+    if (this.url && input.texts.length === 0) return { vectors: [], model: this.model, dims: this.dims };
+    try {
+      const result = await this.request(input);
+      this.last = { ok: true };
+      return result;
+    } catch (err) {
+      // 400, 413 and 422 are about this text (too long, say), not about the server.
+      const aboutTheText = err instanceof EmbeddingError && [400, 413, 422].includes(err.httpStatus ?? 0);
+      if (!aboutTheText) this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      throw err;
+    }
+  }
+
+  private async request(input: EmbedInput): Promise<EmbedResult> {
     if (!this.url) {
       throw new EmbeddingError("no embedding API URL configured", {
         code: "missing_provider",
         retriable: false,
       });
-    }
-    if (input.texts.length === 0) {
-      return { vectors: [], model: this.model, dims: this.dims };
     }
 
     const controller = new AbortController();
@@ -137,6 +174,7 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
           `embedding API returned ${vectors.length} vector(s) for ${input.texts.length} input text(s)`,
         );
       }
+      if (vectors.some((v) => v.length === 0)) throw new Error("embedding API returned an empty vector");
       if (vectors[0]) this.dims = vectors[0].length;
       return { vectors, model: this.model, dims: this.dims };
     } finally {

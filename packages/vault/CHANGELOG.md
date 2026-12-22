@@ -13,6 +13,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   another folder doesn't. A record with no path, and one with a blank body, are as before.
   New in core for other hosts' drains: `chunkNoteForEmbedding` (`embedding/chunker.ts`).
 
+### Fixed (an outside embeddings server; no schema change)
+- `external-api` (`EMBEDDING_API_URL`): `embeddings` on `/health`, `/vault/<name>/api/health` and `GET /api/vault` was
+  `{enabled: true, state: "ready"}` whenever a URL was set. The state now follows the last embed: `loading` before the first,
+  `failing` (`enabled: false`, `error` for a caller with a pass) after one fails, `ready` after one works. The start embeds
+  one word; while failing, the 30 s sweep asks again with one word before it tries waiting records. A 400, 413 or 422
+  for a record's text doesn't count against the server. `available()` is unchanged, so searches still try.
+
 ### Added (search rows; no schema change)
 - `similarity` (cosine of the best section, -1 to 1) on hits found by meaning: `semantic`, and `search_mode: "hybrid"` (also
   when auto picks it), REST and MCP. Absent on a hit only the keyword arm found. `score` is unchanged.

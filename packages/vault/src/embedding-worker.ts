@@ -174,6 +174,12 @@ export class EmbeddingWorker {
   private async sweepVaults(provider: EmbeddingProvider): Promise<{ processed: number; vaults: number }> {
     let processed = 0;
     const vaults = this.vaultList();
+    // An outside server that was down: ask it once, with one word, before trying every waiting record. This is also how
+    // /health learns that it is back when nobody writes or searches.
+    if (provider.failing?.() !== undefined && provider.warm) {
+      if (!(await provider.warm()).ok) return { processed, vaults: vaults.length };
+      this.logger.log?.(`[embedding] ${provider.name} (${provider.model}) is answering again`);
+    }
     for (const vaultName of vaults) {
       if (this.stopped) break;
       const store = this.getStore(vaultName);
@@ -190,8 +196,8 @@ export class EmbeddingWorker {
   }
 
   /**
-   * Start the recurring sweep. No-op if already started. With a provider that loads a model, the model is loaded now
-   * (in the background), so a model that can't load is said once, loudly, at start, and /health says "failing"
+   * Start the recurring sweep. No-op if already started. A provider that loads a model, or asks an outside server, does
+   * it once now (in the background), so one that can't is said once, loudly, at start, and /health says "failing"
    * before any note is written (T-418), rather than one quiet log line per note.
    */
   start(): void {
