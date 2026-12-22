@@ -23,7 +23,7 @@ export interface ParachuteRecord {
 export interface Patch {
   body?: string;
   fields?: Record<string, unknown>;
-  /** All the tags it should have afterwards: one left out is taken off. Types aren't tags, and stay. */
+  /** All the tags it should have afterwards: one left out is taken off. The record's types stay. */
   tags?: string[];
 }
 
@@ -436,11 +436,6 @@ export class Session {
     return [...this.collections].some((c) => c.covers(r));
   }
 
-  /** Whether the app keeps records of a type by this name. */
-  isType(name: string): boolean {
-    return [...this.collections].some((c) => c.names(name));
-  }
-
   /** Tell every collection a record changed. */
   changed(): void {
     for (const c of this.collections) c.emit();
@@ -456,9 +451,6 @@ async function errorOf(r: Response): Promise<string | undefined> {
   }
 }
 
-/** The tags that aren't types: a live frame, and a copy cached from one by an earlier version, name both in `tags`. */
-const plainTags = (r: Pick<ParachuteRecord, "tags" | "types">) => r.tags.filter((t) => !r.types?.includes(t));
-
 /** The vault's record (or the socket's note, whose `tags` name its types too) in the record words. */
 export function normalize(raw: any): ParachuteRecord {
   const r: ParachuteRecord = {
@@ -466,7 +458,7 @@ export function normalize(raw: any): ParachuteRecord {
     path: raw.path,
     body: raw.body ?? raw.content,
     fields: raw.fields ?? raw.metadata ?? {},
-    tags: plainTags({ tags: raw.tags ?? [], types: raw.types }),
+    tags: (raw.tags ?? []).filter((t: string) => !raw.types?.includes(t)),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -482,14 +474,14 @@ const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** What the vault must change for an app that `saw` some tags and wants `to`. As `{add, remove}`: the vault ignores a
- *  plain list on a PATCH, and answers 200. Names are compared as it stores them, without a leading "#". A tag there that
- *  the app never saw stays, and so do the types. */
+/** What the vault must change for an app that `saw` some tags and wants `to`, given the record as it is `now`. As
+ *  `{add, remove}`: the vault ignores a plain list on a PATCH, and answers 200. Names are compared as it stores them,
+ *  without a leading "#". A tag there that the app never saw stays, and so do the types. */
 function tagOps(saw: string[], now: ParachuteRecord, to: string[]): { add: string[]; remove: string[] } {
   const [was, want] = [saw, to].map((l) => l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean)) as [string[], string[]];
   return {
     add: want.filter((t) => ![...now.tags, ...(now.types ?? [])].includes(t)),
-    remove: plainTags(now).filter((t) => was.includes(t) && !want.includes(t)),
+    remove: now.tags.filter((t) => was.includes(t) && !want.includes(t)),
   };
 }
 
@@ -519,7 +511,8 @@ export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Pa
     else free.body = p.body;
   }
   if (p.tags && Object.values(tagOps(saw, now, p.tags)).flat().length) {
-    if (!same(plainTags(base), plainTags(now))) (clash.tags = p.tags), names.push("tags");
+    // A name that is a type now was no tag, or is none any more: a live frame lists types too, and a tag can become one.
+    if (!same(base.tags.filter((t) => !now.types?.includes(t)), now.tags)) (clash.tags = p.tags), names.push("tags");
     else free.tags = p.tags;
   }
   return { free, clash, names };
@@ -544,12 +537,8 @@ export class Collection {
 
   /** Whether a record belongs here: the type (or a subtype of it), under the folder if there is one. */
   has(r: ParachuteRecord): boolean {
-    return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => this.names(x));
-  }
-
-  /** Whether a name is this type's, or a subtype's. */
-  names(x: string): boolean {
-    return x === this.type || x.startsWith(`${this.type}/`);
+    const t = this.type;
+    return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
   }
 
   /** Whether a record is under the folder, which is all the live line filters by. Like the vault's lists, it ignores the case of A-Z. */
@@ -762,7 +751,9 @@ export class Collection {
     for (let tries = 0; ; tries++) {
       const e = await db.get<Entry>("records", item.id);
       const base = e?.server ?? normalize((await this.mustGet(item.id)).body);
-      const tags = patch.tags && tagOps(saw ?? base.tags, base, patch.tags);
+      // Read again first: a tag made a type, or renamed, doesn't move `updatedAt`, and removing a type's name from `tags`
+      // takes the type off. If anything else changed since `base`, the PATCH meets a 409 as always.
+      const tags = patch.tags && tagOps(saw ?? base.tags, normalize((await this.mustGet(item.id)).body), patch.tags);
       const r = await this.s.api("PATCH", at, { ...patch, tags, if_updated_at: base.updatedAt });
       later(r);
       if (r.status === 200) {
@@ -801,6 +792,7 @@ export class Collection {
   private async mustGet(id: string): Promise<Reply> {
     const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`);
     later(r);
+    if (r.status === 404) await (await this.s.cache()).del("records", id);
     if (r.status !== 200) throw new ConnectError("not_found", `Record ${id} is gone (${r.status})`, r.status, r.body);
     return r;
   }
@@ -903,12 +895,7 @@ export class Collection {
     } catch {
       return; // "pong"
     }
-    if (f.type === "upsert" && f.note) {
-      // A door on 0.9.1 or older names a new type only in `tags`: read the record, to tell its types from its tags.
-      const ours = (l?: string[]) => l?.some((t) => this.s.isType(t));
-      if (ours(f.note.tags) && !ours(f.note.types)) return void this.reread(f.note.id);
-      return this.take(normalize(f.note));
-    }
+    if (f.type === "upsert" && f.note) return this.take(normalize(f.note));
     if (f.type !== "remove" || !f.id) return;
     // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
     // deleted. If the cache has the record in this folder, it is gone from here. If not, another live line says what

@@ -20,7 +20,7 @@
 // (/api/records, the account's token list), so there it is skipped rather than red.
 import { afterAll, describe, expect, test } from "bun:test";
 import { checkUrl } from "../../harness/guard.ts";
-import { operator, runId, safeFetch, services } from "../lib.ts";
+import { operator, putType, runId, safeFetch, services } from "../lib.ts";
 import { adminSession } from "../oauth.ts";
 import { connect, memoryCache, MemoryKV, type Connector, type Session, type WebSocketLike } from "../../../packages/connect/src/index.ts";
 
@@ -276,7 +276,7 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((Array.isArray(all.body) ? all.body : all.body.records).filter((r: any) => r.id === made.id)).toHaveLength(1);
   });
 
-  test("tags: the list an update gives is the list the vault holds, also after a live frame, and the record keeps its type", async () => {
+  test("tags: the list an update gives is the list the vault holds, also after a live frame, and the record keeps its types", async () => {
     const inVault = async (id: string) => {
       const { tags, types, fields } = (await operator().get(`/records/${id}`)).body;
       return { tags, types, fields };
@@ -296,8 +296,13 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect(out.rejected).toBeNull();
     expect(out.record.tags).toEqual(["done", "family"]);
     expect(await inVault(made.id)).toEqual({ tags: ["done", "family"], types: [TYPE], fields: { place: "Porto" } });
+    // The person makes one of the tags a type. That doesn't move `updatedAt`, so no 409 tells the app.
+    const promoted = `${RUN}-trip`;
+    const before = (await charts.update(made.id, { tags: ["family", promoted] })).record.updatedAt;
+    expect((await putType(operator(), promoted, {})).status).toBeLessThan(300);
+    expect((await operator().get(`/records/${made.id}`)).body).toMatchObject({ tags: ["family"], types: [promoted, TYPE].sort(), updatedAt: before });
     await charts.update(made.id, { tags: [] });
-    expect(await inVault(made.id)).toEqual({ tags: [], types: [TYPE], fields: { place: "Porto" } });
+    expect(await inVault(made.id)).toEqual({ tags: [], types: [promoted, TYPE].sort(), fields: { place: "Porto" } });
     await charts.remove(made.id);
   });
 

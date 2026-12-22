@@ -172,7 +172,7 @@ describe("records", () => {
     const ws = FakeWS.all[0]!;
     expect(ws.url).toBe(`wss://door.test/vault/v/api/subscribe?snapshot=none&path_prefix=Charts%2F`);
     expect(ws.sent[0]).toEqual({ type: "auth", token: expect.any(String) });
-    ws.frame({ type: "upsert", note: { id: "01J0000000000000000000000A", path: "Charts/a", content: "x", metadata: { place: "Bern" }, tags: [T], types: [T], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" } });
+    ws.frame({ type: "upsert", note: { id: "01J0000000000000000000000A", path: "Charts/a", content: "x", metadata: { place: "Bern" }, tags: [T], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" } });
     await until(async () => (await charts.list()).length === 1, "the upsert");
     expect((await charts.get("01J0000000000000000000000A"))!.fields).toEqual({ place: "Bern" });
     ws.frame({ type: "remove", id: "01J0000000000000000000000A" });
@@ -187,7 +187,7 @@ describe("records", () => {
   });
 
   // The real vault's frames are in contracts/suites/today/connect-live.test.ts. Here, what a test must time itself.
-  const NOTE = { id: "01J0000000000000000000000B", path: "Charts/b", content: "", metadata: { place: "Bern" }, tags: [T], types: [T], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
+  const NOTE = { id: "01J0000000000000000000000B", path: "Charts/b", content: "", metadata: { place: "Bern" }, tags: [T], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
 
   test("live: frames count in the order they came, on one socket and across two", async () => {
     FakeWS.all = [];
@@ -369,7 +369,7 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     await charts.update(r.id, { fields: { place: "Mine" } }); // queued: offline
     door.edit(r.id, { fields: { place: "Theirs" } });
     const theirs = door.records.get(r.id)!;
-    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: theirs.path, content: "", metadata: { ...theirs.metadata }, tags: [T], types: [T], updatedAt: theirs.updatedAt } });
+    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: theirs.path, content: "", metadata: { ...theirs.metadata }, tags: [T], updatedAt: theirs.updatedAt } });
     await Bun.sleep(20);
     await charts.sync();
     expect(seen).toEqual([["place"]]);
@@ -391,7 +391,7 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       door.onIdList(null);
       door.put({ id: "01J00000000000000000000009", types: [T] });
       const n = door.records.get("01J00000000000000000000009")!;
-      FakeWS.all[0]!.frame({ type: "upsert", note: { id: n.id, path: n.path, content: "", metadata: {}, tags: [T], types: [T], updatedAt: "2099-01-01T00:00:00.000Z" } });
+      FakeWS.all[0]!.frame({ type: "upsert", note: { id: n.id, path: n.path, content: "", metadata: {}, tags: [T], updatedAt: "2099-01-01T00:00:00.000Z" } });
       await Bun.sleep(20);
     });
     await charts.sync();
@@ -468,7 +468,7 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     await charts.update(r.id, { fields: { note: "mine" } }); // queued
     door.edit(r.id, { fields: { place: "Theirs" } });
     const t = door.records.get(r.id)!;
-    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: t.path, content: "", metadata: { ...t.metadata }, tags: [T], types: [T], updatedAt: t.updatedAt } });
+    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: t.path, content: "", metadata: { ...t.metadata }, tags: [T], updatedAt: t.updatedAt } });
     await Bun.sleep(20);
     door.endGrant(); // the queued change can't be sent now: it is reverted
     await charts.sync().catch(() => {});
@@ -503,7 +503,7 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     door.failNext(1);
     await charts.remove(r.id); // queued
     const t = door.records.get(r.id)!;
-    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: t.path, content: "", metadata: { place: "Theirs" }, tags: [T], types: [T], updatedAt: "2099-01-01T00:00:00.000Z" } });
+    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: t.path, content: "", metadata: { place: "Theirs" }, tags: [T], updatedAt: "2099-01-01T00:00:00.000Z" } });
     await Bun.sleep(30);
     expect(await charts.list()).toEqual([]);
     session.close();
@@ -549,7 +549,7 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     await charts.update(r.id, { fields: { a: 1 } });
     door.edit(r.id, { fields: { place: "Theirs" } });
     const t = door.records.get(r.id)!;
-    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: t.path, content: "", metadata: { ...t.metadata }, tags: [T], types: [T], updatedAt: t.updatedAt } });
+    FakeWS.all[0]!.frame({ type: "upsert", note: { id: r.id, path: t.path, content: "", metadata: { ...t.metadata }, tags: [T], updatedAt: t.updatedAt } });
     await Bun.sleep(20);
     door.endGrant();
     await charts.update(r.id, { fields: { b: 2 } }).catch(() => {});
@@ -937,38 +937,43 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       expect(inVault().tags).toEqual(["a"]);
     });
 
-    test("a copy cached by an earlier version, with the type among its tags: the type stays on", async () => {
-      const { session, door, charts, id, inVault } = await start(["draft"]);
-      for (const tags of [["done"], [T, "new"]]) {
-        const old = { ...(await charts.get(id))!, tags: [T, ...inVault().tags] };
-        await (await session.cache()).put("records", id, { rec: old, server: old });
-        // Someone else changed a field: no clash over the tags, though the vault's list differs from the cached one.
-        door.edit(id, { fields: { place: tags[0] } });
-        expect((await charts.update(id, { tags })).rejected).toBeNull();
-        expect(inVault()).toMatchObject({ tags: tags.slice(-1), types: [T] });
-      }
-    });
-
     // A live frame is in the note words: its `tags` name the record's types too.
     test.each([
-      ["with its types", [T, "memo"]],
-      ["from a door on 0.9.1 or older, the first record of two new types", []],
-      ["from such a door, the first of one new type", ["memo"]],
-    ])("after a live frame %s: the types aren't tags, and an update doesn't take them off", async (_, types) => {
+      ["", [T, "memo"]],
+      [" from a door on 0.9.1 or older, the first record of two new types", []],
+      [" from such a door, the first of one new type", [T]],
+    ])("after a live frame%s: an update takes no type off, and asks nobody about one", async (_, types) => {
       FakeWS.all = [];
-      const { door, charts, id, inVault } = await start(["draft", `${T}/plain`], { WebSocket: FakeWS });
+      const { door, charts, id, inVault } = await start(["draft"], { WebSocket: FakeWS });
       inVault().types.push("memo");
       charts.subscribe(() => {});
       await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
       await Bun.sleep(20);
       door.edit(id, { fields: { place: "live" } });
-      const { path, updatedAt, metadata, tags } = inVault();
-      FakeWS.all[0]!.frame({ type: "upsert", note: { id, path, content: "", metadata, tags: [T, "memo", ...tags], types, updatedAt } });
+      const { path, updatedAt, metadata } = inVault();
+      FakeWS.all[0]!.frame({ type: "upsert", note: { id, path, content: "", metadata, tags: [T, "draft", "memo"], types, updatedAt } });
       await until(async () => (await charts.get(id))!.fields.place === "live", "the frame");
-      // A plain tag may be named under a type.
-      expect(await charts.get(id)).toMatchObject({ tags: [`${T}/plain`, "draft"], types: [T, "memo"] });
-      await charts.update(id, { tags: ["done"] });
-      expect(inVault()).toMatchObject({ tags: ["done"], types: [T, "memo"] });
+      if (types.length === 2) expect((await charts.get(id))!.tags).toEqual(["draft"]);
+      door.edit(id, { fields: { place: "Porto" } });
+      const out = await charts.update(id, { tags: ["done"] });
+      expect([out.rejected, inVault().tags, inVault().types]).toEqual([null, ["done"], [T, "memo"]]);
+    });
+
+    test("a tag made a type since, which doesn't move updatedAt: the type stays on, left out of the list or named in it", async () => {
+      const { charts, id, inVault } = await start(["draft", "trip"]);
+      Object.assign(inVault(), { tags: ["draft"], types: [T, "trip"] });
+      await charts.update(id, { tags: ["trip", "done"] });
+      expect(inVault()).toMatchObject({ tags: ["done"], types: [T, "trip"] });
+      Object.assign(inVault(), { tags: [], types: [T, "trip", "done"] });
+      await charts.update(id, { tags: ["new"] });
+      expect(inVault()).toMatchObject({ tags: ["new"], types: [T, "trip", "done"] });
+    });
+
+    test("the record is gone from the vault: refused, and gone from the list", async () => {
+      const { door, charts, id } = await start(["draft"]);
+      door.records.delete(id);
+      await expect(charts.update(id, { tags: ["done"] })).rejects.toMatchObject({ code: "not_found" });
+      expect(await charts.list()).toEqual([]);
     });
   });
 

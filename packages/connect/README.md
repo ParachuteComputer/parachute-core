@@ -64,8 +64,9 @@ last door this browser used.
     default the vault's value wins and `update` returns the local value as `rejected`.
   - `tags` in an `update` is the whole list the record should have. The SDK sends it as `{add, remove}`, since the
     vault ignores a plain list on a `PATCH` and answers 200. Tags changed on both sides are a clash, as a field is. A
-    change queued behind another one writes every tag it lists, and leaves one the app never saw. A record's types
-    aren't in `tags`, and an `update` doesn't change them.
+    change queued behind another one writes every tag it lists, and leaves one the app never saw. Leaving a type out of
+    `tags` doesn't take it off, so the SDK reads the record again just before it writes. The vault files a type's name
+    listed there under `types`.
   - `sync` loads what changed since the newest change seen (`meta[updated_at][gte]`, paged by cursor), then lists
     the ids still there and drops the rest: the vault has no scoped "deleted since" feed yet (B7). A record moved out
     of the folder is dropped the same way.
