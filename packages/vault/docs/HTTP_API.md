@@ -3199,6 +3199,10 @@ among notes that HAVE a path, with how many notes live under it.
 covers only notes reachable through an in-scope tag — same confidentiality
 posture as `GET /tags` and `GET /vault/{name}/api/find-path`.
 
+A caller held to some types (a key made with `types`, an app allowed for some types) also gets `grant`: its own
+`{"id": "...", "types": {"recipe": ["read"]}, "deny": [], "expires_at": "..."}`. A caller with the whole vault gets no
+`grant` field.
+
 `transcription` says whether this box can turn a recording into text now:
 `{"enabled": boolean, "state": "ready" | "off" | "unavailable", "provider"?, "long_audio"?, "diarize"?}`. `state` is
 `off` when the owner turned transcription off (`TRANSCRIPTION_ENGINE=off`), `unavailable` when an engine is meant to

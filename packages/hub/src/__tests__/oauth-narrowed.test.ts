@@ -17,6 +17,7 @@ import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { findRefreshToken, validateAccessToken } from "../jwt-sign.ts";
 import { type OAuthDeps, handleAuthorizeGet, handleAuthorizePost, handleRevoke, handleToken } from "../oauth-handlers.ts";
 import { typesAskProblem } from "../oauth-narrowed.ts";
+import { CARD_ERRORS, type CardError } from "../oauth-ui.ts";
 import { buildSessionCookie, createSession } from "../sessions.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
 import { createUser, setUserVaults } from "../users.ts";
@@ -107,6 +108,14 @@ const redeem = async (clientId: string, res: Response) => {
   return { status: got.status, body: (await got.json()) as { access_token: string; refresh_token: string; scope: string } };
 };
 const back = (res: Response) => new URL(res.headers.get("location") ?? "", ISSUER);
+/** The page came back in answer to the Allow, saying this. */
+const saysAgain = async (res: Response, why: CardError): Promise<string> => {
+  expect(res.status).toBe(400);
+  const html = await res.text();
+  expect(html).toContain(`role="alert">${CARD_ERRORS[why]}`);
+  return html;
+};
+const box = (html: string, name: string, value: string) => new RegExp(`name="${name}" value="${value}"( checked)?`).exec(html)?.[1] === " checked";
 /** Nothing granted: no code, no token, no remembered consent. */
 const nothingKept = (clientId: string) => {
   expect(db.prepare("SELECT count(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
@@ -155,21 +164,19 @@ describe("Allow, for an app held to types", () => {
     const id = app();
     putStatus = status;
     const res = await allow(asks(id, { types: "task" }), WORK);
-    expect(res.status).toBe(303);
-    expect(back(res).searchParams.get("card")).toBe("grant_failed");
+    await saysAgain(res, "grant_failed");
     nothingKept(id);
-    expect(await get(Object.fromEntries(back(res).searchParams)).text()).toContain('role="alert"');
   });
 
   test("a type the vault itself won't grant comes back as that", async () => {
     putStatus = 400;
-    expect(back(await allow(asks(app(), { types: "task" }), WORK)).searchParams.get("card")).toBe("types_refused");
+    await saysAgain(await allow(asks(app(), { types: "task" }), WORK), "types_refused");
   });
 
   test("a type the app didn't ask for is refused; none ticked asks again", async () => {
     const id = app();
     expect((await allow(asks(id, { types: "task" }), [["vault_pick", "work"], ["granted_type", "diary"]])).status).toBe(400);
-    expect(back(await allow(asks(id, { types: "task" }), [["vault_pick", "work"]])).searchParams.get("card")).toBe("types_none");
+    await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "work"]]), "types_none");
     expect(grants.size).toBe(0);
     nothingKept(id);
   });
@@ -252,11 +259,10 @@ describe("a vault of the app's own, made at Allow", () => {
     ["a name with a slash", "a/../b", "vault_name"],
     ["capitals", "Work", "vault_name"],
     ["no name", " ", "vault_name"],
-  ])("%s: nothing is made or granted, and the page keeps what was typed", async (_why, name, card) => {
+  ] as [string, string, CardError][])("%s: nothing is made or granted, and the page keeps what was typed", async (_why, name, card) => {
     const id = app();
     const res = await allow(asks(id, { types: "task" }), NEW(name));
-    expect(back(res).searchParams.get("card")).toBe(card);
-    expect(back(res).searchParams.get("new_vault")).toBe(name);
+    expect(await saysAgain(res, card)).toContain(`name="new_vault" value="${name}"`);
     expect(created).toEqual([]);
     expect(grants.size).toBe(0);
     nothingKept(id);
@@ -269,7 +275,7 @@ describe("a vault of the app's own, made at Allow", () => {
     create = broken;
     const id = app();
     for (const over of [{ types: "task" }, {}] as Record<string, string>[]) {
-      expect(back(await allow(asks(id, over), NEW("fresh"))).searchParams.get("card")).toBe("vault_failed");
+      await saysAgain(await allow(asks(id, over), NEW("fresh")), "vault_failed");
     }
     expect(grants.size).toBe(0);
     nothingKept(id);
@@ -289,17 +295,40 @@ describe("a vault of the app's own, made at Allow", () => {
     const id = app();
     putStatus = 503;
     const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
-    expect(back(res).searchParams.get("card")).toBe("grant_failed");
+    await saysAgain(res, "grant_failed");
     nothingKept(id);
     putStatus = 201;
     expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
     expect(created).toEqual(["fresh"]);
     // another app can't take it by naming it
-    expect(back(await allow(asks(app("Other"), { types: "task" }), NEW("fresh"))).searchParams.get("card")).toBe("vault_taken");
+    await saysAgain(await allow(asks(app("Other"), { types: "task" }), NEW("fresh")), "vault_taken");
   });
 });
 
 describe("the page", () => {
+  test("drawn again, it keeps what the person unticked and picked", async () => {
+    const id = app();
+    const left: [string, string][] = [["granted_scope_present", "1"], ["granted_scope", "vault:read"], ["granted_type", "task"]];
+    const html = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", ":new:"], ["new_vault", "work"], ...left]), "vault_taken");
+    expect([box(html, "granted_type", "task"), box(html, "granted_type", "diary")]).toEqual([true, false]);
+    expect([box(html, "granted_scope", "vault:read"), box(html, "granted_scope", "vault:write")]).toEqual([true, false]);
+    putStatus = 500;
+    const again = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", "work"], ...left]), "grant_failed");
+    expect([box(again, "vault_pick", "work"), box(again, "vault_pick", "default")]).toEqual([true, false]);
+  });
+
+  test("an app can't pick the vault or show an error through its link", async () => {
+    const html = await get(asks(app(), { types: "task", picked: "work", new_vault: "mine", card: "grant_failed" })).text();
+    expect(html).not.toContain('role="alert"');
+    expect(html).not.toContain('value="mine"');
+    expect(box(html, "vault_pick", "work")).toBe(false);
+  });
+
+  test("Parachute's own app isn't held to types, so a link can't take its standing away", () => {
+    const own = registerClient(db, { redirectUris: ["http://127.0.0.1/cb"], clientName: "Parachute", sameHub: true }).client.clientId;
+    expect(back(get({ ...asks(own, { types: "task" }), redirect_uri: "http://127.0.0.1/cb" })).searchParams.get("error")).toBe("invalid_request");
+  });
+
   test("shows the types, escaped, even where the app would be let in without asking", async () => {
     const id = app();
     await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));

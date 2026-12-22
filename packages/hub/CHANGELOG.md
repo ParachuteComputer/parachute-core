@@ -20,7 +20,7 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - `GET /oauth/authorize` takes `types` (type names separated by spaces) beside `vault:read` / `vault:write` of one
   vault. The consent page lists them, the person may untick some, and Allow files a door grant at the vault
   (`permissions.grant`), as a key made with `types` has. `invalid_request` when it can't be held: no type, a bad or
-  repeated one, a type of Parachute's own, or any other scope beside it. A request without `types` is answered as before.
+  repeated one, a type of Parachute's own, any other scope beside it, or Parachute's own app asking. A request without `types` is answered as before.
 - Such an app is always shown the page; no consent is remembered for it, and what it held in that vault before ends.
   Its refresh rows and codes are kept in a form 0.9.1 and earlier can't mint from, so going back never gives it the
   whole vault. `POST /oauth/revoke` ends the grant at the vault too.

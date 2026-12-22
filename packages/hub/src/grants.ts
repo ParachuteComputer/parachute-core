@@ -364,9 +364,12 @@ export function userHasExternalAiGrant(db: Database, userId: string, vaultName: 
   }
   // An app held to types keeps no consent row (oauth-narrowed.ts): its live token says it is connected.
   const held = db
-    .prepare("SELECT scopes FROM tokens WHERE user_id = ? AND permissions IS NOT NULL AND refresh_token_hash IS NOT NULL AND revoked_at IS NULL")
-    .all(userId) as { scopes: string }[];
-  return held.some((t) => t.scopes.split(" ").some((s) => VAULT_SCOPE_PREFIX_RE.exec(s)?.[1] === vaultName));
+    .prepare(
+      `SELECT t.client_id, t.scopes, c.client_name FROM tokens t LEFT JOIN clients c ON c.client_id = t.client_id
+        WHERE t.user_id = ? AND t.permissions IS NOT NULL AND t.refresh_token_hash IS NOT NULL AND t.revoked_at IS NULL AND t.expires_at > ?`,
+    )
+    .all(userId, new Date().toISOString()) as { client_id: string; scopes: string; client_name: string | null }[];
+  return held.some((t) => !isFirstPartyBrowserClient(t.client_id, t.client_name) && t.scopes.split(" ").some((s) => VAULT_SCOPE_PREFIX_RE.exec(s)?.[1] === vaultName));
 }
 
 /**

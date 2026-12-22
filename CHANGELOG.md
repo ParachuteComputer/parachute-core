@@ -10,7 +10,7 @@ the wire-level detail.
 
 - **An app can ask to be held to some types when it connects** (`types=task project` on the authorize request). The
   consent page lists them, you may untick some or leave it at read, and after Allow it sees and changes those types
-  and nothing else, for a year or until you end it in the list of who reaches the vault. An app that doesn't ask is
+  and nothing else, for a year or until the owner ends it in the list of who reaches the vault. An app that doesn't ask is
   answered as before.
 - **You can give an app a new vault at Allow.** Where the page asks which vault, the hub's owner may name a new one.
 - `GET /vault/<name>/api/vault` tells an app what it was given: `grant: {id, types, deny, expires_at}`, absent for one

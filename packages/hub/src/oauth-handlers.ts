@@ -113,7 +113,6 @@ import {
   VAULT_PICK_NEW,
   type VaultPicker,
   canonicalConsentScope,
-  isCardError,
   renderApprovePending,
   renderConsent,
   renderError,
@@ -1309,6 +1308,19 @@ function pendingClientJson(clientId: string, issuer: string): Response {
  * revoke / unnamed-vault / re-registered-client).
  */
 export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps): Response {
+  return authorizePage(db, req, deps);
+}
+
+/** The consent page drawn again after an Allow that couldn't go through: why, and what the person had chosen. */
+interface CardAgain {
+  error: CardError;
+  pick: string;
+  newVault: string;
+  scopes: readonly string[] | null;
+  types: readonly string[];
+}
+
+function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: CardAgain): Response {
   const url = new URL(req.url);
   const parsed = parseAuthorizeFormParams(url);
   if ("error" in parsed) {
@@ -1447,8 +1459,9 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
   // An app that asks to be held to types (oauth-narrowed.ts): an ask that can't be held is refused here, before the
   // client is approved, and one that can is always shown to the person (the skips below).
   const typesAsked = parsed.types != null;
+  const mustShow = typesAsked || again !== undefined;
   if (typesAsked) {
-    const problem = typesAskProblem(parsed.types ?? "", parsed.scope.split(" ").filter((s) => s.length > 0));
+    const problem = appTypesProblem(client, parsed.types ?? "", parsed.scope.split(" ").filter((s) => s.length > 0), deps);
     if (problem) return oauthErrorRedirect(parsed.redirectUri, "invalid_request", problem, parsed.state);
   }
 
@@ -1495,7 +1508,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     if (
       isSameOriginRequest(req, resolveBoundOrigins(deps)) &&
       client.clientName &&
-      !typesAsked &&
+      !mustShow &&
       earlyRequested.length > 0 &&
       !earlyRequested.some(forcesExplicitConsent) &&
       isCoveredByGrantForClientName(
@@ -1652,7 +1665,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     ? null
     : perVaultGrantCovering(db, session.userId, client.clientId, requestedScopes);
   if (
-    !typesAsked &&
+    !mustShow &&
     !hasStaleAssignment &&
     userHasVaultPosture &&
     ((!hasUnnamedVault && isCoveredByGrant(db, session.userId, client.clientId, requestedScopes, isAnyVaultAdminScope)) ||
@@ -1761,7 +1774,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
   const hasExplicitConsentScope = requestedScopes.some(forcesExplicitConsent);
   if (
     client.sameHub &&
-    !typesAsked &&
+    !mustShow &&
     !hasExplicitConsentScope &&
     !hasUnnamedVault &&
     !hasStaleAssignment &&
@@ -1782,7 +1795,6 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
     return issueAuthCodeRedirect(db, parsed, requestedScopes, session.userId, deps);
   }
 
-  const cardError = url.searchParams.get("card");
   return htmlResponse(
     renderConsent({
       ...consentProps(
@@ -1806,12 +1818,13 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
         resolveBoundOrigins(deps),
         url.searchParams.get("nothing_ticked") === "1",
         ungrantableScopes,
-        userIsAdmin && deps.createVault ? ownVaultOffer(db, session.userId, client, vaultNames, url) : undefined,
+        userIsAdmin && deps.createVault ? ownVaultOffer(db, session.userId, client, vaultNames, again) : undefined,
+        again?.pick,
       ),
       ...(typesAsked ? { types: { names: askedTypes(parsed.types), until: grantEnd(deps.now?.() ?? new Date()) } } : {}),
-      ...(isCardError(cardError) ? { cardError } : {}),
+      ...(again ? { cardError: again.error, ticked: { scopes: again.scopes, types: again.types } } : {}),
     }),
-    200,
+    again ? 400 : 200,
     extra,
   );
 }
@@ -1831,16 +1844,16 @@ function suggestVaultName(clientName: string | null, taken: readonly string[]): 
  * starts on. An app that got its own vault here before starts on that vault. After an Allow that couldn't go through,
  * the page keeps what the person had chosen and typed.
  */
-function ownVaultOffer(db: Database, userId: string, client: OAuthClient, vaultNames: readonly string[], url: URL): { name: string; chosen?: string } {
-  const typed = url.searchParams.get("new_vault");
-  const picked = url.searchParams.get("picked");
-  const chosen =
-    typed !== null
-      ? VAULT_PICK_NEW
-      : picked !== null && vaultNames.includes(picked)
-        ? picked
-        : vaultsMadeFor(db, userId, client.clientId).find((v) => vaultNames.includes(v.name))?.name;
-  return { name: typed ?? suggestVaultName(client.clientName, vaultNames), ...(chosen ? { chosen } : {}) };
+function ownVaultOffer(db: Database, userId: string, client: OAuthClient, vaultNames: readonly string[], again?: CardAgain): { name: string; chosen?: string } {
+  const typed = again?.pick === VAULT_PICK_NEW ? again.newVault : undefined;
+  const made = vaultsMadeFor(db, userId, client.clientId).find((v) => vaultNames.includes(v.name))?.name;
+  return { name: typed ?? suggestVaultName(client.clientName, vaultNames), ...(made ? { chosen: made } : {}) };
+}
+
+/** Why this app can't be held to types; null when it can. Parachute's own app is the person's whole vault, always. */
+function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly string[], deps: OAuthDeps): string | null {
+  if (parachuteAppHome(client.clientName, client.redirectUris, resolveBoundOrigins(deps))) return "types: Parachute's own app isn't held to types";
+  return typesAskProblem(raw, scopes);
 }
 
 /** One making of a vault at a time per name, in this process: a second Allow waits and finds the first one's vault. */
@@ -2749,14 +2762,17 @@ async function handleConsentSubmit(
       params.state,
     );
   }
-  // The page again, for the request as it was drawn, saying why nothing was granted and keeping what was chosen.
+  // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
+  // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
   const cardAgain = (error: CardError): Response => {
-    const u = new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), "http://placeholder");
-    u.searchParams.set("card", error);
-    const pick = String(form.get("vault_pick") ?? "");
-    if (pick === VAULT_PICK_NEW) u.searchParams.set("new_vault", String(form.get("new_vault") ?? "").slice(0, 64));
-    else if (pick) u.searchParams.set("picked", pick);
-    return new Response(null, { status: 303, headers: { location: `${u.pathname}${u.search}` } });
+    const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);
+    return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), req.url).href, { headers: req.headers }), deps, {
+      error,
+      pick: String(form.get("vault_pick") ?? ""),
+      newVault: String(form.get("new_vault") ?? "").slice(0, 64),
+      scopes: String(form.get("granted_scope_present") ?? "") === "1" ? boxes : null,
+      types: form.getAll("granted_type").map(String),
+    });
   };
   let scopes = params.scope.split(" ").filter((s) => s.length > 0);
   // Scopes the USER ticked in the "additional access" section — access the
@@ -2843,7 +2859,7 @@ async function handleConsentSubmit(
   // An app that asked for types gets those the person left ticked, of the ones it asked for, and nothing beside them.
   let types: string[] | null = null;
   if (params.types != null) {
-    const problem = typesAskProblem(params.types, scopes);
+    const problem = appTypesProblem(client, params.types, scopes, deps);
     if (problem) return htmlError("Access not allowed", `${problem}.`, 400);
     const asked = askedTypes(params.types);
     const ticked = [...new Set(form.getAll("granted_type").map(String))];
@@ -4303,6 +4319,8 @@ function consentProps(
   ungrantableScopes: Readonly<Record<string, string>> = {},
   // A new vault may be made for this app at Allow (`ownVaultOffer`); never for Parachute's own app, which makes its own.
   ownVault?: { name: string; chosen?: string },
+  // What the person had picked, when the page is drawn again.
+  picked?: string,
 ) {
   const requestedScopes = params.scope.split(" ").filter((s) => s.length > 0);
   const parachuteApp = parachuteAppHome(client.clientName, client.redirectUris, hubOrigins);
@@ -4415,6 +4433,7 @@ function consentProps(
       vaultPicker.newVault = { name: ownVault.name };
       if (ownVault.chosen) vaultPicker.chosen = ownVault.chosen;
     }
+    if (picked) vaultPicker.chosen = picked;
     if (params.types != null) vaultPicker.oneVaultOnly = true;
   }
   // Named-scope display: substitute unnamed `vault:<verb>` rows with the
