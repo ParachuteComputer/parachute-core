@@ -298,7 +298,7 @@ const reached = <T>(p: Promise<T>): Promise<T | undefined> =>
 
 /** Do exactly this plan. Each type is looked at just before it is written, and again after. */
 export async function apply(s: SchemaSession, p: Plan): Promise<Applied> {
-  for (const step of p.steps) checkFields(step.type, step.fields);
+  for (const { type, fields } of p.steps) checkFields(type, fields);
   const seen = JSON.parse(p.seen);
   const out: Applied = { done: [], refused: [] };
   for (const step of p.steps) {
@@ -309,7 +309,8 @@ export async function apply(s: SchemaSession, p: Plan): Promise<Applied> {
     if (before === undefined) why = "offline";
     else if (JSON.stringify(before) !== seen[type]) why = "changed";
     else {
-      const r = await reached(s.api("PUT", typePath(type), step.kind === "define" ? { description: step.description, fields } : { fields }));
+      // Only a new type gets a description; undefined isn't sent.
+      const r = await reached(s.api("PUT", typePath(type), { description: (step as { description?: string }).description, fields }));
       const { status, body } = r ?? { status: 503, body: 0 };
       if (status > 299 && !later(status)) {
         why = "refused";
