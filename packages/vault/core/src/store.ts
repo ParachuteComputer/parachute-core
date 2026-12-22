@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
 import type { Store, Note, Link, Attachment, QueryOpts, QueryNotesPage, AggregateRow, SemanticSearchResult } from "./types.js";
-import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, HistoryCapError, historyPolicyFor, historyPolicyForTypes, recordsOverHistoryCap, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
+import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, HistoryCapError, historyCapOf, historyPolicyFor, historyPolicyForTypes, recordsOverHistoryCap, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
 import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
@@ -1776,7 +1776,7 @@ export class BunSqliteStore implements Store {
       // T-797 M3: and its types and plain tags, as one more entry no link reader takes (wikilinks.ts SavedMembership).
       if (captured !== null && captured !== before) {
         this.db.prepare("UPDATE note_versions SET links = ? WHERE note_id = ? AND version_ix = ? AND op = 'delete'")
-          .run(JSON.stringify([...savedLinks, snapshotMembership(this.db, id)]), id, captured);
+          .run(JSON.stringify([...savedLinks, snapshotMembership(this.db, id, historyCapOf(noteOps.getNoteTypes(this.db, id), this.getSchemaConfig().historyCaps))]), id, captured);
       }
     }
     noteKeyName(this.db, opts?.via ?? null);
@@ -2148,8 +2148,9 @@ export class BunSqliteStore implements Store {
 
   /**
    * The same for a record made again under a deleted one's id, by a restore or a create: it may not follow a smaller cap
-   * than the types it was deleted with. Those may have been capped since, while a deleted record's history is under no
-   * cap, so nor may the types it has now have anything to trim.
+   * than it was deleted under. The types it had then may have been capped since, which is an admin's doing, so their cap
+   * today will do as well (one renamed or deleted since has none). But a deleted record's history is under no cap, so
+   * the cap it follows now may have nothing to trim either. With no types on record it counts as uncapped.
    */
   private assertRecreateKeepsHistory(noteId: string, opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
     if (this.mayDropHistory(opts) || !historyTablesPresent(this.db)) return;
@@ -2160,8 +2161,8 @@ export class BunSqliteStore implements Store {
       .prepare("SELECT 1 FROM (SELECT op FROM note_versions WHERE note_id = ? ORDER BY version_ix DESC LIMIT -1 OFFSET ?) WHERE op <> 'delete' LIMIT 1")
       .get(noteId, keep);
     const had = this.db.prepare("SELECT 1 FROM note_versions WHERE note_id = ? LIMIT 1").get(noteId);
-    const was = restorableMembership(this.db, deletedMembership(this.db, noteId)).types;
-    if (over || (had && keep < this.versionsKept(was))) throw new HistoryCapError(true);
+    const was = deletedMembership(this.db, noteId);
+    if (over || (had && keep < Math.min(was?.cap ?? Infinity, this.versionsKept(was?.types ?? [])))) throw new HistoryCapError(true);
   }
 
   async tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {

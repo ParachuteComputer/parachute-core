@@ -284,6 +284,18 @@ describe("compat/type-history-limit: only admin may change a record's types so t
       expect(await typesOf(small)).toEqual([five]);
     }
 
+    // Nor under a smaller cap than it had, while its history is still short: later saves would trim it.
+    const short = runId("sync").toLowerCase();
+    expect((await op.patch(`/records/${short}`, again([]))).body.id).toBe(short);
+    await edit(short, 1, 2);
+    expect((await op.del(`/records/${short}`)).status).toBe(200);
+    expect((await writer.patch(`/records/${short}`, again([five]))).status).toBe(403);
+    const gone = await type();
+    const pair = await record([five, gone], 2);
+    expect((await op.del(`/records/${pair}`)).status).toBe(200);
+    expect((await writer.del(`/types/${enc(gone)}`)).status).toBe(200);
+    expect((await writer.post(`/records/${pair}/restore`, { version_ix: 1 })).status).toBe(403);
+
     // One restored without the type that kept everything (its rules changed since, and the old fields break them).
     const strict = await type();
     const lost = await record([five, strict], 12);

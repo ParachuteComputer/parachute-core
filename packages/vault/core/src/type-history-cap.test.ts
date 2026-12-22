@@ -274,6 +274,31 @@ describe("write access can't change a record's types so that it keeps fewer vers
     expect(await types(capped)).toEqual(["run"]);
   });
 
+  test("nor once a type it had is gone, or its own type is under a cap; under its old cap it can, whatever the type is called now", async () => {
+    const me = { by: "me", via: "key:w" };
+    const both = await record(["essay", "run"], 2);
+    await store.deleteNote(both, own);
+    await store.deleteTag("essay");
+    await expect(store.restoreNoteVersion(both, 1, write)).rejects.toThrow("needs admin");
+
+    const mine = await record(["mine"], 2);
+    await store.deleteNote(mine, own);
+    expect(writeTypeProblem(db, "mine", { parent_names: ["run"] }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "unused", { parent_names: ["run"] }, me, false)).toBeNull();
+
+    const capped = await record(["sync"], 2);
+    await store.deleteNote(capped, own);
+    await store.renameTag("sync", "job");
+    await store.createNote("again", { id: capped, types: ["job"], ...write });
+    expect(await types(capped)).toEqual(["job"]);
+    // An admin capped its type since: the same type brings it back, while there is nothing to trim.
+    await store.upsertTagRecord("log", { kind: "type" });
+    const later = await record(["log"], 2);
+    await store.deleteNote(later, own);
+    await cap("log", 5);
+    expect((await store.restoreNoteVersion(later, 1, write)).types).toEqual(["log"]);
+  });
+
   test("its own type can't take its records under a smaller cap, by a parent or a merge", async () => {
     const me = { by: "me", via: "key:w" };
     const problem = (name: string) => writeTypeProblem(db, name, { parent_names: ["run"] }, me, false);

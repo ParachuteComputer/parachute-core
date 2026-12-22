@@ -342,12 +342,18 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
  * The first type whose records would keep fewer past versions once `parents` replaces a type's parents, or the `gone`
  * types are removed, in words; or null. Taking a parent away can do it as well as adding one: of two equally near caps
  * the larger holds, and without it the smaller does. Only admin may lower how much history is kept.
- * `carriedOnly`: only types some record carries count (the caller's own type, which it may shape before its first record).
+ * `carriedOnly`: only types some record carries, or was deleted with, count (the caller's own type, which it may shape
+ * before its first record). A deleted record would come back under the smaller cap.
  */
 function capFalls(db: Database, change: { parents?: [name: string, parents: string[]]; gone?: string[] }, carriedOnly = false): { tag: string; why: string } | null {
   const now = loadSchemaConfig(db);
   if (now.ownHistoryCaps.size === 0) return null;
-  const carried = db.prepare("SELECT 1 FROM record_names WHERE name = ? LIMIT 1");
+  const live = db.prepare("SELECT 1 FROM record_names WHERE name = ? LIMIT 1");
+  const deleted = db.prepare(
+    `SELECT 1 FROM note_versions v, json_each(CASE WHEN json_valid(v.links) THEN v.links ELSE '[]' END) l, json_each(l.value, '$.types') t
+     WHERE v.op = 'delete' AND l.type = 'object' AND json_extract(l.value, '$.via') = 'membership' AND t.value = ? LIMIT 1`,
+  );
+  const carried = (tag: string) => !!live.get(tag) || !!deleted.get(tag);
   const names = new Set(now.allTags), parents = new Map(now.tagToParents), own = new Map(now.ownHistoryCaps);
   if (change.parents) {
     names.add(change.parents[0]);
@@ -356,7 +362,7 @@ function capFalls(db: Database, change: { parents?: [name: string, parents: stri
   for (const g of change.gone ?? []) for (const m of [names, parents, own]) m.delete(g);
   for (const [tag, cap] of inheritHistoryCaps(names, parents, own)) {
     const before = now.historyCaps.get(tag);
-    if ((before === undefined || cap < before) && (!carriedOnly || carried.get(tag))) return { tag, why: `records of "${tag}" would keep only ${cap} past version${cap === 1 ? "" : "s"}${before === undefined ? "" : `, not ${before}`}` };
+    if ((before === undefined || cap < before) && (!carriedOnly || carried(tag))) return { tag, why: `records of "${tag}" would keep only ${cap} past version${cap === 1 ? "" : "s"}${before === undefined ? "" : `, not ${before}`}` };
   }
   return null;
 }
