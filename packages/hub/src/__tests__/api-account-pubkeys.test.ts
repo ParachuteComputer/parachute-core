@@ -644,7 +644,6 @@ describe("linking another key with a linked key's approval instead of the passwo
         created_at: good.created_at - VERIFY_MAX_CREATED_AT_SKEW_SECONDS - 60,
       }),
       "not an event": "yes",
-      null: null,
     };
     for (const [why, approval] of Object.entries(bad)) {
       const res = await call("POST", "/verify", alice.cookie, {

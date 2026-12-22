@@ -700,6 +700,11 @@ describe("Account — Nostr key link stepper", () => {
       `New key: ${signedEvent.pubkey}`,
     );
 
+    // Everything another signer needs is on the page, the challenge included.
+    expect(screen.getByTestId("account-pubkey-approval-template")).toHaveTextContent(
+      challenge.challenge,
+    );
+
     // Nothing pasted yet: refused here, not posted.
     fireEvent.click(screen.getByTestId("account-pubkey-verify"));
     expect(await screen.findByTestId("account-pubkeys-form-error")).toBeInTheDocument();
@@ -722,6 +727,12 @@ describe("Account — Nostr key link stepper", () => {
     await toConfirmWithLinkedKey({ ...signedEvent, pubkey: "bb".repeat(32) });
     expect(screen.queryByTestId("account-pubkey-password")).toBeNull();
     expect(screen.queryByTestId("account-pubkey-use-approval")).toBeNull();
+
+    // Unlinked elsewhere since the list loaded: the hub refuses, the field appears.
+    vi.mocked(api.verifyPubkeyLink).mockRejectedValue(new Error("Enter your current password"));
+    vi.mocked(api.listAccountPubkeys).mockResolvedValue([]);
+    fireEvent.click(screen.getByTestId("account-pubkey-verify"));
+    expect(await screen.findByTestId("account-pubkey-password")).toBeInTheDocument();
   });
 
   it("rejects non-JSON at the sign step (no POST, stays on step 2)", async () => {
@@ -732,6 +743,13 @@ describe("Account — Nostr key link stepper", () => {
     fireEvent.click(await screen.findByTestId("account-pubkey-link"));
     fireEvent.click(await screen.findByTestId("account-pubkey-statement-continue"));
     fireEvent.change(await screen.findByTestId("account-pubkey-event"), {
+      target: { value: "{}" },
+    });
+    fireEvent.click(screen.getByTestId("account-pubkey-paste-continue"));
+    await waitFor(() =>
+      expect(screen.getByTestId("account-pubkeys-form-error")).toHaveTextContent(/signed NIP-01/i),
+    );
+    fireEvent.change(screen.getByTestId("account-pubkey-event"), {
       target: { value: "not-json" },
     });
     fireEvent.click(screen.getByTestId("account-pubkey-paste-continue"));

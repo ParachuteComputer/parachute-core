@@ -541,7 +541,7 @@ async function handleVerify(
   //     and BEFORE the commit so a refusal never consumes the challenge.
   if (findPubkeyLink(deps.db, event.pubkey)?.userId !== user.id) {
     const refused =
-      body.approval !== undefined
+      body.approval !== undefined && body.approval !== null
         ? checkApproval(body.approval, event.pubkey, challenge, req, user, deps, now())
         : await checkPassword(body.password, user.id, deps, now);
     if (refused) return refused;
@@ -598,7 +598,9 @@ async function checkPassword(
     return jsonError(
       401,
       "password_required",
-      "Enter your current password to link this key, or approve it with a key already linked to this account.",
+      listUserPubkeys(deps.db, userId).length > 0
+        ? "Enter your current password to link this key, or approve it with a key already linked to this account."
+        : "Enter your current password to link this key.",
     );
   }
   if (password.length > PASSWORD_MAX_LEN) {

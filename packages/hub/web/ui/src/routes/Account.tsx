@@ -1054,7 +1054,7 @@ function parseSignedEvent(
   } catch {
     return { ok: false, message: "Signed event is not valid JSON." };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (typeof (parsed as { pubkey?: unknown } | null)?.pubkey !== "string") {
     return { ok: false, message: "Paste a signed NIP-01 event object." };
   }
   return { ok: true, event: parsed as SignedNostrEvent };
@@ -1211,7 +1211,9 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
     e.preventDefault();
     if (busy || link.kind !== "confirm") return;
     let stepUp: { password?: string; approval?: SignedNostrEvent } = {};
-    if (approving) {
+    if (alreadyLinked) {
+      // Nothing to add; the fields are hidden.
+    } else if (approving) {
       const parsed = parseSignedEvent(approvalJson);
       if (!parsed.ok) {
         setErr(parsed.message);
@@ -1239,6 +1241,9 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
       reload();
     } catch (e2) {
       setErr(e2 instanceof Error ? e2.message : String(e2));
+      // The list said this key is linked, and the hub refused: it may have been
+      // unlinked elsewhere. Look again, so the password field shows if it's needed.
+      if (alreadyLinked) reload();
     } finally {
       setBusy(false);
     }
@@ -1496,24 +1501,19 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
                         Sign with browser extension
                       </button>
                     </div>
-                  ) : (
-                    <details>
-                      <summary>The event to sign (JSON)</summary>
-                      <pre
-                        className="statement-box"
-                        data-testid="account-pubkey-approval-template"
-                        style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
-                      >
-                        <code>
-                          {JSON.stringify(
-                            { ...approvalTemplate, content: approvalContent },
-                            null,
-                            2,
-                          )}
-                        </code>
-                      </pre>
-                    </details>
-                  )}
+                  ) : null}
+                  <details>
+                    <summary>The event to sign (JSON)</summary>
+                    <pre
+                      className="statement-box"
+                      data-testid="account-pubkey-approval-template"
+                      style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                    >
+                      <code>
+                        {JSON.stringify({ ...approvalTemplate, content: approvalContent }, null, 2)}
+                      </code>
+                    </pre>
+                  </details>
                   <label>
                     Signed approval (JSON)
                     <textarea
