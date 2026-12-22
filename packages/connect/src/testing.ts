@@ -1,7 +1,7 @@
-// Test-only: a small fake door and vault speaking today's wire (hub oauth-handlers, vault rest/notes), so the unit
-// tests can drive the SDK's own logic. The real thing is driven end to end in contracts/suites/today/connect-sdk.test.ts.
-import { connect, type ConnectOptions } from "./connect.ts";
-import { memoryCache, MemoryKV } from "./storage.ts";
+// @openparachute/connect/testing: a small fake door and vault speaking today's wire (hub oauth-handlers, vault
+// rest/notes), for tests only. This package's unit tests drive the SDK's own logic with it. The real thing is driven end
+// to end in contracts/suites/today/connect-*.test.ts.
+import { connect, memoryCache, MemoryKV, type ConnectOptions } from "./index.ts";
 
 export const DOOR = "https://door.test";
 export const APP = "https://app.test/.well-known/parachute-app.json";

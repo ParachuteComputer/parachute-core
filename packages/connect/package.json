@@ -16,11 +16,19 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "files": ["dist", "README.md", "LICENSE"],
   "scripts": {
-    "build": "bun build ./src/index.ts --target=browser --format=esm --minify --outfile=dist/index.js && ../../node_modules/.bin/tsc -p tsconfig.build.json",
+    "build": "bun scripts/build.ts && ../../node_modules/.bin/tsc -p tsconfig.build.json",
     "size": "bun run build && bun scripts/size.ts",
     "test": "bun test ./src",
     "typecheck": "../../node_modules/.bin/tsc -p tsconfig.json"

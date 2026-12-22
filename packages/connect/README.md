@@ -1,7 +1,15 @@
 # @openparachute/connect
 
-Sign in with Parachute from a static web app, and keep the app's records in the person's own vault. One ES module,
-no dependencies: `fetch`, `crypto.subtle`, `WebSocket`, IndexedDB and Web Locks.
+Sign in with Parachute from a static web app, and keep the app's records in the person's own vault. ES modules, no
+dependencies: `fetch`, `crypto.subtle`, `WebSocket`, IndexedDB and Web Locks.
+
+| Import | For |
+|---|---|
+| `@openparachute/connect` | signing in, and records |
+| `@openparachute/connect/schema` | what a vault's types look like, and adding what is missing ([below](#types-connectschema)) |
+| `@openparachute/connect/testing` | your tests: a fake door and vault. Its shape will change |
+
+An app ships only what it imports. Everything on this page is in the first unless it says otherwise.
 
 Status: slice 0 of the "bring your own Parachute" design
 (`docs/design/2026-12-19-unified-scoping-namespaced-schemas-and-byop.md`, §5). It works against today's hub (0.9.1)
@@ -105,9 +113,12 @@ Outside a browser (tests, Bun, Node) pass `storage: { session, local }` (Web Sto
 ```sh
 bun test ./src          # unit tests (a fake door and vault)
 bun run typecheck
-bun run build           # dist/index.js (minified ESM) and dist/*.d.ts
-bun run size            # minified and gzipped bytes
+bun run build           # dist/: one minified ES module per entry, and *.d.ts
+bun run size            # what an app ships for each entry; CI runs it with --check, which fails over budget
 ```
 
-The end-to-end contract, against a real hub and vault from another origin, is
-`contracts/suites/today/connect-sdk.test.ts`.
+A new entry goes in `scripts/entries.ts` and in `exports`. It imports the core from `./index.ts` only, so the built
+entry shares the core's file (and its one `ConnectError`), and the core never imports it.
+
+The end-to-end contracts, against a real hub and vault, are `contracts/suites/today/connect-sdk.test.ts` (from another
+origin) and `connect-schema.test.ts`.

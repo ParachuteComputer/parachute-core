@@ -84,6 +84,8 @@ jobs:
         run: bun test ./packages/cli
       - name: the release plan's own tests (what a merge may publish to npm, scripts/release-plan.ts)
         run: bun test ./scripts
+      - name: what an app ships for each @openparachute/connect entry stays in budget, and the core holds no other entry's text
+        run: bun run --cwd packages/connect size --check
       - name: the vault's own tests
         working-directory: packages/vault
         run: |
