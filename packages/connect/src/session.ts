@@ -86,6 +86,8 @@ interface OutboxItem {
    *  of the change isn't to be written. */
   base?: ParachuteRecord;
   rejected?: Patch | null;
+  /** A create that has been sent at least once. */
+  tried?: boolean;
 }
 
 interface Waiter {
@@ -800,10 +802,12 @@ export class Collection {
       return undefined;
     }
     if (item.op === "create") {
+      // Noted before it goes: a taken id is only ever this change's own when an earlier try of it may have landed.
+      if (!item.tried) await db.put("outbox", key, { ...item, tried: true });
       const r = await this.s.api("POST", "/api/records", item.data);
       later(r);
       if (r.status === 201 || r.status === 200) return this.confirm(normalize(r.body), key);
-      if (r.status === 409 && r.body?.error === "id_conflict") {
+      if (r.status === 409 && r.body?.error === "id_conflict" && item.tried) {
         // A retry whose first try landed: the record is ours only if we can read it (a hidden record's id is taken too).
         const back = await this.s.api("GET", at);
         if (back.status === 200) return this.confirm(normalize(back.body), key);
