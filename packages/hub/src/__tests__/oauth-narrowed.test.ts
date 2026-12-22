@@ -302,6 +302,14 @@ describe("a vault of the app's own, made at Allow", () => {
     nothingKept(id);
   });
 
+  test("an app unapproved while its vault was being made gets no code", async () => {
+    const id = app();
+    const made = create;
+    create = (name) => (db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id), made(name));
+    expect((await allow(asks(id), NEW("fresh"))).status).toBe(403);
+    nothingKept(id);
+  });
+
   test("pressed twice, one vault is made and both answers are for it", async () => {
     const id = app();
     const both = await Promise.all([allow(asks(id, { types: "task" }), NEW("fresh")), allow(asks(id, { types: "task" }), NEW("fresh"))]);
@@ -341,6 +349,9 @@ describe("the page", () => {
     const more = await saysAgain(await allow(asks(id), added), "vault_taken");
     expect(box(more, "extra_scope", "account:self:admin")).toBe(true);
     expect(box(more, "granted_scope", "vault:read")).toBe(false);
+    // so does a scope the hub has no words for, left off
+    const odd = await saysAgain(await allow(asks(id, { scope: "vault:read odd:thing" }), [["vault_pick", ":new:"], ["new_vault", "work"], ["granted_scope_present", "1"], ["granted_scope", "vault:read"]]), "vault_taken");
+    expect(box(odd, "granted_scope", "odd:thing")).toBe(false);
     putStatus = 500;
     const again = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", "work"], ...left]), "grant_failed");
     expect([box(again, "vault_pick", "work"), box(again, "vault_pick", "default")]).toEqual([true, false]);

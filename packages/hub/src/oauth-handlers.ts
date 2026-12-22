@@ -2766,11 +2766,16 @@ async function handleConsentSubmit(
       params.state,
     );
   }
+  const noLongerApproved = (): Response | null => {
+    const now = getClient(db, client.clientId);
+    return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps) : now.status !== "approved" ? notApproved() : null;
+  };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
   const cardAgain = (error: CardError): Response => {
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
-    if (getClient(db, client.clientId)?.status !== "approved") return notApproved();
+    const gone = noLongerApproved();
+    if (gone) return gone;
     const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);
     return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), req.url).href, { headers: req.headers }), deps, {
       error,
@@ -2945,6 +2950,9 @@ async function handleConsentSubmit(
       const name = String(form.get("new_vault") ?? "").trim();
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
       if (problem) return cardAgain(problem);
+      // making it took a while: the app may have been unapproved meanwhile
+      const gone = noLongerApproved();
+      if (gone) return gone;
       scopes = narrowVaultScopes(scopes, name);
     } else if (pickedVault === VAULT_PICK_ACCOUNT) {
       // Whole-account sentinel. Not a vault name (colon is outside the

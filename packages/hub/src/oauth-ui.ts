@@ -516,13 +516,13 @@ export function renderConsent(props: ConsentViewProps): string {
     grantableIndices.every((i) => {
       const wire = uniqueScopes[i] ?? "";
       const displayed = displayedScopes[i] ?? wire;
-      return !levelsDecide(wire) && !drawnTicked(wire, displayed, ticked?.scopes);
+      return !levelsDecide(wire) && startsUnticked(displayed);
     });
   const readsVault = parachuteApp === undefined && displayedScopes.some((sc) => sc.startsWith("vault:"));
   const extrasExpanded = displayedScopes.length === 0;
   const extrasSection = allRequestedUngrantable
     ? ""
-    : renderGrantableExtras(grantableExtras ?? [], extrasExpanded || !!ticked?.extras.length, ticked?.extras);
+    : renderGrantableExtras(grantableExtras ?? [], extrasExpanded, ticked?.extras);
   const pickerSection = vaultPicker && !allRequestedUngrantable ? renderVaultPicker(vaultPicker) : "";
   const typesSection = types && !allRequestedUngrantable ? renderTypes(types, ticked?.types) : "";
   const levelsSection = vaultLevels ? renderVaultLevels(vaultLevels) : "";
@@ -1338,10 +1338,6 @@ function renderUngrantableScopeRow(displayScope: string, reason: string): string
  * missed it by omitting `displayVault`, so no substitution occurred and the two
  * forms happened to coincide.
  */
-/** Whether a requested scope's box is drawn ticked: as the person left it on a page drawn again, else by its reach. */
-const drawnTicked = (wire: string, displayed: string, ticked?: readonly string[] | null): boolean =>
-  ticked ? wire.split(" ").every((s) => ticked.includes(s)) : !startsUnticked(displayed);
-
 function renderScopeRow(scope: string, displayScope: string = scope, interactive = true, heldToTypes = false, ticked?: readonly string[] | null): string {
   // Special-case the `<TBD>` placeholder substituted by `canonicalConsentScope`
   // when the consent picker hasn't bound a vault yet — `explainScope` doesn't
@@ -1361,7 +1357,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
     return interactive
       ? `<li class="scope scope-unknown risk-elevated">
       <label class="scope-choice">
-        <input type="checkbox" name="granted_scope" value="${escapeHtml(scope)}" checked />
+        <input type="checkbox" name="granted_scope" value="${escapeHtml(scope)}"${!ticked || drawnTicked(scope, displayScope, ticked) ? " checked" : ""} />
         <span class="scope-choice-body">${name}</span>
       </label>
     </li>`
@@ -1469,7 +1465,7 @@ function renderGrantableExtras(extras: readonly string[], expanded: boolean, tic
         </li>`;
     })
     .join("\n");
-  return `<details class="extras" ${expanded ? "open data-placement=\"above\"" : ""}>
+  return `<details class="extras" ${expanded ? "open data-placement=\"above\"" : ticked.length > 0 ? "open" : ""}>
       <summary class="extras-summary">Grant additional access${expanded ? "" : " (optional)"}</summary>
       <p class="extras-note">The app didn't request these. Only grant what you actually want it to have.</p>
       <ul class="scopes-list">${rows}</ul>
@@ -1485,6 +1481,10 @@ function startsUnticked(displayScope: string): boolean {
   const explanation = explainScope(tbd ? `vault:${tbd[1]}` : displayScope);
   return explanation !== null && (riskForExplanation(explanation) === "high" || explanation.level === "admin");
 }
+
+/** Whether a requested scope's box is drawn ticked: as the person left it on a page drawn again, else by its reach. */
+const drawnTicked = (wire: string, displayed: string, ticked?: readonly string[] | null): boolean =>
+  ticked ? wire.split(" ").every((s) => ticked.includes(s)) : !startsUnticked(displayed);
 
 /**
  * The consequence line under a scope: account-wide reach (`accountWideRiskNote`), else, for an admin scope, that it
