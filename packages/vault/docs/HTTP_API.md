@@ -3049,8 +3049,8 @@ clearing the cap brings none back.
 
 Any other value, or a cap on `_default`, is `400 invalid_request`; a write pass gets 403; a built-in type answers `builtin_type_locked`;
 `PUT /api/tags/{name}` answers `use_types_endpoint`. A rename carries the cap along, a merge keeps the target's, and a
-portable export and import keep it. A write pass can't put existing records under a smaller cap by re-parenting,
-renaming or merging types, nor by changing a record's own types: a write that would leave the record keeping fewer past
+portable export and import keep it. A write pass can't put existing records under a cap by re-parenting,
+renaming or merging types, nor under a smaller one by changing a record's own types: a write that would leave the record keeping fewer past
 versions than it does now is `403 insufficient_scope` (`required_scope: "vault:admin"`), and nothing in it lands. That
 holds for `PATCH`, a create with `if_exists`, a batch, and bringing back a deleted record whose history is over the cap,
 by restore or by a create with its id. A write pass may still edit a capped record, give it types that keep as much or

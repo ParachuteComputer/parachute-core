@@ -78,8 +78,8 @@ nothing in the call lands.
 Everything destructive, lossy, or crossing a security fence stays **admin**: deleting a non-empty type/tag, dropping a
 field (`fields: null` or `field: null`), `replace_fields: true`, changing a field's type or `enum` when existing records
 would lose data or fail to resolve, `force: true` past key tag-scopes / `private_tags` / `publish`, `prune`,
-`relationships`, `max_versions` (a history cap deletes old versions; so does bringing existing records under a smaller one, by
-re-parenting, renaming or merging types, or by changing a record's own types: below), `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
+`relationships`, `max_versions` (a history cap deletes old versions; so does bringing existing records under one by
+re-parenting, renaming or merging types, or under a smaller one by changing a record's own types: below), `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
 `erase_history`. A refused call changes nothing and says so: "needs `vault:<name>:admin`", with what write access may
 do instead. A refused lossy kind change names the non-matching values and points to `manage-types {action: "migrate"}`.
 

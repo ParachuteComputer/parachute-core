@@ -2114,14 +2114,22 @@ export class BunSqliteStore implements Store {
    * The one check behind every write that changes a record's types: without admin, it may not make the record keep fewer
    * past versions (history.ts `historyPolicyForTypes`), since the next version saved would delete the rest for good.
    * `steps` are the record's types before the write and after each part of it. Judged by the cap, whether or not the
-   * record is over it yet.
+   * record is over it yet, and with history off too: versions saved before stay, and turning it on would trim them.
    */
   private assertHistoryKept(steps: readonly (readonly string[])[], opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
-    if (opts?.skillAuthority === "owner-below-door" || (opts?.standing?.admin ?? opts?.skillAuthority === "caller-may")) return;
-    const caps = this.getSchemaConfig().historyCaps;
-    if (caps.size === 0) return;
-    const keeps = steps.map((types) => historyPolicyForTypes(types, this.historyPolicy, caps).max_versions);
+    if (this.mayDropHistory(opts)) return;
+    const keeps = steps.map((types) => this.versionsKept(types));
     if (keeps.some((n, i) => i > 0 && n < keeps[i - 1]!)) throw new HistoryCapError();
+  }
+
+  /** Nothing to check: the caller is an admin or works below the door, or no type has a cap. */
+  private mayDropHistory(opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): boolean {
+    return opts?.skillAuthority === "owner-below-door" || (opts?.standing?.admin ?? opts?.skillAuthority === "caller-may") || this.getSchemaConfig().historyCaps.size === 0;
+  }
+
+  /** How many past versions a record of these types keeps at most. */
+  private versionsKept(types: readonly string[]): number {
+    return historyPolicyForTypes(types, this.historyPolicy, this.getSchemaConfig().historyCaps).max_versions;
   }
 
   /** Those of `names` that are types, or that a write in flight is making types. */
@@ -2131,7 +2139,7 @@ export class BunSqliteStore implements Store {
   }
 
   assertTypeChangeKeepsHistory(noteId: string, change: { add?: readonly string[] | null; remove?: readonly string[] | null }, opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): void {
-    if (this.getSchemaConfig().historyCaps.size === 0) return;
+    if (this.mayDropHistory(opts)) return;
     const now = this.typesAmong(noteOps.getNoteTags(this.db, noteId));
     const added = [...new Set([...now, ...this.typesAmong((change.add ?? []).map(stripTagHash))])];
     const gone = new Set((change.remove ?? []).map(stripTagHash));
@@ -2143,8 +2151,14 @@ export class BunSqliteStore implements Store {
    * under no cap, and what its types were may have changed since, so this asks what the types it has now would trim.
    */
   private assertRecreateKeepsHistory(noteId: string, opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
-    if (recordsOverHistoryCap(this.db, this.historyPolicy, this.getSchemaConfig().historyCaps, { noteId }).length === 0) return;
-    this.assertHistoryKept([[], this.typesAmong(noteOps.getNoteTags(this.db, noteId))], opts);
+    if (this.mayDropHistory(opts) || !historyTablesPresent(this.db)) return;
+    const keep = this.versionsKept(this.typesAmong(noteOps.getNoteTags(this.db, noteId)));
+    if (keep >= this.versionsKept([])) return;
+    // What pruning would drop for the count: a version, not a delete marker, past the newest `keep`.
+    const over = this.db
+      .prepare("SELECT 1 FROM (SELECT op FROM note_versions WHERE note_id = ? ORDER BY version_ix DESC LIMIT -1 OFFSET ?) WHERE op <> 'delete' LIMIT 1")
+      .get(noteId, keep);
+    if (over) throw new HistoryCapError();
   }
 
   async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
@@ -2880,6 +2894,7 @@ export class BunSqliteStore implements Store {
     }
     return this.transaction(() => {
       const created = noteOps.createNote(this.db, content, opts);
+      this.assertRecreateKeepsHistory(created.id, opts);
       refreshCompactState(this.db, created.id);
       return created;
     });

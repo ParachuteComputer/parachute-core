@@ -257,6 +257,7 @@ describe("write access can't change a record's types so that it keeps fewer vers
     await store.upsertTagRecord("essay", { parent_names: ["run"] });
     await expect(store.restoreNoteVersion(id, 11, write)).rejects.toThrow("needs admin");
     await expect(store.createNote("again", { id, types: ["run"], ...write })).rejects.toThrow("needs admin");
+    await expect(store.createNoteRaw("again", { id, tags: ["run"], skillAuthority: "caller-may-not" })).rejects.toThrow("needs admin");
     await expect(store.createNotes([{ content: "again", id, tags: ["run"] }], { skillAuthority: "caller-may-not" })).rejects.toThrow("needs admin");
     expect([await store.getNote(id), await kept(id)]).toEqual([null, all]);
     expect((await store.restoreNoteVersion(id, 11, admin)).types).toEqual(["essay"]);

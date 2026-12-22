@@ -152,6 +152,8 @@ export async function upsertTranscriptNote(
   const built = buildTranscriptNote(input);
   const existing = await store.getNoteByPath(built.path);
   if (existing) {
+    // The tags go on after the body: refused there (types taken off since, now capped), the retry must change nothing.
+    store.assertTypeChangeKeepsHistory(existing.id, { add: built.tags }, { skillAuthority: "caller-may-not" });
     await store.updateNote(existing.id, {
       content: built.content,
       metadata: built.metadata,
