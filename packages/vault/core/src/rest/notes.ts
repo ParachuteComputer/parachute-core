@@ -444,7 +444,7 @@ async function withNameWarnings(req: Request, res: Response): Promise<Response> 
   return new Response(JSON.stringify(body), { status: res.status, headers });
 }
 
-/** Types a REST write named, marked once it succeeded (T-318 §8a). */
+/** Types a REST write named (T-318 §8a): made as a record gets them (notes.ts `tagNote`), the rest marked once it succeeded. */
 const PENDING_TYPES = new WeakMap<Request, { names: string[]; near: NearTypeWarning[]; release: () => void }>();
 
 /**

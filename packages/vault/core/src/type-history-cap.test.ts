@@ -268,7 +268,7 @@ describe("write access can't change a record's types so that it keeps fewer vers
     const problem = (name: string) => writeTypeProblem(db, name, { parent_names: ["run"] }, me, false);
     await store.createNote("x", { types: ["mine"], actor: "me", via: "key:w", ...own });
     expect(problem("mine")?.needsAdmin).toBe(true);
-    expect(writeMergeProblem(db, ["mine"], "run", me, false)?.needsAdmin).toBe(true);
+    for (const target of ["run", "#run"]) expect(writeMergeProblem(db, ["mine"], target, me, false)?.needsAdmin).toBe(true);
     await cap("mini", 3);
     await store.createNote("x", { types: ["mini"], actor: "me", via: "key:w", ...own });
     expect(writeMergeProblem(db, ["mini"], "run", me, false)).toBeNull(); // 3 to 5

@@ -654,15 +654,16 @@ export function writeMergeProblem(
   }
   // The sources' records take the target's cap, whoever made them.
   const caps = loadSchemaConfig(db).historyCaps;
-  if (caps.has(target)) {
-    const gone = new Set((sources as unknown[]).filter((s) => s !== target));
+  const to = stripTagHash(target); // as mergeTags reads it
+  if (caps.has(to)) {
+    const gone = new Set((sources as unknown[]).filter((s): s is string => typeof s === "string").flatMap((s) => [s, stripTagHash(s)]).filter((s) => s !== to));
     const typesOf = db.prepare("SELECT type_name FROM record_types WHERE note_id = ?");
     const carrying = db.prepare("SELECT DISTINCT note_id FROM record_names WHERE name IN (SELECT value FROM json_each(?))").all(JSON.stringify([...gone])) as { note_id: string }[];
     for (const { note_id } of carrying) {
       const types = (typesOf.all(note_id) as { type_name: string }[]).map((r) => r.type_name);
-      const after = historyCapOf([...types.filter((t) => !gone.has(t)), target], caps);
+      const after = historyCapOf([...types.filter((t) => !gone.has(t)), to], caps);
       if (after !== null && after < (historyCapOf(types, caps) ?? Infinity)) {
-        return needs(`Merging into "${stripTagHash(target)}" (some records would keep only ${after} past version${after === 1 ? "" : "s"})`);
+        return needs(`Merging into "${to}" (some records would keep only ${after} past version${after === 1 ? "" : "s"})`);
       }
     }
   }

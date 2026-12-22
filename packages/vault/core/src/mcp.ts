@@ -4448,8 +4448,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       ...(impl.resultContent ? { resultContent: impl.resultContent } : {}),
     });
   }
-  // T-318 §8a: `types` on create-note / update-note. Validated and merged into the tags before the write; marked
-  // as types only after it succeeded, so a refused or rolled-back write (a batch included) leaves no type record.
+  // T-318 §8a: `types` on create-note / update-note. Validated and merged into the tags before the write; made
+  // types as a record gets them (notes.ts `tagNote`), so a refused or rolled-back write (a batch included) leaves none.
   for (const [name, mode] of [["create-note", "create"], ["update-note", "update"]] as const) {
     const tool = tools.find((t) => t.name === name);
     if (!tool) continue;
