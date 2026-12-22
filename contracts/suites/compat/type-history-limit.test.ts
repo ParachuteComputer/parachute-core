@@ -236,6 +236,13 @@ describe("compat/type-history-limit: only admin may change a record's types so t
     expect(await typesOf(id)).toEqual([ten]);
     // A type nobody has made yet sets no cap, also in the call that makes it.
     await ok({ types: { add: [runId("fresh")], remove: [ten] } });
+    // Not for a moment either: a version saved before the call ends (a default filled in, a later item) trims nothing.
+    const filled = await type(5);
+    expect((await op.put(`/types/${enc(filled)}`, { fields: { stage: { type: "string", default: "new" } } })).status).toBe(200);
+    const long = await record([], 12);
+    expect((await writer.patch(`/records/${long}`, { types: { add: [runId("fresh"), filled] }, force: true })).status).toBe(200);
+    expect((await op.get(`/records/${long}`)).body.fields.stage).toBe("new");
+    expect((await kept(long)).length).toBeGreaterThanOrEqual(12);
     const bare = await record([five], 1);
     expect((await writer.patch(`/records/${bare}`, { types: { remove: [five] }, force: true })).status).toBe(200);
     expect(await typesOf(bare)).toEqual([]);

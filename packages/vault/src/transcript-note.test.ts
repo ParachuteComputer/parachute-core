@@ -104,14 +104,14 @@ describe("buildTranscriptNote — failure shape", () => {
 });
 
 describe("upsertTranscriptNote", () => {
-  test("a retry refused for the record's history changes nothing", async () => {
+  test("a retry saves its text, and leaves off types whose cap would trim the record's history", async () => {
     const input = { attachmentPath: "memos/c.webm", attachmentId: "att-3", attachmentNoteId: "none", status: "complete" as const, text: "first try" };
     const note = await upsertTranscriptNote(store, input);
     const names = (await store.getNote(note.id))!.tags!;
     await store.untagNote(note.id, names, { skillAuthority: "owner-below-door" });
     for (const name of names) await store.upsertTagRecord(name, { kind: "type", max_versions: 5 });
-    await expect(upsertTranscriptNote(store, { ...input, text: "second try" })).rejects.toThrow("needs admin");
-    expect((await store.getNote(note.id))!.content).toBe("first try");
+    const again = await upsertTranscriptNote(store, { ...input, text: "second try" });
+    expect([again.content, again.types ?? []]).toEqual(["second try", []]);
   });
 
   test("creates a new note + link on first call", async () => {

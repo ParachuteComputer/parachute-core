@@ -41,7 +41,7 @@ import {
 import { generateUlid, ULID_REGEX } from "./ulid.js";
 import { captureVersion, historyPolicyFor, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
-import { tagKinds, typeNamesAmong } from "./tag-kind.js";
+import { isHeldType, tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
 import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
 import { loadSchemaConfig, type SchemaField } from "./schema-defaults.js";
@@ -3143,12 +3143,17 @@ export function tagNote(db: Database, noteId: string, tags: string[]): void {
   const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
+  const isTagStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
 
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
     if (isTypeStmt.get(tag)) {
       insertRecordType.run(noteId, tag);
+    } else if (isHeldType(db, tag) && !isTagStmt.get(tag)) {
+      // A type this write is making is one from here on, not once the call ends (markTypes): a version saved in between
+      // is pruned by the types the record has, and without this one it could follow a cap it is not under.
+      typeNote(db, noteId, [tag]);
     } else {
       insertTag.run(tag);
       insertNoteTag.run(noteId, tag);

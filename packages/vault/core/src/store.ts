@@ -2158,7 +2158,7 @@ export class BunSqliteStore implements Store {
     const over = this.db
       .prepare("SELECT 1 FROM (SELECT op FROM note_versions WHERE note_id = ? ORDER BY version_ix DESC LIMIT -1 OFFSET ?) WHERE op <> 'delete' LIMIT 1")
       .get(noteId, keep);
-    if (over) throw new HistoryCapError();
+    if (over) throw new HistoryCapError(true);
   }
 
   async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {

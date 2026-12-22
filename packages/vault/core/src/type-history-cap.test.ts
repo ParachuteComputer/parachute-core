@@ -272,6 +272,8 @@ describe("write access can't change a record's types so that it keeps fewer vers
     await cap("mini", 3);
     await store.createNote("x", { types: ["mini"], actor: "me", via: "key:w", ...own });
     expect(writeMergeProblem(db, ["mini"], "run", me, false)).toBeNull(); // 3 to 5
+    await store.createNote("x", { types: ["kept", "essay"], actor: "me", via: "key:w", ...own });
+    expect(writeMergeProblem(db, ["kept"], "run", me, false)).toBeNull(); // essay has no cap, before and after
     expect(problem("unused")).toBeNull();
   });
 });

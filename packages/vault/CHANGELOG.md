@@ -15,6 +15,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   403 `insufficient_scope` (`required_scope: "vault:admin"`), whole: `PATCH`, `if_exists` update/replace, batches, MCP
   `update-record`/`create-record`. So does a restore, or a create with a deleted record's id, whose kept versions are
   over the cap. One check in the store, `assertTypeChangeKeepsHistory`; both doors call it before the body is written.
+- A new type named in a write is a type from the moment its record gets it, not once the call ends, so no version saved
+  in between is pruned by the record's other types' cap.
 - A record's cap is its type's, else the nearest ancestor's; with several types it applies only when all have one, and
   the largest wins. Effective ceiling `min(history.max_versions, cap)` and floor `min(history.min_versions, cap)`.
   Version numbers are never reused.

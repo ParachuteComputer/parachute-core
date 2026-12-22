@@ -152,8 +152,6 @@ export async function upsertTranscriptNote(
   const built = buildTranscriptNote(input);
   const existing = await store.getNoteByPath(built.path);
   if (existing) {
-    // The tags go on after the body: refused there (types taken off since, now capped), the retry must change nothing.
-    store.assertTypeChangeKeepsHistory(existing.id, { add: built.tags }, { skillAuthority: "caller-may-not" });
     await store.updateNote(existing.id, {
       content: built.content,
       metadata: built.metadata,
@@ -165,7 +163,12 @@ export async function upsertTranscriptNote(
     // (the engine treats tag mutation as a separate op). tagNote upserts
     // existing tags (no duplicates), so it's safe to call even when tags
     // are unchanged from the prior write.
-    await store.tagNote(existing.id, built.tags, { skillAuthority: "caller-may-not" });
+    try {
+      await store.tagNote(existing.id, built.tags, { skillAuthority: "caller-may-not" });
+    } catch (err) {
+      // Types someone took off, whose history cap would now trim this record: only an admin puts those back.
+      if ((err as { code?: unknown }).code !== "HISTORY_NEEDS_ADMIN") throw err;
+    }
     const updated = await store.getNote(existing.id);
     return updated ?? existing;
   }

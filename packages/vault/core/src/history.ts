@@ -99,10 +99,14 @@ export function historyPolicyFor(db: Database, noteId: string, policy: HistoryPo
   const types = db.prepare("SELECT type_name FROM record_types WHERE note_id = ?").all(noteId) as { type_name: string }[];
   return historyPolicyForTypes(types.map((t) => t.type_name), policy, caps);
 }
+/** The cap a record of these types follows, or null: the largest, when every one of them has one. */
+export function historyCapOf(types: readonly string[], caps: ReadonlyMap<string, number>): number | null {
+  if (types.length === 0 || types.some((t) => !caps.has(t))) return null;
+  return Math.max(...types.map((t) => caps.get(t)!));
+}
 /** {@link historyPolicyFor}, for a record of these types. */
 export function historyPolicyForTypes(types: readonly string[], policy: HistoryPolicy, caps: ReadonlyMap<string, number>): HistoryPolicy {
-  if (types.length === 0 || types.some((t) => !caps.has(t))) return policy;
-  return capHistoryPolicy(policy, Math.max(...types.map((t) => caps.get(t)!)));
+  return capHistoryPolicy(policy, historyCapOf(types, caps));
 }
 /**
  * Refused: a write without admin that changes a record's types so that it keeps fewer past versions than it did
@@ -113,12 +117,16 @@ export class HistoryCapError extends Error {
   readonly code = "HISTORY_NEEDS_ADMIN";
   readonly error_type = "insufficient_scope";
   readonly required_scope = "vault:admin";
-  readonly field = "types";
-  readonly hint =
-    "Ask the vault's owner, or use an admin key. Types that let the record keep as many versions as it does now need no admin.";
-  constructor() {
-    super("Changing this record's types so that it keeps fewer past versions needs admin: the versions over the types' max_versions would be deleted for good. Nothing was changed.");
+  readonly field?: string;
+  readonly hint: string;
+  /** `back`: a deleted record is brought back, by a restore or a create with its id; else its types change. */
+  constructor(back = false) {
+    super(back
+      ? "Bringing this deleted record back needs admin: it kept more past versions than its types' max_versions allows, and the rest would be deleted for good. Nothing was changed."
+      : "Changing this record's types so that it keeps fewer past versions needs admin: the versions over the types' max_versions would be deleted for good. Nothing was changed.");
     this.name = "HistoryCapError";
+    if (!back) this.field = "types";
+    this.hint = `Ask the vault's owner, or use an admin key.${back ? "" : " Types that let the record keep as many versions as it does now need no admin."}`;
   }
 }
 /**

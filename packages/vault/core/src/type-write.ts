@@ -33,6 +33,7 @@ import { hasSkillType, isSkillTypeName, skillTypeNames } from "./skills.js";
 import { reservedType } from "./app-links.js";
 import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-types.js";
 import { chunkForInClause } from "./sql-in.js";
+import { historyCapOf } from "./history.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
 import { inheritHistoryCaps, loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
@@ -653,11 +654,16 @@ export function writeMergeProblem(
   }
   // The sources' records take the target's cap, whoever made them.
   const caps = loadSchemaConfig(db).historyCaps;
-  const cap = caps.get(target) ?? caps.get(stripTagHash(target));
-  if (cap !== undefined) {
-    for (const src of sources) {
-      if (typeof src !== "string" || src === target || (caps.get(src) ?? Infinity) <= cap || !tagInUse(db, src)) continue;
-      return needs(`Merging "${stripTagHash(src)}" into "${stripTagHash(target)}" (its records would keep only ${cap} past version${cap === 1 ? "" : "s"})`);
+  if (caps.has(target)) {
+    const gone = new Set((sources as unknown[]).filter((s) => s !== target));
+    const typesOf = db.prepare("SELECT type_name FROM record_types WHERE note_id = ?");
+    const carrying = db.prepare("SELECT DISTINCT note_id FROM record_names WHERE name IN (SELECT value FROM json_each(?))").all(JSON.stringify([...gone])) as { note_id: string }[];
+    for (const { note_id } of carrying) {
+      const types = (typesOf.all(note_id) as { type_name: string }[]).map((r) => r.type_name);
+      const after = historyCapOf([...types.filter((t) => !gone.has(t)), target], caps);
+      if (after !== null && after < (historyCapOf(types, caps) ?? Infinity)) {
+        return needs(`Merging into "${stripTagHash(target)}" (some records would keep only ${after} past version${after === 1 ? "" : "s"})`);
+      }
     }
   }
   // A merged source is gone, and the types that named it as a parent lose the cap it passed down.
