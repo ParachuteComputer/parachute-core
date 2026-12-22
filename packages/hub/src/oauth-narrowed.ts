@@ -198,13 +198,19 @@ export function narrowApp(db: Database, app: { userId: string; clientId: string;
   return ended;
 }
 
+/** How long a redeemed code's token may take to be signed before its code counts as abandoned. */
+const SIGNING_MS = 5 * 60_000;
+
 /**
  * Codes of narrowed apps whose minute passed: an app that never came back for its token left a grant at the vault that
  * no credential can ever use. Taken away here, at the next Allow, with the code's row. One that was redeemed keeps its
- * grant (its key holds the name).
+ * grant (its key holds the name). A code redeemed in its minute is left alone while its token may still be signing
+ * (`SIGNING_MS`): its key isn't written yet, and taking its row would stop a timely redeem.
  */
 export function takeAbandoned(db: Database, now: Date): AppGrant[] {
-  const past = db.prepare("SELECT code, scopes, permissions FROM auth_codes WHERE permissions IS NOT NULL AND expires_at < ?").all(now.toISOString()) as (Pick<AuthCode, "code"> & { scopes: string; permissions: string })[];
+  const past = db
+    .prepare("SELECT code, scopes, permissions FROM auth_codes WHERE permissions IS NOT NULL AND expires_at < ? AND (used_at IS NULL OR used_at < ?)")
+    .all(now.toISOString(), new Date(now.getTime() - SIGNING_MS).toISOString()) as (Pick<AuthCode, "code"> & { scopes: string; permissions: string })[];
   const out: AppGrant[] = [];
   for (const c of past) {
     const grant = grantOfCode(c);
