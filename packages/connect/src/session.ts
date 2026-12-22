@@ -333,14 +333,15 @@ export class Session {
     const done = new Promise<T>((resolve, reject) => this.waiters.set(key, { resolve: resolve as (v: unknown) => void, reject }));
     void this.turn(async () => {
       const db = await this.cache();
+      const was = await db.get<Entry>("records", item.id);
       await show?.(db);
-      await db.put("outbox", key, item);
-    })
-      // Not queued (the outbox write failed): take back what `show` put in the cache.
-      .catch(async (e) => {
-        await this.collectionFor().revert(item);
+      // Not queued (the outbox write failed): put back what `show` changed, in the same turn, before the next change.
+      await db.put("outbox", key, item).catch(async (e) => {
+        await (was ? db.put("records", item.id, was) : db.del("records", item.id));
+        this.changed();
         throw e;
-      })
+      });
+    })
       .then(() => this.tryFlush())
       .then(() => {
         const w = this.waiters.get(key);
@@ -726,7 +727,7 @@ export class Collection {
       for (const [key, i] of await outbox(db)) {
         if (i.id !== rec.id || key === sent) continue;
         // A delete is queued: hidden, but the delete keeps this copy, the base of any change queued before it.
-        if (i.op === "remove") (local = null), await db.put("outbox", key, { ...i, data: { ...i.data, server: rec } });
+        if (i.op === "remove") (local = null), await db.put("outbox", key, { ...i, data: { ...i.data, server: rec, next: undefined } });
         else local = { ...applyPatch(local ?? rec, i.data as Patch), pending: true };
       }
       await (local ? this.store(rec, local) : db.del("records", rec.id));
@@ -808,8 +809,12 @@ export class Collection {
       return undefined;
     }
     if (item.op === "create") {
-      // Noted before it goes: a taken id is only ever this change's own when an earlier try of it may have landed.
-      if (!item.tried) await db.put("outbox", key, { ...item, tried: true });
+      // Noted just before it goes (the token in hand): a taken id is only ever this change's own when an earlier try
+      // of it may have landed.
+      if (!item.tried) {
+        await this.s.keeper.access();
+        await db.put("outbox", key, { ...item, tried: true });
+      }
       const r = await this.s.api("POST", "/api/records", item.data);
       later(r);
       if (r.status === 201 || r.status === 200) return this.confirm(normalize(r.body), key);

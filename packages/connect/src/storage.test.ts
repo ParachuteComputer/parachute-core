@@ -55,9 +55,10 @@ function fakeIdb(o: { abort?: (store: string, mode: string) => boolean; del?: "f
     deleteDatabase() {
       const r: any = {};
       setTimeout(() => {
-        if (o.del === "fails") return (r.error = new Error("UnknownError")), r.onerror?.();
-        if (o.del === "blocked") r.onblocked?.();
-        setTimeout(() => (data.clear(), r.onsuccess?.()), o.del === "blocked" ? 20 : 0);
+        // Fails once; blocked for good (a holder that won't close).
+        if (o.del === "fails") return (o.del = undefined), (r.error = new Error("UnknownError")), r.onerror?.();
+        if (o.del === "blocked") return r.onblocked?.();
+        data.clear(), r.onsuccess?.();
       });
       return r;
     },
@@ -85,18 +86,35 @@ describe("the IndexedDB cache", () => {
     expect(door.records.size).toBe(0);
   });
 
-  test("sign-out says so when the cache couldn't be deleted (Astra P7)", async () => {
-    const { idb } = fakeIdb({ del: "fails" });
+  test("sign-out says so when the cache couldn't be deleted, the cache stays usable, and signing out again deletes it (Astra P7)", async () => {
+    const { idb, data } = fakeIdb({ del: "fails" });
     const { session } = await signedIn({ idb });
-    await session.records(T).create({ fields: { n: 1 } });
+    const charts = session.records(T);
+    await charts.create({ fields: { n: 1 } });
     await expect(session.signOut()).rejects.toThrow("UnknownError");
-  });
-
-  test("sign-out waits for a deletion another tab's open connection holds up, and resolves once it is done (Astra P7)", async () => {
-    const { idb, data } = fakeIdb({ del: "blocked" });
-    const { session } = await signedIn({ idb });
-    await session.records(T).create({ fields: { n: 1 } });
+    expect(await charts.list()).toHaveLength(1);
     await session.signOut();
     expect(data.size).toBe(0);
+  });
+
+  test("sign-out says so when a connection that won't close holds the cache, rather than waiting for ever (Astra P7)", async () => {
+    const { idb } = fakeIdb({ del: "blocked" });
+    const { session } = await signedIn({ idb });
+    await session.records(T).create({ fields: { n: 1 } });
+    await expect(session.signOut()).rejects.toMatchObject({ code: "cache_blocked" });
+  });
+
+  test("an edit made right after a create whose outbox write failed is refused too, not told pending and dropped later (Astra P4)", async () => {
+    let armed = true;
+    const { idb } = fakeIdb({ abort: (s, mode) => s === "outbox" && mode === "readwrite" && armed && !(armed = false) });
+    const { session, door } = await signedIn({ idb });
+    const charts = session.records(T);
+    const id = "01J0000000000000000000000Q";
+    const made = charts.create({ id, fields: { n: 1 } });
+    const edit = charts.update(id, { fields: { n: 2 } });
+    await expect(made).rejects.toThrow("QuotaExceededError");
+    await expect(edit).rejects.toMatchObject({ code: "not_found" });
+    await session.flush();
+    expect([await charts.list(), (await session.queued()).size, door.records.size]).toEqual([[], 0, 0]);
   });
 });

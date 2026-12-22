@@ -18,7 +18,7 @@
 // Where it runs: on the candidate, this repo's own build (`bun run candidate`; CI's candidate job). The pinned run
 // (`bun run today`: hub 53d327b and vault 42fbf93, the 0.7 programs) predates the 0.9 wire this SDK speaks
 // (/api/records, the account's token list), so there it is skipped rather than red.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { checkUrl } from "../../harness/guard.ts";
 import { operator, putType, runId, safeFetch, services } from "../lib.ts";
 import { adminSession } from "../oauth.ts";
@@ -53,6 +53,7 @@ function admits(allowOrigin: string | null): boolean {
 let patchesLeft = Infinity;
 /** The next record POST reaches the vault, and its reply is lost on the way back. */
 let loseNextCreateReply = false;
+afterEach(() => void (loseNextCreateReply = false)); // a test that stopped before its POST doesn't pass it on
 
 /** The fetch a page on APP_ORIGIN has (no cookies: the SDK uses the default credentials mode). */
 async function browserFetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {

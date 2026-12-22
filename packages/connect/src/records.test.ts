@@ -682,6 +682,19 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     expect(ended).toEqual(["signed_out"]);
   });
 
+  test("a create that never left (the token couldn't be renewed) doesn't count as tried: a taken id is still refused", async () => {
+    const { session, door, storage } = await signedIn();
+    door.put({ id: "settings", types: [T], metadata: { theme: "dark" } });
+    const charts = session.records(T);
+    storage.local.setItem(GRANT, JSON.stringify({ ...JSON.parse(storage.local.getItem(GRANT)!), expiresAt: Date.now() - 1000 }));
+    door.failNext(1); // the refresh can't reach the door: no POST goes
+    expect((await charts.create({ id: "settings", fields: { theme: "light" } })).pending).toBe(true);
+    expect(door.calls.some((c) => c.startsWith("POST /vault"))).toBe(false);
+    await session.flush();
+    expect(await charts.list()).toEqual([]);
+    expect(door.records.get("settings")?.metadata).toEqual({ theme: "dark" });
+  });
+
   test("odd answers keep changes queued: the door's refresh answering 404, a read-back answering 408", async () => {
     const { door, fetch } = losesFirstReply(fakeDoor(), "01J0000000000000000000000Y");
     const { session, storage } = await signedIn({ fetch }, door);

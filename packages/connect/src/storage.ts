@@ -146,15 +146,18 @@ export function indexedDbCache(idb: IDBFactory): CacheFactory {
               keys.onerror = values.onerror = () => rej(keys.error ?? values.error);
             });
           },
-          // Resolves once it is deleted. Blocked by another tab's open connection, it waits: that tab closes on
-          // versionchange, and the deletion goes ahead.
+          // Resolves once it is deleted. Every connect connection closes on versionchange, so "blocked" means one
+          // that won't (another script, a frozen tab): say so rather than wait for ever. Not deleted: not "deleted"
+          // either, so the cache is opened again and a second sign-out tries again.
           destroy: () =>
             new Promise<void>((res, rej) => {
               closed = deleted = true;
               db.close();
               const d = idb.deleteDatabase(name);
+              const no = (e: unknown) => ((deleted = false), rej(e));
               d.onsuccess = () => res();
-              d.onerror = () => rej(d.error);
+              d.onerror = () => no(d.error);
+              d.onblocked = () => no(new ConnectError("cache_blocked", "The cache is held open by another tab"));
             }),
         });
       };
