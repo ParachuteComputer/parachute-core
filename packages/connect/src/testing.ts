@@ -143,12 +143,13 @@ export function fakeDoor(opts: { iss?: boolean; claims?: Record<string, unknown>
     if (method === "PATCH") {
       if (!body.if_updated_at && !body.force) return json(428, { error_type: "precondition_required" });
       if (body.force) return json(400, { error: "the SDK must never force" });
+      // The vault refuses a plain list of tags here; it takes {add, remove}.
+      if (Array.isArray(body.tags)) return json(400, { error_type: "invalid_request", field: "tags" });
       if (body.if_updated_at !== r.updatedAt) return json(409, { error: "conflict", error_type: "conflict", current_updated_at: r.updatedAt });
       for (const [k, v] of Object.entries(body.fields ?? {})) v === null ? delete r.metadata[k] : (r.metadata[k] = v);
       if (body.body !== undefined) r.content = body.body;
-      // As the vault does it: {add, remove}, the removals last, and one that names a type takes the type off. A plain
-      // list is answered 200 and changes no tag.
-      const { add = [], remove = [] } = Array.isArray(body.tags) ? {} : (body.tags ?? {});
+      // As the vault does it: {add, remove}, the removals last, and one that names a type takes the type off.
+      const { add = [], remove = [] } = body.tags ?? {};
       const off = tagNames(remove);
       r.tags = tagNames([...r.tags, ...add]).filter((t) => !off.includes(t));
       r.types = r.types.filter((t) => !off.includes(t));

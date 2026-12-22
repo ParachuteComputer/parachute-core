@@ -17,6 +17,12 @@ the wire-level detail.
   with the whole vault.
 - **Going back to 0.9.1** gives such an app nothing: it is locked out until you go forward again or allow it anew.
 
+## Unreleased: a plain list of tags on a PATCH is refused, not dropped (T-1439; no schema change)
+
+- `PATCH /api/records/:id` with `tags: ["a", "b"]` used to answer 200 and change no tag. It now answers `400
+  invalid_request` and says what to send: `tags: {add: [...], remove: [...]}`. With `if_missing: "create"` a list still
+  works, and a record that is already there gets the tags it lacks.
+
 ## Unreleased: a tag-scoped key reads no history; clearer HTTP, CLI and doctor answers (T-685 round 5b; no schema change) [#319]
 
 - **A key limited to some tags can no longer read or restore a record's earlier versions.** Versions don't record the

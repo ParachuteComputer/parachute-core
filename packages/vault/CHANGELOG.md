@@ -26,6 +26,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `doctor`: `history_by_type` (top five types by versions, unscoped runs) and a warning finding of the same name.
 
 ### Fixed
+- `PATCH /api/records/{id}` and `/api/notes/{id}` with `tags` as a plain list answered 200 and changed no tag, and the 400
+  for a malformed `tags` recommended that list. Now it is `400 invalid_request` (`field: "tags"`) and the hint is
+  `{add: [...], remove: [...]}`. Two lists are still taken: with `if_missing: "create"` (a note that exists gets the names
+  it lacks; before, none) and, on `/api/records`, one that holds a type's name (added, as before). MCP is unchanged. (T-1439)
 - `pruneVersions` and the per-note byte ceiling deleted a freed delta's blob but not the base only it used, which stayed
   in `note_blobs`. All pruning now shares the pass `eraseNoteVersions` had. Bases stranded earlier go at the next full
   blob sweep (`gcBlobs`).

@@ -49,6 +49,9 @@ function admits(allowOrigin: string | null): boolean {
   return allowOrigin === "*" || allowOrigin === APP_ORIGIN;
 }
 
+/** The app loses its network after this many more PATCHes. */
+let patchesLeft = Infinity;
+
 /** The fetch a page on APP_ORIGIN has (no cookies: the SDK uses the default credentials mode). */
 async function browserFetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
   const url = new URL(input.toString());
@@ -56,6 +59,7 @@ async function browserFetch(input: string | URL | Request, init: RequestInit = {
   const headers = new Headers(init.headers);
   if (init.body instanceof URLSearchParams && !headers.has("content-type")) headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
   const call = `${method} ${url.pathname.replace(s.vaultName, "<vault>").replace(/\/records\/[0-9A-Z]{26}$/, "/records/<id>")}`;
+  if (method === "PATCH" && patchesLeft-- <= 0) throw new TypeError("the network is down");
   const entry: CorsSeen = { call, allowOrigin: null, status: 0 };
   seen.push(entry);
   // Fetch's CORS-unsafe request headers decide whether a preflight goes first.
@@ -159,6 +163,8 @@ async function personApproves(authorizeUrl: string): Promise<{ screens: string[]
 
 const storage = { session: new MemoryKV(), local: new MemoryKV() };
 const conflicts: any[] = [];
+/** What the app does while onConflict is deciding. */
+let meanwhile: () => Promise<unknown> = async () => {};
 let registered: { client_id: string; status?: string } | null = null;
 let opened = "";
 let parachute: Connector;
@@ -187,8 +193,9 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
       idb: memoryCache,
       locks: null,
       navigate: (u) => void (opened = u),
-      onConflict: (c) => {
+      onConflict: async (c) => {
         conflicts.push(c);
+        await meanwhile();
         if (c.local.tags) return null;
         return { fields: { place: `${c.server.fields.place} (kept), ${c.local.fields!.place} (mine)` } };
       },
@@ -357,6 +364,31 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((await charts.update(mine, { tags: ["mine", "more"] })).rejected).toEqual({ tags: ["mine", "more"] });
     expect(conflicts.at(-1)).toMatchObject({ id: mine, fields: ["tags"], local: { tags: ["mine", "more"] }, server: { tags: ["mine", "theirs"] } });
     expect(await tags()).toEqual(["mine", "theirs"]);
+  });
+
+  test("a clash settled just as the network goes: the list shows the decision and the edits made since, and that is what the vault gets later", async () => {
+    const { id } = await charts.create({ fields: { place: "Lisbon", time: "06:10" } });
+    const fields = async () => (await operator().get(`/records/${id}`)).body.fields;
+    const theirs = { place: "Sines", time: "08:00" };
+    expect((await operator().patch(`/records/${id}`, { fields: theirs, force: true })).status).toBe(200);
+    meanwhile = () => charts.update(id, { fields: { note: "made meanwhile" } });
+    patchesLeft = 1; // the one that meets the 409
+    const out = await charts.update(id, { fields: { place: "Tomar", time: "09:00", sign: "Aries" } });
+    // onConflict answers for the place only: the time stays the vault's, and the app is told.
+    expect(conflicts.at(-1)).toMatchObject({ fields: ["place", "time"], server: { fields: theirs } });
+    expect(out).toMatchObject({ record: { pending: true }, rejected: { fields: { time: "09:00" } } });
+    expect(await fields()).toEqual(theirs);
+    const decided = { place: "Sines (kept), Tomar (mine)", time: "08:00", sign: "Aries", note: "made meanwhile" };
+    expect(await charts.get(id)).toMatchObject({ pending: true, fields: decided });
+
+    const asked = conflicts.length;
+    meanwhile = async () => {};
+    patchesLeft = Infinity;
+    await session.flush();
+    expect(await fields()).toEqual(decided);
+    expect((await charts.get(id))!.pending).toBeUndefined();
+    expect(conflicts).toHaveLength(asked);
+    await charts.remove(id);
   });
 
   test("catch-up: what changed while away is loaded, and a record deleted while away is dropped by the id pass (B7)", async () => {
