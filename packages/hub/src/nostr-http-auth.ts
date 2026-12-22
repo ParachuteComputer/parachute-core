@@ -11,7 +11,7 @@
  * ceremony already refused to rely on it). This module also rejects an
  * event id it has seen until well after that window closes.
  *
- * The cookie + password first-link path in `api-account-pubkeys.ts` is
+ * The cookie + password linking path in `api-account-pubkeys.ts` is
  * unchanged. This path never asks for a password: the signature *is* the
  * possession proof.
  */

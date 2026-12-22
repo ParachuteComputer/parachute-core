@@ -8,6 +8,17 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Security (every new Nostr key link asks for more than a browser session)
+- `POST /api/account/pubkeys/verify` asked for the account password only when the account had no linked key. On an
+  account that had one, a stolen browser session could link another key without the password, and that key kept working
+  after sign-out. Now every new key needs the current password (`401 password_required` without it), on the Account
+  page too. **Check the keys on your Account page, and unlink any you don't recognize.**
+- An account without a usable password (one made for a Nostr key) approves the new key with a key it already holds.
+  When the account has a key, `/challenge` also returns `approval_template`; sign it with that key, with `{new_key}`
+  replaced by the new key's hex, and send it to `/verify` as `approval` (`401 approval_invalid` if it doesn't hold).
+- Proving a key that is already linked needs neither. `parachute auth link-pubkey`, run on the hub's own machine, is
+  unchanged.
+
 ### Fixed (the account page says what a linked Nostr key can do)
 - The Nostr keys card on the admin app's Account page said a linked key "does not log you in" and "grants nothing".
   That stopped being true when hubs began accepting signed requests. A linked key signs in as its user: signed requests

@@ -28,11 +28,13 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { handleApiAccount } from "../api-account-2fa.ts";
 import {
   MAX_PUBKEY_LABEL_LEN,
+  NEW_KEY_PLACEHOLDER,
   PUBKEY_VERIFY_PATH,
   VERIFY_MAX_CREATED_AT_SKEW_SECONDS,
   linkageStatement,
 } from "../api-account-pubkeys.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
+import { ensureUserForPubkey } from "../grant-access.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { NOSTR_AUTH_KIND, type NostrEvent, nostrEventId } from "../nostr-event.ts";
 import { listUserPubkeys } from "../pubkey-links.ts";
@@ -44,7 +46,7 @@ const TEST_CSRF = "csrf-account-pubkeys";
 const CSRF_COOKIE = `${CSRF_COOKIE_NAME}=${TEST_CSRF}`;
 const ORIGIN = "https://hub.example";
 const BOUND = [ORIGIN, "http://localhost:1939"];
-/** Every test user is created with this password (used by the HIGH-2 first-link step-up). */
+/** Every test user is created with this password (used by the HIGH-2 step-up). */
 const PASSWORD = "correct-horse-battery";
 
 const hexToBytes = (hex: string): Uint8Array => Uint8Array.from(Buffer.from(hex, "hex"));
@@ -174,8 +176,8 @@ async function linkKey(
 ): Promise<Response> {
   const challenge = await getChallenge(user.cookie);
   const event = signLinkage(secret, user.username, challenge);
-  // Always supply the password: the FIRST link requires it (HIGH-2 step-up),
-  // and it is ignored on subsequent links. `extra` can override.
+  // Every new key needs the password (HIGH-2 step-up); it is ignored when the
+  // key is already linked. `extra` can override.
   return call("POST", "/verify", user.cookie, {
     __csrf: TEST_CSRF,
     event,
@@ -494,7 +496,7 @@ describe("HIGH-1 — username injection into the linkage statement", () => {
   });
 });
 
-describe("HIGH-2 — first-link password step-up", () => {
+describe("HIGH-2 — password step-up on every new key", () => {
   test("the FIRST link is refused with no password, and no key is linked", async () => {
     const alice = await userWithSession("alice");
     const challenge = await getChallenge(alice.cookie);
@@ -521,29 +523,160 @@ describe("HIGH-2 — first-link password step-up", () => {
     expect(listUserPubkeys(db, alice.userId)).toHaveLength(0);
   });
 
-  test("the FIRST link needs the password; a SECOND link on the same account does not", async () => {
+  test("a SECOND link is refused with no password or a wrong one, and links with the right one", async () => {
     const alice = await userWithSession("alice");
-    // First link — password required.
-    const c1 = await getChallenge(alice.cookie);
-    const first = await call("POST", "/verify", alice.cookie, {
+    expect((await linkKey(alice, SECRET_A)).status).toBe(200);
+
+    // A hijacked session (session + CSRF only) presenting the attacker's own key.
+    const challenge = await getChallenge(alice.cookie);
+    const event = signLinkage(SECRET_B, alice.username, challenge);
+    const body = { __csrf: TEST_CSRF, event };
+    const missing = await call("POST", "/verify", alice.cookie, body);
+    expect(missing.status).toBe(401);
+    expect(((await missing.json()) as { error: string }).error).toBe("password_required");
+    const wrong = await call("POST", "/verify", alice.cookie, { ...body, password: "nope" });
+    expect(wrong.status).toBe(401);
+    expect(((await wrong.json()) as { error: string }).error).toBe("invalid_credentials");
+    expect(listUserPubkeys(db, alice.userId).map((l) => l.pubkey)).toEqual([PUBKEY_A]);
+
+    // Neither refusal spent the challenge.
+    const right = await call("POST", "/verify", alice.cookie, { ...body, password: PASSWORD });
+    expect(right.status).toBe(200);
+    expect(listUserPubkeys(db, alice.userId)).toHaveLength(2);
+  });
+
+  test("proving an already-linked key again adds no key, so it needs no password", async () => {
+    const alice = await userWithSession("alice");
+    expect((await linkKey(alice, SECRET_A)).status).toBe(200);
+    const res = await linkKey(alice, SECRET_A, { password: undefined });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { relinked: boolean }).relinked).toBe(true);
+  });
+});
+
+describe("linking another key with a linked key's approval instead of the password", () => {
+  const SECRET_C = hexToBytes("33".repeat(32));
+  const PUBKEY_C = bytesToHex(schnorr.getPublicKey(SECRET_C));
+
+  interface ApprovalTemplate {
+    kind: number;
+    content: string;
+    tags: string[][];
+  }
+
+  /** An account made for a key: its password is random and nobody has it. */
+  async function keyOnlyUser(secret: Uint8Array): Promise<TestUser> {
+    await createUser(db, "owner", PASSWORD, { passwordChanged: true });
+    const made = await ensureUserForPubkey(
+      db,
+      bytesToHex(schnorr.getPublicKey(secret)),
+      () => new Date(),
+    );
+    const session = createSession(db, { userId: made.userId });
+    return {
+      userId: made.userId,
+      username: made.username,
+      cookie: `${CSRF_COOKIE}; ${buildSessionCookie(session.id, Math.floor(SESSION_TTL_MS / 1000))}`,
+    };
+  }
+
+  async function challengeWithApproval(
+    cookie: string,
+  ): Promise<{ challenge: string; approval_template?: ApprovalTemplate }> {
+    const res = await call("POST", "/challenge", cookie, { __csrf: TEST_CSRF });
+    expect(res.status).toBe(200);
+    return (await res.json()) as { challenge: string; approval_template?: ApprovalTemplate };
+  }
+
+  const approve = (secret: Uint8Array, tpl: ApprovalTemplate, newKey: string): NostrEvent =>
+    signEvent(secret, { ...tpl, content: tpl.content.replace(NEW_KEY_PLACEHOLDER, newKey) });
+
+  test("a key-only account links a second key by approving it with the first", async () => {
+    const member = await keyOnlyUser(SECRET_A);
+    const { challenge, approval_template } = await challengeWithApproval(member.cookie);
+    const event = signLinkage(SECRET_B, member.username, challenge);
+    const bare = await call("POST", "/verify", member.cookie, { __csrf: TEST_CSRF, event });
+    expect(bare.status).toBe(401);
+
+    // The approver's signer shows which key it lets in, and to which account.
+    const approval = approve(SECRET_A, approval_template!, PUBKEY_B);
+    expect(approval.content).toContain(PUBKEY_B);
+    expect(approval.content).toContain(member.username);
+    const res = await call("POST", "/verify", member.cookie, {
       __csrf: TEST_CSRF,
-      event: signLinkage(SECRET_A, alice.username, c1),
-      password: PASSWORD,
+      event,
+      approval,
     });
-    expect(first.status).toBe(200);
-    // Second link with a DIFFERENT key and NO password — allowed, because the
-    // user has already proved possession of a key on this account.
-    const c2 = await getChallenge(alice.cookie);
-    const second = await call("POST", "/verify", alice.cookie, {
-      __csrf: TEST_CSRF,
-      event: signLinkage(SECRET_B, alice.username, c2),
-    });
-    expect(second.status).toBe(200);
+    expect(res.status).toBe(200);
     expect(
-      listUserPubkeys(db, alice.userId)
+      listUserPubkeys(db, member.userId)
         .map((l) => l.pubkey)
         .sort(),
     ).toEqual([PUBKEY_A, PUBKEY_B].sort());
+  });
+
+  test("an account with no linked key is offered no approval", async () => {
+    const alice = await userWithSession("alice");
+    expect(await challengeWithApproval(alice.cookie)).not.toHaveProperty("approval_template");
+  });
+
+  test("an approval that isn't a linked key's word for this key and challenge is refused", async () => {
+    const alice = await userWithSession("alice");
+    const bob = await userWithSession("bob");
+    expect((await linkKey(alice, SECRET_A)).status).toBe(200);
+    expect((await linkKey(bob, SECRET_C)).status).toBe(200);
+    const earlier = await challengeWithApproval(alice.cookie);
+    const { challenge, approval_template } = await challengeWithApproval(alice.cookie);
+    const tpl = approval_template!;
+    const event = signLinkage(SECRET_B, alice.username, challenge);
+    const good = approve(SECRET_A, tpl, PUBKEY_B);
+
+    const bad: Record<string, unknown> = {
+      "the new key approving itself": approve(SECRET_B, tpl, PUBKEY_B),
+      "a key linked to another account": approve(SECRET_C, tpl, PUBKEY_B),
+      "an approval of a different key": approve(SECRET_A, tpl, PUBKEY_C),
+      "an approval for another challenge": approve(SECRET_A, earlier.approval_template!, PUBKEY_B),
+      "a linkage statement, not an approval": signLinkage(SECRET_A, alice.username, challenge),
+      "a claimed signer who didn't sign": { ...good, sig: approve(SECRET_B, tpl, PUBKEY_B).sig },
+      "a stale approval": signEvent(SECRET_A, {
+        ...tpl,
+        content: good.content,
+        created_at: good.created_at - VERIFY_MAX_CREATED_AT_SKEW_SECONDS - 60,
+      }),
+      "not an event": "yes",
+      null: null,
+    };
+    for (const [why, approval] of Object.entries(bad)) {
+      const res = await call("POST", "/verify", alice.cookie, {
+        __csrf: TEST_CSRF,
+        event,
+        approval,
+      });
+      expect(res.status, why).toBe(401);
+      expect(((await res.json()) as { error: string }).error, why).toBe("approval_invalid");
+    }
+    expect(listUserPubkeys(db, alice.userId).map((l) => l.pubkey)).toEqual([PUBKEY_A]);
+
+    const ok = await call("POST", "/verify", alice.cookie, {
+      __csrf: TEST_CSRF,
+      event,
+      approval: good,
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  test("a key unlinked since the challenge can't approve", async () => {
+    const alice = await userWithSession("alice");
+    expect((await linkKey(alice, SECRET_A)).status).toBe(200);
+    const { challenge, approval_template } = await challengeWithApproval(alice.cookie);
+    await call("POST", "/unlink", alice.cookie, { __csrf: TEST_CSRF, pubkey: PUBKEY_A });
+    const res = await call("POST", "/verify", alice.cookie, {
+      __csrf: TEST_CSRF,
+      event: signLinkage(SECRET_B, alice.username, challenge),
+      approval: approve(SECRET_A, approval_template!, PUBKEY_B),
+    });
+    expect(res.status).toBe(401);
+    expect(listUserPubkeys(db, alice.userId)).toHaveLength(0);
   });
 });
 
@@ -698,7 +831,7 @@ describe("POST /verify — rejections", () => {
   test("an unknown challenge is refused with the same generic error as a replay", async () => {
     const alice = await userWithSession("alice");
     const unknown = signLinkage(SECRET_A, alice.username, "f".repeat(64));
-    // Password supplied so the first-link step-up (HIGH-2) passes and the
+    // Password supplied so the password step-up (HIGH-2) passes and the
     // request reaches the challenge check — otherwise the two arms would differ
     // on the step-up, not on the challenge-failure indistinguishability we test.
     const resUnknown = await call("POST", "/verify", alice.cookie, {
@@ -766,7 +899,7 @@ describe("POST /verify — rejections", () => {
     const challenge = await getChallenge(alice.cookie);
     // Signed with BOB's statement so the statement check passes and the
     // challenge-ownership check is what actually rejects this. Password
-    // supplied so the first-link step-up (HIGH-2) isn't what rejects it.
+    // supplied so the password step-up (HIGH-2) isn't what rejects it.
     const event = signLinkage(SECRET_B, bob.username, challenge);
     const res = await call("POST", "/verify", bob.cookie, {
       __csrf: TEST_CSRF,
