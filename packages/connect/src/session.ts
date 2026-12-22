@@ -23,6 +23,7 @@ export interface ParachuteRecord {
 export interface Patch {
   body?: string;
   fields?: Record<string, unknown>;
+  /** All the tags it should have afterwards: one left out is taken off. Types aren't tags, and stay. */
   tags?: string[];
 }
 
@@ -79,6 +80,8 @@ interface OutboxItem {
   op: "create" | "update" | "remove";
   id: string;
   data?: Record<string, unknown> | Patch;
+  /** An update of the tags: the ones the app saw when it made it. */
+  saw?: string[];
 }
 
 interface Waiter {
@@ -433,6 +436,11 @@ export class Session {
     return [...this.collections].some((c) => c.covers(r));
   }
 
+  /** Whether the app keeps records of a type by this name. */
+  isType(name: string): boolean {
+    return [...this.collections].some((c) => c.names(name));
+  }
+
   /** Tell every collection a record changed. */
   changed(): void {
     for (const c of this.collections) c.emit();
@@ -448,14 +456,14 @@ async function errorOf(r: Response): Promise<string | undefined> {
   }
 }
 
-/** The vault's record (or the socket's note) in the record words. */
+/** The vault's record (or the socket's note, whose `tags` name its types too) in the record words. */
 export function normalize(raw: any): ParachuteRecord {
   const r: ParachuteRecord = {
     id: raw.id,
     path: raw.path,
     body: raw.body ?? raw.content,
     fields: raw.fields ?? raw.metadata ?? {},
-    tags: raw.tags ?? [],
+    tags: (raw.tags ?? []).filter((t: string) => !raw.types?.includes(t)),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -470,6 +478,15 @@ const newer = (a: ParachuteRecord | null | undefined, b: ParachuteRecord) => !!(
 const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** What turns one list of tags into another, as the vault takes it: it ignores a plain list on a PATCH, and answers 200.
+ *  Names are compared as it stores them, without a leading "#". */
+function tagOps(from: string[], to: string[]): { add: string[]; remove: string[] } {
+  const [a, b] = [from, to].map((l) => l.map((t) => t.replace(/^[#\s]+/, "").trim())) as [string[], string[]];
+  return { add: b.filter((t) => !a.includes(t)), remove: a.filter((t) => !b.includes(t)) };
+}
+
+const sameTags = (a: string[], b: string[]) => !Object.values(tagOps(a, b)).flat().length;
 
 export function applyPatch(rec: ParachuteRecord, p: Patch): ParachuteRecord {
   const next: ParachuteRecord = { ...rec, fields: { ...rec.fields } };
@@ -496,8 +513,8 @@ export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Pa
     if (base.body !== now.body) (clash.body = p.body), names.push("body");
     else free.body = p.body;
   }
-  if (p.tags && !same(p.tags, now.tags)) {
-    if (!same(base.tags, now.tags)) (clash.tags = p.tags), names.push("tags");
+  if (p.tags && !sameTags(p.tags, now.tags)) {
+    if (!sameTags(base.tags, now.tags)) (clash.tags = p.tags), names.push("tags");
     else free.tags = p.tags;
   }
   return { free, clash, names };
@@ -522,8 +539,12 @@ export class Collection {
 
   /** Whether a record belongs here: the type (or a subtype of it), under the folder if there is one. */
   has(r: ParachuteRecord): boolean {
-    const t = this.type;
-    return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
+    return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => this.names(x));
+  }
+
+  /** Whether a name is this type's, or a subtype's. */
+  names(x: string): boolean {
+    return x === this.type || x.startsWith(`${this.type}/`);
   }
 
   /** Whether a record is under the folder, which is all the live line filters by. Like the vault's lists, it ignores the case of A-Z. */
@@ -672,7 +693,7 @@ export class Collection {
     const local = { ...applyPatch(e.rec, patch), pending: true };
     await db.put("records", id, { ...e, rec: local } satisfies Entry);
     this.s.changed();
-    return this.s.enqueue({ op: "update", id, data: patch }, () => ({ record: local, rejected: null }));
+    return this.s.enqueue({ op: "update", id, data: patch, saw: e.rec.tags }, () => ({ record: local, rejected: null }));
   }
 
   /** Delete a record. */
@@ -732,10 +753,13 @@ export class Collection {
     // update
     let patch = item.data as Patch;
     let rejected: Patch | null = null;
+    let saw = item.saw;
     for (let tries = 0; ; tries++) {
       const e = await db.get<Entry>("records", item.id);
       const base = e?.server ?? normalize((await this.mustGet(item.id)).body);
-      const r = await this.s.api("PATCH", at, { ...patch, if_updated_at: base.updatedAt });
+      // Against what the app saw, so a tag that came to the vault since, unseen, isn't taken off.
+      const tags = patch.tags && tagOps(saw ?? base.tags, patch.tags);
+      const r = await this.s.api("PATCH", at, { ...patch, tags, if_updated_at: base.updatedAt });
       later(r);
       if (r.status === 200) {
         const rec = normalize(r.body);
@@ -759,6 +783,7 @@ export class Collection {
         }
       }
       if (names.length && !decided) rejected = clash;
+      if (decided?.tags) saw = now.tags;
       patch = { ...free, ...decided, fields: { ...free.fields, ...decided?.fields } };
       if (!Object.keys(patch.fields!).length) delete patch.fields;
       await this.store(now, applyPatch(now, patch));
@@ -874,7 +899,11 @@ export class Collection {
     } catch {
       return; // "pong"
     }
-    if (f.type === "upsert" && f.note) return this.take(normalize(f.note));
+    if (f.type === "upsert" && f.note) {
+      // A door on 0.9.1 or older may name a new type only in `tags`.
+      if (!f.note.types?.length) f.note.types = f.note.tags?.filter((t: string) => this.s.isType(t));
+      return this.take(normalize(f.note));
+    }
     if (f.type !== "remove" || !f.id) return;
     // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
     // deleted. If the cache has the record in this folder, it is gone from here. If not, another live line says what

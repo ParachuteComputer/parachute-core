@@ -62,6 +62,10 @@ last door this browser used.
   - `update` sends only what changed, with `if_updated_at`, never `force`. On 409 `conflict` it reads the record again:
     changes to different fields are both kept; where both sides changed the same field, `onConflict` decides. By
     default the vault's value wins and `update` returns the local value as `rejected`.
+  - `tags` in an `update` is the whole list the record should have. The SDK sends the difference from the tags the app
+    saw, as `{add, remove}`: the vault ignores a plain list on a `PATCH`, with a 200. Tags changed on both sides are a
+    clash, as a field is, except that one the app never saw (added while its change was queued) may just stay. A
+    record's types aren't in `tags`, and an `update` doesn't change them.
   - `sync` loads what changed since the newest change seen (`meta[updated_at][gte]`, paged by cursor), then lists
     the ids still there and drops the rest: the vault has no scoped "deleted since" feed yet (B7). A record moved out
     of the folder is dropped the same way.

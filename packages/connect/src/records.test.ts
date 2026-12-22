@@ -832,6 +832,81 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     expect((await charts.get(b.id))!.fields.n).toBe(1);
   });
 
+  // The vault takes `tags: {add, remove}` on a PATCH and silently ignores a plain list, as the fake does.
+  describe("tags on an update", () => {
+    const start = async (tags: string[], extra: Parameters<typeof signedIn>[0] = {}) => {
+      const { session, door } = await signedIn(extra);
+      const charts = session.records(T, { pathPrefix: "Charts/" });
+      const { id } = await charts.create({ fields: { place: "Lisbon" }, tags });
+      return { session, door, charts, id, inVault: () => door.records.get(id)! };
+    };
+
+    test("the list given is the list the vault holds afterwards: some added, some dropped, or none left", async () => {
+      const { charts, id, inVault } = await start(["draft", "family"]);
+      const out = await charts.update(id, { tags: ["family", "done"], fields: { place: "Porto" } });
+      expect(inVault()).toMatchObject({ tags: ["done", "family"], types: [T], metadata: { place: "Porto" } });
+      expect([out.record.tags, out.rejected]).toEqual([["done", "family"], null]);
+      // "#family" is the same tag to the vault, so it is kept, not added and then dropped.
+      await charts.update(id, { tags: ["#family"] });
+      expect(inVault().tags).toEqual(["family"]);
+      await charts.update(id, { tags: [] });
+      expect(inVault().tags).toEqual([]);
+    });
+
+    test("someone else changed another thing: the tags go with the new if_updated_at", async () => {
+      const { door, charts, id, inVault } = await start(["draft"]);
+      door.edit(id, { fields: { place: "Porto" } });
+      expect((await charts.update(id, { tags: ["done"] })).rejected).toBeNull();
+      expect(inVault()).toMatchObject({ tags: ["done"], metadata: { place: "Porto" } });
+    });
+
+    test("someone else changed the tags too: the vault's are kept and the app is told, or onConflict decides", async () => {
+      const a = await start(["draft"]);
+      a.door.edit(a.id, { tags: ["draft", "theirs"] });
+      expect((await a.charts.update(a.id, { tags: ["mine"] })).rejected).toEqual({ tags: ["mine"] });
+      expect(a.inVault().tags).toEqual(["draft", "theirs"]);
+
+      const b = await start(["draft"], { onConflict: (c) => c.local });
+      b.door.edit(b.id, { tags: ["draft", "theirs"] });
+      expect((await b.charts.update(b.id, { tags: ["mine"] })).rejected).toBeNull();
+      expect(b.inVault().tags).toEqual(["mine"]);
+    });
+
+    test("the same tags in another order are no clash: a retry after a lost reply asks nobody", async () => {
+      const { door, charts, id } = await start(["draft"]);
+      door.edit(id, { tags: ["a", "b"] });
+      expect((await charts.update(id, { tags: ["b", "a"] })).rejected).toBeNull();
+    });
+
+    test("queued behind another change: a tag someone else added meanwhile, which the app never saw, isn't dropped", async () => {
+      const { session, door, charts, id, inVault } = await start(["draft"]);
+      door.failNext(2);
+      await charts.update(id, { fields: { place: "Porto" } });
+      await charts.update(id, { tags: ["draft", "mine"] });
+      door.edit(id, { tags: ["draft", "theirs"] });
+      await session.flush();
+      expect(inVault()).toMatchObject({ tags: ["draft", "mine", "theirs"], metadata: { place: "Porto" } });
+    });
+
+    // A live frame is in the note words: its `tags` name the record's types too.
+    test.each([
+      ["with its types", [T]],
+      ["from a door on 0.9.1 or older, the first of a new type", []],
+    ])("after a live frame %s: the types aren't tags, and an update doesn't take them off", async (_, types) => {
+      FakeWS.all = [];
+      const { charts, id, inVault } = await start(["draft"], { WebSocket: FakeWS });
+      charts.subscribe(() => {});
+      await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+      await Bun.sleep(20);
+      const { path, updatedAt } = inVault();
+      FakeWS.all[0]!.frame({ type: "upsert", note: { id, path, content: "", metadata: { place: "live" }, tags: [T, "draft"], types, updatedAt } });
+      await until(async () => (await charts.get(id))!.fields.place === "live", "the frame");
+      expect(await charts.get(id)).toMatchObject({ tags: ["draft"], types: [T] });
+      await charts.update(id, { tags: ["done"] });
+      expect(inVault()).toMatchObject({ tags: ["done"], types: [T] });
+    });
+  });
+
   test("a field the vault holds as null counts as deleted: deleting it again asks nobody", () => {
     const rec = (fields: Record<string, unknown>) => ({ id: "x", path: "x", body: "", fields, tags: [], updatedAt: "" }) as any;
     expect(splitConflict(rec({ place: "Lisbon" }), rec({ place: null, n: 2 }), { fields: { place: null } }).names).toEqual([]);
