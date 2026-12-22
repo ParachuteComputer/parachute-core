@@ -10,7 +10,14 @@ interface VaultType {
   fields?: Record<string, any> | null;
   /** What its parents give it. */
   inherited?: Record<string, any>;
+  parents?: string[];
 }
+
+/** /effective spells `many` and `target_tags` one way (schema-defaults.ts, parseFieldObject). */
+const normal = (fields: Record<string, any>) =>
+  Object.fromEntries(
+    Object.entries(fields).map(([k, { many, target_tags, ...f }]) => [k, { ...f, ...(many && { many, cardinality: "many" }), ...(target_tags && { target_tags, target_types: target_tags }) }]),
+  );
 
 /** Speaks GET and PUT /api/types and GET /api/records as rest/tags.ts and rest/notes.ts do: PUT merges fields. */
 function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: Partial<Reach> } = {}) {
@@ -30,7 +37,7 @@ function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: 
         return { status: 200, body: {} };
       }
       if (!t || (Array.isArray(reach.types) && !reach.types.includes(type))) return { status: 404, body: { error_type: "tag_not_found" } };
-      if (sub) return { status: 200, body: { effective_fields: { ...t.inherited, ...t.fields } } };
+      if (sub) return { status: 200, body: { effective_parents: t.parents ?? [], effective_fields: normal({ ...t.inherited, ...t.fields }) } };
       return { status: 200, body: { name: type, description: t.description ?? null, fields: t.fields ?? null, count: o.records?.length } };
     }
     const q = url.searchParams;
@@ -80,6 +87,9 @@ describe("a finding for each field", () => {
     ["a closed list of values", text, { type: "string", enum: ["a", "b"] }, "differs", "text, one of: a, b"],
     ["a number field takes whole numbers", { type: "integer" }, { type: "number", strict: true }, "differs"],
     ["a link to something else", { type: "reference", target_types: ["person"] }, { type: "reference", target_types: ["place"] }, "differs"],
+    ["strict, a link to something else", { type: "reference", target_types: ["person"] }, { type: "reference", target_types: ["place"], strict: true }, "refuses", "link, strict"],
+    ["strict, a link to anything where one type is wanted", { type: "reference" }, { type: "reference", target_types: ["place"], strict: true }, "refuses"],
+    ["strict, a closed list of values, which the vault holds only single values to", texts, { type: "string", cardinality: "many", enum: ["a"], strict: true }, "differs"],
     ["a link to one of several", { type: "reference", target_types: ["person"] }, { type: "reference", target_tags: ["person", "place"] }, "same"],
     ["strict, another type", text, { type: "integer", strict: true }, "refuses", "whole number, strict"],
     ["strict, one value and not many", texts, { type: "string", strict: true }, "refuses"],
@@ -102,7 +112,15 @@ describe("a finding for each field", () => {
     });
   }
 
-  test("needed: strict, required, without a default, and unknown to the app", async () => {
+  test("a strict link takes a type whose parent it names, as the vault does", async () => {
+    const link = (...target_types: string[]): FieldSpec => ({ type: "reference", target_types });
+    const f = vault({ types: { person: { fields: { x: { ...link("person"), strict: true } } }, friend: { parents: ["person"] }, place: {} } });
+    const kind = async (...to: string[]) => (await inspect(f.session, uses({ x: link(...to) }))).types[0]!.fields[0]!.kind;
+    expect([await kind("friend"), await kind("person", "friend"), await kind("place"), await kind("friend", "place"), await kind("nowhere")]).toEqual(["differs", "differs", "refuses", "refuses", "refuses"]);
+  });
+
+  // The vault refuses a new record first and fills in defaults after (schemaDefaultsFor, "does NOT satisfy `required`").
+  test("needed: strict, required, and unknown to the app, whether or not it has a default", async () => {
     const f = vault(
       person({
         source: { type: "string", strict: true, required: true },
@@ -112,8 +130,8 @@ describe("a finding for each field", () => {
       }),
     );
     const [t] = (await inspect(f.session, uses({}))).types;
-    expect(t).toMatchObject({ state: "notes", fields: [{ field: "source", kind: "needed", vault: "text, strict" }] });
-    expect(t!.fields).toHaveLength(1);
+    expect(t).toMatchObject({ state: "notes", fields: [{ field: "source", kind: "needed", vault: "text, strict" }, { field: "filled", kind: "needed" }] });
+    expect(t!.fields).toHaveLength(2);
   });
 
   test("a field its parents give it counts as declared; its own wins", async () => {
@@ -189,8 +207,10 @@ describe("a state for each type", () => {
     const f = vault(person({}));
     f.hooks.before = () => ({ status: 503, body: {} });
     await expect(inspect(f.session, uses({}))).rejects.toMatchObject({ code: "offline", status: 503 });
-    f.hooks.before = (_, path) => (path.startsWith("/api/records") ? { status: 404, body: {} } : undefined);
-    await expect(inspect(f.session, uses({}))).rejects.toMatchObject({ code: "refused", status: 404 });
+    for (const at of ["/api/records", "/api/"]) {
+      f.hooks.before = (_, path) => (path.startsWith(at) ? { status: 404, body: {} } : undefined);
+      await expect(inspect(f.session, uses({}, { folder: "Prototypes/" }))).rejects.toMatchObject({ code: "refused", status: 404 });
+    }
   });
 });
 
@@ -298,7 +318,7 @@ describe("apply", () => {
     ["anyone else refused", {}, { status: 403, body: { message: "Defining a skill needs admin." } }, "needs-admin", "Defining a skill needs admin."],
     ["another type has the name", {}, { status: 422, body: { message: "1 violation", violations: [{ message: "email is a number in task" }] } }, "refused", "email is a number in task"],
     ["a server error", {}, { status: 500, body: { error: "boom" } }, "refused", "boom"],
-    ["busy", {}, { status: 503, body: {} }, "offline", "Look again."],
+    ["busy", {}, { status: 503, body: {} }, "offline", "Couldn't reach the vault."],
   ];
   for (const [what, reach, reply, why, says] of refusals) {
     test(`refused, in words: ${what}`, async () => {
@@ -346,6 +366,35 @@ describe("apply", () => {
     await expect(apply(v.session, p)).rejects.toMatchObject({ code: "ended" });
     v.hooks.before = () => ({ status: 500, body: {} });
     await expect(apply(v.session, p)).rejects.toMatchObject({ code: "refused", status: 500 });
+  });
+
+  test("once something is written, a stop is reported with what was done, not thrown", async () => {
+    const stops = [
+      [() => ({ status: 500, body: { error: "boom" } }), "refused", "boom"],
+      [() => { throw new ConnectError("ended", "Access has ended."); }, "refused", "Access has ended."],
+      [() => ({ status: 503, body: {} }), "offline", "Couldn't reach the vault."],
+    ] as const;
+    for (const [stop, why, message] of stops) {
+      const d: Declaration = { uses: [use({ email: text }), use({ due: text }, { type: "task" })], types: [] };
+      const v = vault({ types: { person: { fields: {} }, task: { fields: {} } } });
+      const p = plan(await inspect(v.session, d), d, { describeFields: true });
+      v.hooks.before = (_, path) => (path.includes("task") ? stop() : undefined);
+      expect(await apply(v.session, p)).toEqual({ done: [p.steps[0]!], refused: [{ step: p.steps[1]!, why, message }] });
+      // The look after the first write.
+      const w = vault({ types: { person: { fields: {} }, task: { fields: {} } } });
+      w.hooks.before = (m) => (m === "GET" && w.writes().length ? stop() : undefined);
+      expect((await apply(w.session, p)).refused).toMatchObject([{ step: p.steps[0]!, why, message }, { step: p.steps[1]!, why, message }]);
+    }
+  });
+
+  test("two steps for one type: the second isn't refused for what the first added", async () => {
+    const d: Declaration = { uses: [use({ email: text }), use({ phones: texts }, { folder: "Old/" })], types: [] };
+    for (const types of [{ person: { fields: {} } }, {}] as Record<string, VaultType>[]) {
+      const v = vault({ types });
+      const p = plan(await inspect(v.session, d), d, { describeFields: true });
+      expect(await apply(v.session, p)).toEqual({ done: p.steps, refused: [] });
+      expect(v.types.person!.fields).toEqual({ email: text, phones: texts });
+    }
   });
 
   test("a write someone else overwrote at the same moment is reported as changed", async () => {

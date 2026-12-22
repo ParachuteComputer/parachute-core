@@ -117,7 +117,7 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   | `undeclared` | the type doesn't list it. It works anyway |
   | `differs` | another type, or one value and not many, or a closed list of values. Also: not listed, and most records hold one value where you expect a list, or the reverse. Read forgivingly |
   | `refuses` | the vault would reject what you write. Don't write that field |
-  | `needed` | a new record must have it, and you don't know it. Ask for it |
+  | `needed` | a new record must have it, and you don't know it. Ask for it, even if the type has a `default` for it |
 
 - **`plan(report, declaration, { describeFields })`** takes `inspect`'s report on the same declaration, and sends nothing. It
   defines a type that is missing (unless the use is
@@ -125,7 +125,8 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   `describeFields`: offer that where someone asked for it, not at sign-in, since undeclared fields work.
 - **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
   moved. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
-  limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. A vault wants one
+  limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. `done` is what was
+  added before that. It throws only when it is stopped before writing anything. A vault wants one
   meaning per field name: if another type uses one of the names for something else, nothing of that step is added.
 
 `ensure` doesn't ask when there is nothing to add, or when `report.canChangeTypes` is `false`. If the vault refuses

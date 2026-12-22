@@ -94,16 +94,13 @@ export interface SchemaSession {
 }
 
 type Fields = Record<string, FieldSpec>;
-/** A field as the vault may hold it. */
+/** A field as /effective gives it: `many` has become cardinality, and `target_tags` target_types. */
 interface VaultField extends Omit<Partial<FieldSpec>, "fields"> {
-  many?: boolean;
-  target_tags?: string[];
   enum?: unknown[];
   strict?: boolean;
   required?: boolean;
   indexed?: boolean;
   open?: boolean;
-  default?: unknown;
   fields?: Record<string, VaultField>;
 }
 
@@ -145,8 +142,7 @@ const dotted = (type: string) => /^[^/]*\./.test(type);
 function check(d: Declaration): void {
   const rows = d.access?.map((a) => a.type);
   for (const { type, fields, optional, own } of wanted(d)) {
-    need(own || !dotted(type), `${type} has a domain`);
-    need(!own || dotted(type), `${type} has no domain`);
+    need(!own !== dotted(type), `${type} has ${own ? "no" : "a"} domain`);
     need(own || optional || !rows || rows.includes(type), `${type}: access and uses differ`);
     checkFields(type, fields);
   }
@@ -155,41 +151,43 @@ function check(d: Declaration): void {
 
 // ── comparing one field ─────────────────────────────────────────────────────────────────────────────────────
 
-const isMany = (f: VaultField) => !!f.many || f.cardinality === "many" || f.type === "array";
+const isMany = (f: VaultField) => f.cardinality === "many" || f.type === "array";
 
 /** Would the vault find the app's value the right kind of thing? */
 function kindFits(v: VaultField, a: VaultField): boolean {
   // Without a type anything goes, but one value or many still counts where the vault says which.
   const any = !v.type || v.type === "json";
-  if (any && !v.cardinality && !v.many) return true;
+  if (any && !v.cardinality) return true;
   // A list takes any list, a number a whole one, and text a date or a link.
   return isMany(v) === isMany(a) && (any || v.type === a.type || v.type === "array" || (v.type === "number" ? a.type === "integer" : v.type === "string" && /date|ref/.test(a.type!)));
 }
 
 /** Would the vault take whatever the app writes there, were it strict? */
 function takes(v: VaultField, a: VaultField): boolean {
-  const to = v.target_types ?? v.target_tags;
   const known = a.fields ?? {};
   return (
     kindFits(v, a) &&
-    !v.enum?.length &&
-    (!to?.length || !!a.target_types?.every((t) => to.includes(t))) &&
+    // The vault holds only single values to a closed list.
+    (isMany(a) || !v.enum?.length) &&
     (v.open !== false || Object.keys(known).every((k) => v.fields?.[k])) &&
     Object.entries(v.fields ?? {}).every(([k, f]) => (known[k] ? takes(f, known[k]) : !f.required))
   );
 }
 
-const alike = (v: VaultField, a: VaultField) => takes(v, a) && (!v.type || v.type === a.type);
+/** Does the vault's field take a link to a type with one of these names? */
+const links = (v: VaultField, names: string[]) => !v.target_types || names.some((n) => v.target_types!.includes(n));
+
+const targets = (a: VaultField) => a.target_types ?? [""];
+
+const alike = (v: VaultField, a: VaultField) => takes(v, a) && !v.enum?.length && targets(a).every((t) => links(v, [t])) && (!v.type || v.type === a.type);
 
 /** For a person; a kind not here is its own word. */
 const WORDS: Record<string, string> = { string: "text", integer: "whole number", boolean: "yes or no", reference: "link", array: "anything", json: "anything" };
 
 const words = (f: VaultField): string =>
-  [(isMany(f) ? "list of " : "") + (WORDS[f.type ?? "json"] ?? f.type), f.enum?.length && `one of: ${f.enum.join(", ")}`, f.strict && "strict"]
-    .filter(Boolean)
-    .join(", ");
+  (isMany(f) ? "list of " : "") + (WORDS[f.type ?? "json"] ?? f.type) + (f.enum?.length ? `, one of: ${f.enum.join(", ")}` : "") + (f.strict ? ", strict" : "");
 
-function compare(fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): FieldFinding[] {
+async function compare(s: SchemaSession, fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): Promise<FieldFinding[]> {
   const out: FieldFinding[] = [];
   for (const field in { ...fields, ...vault }) {
     const a = fields[field];
@@ -200,10 +198,15 @@ function compare(fields: Fields, vault: Record<string, VaultField>, records: { f
       const used = records.map((r) => r.fields?.[field]).filter((x) => x != null);
       // One value where the app expects a list, or the reverse.
       if (a.type !== "json") odd = used.filter((x) => Array.isArray(x) !== isMany(a)).length;
-      if (v) kind = alike(v, a) ? "same" : (v.strict && !takes(v, a)) || (v.indexed && !kindFits(v, a)) ? "refuses" : "differs";
+      if (v) {
+        let bad = v.strict ? !takes(v, a) : v.indexed && !kindFits(v, a);
+        // A link to a type whose parent the field names is taken too.
+        for (const t of targets(a)) if (v.strict && !links(v, [t])) bad ||= !links(v, (t && (await effective(s, t))?.effective_parents) || []);
+        kind = alike(v, a) ? "same" : bad ? "refuses" : "differs";
+      }
       // Nobody declared it, but most records hold another shape: describing it the app's way would be untrue.
       else kind = odd * 2 > used.length ? "differs" : "undeclared";
-    } else if (!v!.strict || !v!.required || v!.default !== undefined) continue;
+    } else if (!v!.strict || !v!.required) continue; // A default doesn't help: the vault fills it in after it refuses.
     out.push({ field, kind, vault: (v ? words(v) : "not described") + (odd ? `; ${odd} differ` : ""), app: a && words(a) });
   }
   return out;
@@ -212,25 +215,25 @@ function compare(fields: Fields, vault: Record<string, VaultField>, records: { f
 // ── reading the vault ───────────────────────────────────────────────────────────────────────────────────────
 
 const typePath = (type: string) => `/api/types/${encodeURIComponent(type)}`;
-const later = (status: number) => status === 429 || status > 501;
 /** The vault's own words for a refusal: each field's, when it names them. */
 const said = (body: any): string => body?.violations?.map(said).join(" ") ?? body?.message ?? body?.error ?? "The vault refused.";
 
-/** null: there is no such thing. */
-async function get(s: SchemaSession, path: string): Promise<any> {
-  const { status, body } = await s.api("GET", path);
-  if (status === 404 && /types/.test(path)) return null;
-  if (status !== 200) throw new ConnectError(later(status) ? "offline" : "refused", said(body), status, body);
+/** null: there is no such type. Throws "refused" when the vault says no, and "offline" when it can't be had just now. */
+async function call(s: SchemaSession, method: string, path: string, sent?: unknown): Promise<any> {
+  const { status, body } = await s.api(method, path, sent);
+  if (status === 404 && (body as any)?.error_type === "tag_not_found") return null;
+  const later = status === 429 || status > 501;
+  if (status > 299) throw new ConnectError(later ? "offline" : "refused", later ? "Couldn't reach the vault." : said(body), status, body);
   return body;
 }
 
-/** One type's fields as they are now, with those its parents give it. null: no such type. */
-async function look(s: SchemaSession, type: string): Promise<Record<string, VaultField> | null> {
-  const t = await get(s, typePath(type));
-  return t && { ...(await get(s, `${typePath(type)}/effective`))?.effective_fields, ...t.fields };
-}
+const effective = (s: SchemaSession, type: string) => call(s, "GET", typePath(type) + "/effective");
 
-const list = (s: SchemaSession, query: Record<string, string>) => get(s, `/api/records?${new URLSearchParams(query)}`);
+/** One type's fields as the vault holds records to them, with those its parents give it. null: no such type. */
+const look = async (s: SchemaSession, type: string): Promise<Record<string, VaultField> | null> =>
+  (await call(s, "GET", typePath(type))) && (await effective(s, type))?.effective_fields;
+
+const list = (s: SchemaSession, query: Record<string, string>) => call(s, "GET", `/api/records?${new URLSearchParams(query)}`);
 const count = async (s: SchemaSession, query: Record<string, string>): Promise<number> => (await list(s, { ...query, "aggregate[op]": "count" }))[0].value;
 
 /** Look, with GET only: what the vault has of each declared type, and how it differs from what the app expects. */
@@ -244,7 +247,7 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
       seen[type] = JSON.stringify(vault);
       const at: Record<string, string> = folder ? { path_prefix: folder } : {};
       // Only a whole-vault sign-in sees the records in the folder that aren't of the type.
-      const around = !folder ? 0 : held === "all" ? await count(s, at) : null;
+      const around = folder ? (held === "all" ? await count(s, at) : null) : 0;
       // A key held to types is told "no such type" of one it can't see, so that isn't said to be missing.
       const hidden = !vault && ![held].flat().some((h) => h === "all" || `${type}/`.startsWith(`${h}/`));
       let all = hidden ? null : 0;
@@ -253,7 +256,7 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
       if (vault) {
         let page;
         [all, records, page] = await Promise.all([count(s, { type }), count(s, { type, ...at }), list(s, { type, ...at, limit: "50", include_body: "false" })]);
-        found = compare(fields, vault, page.records ?? page);
+        found = await compare(s, fields, vault, page);
       }
       return {
         type,
@@ -273,7 +276,8 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
 
 /** A step with only some of its fields; no step when it has nothing left to do. */
 function part(s: Step, keep: (field: string) => unknown): Step[] {
-  const fields = Object.fromEntries(Object.entries(s.fields).filter(([k]) => keep(k)));
+  const fields = { ...s.fields };
+  for (const k in fields) if (!keep(k)) delete fields[k];
   return s.kind === "define" || Object.keys(fields).length ? [{ ...s, fields }] : [];
 }
 
@@ -289,46 +293,39 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean }
   return { steps, seen: JSON.stringify(r.seen ?? {}) };
 }
 
-/** undefined: the vault couldn't be reached, so nobody knows whether it happened. */
-const reached = <T>(p: Promise<T>): Promise<T | undefined> =>
-  p.catch((e): undefined => {
-    // Access has ended, or the vault answered and said no: neither is the vault being away.
-    if (/^(ended|refused)$/.test(e.code)) throw e;
-  });
-
-/** Do exactly this plan. Each type is looked at just before it is written, and again after. */
+/** Do exactly this plan. Each type is looked at just before it is written, and again after. It throws when access has
+ *  ended or the vault won't be read, unless something may have been written by then: that is in what it returns. */
 export async function apply(s: SchemaSession, p: Plan): Promise<Applied> {
   for (const { type, fields } of p.steps) checkFields(type, fields);
   const seen = JSON.parse(p.seen);
   const out: Applied = { done: [], refused: [] };
+  const moved = new ConnectError("changed", "Look again.");
+  // Access has ended, or the vault answered and said no: neither is the vault being away.
+  const final = (e: any) => /^(ended|refused)$/.test(e.code);
+  let sent = false;
   for (const step of p.steps) {
     const { type, fields } = step;
-    let why: Applied["refused"][number]["why"] | undefined;
-    let message = "Look again.";
-    const before = await reached(look(s, type));
-    if (before === undefined) why = "offline";
-    else if (JSON.stringify(before) !== seen[type]) why = "changed";
-    else {
+    try {
+      if (JSON.stringify(await look(s, type)) !== seen[type]) throw moved;
+      sent = true;
       // Only a new type gets a description; undefined isn't sent.
-      const r = await reached(s.api("PUT", typePath(type), { description: (step as { description?: string }).description, fields }));
-      const { status, body } = r ?? { status: 503, body: 0 };
-      if (status > 299 && !later(status)) {
-        why = "refused";
-        message = said(body);
-        if (status === 403) {
-          const { types, owner } = s.reach();
-          why = "needs-admin";
-          if (Array.isArray(types)) message = "Your key can't add this. Ask from Parachute, or sign in with the whole vault.";
-          if (owner === false) message = "Only the owner can add this.";
-        }
-      } else {
-        // Written, or the answer was lost: look, don't repeat.
-        const now = await reached(look(s, type));
-        if (!now || !Object.keys(fields).every((k) => now[k] && alike(now[k], fields[k]!))) why = now !== undefined && status < 300 ? "changed" : "offline";
-      }
+      const lost = await call(s, "PUT", typePath(type), { description: (step as { description?: string }).description, fields }).then(() => moved, (e) => e);
+      if (final(lost)) throw lost;
+      // Written, or the answer was lost: look, don't repeat.
+      const now = await look(s, type);
+      if (!Object.keys(fields).every((k) => now?.[k] && alike(now[k], fields[k]!))) throw lost;
+      seen[type] = JSON.stringify(now);
+      out.done.push(step);
+    } catch (e: any) {
+      if (final(e) && !sent) throw e;
+      const { types, owner } = s.reach();
+      const no = e.status === 403;
+      out.refused.push({
+        step,
+        why: no ? "needs-admin" : final(e) ? "refused" : e === moved ? "changed" : "offline",
+        message: no && owner === false ? "Only the owner can add this." : no && Array.isArray(types) ? "Your key can't add this. Ask from Parachute, or sign in with the whole vault." : e.message,
+      });
     }
-    if (why) out.refused.push({ step, why, message });
-    else out.done.push(step);
   }
   return out;
 }
@@ -354,13 +351,8 @@ export async function ensure(
     if (no) throw new ConnectError(no.why, no.message);
     report = await inspect(s, d);
     // Another app got there first: what is left of the same steps, and nothing the person hasn't agreed to.
-    const again = plan(report, d, { describeFields: true });
-    next = {
-      ...again,
-      steps: refused.flatMap(({ step }) =>
-        again.steps.flatMap((n) => (n.type === step.type && (step.kind === "define" || n.kind !== "define") ? part(n, (k) => step.fields[k]) : [])),
-      ),
-    };
+    next = plan(report, d, { describeFields: true });
+    next.steps = next.steps.flatMap((n) => refused.flatMap(({ step }) => (n.type === step.type && (n.kind === step.kind || n.kind !== "define") ? part(n, (k) => step.fields[k]) : [])));
   }
   return report;
 }
