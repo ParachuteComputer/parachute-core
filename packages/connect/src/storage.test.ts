@@ -9,6 +9,7 @@ const T = "dev.example.natal/chart";
  *  for a while, or fail. */
 function fakeIdb(o: { abort?: (store: string, mode: string) => boolean; del?: "fails" | "blocked" } = {}) {
   const data = new Map<string, Map<unknown, unknown>>();
+  let release = () => {};
   const db = {
     objectStoreNames: { contains: (s: string) => data.has(s) },
     createObjectStore: (s: string) => data.set(s, new Map()),
@@ -55,15 +56,16 @@ function fakeIdb(o: { abort?: (store: string, mode: string) => boolean; del?: "f
     deleteDatabase() {
       const r: any = {};
       setTimeout(() => {
-        // Fails once; blocked for good (a holder that won't close).
+        // Fails once. Blocked: still pending, and done once the holder lets go (`release`).
         if (o.del === "fails") return (o.del = undefined), (r.error = new Error("UnknownError")), r.onerror?.();
-        if (o.del === "blocked") return r.onblocked?.();
-        data.clear(), r.onsuccess?.();
+        const go = () => (data.clear(), r.onsuccess?.());
+        if (o.del === "blocked") return (release = go), r.onblocked?.();
+        go();
       });
       return r;
     },
   };
-  return { idb: factory as unknown as IDBFactory, data };
+  return { idb: factory as unknown as IDBFactory, data, release: () => release() };
 }
 
 describe("the IndexedDB cache", () => {
@@ -97,11 +99,15 @@ describe("the IndexedDB cache", () => {
     expect(data.size).toBe(0);
   });
 
-  test("sign-out says so when a connection that won't close holds the cache, rather than waiting for ever (Astra P7)", async () => {
-    const { idb } = fakeIdb({ del: "blocked" });
+  test("a sign-out another tab's connection holds up says so; the deletion still goes ahead, and nothing reads or reopens the old cache meanwhile (Astra P7)", async () => {
+    const { idb, data, release } = fakeIdb({ del: "blocked" });
     const { session } = await signedIn({ idb });
-    await session.records(T).create({ fields: { n: 1 } });
+    const charts = session.records(T);
+    await charts.create({ fields: { n: 1 } });
     await expect(session.signOut()).rejects.toMatchObject({ code: "cache_blocked" });
+    expect(await charts.list()).toEqual([]);
+    release(); // the other tab lets go
+    expect(data.size).toBe(0);
   });
 
   test("an edit made right after a create whose outbox write failed is refused too, not told pending and dropped later (Astra P4)", async () => {
