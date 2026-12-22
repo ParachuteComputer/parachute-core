@@ -2148,9 +2148,8 @@ export class BunSqliteStore implements Store {
 
   /**
    * The same for a record made again under a deleted one's id, by a restore or a create: it may not follow a smaller cap
-   * than its delete version says it was under (none said: uncapped). What its old types are now is no guide: a write key
-   * may have deleted, renamed or re-parented them since. Nor may its history be over the cap, as after a delete that
-   * captured no version.
+   * than its delete version says it was under (none said, or its last delete saved no version: uncapped). What its old types are now is no guide: a write key
+   * may have deleted, renamed or re-parented them since. Nor may its history be over the cap.
    */
   private assertRecreateKeepsHistory(noteId: string, opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
     if (this.mayDropHistory(opts) || !historyTablesPresent(this.db)) return;
@@ -2160,9 +2159,9 @@ export class BunSqliteStore implements Store {
     const over = this.db
       .prepare("SELECT 1 FROM (SELECT op FROM note_versions WHERE note_id = ? ORDER BY version_ix DESC LIMIT -1 OFFSET ?) WHERE op <> 'delete' LIMIT 1")
       .get(noteId, keep);
-    const had = this.db.prepare("SELECT 1 FROM note_versions WHERE note_id = ? LIMIT 1").get(noteId);
-    const was = capHistoryPolicy(this.historyPolicy, deletedMembership(this.db, noteId)?.cap ?? null).max_versions;
-    if (over || (had && keep < was)) throw new HistoryCapError(true);
+    const newest = this.db.prepare("SELECT op FROM note_versions WHERE note_id = ? ORDER BY version_ix DESC LIMIT 1").get(noteId) as { op: string } | null;
+    const cap = newest?.op === "delete" ? deletedMembership(this.db, noteId)?.cap ?? null : null;
+    if (over || (newest && keep < capHistoryPolicy(this.historyPolicy, cap).max_versions)) throw new HistoryCapError(true);
   }
 
   async tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {

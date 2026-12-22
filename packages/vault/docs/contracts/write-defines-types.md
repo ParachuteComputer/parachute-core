@@ -90,7 +90,8 @@ vault's own when it has no type or one without a cap). So these are refused: a c
 larger one, and taking off the type whose larger cap, or lack of one, held. These are not: editing a capped record,
 adding a capped type beside a type that keeps more, raising or taking off a cap, and a new record of a capped type. A
 deleted record brought back, by a restore or a create with its id, is refused when it would follow a smaller cap
-than the types it was deleted with, or one its history is over. The refusal is `403 insufficient_scope` with `required_scope: "vault:admin"` (MCP: `insufficient_scope`),
+than the one it was under when it was deleted, whatever has become of its types since (so also when an admin capped its type
+meanwhile), or one its history is over. The refusal is `403 insufficient_scope` with `required_scope: "vault:admin"` (MCP: `insufficient_scope`),
 and nothing in the call lands. Every record write checks it in the store (`assertTypeChangeKeepsHistory`). Pinned by
 `contracts/suites/compat/type-history-limit.test.ts`.
 

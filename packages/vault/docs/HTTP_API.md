@@ -3053,7 +3053,7 @@ portable export and import keep it. A write pass can't put existing records unde
 renaming or merging types, nor under a smaller one by changing a record's own types: a write that would leave the record keeping fewer past
 versions than it does now is `403 insufficient_scope` (`required_scope: "vault:admin"`), and nothing in it lands. That
 holds for `PATCH`, a create with `if_exists`, a batch, and bringing back a deleted record, by restore or by a create with
-its id, under a smaller cap than it was deleted with or one its history is over. A write pass may still edit a capped record, give it types that keep as much or
+its id, under a smaller cap than it had when it was deleted (also when its type was capped since) or one its history is over. A write pass may still edit a capped record, give it types that keep as much or
 more, take its cap off, and create records of a capped type.
 
 #### `GET /vault/{name}/api/doctor` — `vault:read`

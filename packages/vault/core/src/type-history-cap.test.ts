@@ -293,6 +293,21 @@ describe("write access can't change a record's types so that it keeps fewer vers
     await expect(store.restoreNoteVersion(mine, 1, write)).rejects.toThrow("needs admin");
     expect((await store.restoreNoteVersion(mine, 1, admin)).types).toEqual(["mine"]);
 
+    // An older delete's cap doesn't speak for a delete that saved no version.
+    const twice = await record(["run"], 2);
+    await store.deleteNote(twice, own);
+    await store.restoreNoteVersion(twice, 1, admin);
+    await store.tagNote(twice, ["other"], admin);
+    await store.deleteNote(twice, { ...own, captureHistory: false });
+    await expect(store.createNote("again", { id: twice, types: ["run"], ...write })).rejects.toThrow("needs admin");
+
+    // Capped by an admin since: an admin brings it back.
+    await store.upsertTagRecord("log", { kind: "type" });
+    const later = await record(["log"], 2);
+    await store.deleteNote(later, own);
+    await cap("log", 5);
+    await expect(store.restoreNoteVersion(later, 1, write)).rejects.toThrow("needs admin");
+
     const capped = await record(["sync"], 2);
     await store.deleteNote(capped, own);
     await store.renameTag("sync", "job");
