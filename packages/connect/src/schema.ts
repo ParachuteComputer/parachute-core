@@ -162,24 +162,22 @@ function kindFits(v: VaultField, a: VaultField): boolean {
   return isMany(v) === isMany(a) && (any || v.type === a.type || v.type === "array" || (v.type === "number" ? a.type === "integer" : v.type === "string" && /date|ref/.test(a.type!)));
 }
 
-/** Would the vault take whatever the app writes there, were it strict? */
+/** Would the vault take whatever the app writes there, were it strict? In doubt, no: a refused write loses the whole
+ *  record. So it is no for a link to a type the field doesn't name (the vault also takes one whose parent it names), and
+ *  for a list where the values are closed (which the vault, today, lets pass). */
 function takes(v: VaultField, a: VaultField): boolean {
   const known = a.fields ?? {};
+  const to = v.type === "reference" && v.target_types;
   return (
     kindFits(v, a) &&
-    // The vault holds only single values to a closed list.
-    (isMany(a) || !v.enum?.length) &&
+    !v.enum?.length &&
+    (!to || !!a.target_types?.every((t) => to.includes(t))) &&
     (v.open !== false || Object.keys(known).every((k) => v.fields?.[k])) &&
     Object.entries(v.fields ?? {}).every(([k, f]) => (known[k] ? takes(f, known[k]) : !f.required))
   );
 }
 
-/** Does the vault's field take a link to a type with one of these names? */
-const links = (v: VaultField, names: string[]) => !v.target_types || names.some((n) => v.target_types!.includes(n));
-
-const targets = (a: VaultField) => a.target_types ?? [""];
-
-const alike = (v: VaultField, a: VaultField) => takes(v, a) && !v.enum?.length && targets(a).every((t) => links(v, [t])) && (!v.type || v.type === a.type);
+const alike = (v: VaultField, a: VaultField) => takes(v, a) && (!v.type || v.type === a.type);
 
 /** For a person; a kind not here is its own word. */
 const WORDS: Record<string, string> = { string: "text", integer: "whole number", boolean: "yes or no", reference: "link", array: "anything", json: "anything" };
@@ -187,7 +185,7 @@ const WORDS: Record<string, string> = { string: "text", integer: "whole number",
 const words = (f: VaultField): string =>
   (isMany(f) ? "list of " : "") + (WORDS[f.type ?? "json"] ?? f.type) + (f.enum?.length ? `, one of: ${f.enum.join(", ")}` : "") + (f.strict ? ", strict" : "");
 
-async function compare(s: SchemaSession, fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): Promise<FieldFinding[]> {
+function compare(fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): FieldFinding[] {
   const out: FieldFinding[] = [];
   for (const field in { ...fields, ...vault }) {
     const a = fields[field];
@@ -198,12 +196,7 @@ async function compare(s: SchemaSession, fields: Fields, vault: Record<string, V
       const used = records.map((r) => r.fields?.[field]).filter((x) => x != null);
       // One value where the app expects a list, or the reverse.
       if (a.type !== "json") odd = used.filter((x) => Array.isArray(x) !== isMany(a)).length;
-      if (v) {
-        let bad = v.strict ? !takes(v, a) : v.indexed && !kindFits(v, a);
-        // A link to a type whose parent the field names is taken too.
-        for (const t of targets(a)) if (v.strict && !links(v, [t])) bad ||= !links(v, (t && (await effective(s, t))?.effective_parents) || []);
-        kind = alike(v, a) ? "same" : bad ? "refuses" : "differs";
-      }
+      if (v) kind = alike(v, a) ? "same" : (v.strict ? !takes(v, a) : v.indexed && !kindFits(v, a)) ? "refuses" : "differs";
       // Nobody declared it, but most records hold another shape: describing it the app's way would be untrue.
       else kind = odd * 2 > used.length ? "differs" : "undeclared";
     } else if (!v!.strict || !v!.required) continue; // A default doesn't help: the vault fills it in after it refuses.
@@ -227,11 +220,9 @@ async function call(s: SchemaSession, method: string, path: string, sent?: unkno
   return body;
 }
 
-const effective = (s: SchemaSession, type: string) => call(s, "GET", typePath(type) + "/effective");
-
 /** One type's fields as the vault holds records to them, with those its parents give it. null: no such type. */
 const look = async (s: SchemaSession, type: string): Promise<Record<string, VaultField> | null> =>
-  (await call(s, "GET", typePath(type))) && (await effective(s, type))?.effective_fields;
+  (await call(s, "GET", typePath(type))) && (await call(s, "GET", typePath(type) + "/effective"))?.effective_fields;
 
 const list = (s: SchemaSession, query: Record<string, string>) => call(s, "GET", `/api/records?${new URLSearchParams(query)}`);
 const count = async (s: SchemaSession, query: Record<string, string>): Promise<number> => (await list(s, { ...query, "aggregate[op]": "count" }))[0].value;
@@ -256,7 +247,7 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
       if (vault) {
         let page;
         [all, records, page] = await Promise.all([count(s, { type }), count(s, { type, ...at }), list(s, { type, ...at, limit: "50", include_body: "false" })]);
-        found = await compare(s, fields, vault, page);
+        found = compare(fields, vault, page);
       }
       return {
         type,
@@ -305,15 +296,17 @@ export async function apply(s: SchemaSession, p: Plan): Promise<Applied> {
   let sent = false;
   for (const step of p.steps) {
     const { type, fields } = step;
+    const clash = (now: Record<string, VaultField> | null, lacking: boolean) => Object.keys(fields).some((k) => (now?.[k] ? !alike(now[k], fields[k]!) : lacking));
     try {
-      if (JSON.stringify(await look(s, type)) !== seen[type]) throw moved;
+      const before = await look(s, type);
+      if (JSON.stringify(before) !== seen[type] || clash(before, false)) throw moved;
       sent = true;
       // Only a new type gets a description; undefined isn't sent.
       const lost = await call(s, "PUT", typePath(type), { description: (step as { description?: string }).description, fields }).then(() => moved, (e) => e);
       if (final(lost)) throw lost;
       // Written, or the answer was lost: look, don't repeat.
       const now = await look(s, type);
-      if (!Object.keys(fields).every((k) => now?.[k] && alike(now[k], fields[k]!))) throw lost;
+      if (clash(now, true)) throw lost;
       seen[type] = JSON.stringify(now);
       out.done.push(step);
     } catch (e: any) {
@@ -347,9 +340,10 @@ export async function ensure(
   if (!next.steps.length || report.canChangeTypes === false || !(await ask(next, report))) return report;
   for (let tries = 5; next.steps.length && tries--; ) {
     const { refused } = await apply(s, next);
+    // If access has ended, or the vault is away, looking again says so.
+    report = await inspect(s, d);
     const no = refused.find((x) => x.why !== "changed");
     if (no) throw new ConnectError(no.why, no.message);
-    report = await inspect(s, d);
     // Another app got there first: what is left of the same steps, and nothing the person hasn't agreed to.
     next = plan(report, d, { describeFields: true });
     next.steps = next.steps.flatMap((n) => refused.flatMap(({ step }) => (n.type === step.type && (n.kind === step.kind || n.kind !== "define") ? part(n, (k) => step.fields[k]) : [])));

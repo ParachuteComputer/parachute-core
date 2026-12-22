@@ -10,7 +10,6 @@ interface VaultType {
   fields?: Record<string, any> | null;
   /** What its parents give it. */
   inherited?: Record<string, any>;
-  parents?: string[];
 }
 
 /** /effective spells `many` and `target_tags` one way (schema-defaults.ts, parseFieldObject). */
@@ -37,7 +36,7 @@ function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: 
         return { status: 200, body: {} };
       }
       if (!t || (Array.isArray(reach.types) && !reach.types.includes(type))) return { status: 404, body: { error_type: "tag_not_found" } };
-      if (sub) return { status: 200, body: { effective_parents: t.parents ?? [], effective_fields: normal({ ...t.inherited, ...t.fields }) } };
+      if (sub) return { status: 200, body: { effective_fields: normal({ ...t.inherited, ...t.fields }) } };
       return { status: 200, body: { name: type, description: t.description ?? null, fields: t.fields ?? null, count: o.records?.length } };
     }
     const q = url.searchParams;
@@ -89,7 +88,9 @@ describe("a finding for each field", () => {
     ["a link to something else", { type: "reference", target_types: ["person"] }, { type: "reference", target_types: ["place"] }, "differs"],
     ["strict, a link to something else", { type: "reference", target_types: ["person"] }, { type: "reference", target_types: ["place"], strict: true }, "refuses", "link, strict"],
     ["strict, a link to anything where one type is wanted", { type: "reference" }, { type: "reference", target_types: ["place"], strict: true }, "refuses"],
-    ["strict, a closed list of values, which the vault holds only single values to", texts, { type: "string", cardinality: "many", enum: ["a"], strict: true }, "differs"],
+    ["strict, a list where the values are closed: in doubt, no", texts, { type: "string", cardinality: "many", enum: ["a"], strict: true }, "refuses"],
+    ["a group with a link to something else in it", { type: "object", fields: { a: { type: "reference", target_types: ["person"] } } }, { type: "object", fields: { a: { type: "reference", target_types: ["place"] } } }, "differs"],
+    ["strict text that names link targets, which mean nothing there", text, { type: "string", target_types: ["place"], strict: true }, "same"],
     ["a link to one of several", { type: "reference", target_types: ["person"] }, { type: "reference", target_tags: ["person", "place"] }, "same"],
     ["strict, another type", text, { type: "integer", strict: true }, "refuses", "whole number, strict"],
     ["strict, one value and not many", texts, { type: "string", strict: true }, "refuses"],
@@ -111,13 +112,6 @@ describe("a finding for each field", () => {
       expect(f.writes()).toEqual([]);
     });
   }
-
-  test("a strict link takes a type whose parent it names, as the vault does", async () => {
-    const link = (...target_types: string[]): FieldSpec => ({ type: "reference", target_types });
-    const f = vault({ types: { person: { fields: { x: { ...link("person"), strict: true } } }, friend: { parents: ["person"] }, place: {} } });
-    const kind = async (...to: string[]) => (await inspect(f.session, uses({ x: link(...to) }))).types[0]!.fields[0]!.kind;
-    expect([await kind("friend"), await kind("person", "friend"), await kind("place"), await kind("friend", "place"), await kind("nowhere")]).toEqual(["differs", "differs", "refuses", "refuses", "refuses"]);
-  });
 
   // The vault refuses a new record first and fills in defaults after (schemaDefaultsFor, "does NOT satisfy `required`").
   test("needed: strict, required, and unknown to the app, whether or not it has a default", async () => {
@@ -395,6 +389,26 @@ describe("apply", () => {
       expect(await apply(v.session, p)).toEqual({ done: p.steps, refused: [] });
       expect(v.types.person!.fields).toEqual({ email: text, phones: texts });
     }
+  });
+
+  test("a field one step added is never changed by the next", async () => {
+    const d: Declaration = { uses: [use({ phones: texts }), use({ phones: text, email: text }, { folder: "Old/" })], types: [] };
+    const v = vault(person({}));
+    const p = plan(await inspect(v.session, d), d, { describeFields: true });
+    expect(await apply(v.session, p)).toMatchObject({ done: [p.steps[0]!], refused: [{ step: p.steps[1]!, why: "changed" }] });
+    const w = vault(person({}));
+    await ensure(w.session, d, yes, { describeFields: true });
+    for (const x of [v, w]) expect(x.types.person!.fields!.phones).toEqual(texts);
+    expect(w.types.person!.fields!.email).toEqual(text);
+  });
+
+  test("access that ends as ensure writes is thrown as ended, not as the vault's refusal", async () => {
+    const v = vault(person({}));
+    let over = false;
+    v.hooks.before = (m) => {
+      if ((over ||= m === "PUT")) throw new ConnectError("ended", "over");
+    };
+    await expect(ensure(v.session, uses({ email: text }), yes, { describeFields: true })).rejects.toMatchObject({ code: "ended" });
   });
 
   test("a write someone else overwrote at the same moment is reported as changed", async () => {

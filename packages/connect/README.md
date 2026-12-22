@@ -116,7 +116,7 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   | `same` | as you expect |
   | `undeclared` | the type doesn't list it. It works anyway |
   | `differs` | another type, or one value and not many, or a closed list of values. Also: not listed, and most records hold one value where you expect a list, or the reverse. Read forgivingly |
-  | `refuses` | the vault would reject what you write. Don't write that field |
+  | `refuses` | the vault would reject what you write. Don't write that field. In doubt it says this: for a strict link to a type the field doesn't name (even if that type's parent is named), and a strict list with closed values |
   | `needed` | a new record must have it, and you don't know it. Ask for it, even if the type has a `default` for it |
 
 - **`plan(report, declaration, { describeFields })`** takes `inspect`'s report on the same declaration, and sends nothing. It

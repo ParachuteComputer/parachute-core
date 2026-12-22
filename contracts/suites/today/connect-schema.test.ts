@@ -175,31 +175,24 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((await inspect(a.session, declares({}, child))).types[0]!.fields).toMatchObject([{ field: F("rank"), kind: "needed" }]);
   });
 
-  // What it says of a strict field is what the vault does with one.
-  test("refuses and needed are what the vault refuses, and nothing else is", async () => {
+  test("what the vault refuses is called refuses or needed beforehand", async () => {
     const op = operator();
-    const [strict, kin, friend, place] = [`strict-${RUN}`, `kin-${RUN}`, `friend-${RUN}`, `place-${RUN}`];
-    const [who, labels, source] = [F("who"), F("labels"), F("source")];
-    for (const [type, parent_names] of [[kin, []], [friend, [kin]], [place, []]] as const) expect((await op.put(`/types/${enc(type)}`, { description: "x", parent_names })).status).toBe(200);
-    const fields = {
-      [who]: { type: "reference", target_types: [kin], strict: true },
-      [labels]: { type: "string", cardinality: "many", enum: ["a", "b"], strict: true },
-      [source]: { type: "string", strict: true, required: true, default: "me" },
-    };
+    const [strict, friend, place] = [`strict-${RUN}`, `friend-${RUN}`, `place-${RUN}`];
+    const [who, source] = [F("who"), F("source")];
+    for (const type of [friend, place]) {
+      expect((await op.put(`/types/${enc(type)}`, { description: "x" })).status).toBe(200);
+      expect((await op.post("/records", { types: [type], path: `${RUN}/Links/${type}` })).status).toBe(201);
+    }
+    const fields = { [who]: { type: "reference", target_types: [friend], strict: true }, [source]: { type: "string", strict: true, required: true, default: "me" } };
     expect((await op.put(`/types/${enc(strict)}`, { fields })).status).toBe(200);
-    for (const type of [friend, place]) expect((await op.post("/records", { types: [type], path: `${RUN}/Links/${type}` })).status).toBe(201);
     const a = await app(await pass({ level: "write" }));
-    const kinds = async (to: string) => {
-      const d = declares({ [who]: { type: "reference", target_types: [to] }, [labels]: { type: "string", cardinality: "many" } }, strict);
-      return Object.fromEntries((await inspect(a.session, d)).types[0]!.fields.map((f) => [f.field, f.kind]));
-    };
-    let n = 0;
-    const write = async (fields: Record<string, unknown>) => (await op.post("/records", { types: [strict], path: `${RUN}/Strict/${n++}`, fields })).status;
-    expect(await kinds(friend)).toEqual({ [who]: "differs", [labels]: "differs", [source]: "needed" });
-    expect(await write({ [who]: `${RUN}/Links/${friend}`, [labels]: ["c"], [source]: "x" })).toBe(201);
-    expect(await kinds(place)).toMatchObject({ [who]: "refuses" });
-    expect(await write({ [who]: `${RUN}/Links/${place}`, [source]: "x" })).toBe(422);
-    expect(await write({})).toBe(422);
+    const kinds = async (to: string) => (await inspect(a.session, declares({ [who]: { type: "reference", target_types: [to] } }, strict))).types[0]!.fields.map((f) => f.kind);
+    const write = async (n: string, fields: Record<string, unknown>) => (await op.post("/records", { types: [strict], path: `${RUN}/Strict/${n}`, fields })).status;
+    expect(await kinds(friend)).toEqual(["same", "needed"]);
+    expect(await write("a", { [who]: `${RUN}/Links/${friend}`, [source]: "x" })).toBe(201);
+    expect(await write("b", { [who]: `${RUN}/Links/${friend}` })).toBe(422);
+    expect(await kinds(place)).toEqual(["refuses", "needed"]);
+    expect(await write("c", { [who]: `${RUN}/Links/${place}`, [source]: "x" })).toBe(422);
   });
 
   test("another type has the field's name for something else: refused in the vault's words, and nothing is added", async () => {
