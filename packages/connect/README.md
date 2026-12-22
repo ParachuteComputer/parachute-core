@@ -84,6 +84,66 @@ last door this browser used.
 Outside a browser (tests, Bun, Node) pass `storage: { session, local }` (Web Storage shape; `MemoryKV` is one),
 `idb: memoryCache` (or an `IDBFactory`), `fetch`, `WebSocket` and `navigate`.
 
+## Types: `/connect/schema`
+
+**What it never does.** It never writes without a yes. It never changes, removes, renames or moves a field, a type or a
+record; the one thing it sends is `PUT /api/types/<name>` with fields the type lacks. It never uses `force`, and never
+asks for admin or for the account. It draws no screen: your app shows the plan, in its own words.
+
+```js
+import { ensure } from "@openparachute/connect/schema";
+
+const declaration = {
+  uses: [{                                              // the person's own types: no domain in the name
+    type: "person", folder: "People/", label: "People", why: "To show and edit the people you know.",
+    fields: { email: { type: "string" }, phones: { type: "string", cardinality: "many" } },
+  }],
+  types: [],                                            // types your app brings, under its domain: type documents
+};
+
+const report = await ensure(session, declaration, (plan, found) => askThePerson(plan, found));
+if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
+```
+
+`ensure` looks, asks, adds, and returns what is there afterwards. The parts are exported too:
+
+- **`inspect(session, declaration)`** sends `GET` only: the type with the fields its parents give it, how many records
+  there are, and the shapes in fifty of them. Each type is `fits`, `notes` (some fields work differently), `missing` or
+  `cannot-write` (a read-only sign-in, or a type a limited key can't see). Each field is one of:
+
+  | | |
+  |---|---|
+  | `same` | as you expect |
+  | `undeclared` | the type doesn't list it. It works anyway |
+  | `differs` | another type, one value and not many, or a closed list of values; or not listed, and most records hold another shape. Read forgivingly |
+  | `refuses` | the vault would reject what you write. Don't write that field |
+  | `needed` | a new record must have it, and you don't know it. Ask for it |
+
+- **`plan(report, declaration, { describeFields })`** sends nothing. It defines a type that is missing (unless the use is
+  `optional`), and adds new fields to types your app brings. For a type that is the person's own it adds fields only with
+  `describeFields`: offer that where someone asked for it, not at sign-in, since undeclared fields work.
+- **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
+  moved. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
+  limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. A vault wants one
+  meaning per field name: if another type uses one of the names for something else, nothing of that step is added.
+
+`ensure` doesn't ask when there is nothing to add, or when `report.canChangeTypes` is `false`. If the vault refuses, it
+throws a `ConnectError` with the reason; if it wanted admin, the report comes back with `canChangeTypes: false`.
+
+**A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
+`description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,
+`indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So are
+a name with a domain in `uses`, one without in `types`, and, if you pass your manifest's `access` rows along, a use or a
+personal type that only one of the two names.
+
+**Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was reading,
+what is still missing of what they agreed to is added, without asking again. If both add the *same* field in two shapes
+within the same few milliseconds, the last one stays and the other app's report says `differs`: the vault has no
+conditional write for a type yet.
+
+**`session.reach()`**, in the core, says what the sign-in may do, from the granted scope and the access token:
+`{ level, types, owner, applets }`. What nothing says is `"unknown"` or `null`. It is for your words; the vault decides.
+
 ## Threat model, briefly
 
 - **No browser storage is safe from script on the app's own origin.** An XSS in the app can read the tokens wherever
