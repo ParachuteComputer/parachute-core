@@ -380,7 +380,7 @@ export class Session {
     try {
       const db = await this.cache();
       for (;;) {
-        const batch = (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1));
+        const batch = await outbox(db);
         if (!batch.length) return void (this.lastError = null);
         for (const [key] of batch) {
           if (this.ended) return;
@@ -570,6 +570,11 @@ function unanswered(clash: Patch, answer: Patch): Patch {
   return join(p, {});
 }
 
+const recordAt = (id: string) => `/api/records/${encodeURIComponent(id)}`;
+
+/** The queued changes, in the order they were made. */
+const outbox = async (db: CacheDB) => (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1));
+
 const isEmpty = (p: Patch) => p.body === undefined && !p.tags && !Object.keys(p.fields ?? {}).length;
 
 export class Collection {
@@ -616,7 +621,7 @@ export class Collection {
     const e = await (await this.s.cache()).get<Entry>("records", id);
     if (e) return e.rec;
     if (this.s.ended) return undefined;
-    const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`);
+    const r = await this.read(id);
     if (r.status !== 200) return undefined;
     const rec = normalize(r.body);
     await this.store(rec);
@@ -718,7 +723,7 @@ export class Collection {
     return this.s.turn(async () => {
       const db = await this.s.cache();
       let local: ParachuteRecord | null = rec;
-      for (const [key, i] of (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1))) {
+      for (const [key, i] of await outbox(db)) {
         if (i.id !== rec.id || key === sent) continue;
         // A delete is queued: hidden, but the delete keeps this copy, the base of any change queued before it.
         if (i.op === "remove") (local = null), await db.put("outbox", key, { ...i, data: { ...i.data, server: rec } });
@@ -791,7 +796,7 @@ export class Collection {
   /** Send one queued change to the vault. Throws ConnectError "offline" to leave it queued. */
   async send(item: OutboxItem, key: string): Promise<unknown> {
     const db = await this.s.cache();
-    const at = `/api/records/${encodeURIComponent(item.id)}`;
+    const at = recordAt(item.id);
     if (item.op === "remove") {
       const r = await this.s.api("DELETE", at);
       later(r);
@@ -830,13 +835,13 @@ export class Collection {
       const base =
         item.base ??
         (await db.get<Entry>("records", item.id))?.server ??
-        ((await db.all<OutboxItem>("outbox")).find(([, i]) => i.id === item.id && i.op === "remove")?.[1].data as Entry | undefined)?.server;
+        ((await outbox(db)).find(([, i]) => i.id === item.id && i.op === "remove")?.[1].data as Entry | undefined)?.server;
       if (!base) throw new ConnectError("not_found", `No record ${item.id}`, 404);
       // Read again first: a tag made a type, or renamed, doesn't move `updatedAt`, and removing a type's name from `tags`
       // takes the type off. If anything else changed since `base`, the PATCH meets a 409 as always. Between this read
       // and the PATCH the same can still happen to a tag being removed, and nothing here can tell: only the vault can
       // close that (move `updatedAt`, or a `tags.remove` that leaves types alone).
-      const tags = patch.tags && tagOps(saw ?? base.tags, normalize((await this.mustGet(item.id)).body), patch.tags);
+      const tags = patch.tags && tagOps(saw ?? base.tags, await this.mustGet(item.id), patch.tags);
       const r = await this.s.api("PATCH", at, { ...patch, tags, if_updated_at: base.updatedAt });
       later(r);
       if (r.status === 200) {
@@ -849,7 +854,7 @@ export class Collection {
         throw new ConnectError(r.body?.error_type ?? "update_refused", `The vault refused the change (${r.status})`, r.status, r.body);
       }
       // Someone else changed it first. Keep both where they touched different things; ask the app where they clash.
-      const now = normalize((await this.mustGet(item.id)).body);
+      const now = await this.mustGet(item.id);
       const { free, clash, names } = splitConflict(base, now, patch, saw);
       let answer: Patch | null | undefined;
       if (names.length) {
@@ -876,16 +881,21 @@ export class Collection {
     }
   }
 
-  private async mustGet(id: string): Promise<Reply> {
-    const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`);
+  private read(id: string): Promise<Reply> {
+    return this.s.api("GET", recordAt(id));
+  }
+
+  /** The vault's copy now; throws when it can't be read. */
+  private async mustGet(id: string): Promise<ParachuteRecord> {
+    const r = await this.read(id);
     later(r);
     if (r.status === 404) await (await this.s.cache()).del("records", id);
     if (r.status !== 200) throw new ConnectError(r.status === 404 ? "not_found" : (r.body?.error_type ?? "read_refused"), `Couldn't read record ${id} (${r.status})`, r.status, r.body);
-    return r;
+    return normalize(r.body);
   }
 
   private async refetch(id: string): Promise<void> {
-    const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`).catch(() => null);
+    const r = await this.read(id).catch(() => null);
     const db = await this.s.cache();
     if (r?.status === 200) await this.store(normalize(r.body));
     else if (r?.status === 404) await db.del("records", id);
@@ -1016,7 +1026,7 @@ export class Collection {
 
   /** Ask the vault what became of a cached record. The answer waits its turn among the frames. */
   async reread(id: string): Promise<void> {
-    const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`).catch(() => null);
+    const r = await this.read(id).catch(() => null);
     if (r?.status === 200) this.s.inOrder(() => this.take(normalize(r.body)));
     else if (r?.status === 404) this.s.inOrder(() => this.drop(id));
     else this.s.unsure.add(id);
