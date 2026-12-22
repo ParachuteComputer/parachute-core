@@ -7,6 +7,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Added (search rows; no schema change)
+- `similarity` (cosine of the best section, -1 to 1) on hits found by meaning: `semantic`, and `search_mode: "hybrid"` (also
+  when auto picks it), REST and MCP. Absent on a hit only the keyword arm found. `score` is unchanged.
 - `superseded_by: [{id, path}]` on search rows (`search` in every mode, `semantic`; REST and MCP) for a record another one
   links to with `supersedes`; newest first, absent when there is none, narrowed to what a scoped caller sees. Ranking unchanged.
 

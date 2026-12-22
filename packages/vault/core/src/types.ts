@@ -90,6 +90,12 @@ export interface Note {
   score?: number;
   /** search_mode "hybrid" (T-461 prototype): which arms found the note, "keyword" and/or "meaning". */
   matched_by?: string[];
+  /**
+   * How close the hit is in meaning: the cosine of its best section to the question, in [-1, 1]. On hits the meaning arm
+   * found (`semantic`, or `search_mode: "hybrid"`), so absent on one found only by its words. Comparable between
+   * questions asked with the same embedding model, not between models.
+   */
+  similarity?: number;
   /** Search rows only: the records that link to this one with `supersedes`, newest first. Absent when none does. */
   superseded_by?: SupersededBy[];
 }
@@ -475,6 +481,8 @@ export interface NoteIndex {
    *  (`include_content` is opt-in), so `score` would be invisible in the
    *  common case if it only lived on the full `Note` shape. */
   score?: number;
+  /** See `Note.similarity`. */
+  similarity?: number;
   /** See `Note.superseded_by`. */
   superseded_by?: SupersededBy[];
 }

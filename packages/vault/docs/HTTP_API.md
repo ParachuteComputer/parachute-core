@@ -274,6 +274,7 @@ they attach beside the stamp, keyed by the whole "by" string, and the stamp itse
   tags?: string[];
   validation_status?: ValidationStatus;  // present when any tag declares fields
   score?: number;  // vault#551 — search results ONLY; higher = more relevant, see "Full-text search" below
+  similarity?: number;  // hits found by meaning ONLY (`semantic=true`, `search_mode=hybrid`)
   superseded_by?: { id: string; path?: string }[];  // search results ONLY, and only when another record links here with `supersedes`
   existed?: boolean;  // vault#555 — POST /notes ONLY, and only when that item's if_exists was ignore/update/replace; see "if_exists" above
   broken_links?: { target: string; relationship: string }[];  // vault#555 — only when include_broken_links=true was passed
@@ -299,6 +300,7 @@ and a computed `displayTitle`.
   preview: string;   // first ~120 chars, single line
   displayTitle: string | null;  // title axis (ratified 2026-07-17) — first non-empty content line, heading markers stripped, ~120 chars max; null when content is empty. Never stored — computed fresh from content at read time.
   score?: number;    // vault#551 — search results ONLY, carried onto the lean shape too (search's default response IS NoteIndex[])
+  similarity?: number;  // see `Note`
   superseded_by?: { id: string; path?: string }[];  // search results ONLY, see `Note`
   broken_links?: { target: string; relationship: string }[];  // vault#555 — only when include_broken_links=true was passed
   ambiguous_links?: { target: string; relationship: string; candidate_count: number }[];  // vault#581 — only when include_ambiguous_links=true was passed
@@ -1312,7 +1314,7 @@ Query params:
     a structured `400 invalid_search_syntax` (see above) instead of
     silently returning `[]`. `search_mode=hybrid` (0.9.3) ranks by keyword
     (any content word) and meaning together, fused by rank: each note carries
-    `matched_by` and an RRF `score`; with no embedding provider it answers by
+    `matched_by` and an RRF `score`, and one found by meaning its `similarity`; with no embedding provider it answers by
     keyword alone with a `semantic_unavailable` warning; `sort` is ignored
     (warning); a tag-scoped pass is ranked over the notes it can see. It is
     the same answer MCP gives. `search_mode` values other than
@@ -1379,6 +1381,12 @@ Query params:
     the number is only meaningful as a RELATIVE comparison within one
     result set (different queries have no shared scale). Absent on every
     non-search response.
+  - **`similarity` field.** A hit found by meaning (`semantic=true`, or
+    `search_mode=hybrid`) carries the cosine of its best section to the
+    question, in [-1, 1]. Hybrid's `score` is made from ranks, so only this
+    tells a weak best hit from a strong one. Absent on a hit found only by its
+    words. What counts as strong depends on the embedding model; the vault
+    draws no line.
   - **`superseded_by` field.** A search result (`search=` in every mode, and
     `semantic=true`) that another record links to with the relationship
     `supersedes` says so: `superseded_by: [{id, path}]`, newest first. Absent
