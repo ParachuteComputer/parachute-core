@@ -176,6 +176,19 @@ describe("Allow, for an app held to types", () => {
     nothingKept(id);
   });
 
+  test("an app unapproved while its Allow was running isn't approved again by the page", async () => {
+    const id = app();
+    const forward = deps.forward;
+    deps.forward = async (req) => {
+      if (req.method === "PUT") db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id);
+      return forward?.(req);
+    };
+    expect((await allow(asks(id, { types: "task" }), WORK)).status).toBe(403);
+    expect(getClient(db, id)?.status).toBe("pending");
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
   test("a type the vault itself won't grant comes back as that", async () => {
     putStatus = 400;
     await saysAgain(await allow(asks(app(), { types: "task" }), WORK), "types_refused");
@@ -320,6 +333,14 @@ describe("the page", () => {
     const html = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", ":new:"], ["new_vault", "work"], ...left]), "vault_taken");
     expect([box(html, "granted_type", "task"), box(html, "granted_type", "diary")]).toEqual([true, false]);
     expect([box(html, "granted_scope", "vault:read"), box(html, "granted_scope", "vault:write")]).toEqual([true, false]);
+    // none ticked comes back none ticked, as the message says
+    const none = await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "work"]]), "types_none");
+    expect(box(none, "granted_type", "task")).toBe(false);
+    // access added beyond the ask stays ticked
+    const added: [string, string][] = [["vault_pick", ":new:"], ["new_vault", "work"], ["granted_scope_present", "1"], ["granted_scope", "vault:write"], ["extra_scope", "account:self:admin"]];
+    const more = await saysAgain(await allow(asks(id), added), "vault_taken");
+    expect(box(more, "extra_scope", "account:self:admin")).toBe(true);
+    expect(box(more, "granted_scope", "vault:read")).toBe(false);
     putStatus = 500;
     const again = await saysAgain(await allow(asks(id, { types: "task diary" }), [["vault_pick", "work"], ...left]), "grant_failed");
     expect([box(again, "vault_pick", "work"), box(again, "vault_pick", "default")]).toEqual([true, false]);
@@ -332,7 +353,10 @@ describe("the page", () => {
     expect(box(html, "vault_pick", "work")).toBe(false);
   });
 
-  test("Parachute's own app isn't held to types, so a link can't take its standing away", () => {
+  test("Parachute's own app isn't held to types, so a link can't take its standing away; another app called Notes may be", () => {
+    const notes = (sameHub: boolean) => registerClient(db, { redirectUris: [HOME], clientName: "Notes", sameHub }).client.clientId;
+    expect(back(get(asks(notes(true), { types: "task" }))).searchParams.get("error")).toBe("invalid_request");
+    expect(get(asks(notes(false), { types: "task" })).status).toBe(200);
     const own = registerClient(db, { redirectUris: ["http://127.0.0.1/cb"], clientName: "Parachute", sameHub: true }).client.clientId;
     expect(back(get({ ...asks(own, { types: "task" }), redirect_uri: "http://127.0.0.1/cb" })).searchParams.get("error")).toBe("invalid_request");
   });

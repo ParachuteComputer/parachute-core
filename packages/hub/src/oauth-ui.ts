@@ -218,7 +218,7 @@ export interface ConsentViewProps {
   /** Allow couldn't go through and granted nothing: why, above the form. */
   cardError?: CardError;
   /** With `cardError`: the boxes the person had left ticked (`scopes` null: the page drew none). */
-  ticked?: { scopes: readonly string[] | null; types: readonly string[] };
+  ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[] };
 }
 
 /** Why the consent page came back. */
@@ -228,7 +228,7 @@ export const CARD_ERRORS = {
   vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
   vault_taken: "That vault name is in use, so nothing was granted. Choose another name, or pick that vault if it is listed.",
   vault_failed: "The vault couldn't be made, so nothing was granted. Try again.",
-  grant_failed: "The vault didn't answer, so nothing was granted. Try again.",
+  grant_failed: "The vault didn't take this, so nothing was granted. Try again in a few minutes.",
 } as const;
 export type CardError = keyof typeof CARD_ERRORS;
 
@@ -516,15 +516,15 @@ export function renderConsent(props: ConsentViewProps): string {
     grantableIndices.every((i) => {
       const wire = uniqueScopes[i] ?? "";
       const displayed = displayedScopes[i] ?? wire;
-      return !levelsDecide(wire) && startsUnticked(displayed);
+      return !levelsDecide(wire) && !drawnTicked(wire, displayed, ticked?.scopes);
     });
   const readsVault = parachuteApp === undefined && displayedScopes.some((sc) => sc.startsWith("vault:"));
   const extrasExpanded = displayedScopes.length === 0;
   const extrasSection = allRequestedUngrantable
     ? ""
-    : renderGrantableExtras(grantableExtras ?? [], extrasExpanded);
+    : renderGrantableExtras(grantableExtras ?? [], extrasExpanded || !!ticked?.extras.length, ticked?.extras);
   const pickerSection = vaultPicker && !allRequestedUngrantable ? renderVaultPicker(vaultPicker) : "";
-  const typesSection = types && !allRequestedUngrantable ? renderTypes(types, cardError === "types_none" ? undefined : ticked?.types) : "";
+  const typesSection = types && !allRequestedUngrantable ? renderTypes(types, ticked?.types) : "";
   const levelsSection = vaultLevels ? renderVaultLevels(vaultLevels) : "";
   // Approve is disabled when the picker can't yield a valid vault. The
   // empty-vault branch (no vaults registered) is the original case. A
@@ -1338,6 +1338,10 @@ function renderUngrantableScopeRow(displayScope: string, reason: string): string
  * missed it by omitting `displayVault`, so no substitution occurred and the two
  * forms happened to coincide.
  */
+/** Whether a requested scope's box is drawn ticked: as the person left it on a page drawn again, else by its reach. */
+const drawnTicked = (wire: string, displayed: string, ticked?: readonly string[] | null): boolean =>
+  ticked ? wire.split(" ").every((s) => ticked.includes(s)) : !startsUnticked(displayed);
+
 function renderScopeRow(scope: string, displayScope: string = scope, interactive = true, heldToTypes = false, ticked?: readonly string[] | null): string {
   // Special-case the `<TBD>` placeholder substituted by `canonicalConsentScope`
   // when the consent picker hasn't bound a vault yet — `explainScope` doesn't
@@ -1402,7 +1406,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
   // Admin starts unticked too (T-476 claudereal): claude.ai asks for every scope a vault advertises, so a person who
   // pressed Approve gave Claude the vault's schema, settings, triggers, backup and key minting. No exception by name:
   // anyone can register as "Parachute" with a loopback redirect, so Parachute's own app gets the same unticked box.
-  const preChecked = (ticked ? scope.split(" ").every((s) => ticked.includes(s)) : !startsUnticked(displayScope)) ? " checked" : "";
+  const preChecked = drawnTicked(scope, displayScope, ticked) ? " checked" : "";
   // Read-only where nothing is chosen here (the approve-client page: scopes are chosen at the consent after it).
   const box = interactive ? `<input type="checkbox" name="granted_scope" value="${escapeHtml(scope)}"${preChecked} />` : "";
   // a row that chooses nothing isn't a label: no pointer, nothing to click
@@ -1436,7 +1440,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
  * consent, and that matters most for the `high` tier this section exists to
  * make reachable.
  */
-function renderGrantableExtras(extras: readonly string[], expanded: boolean): string {
+function renderGrantableExtras(extras: readonly string[], expanded: boolean, ticked: readonly string[] = []): string {
   if (extras.length === 0) return "";
   const rows = extras
     .map((scope) => {
@@ -1452,7 +1456,7 @@ function renderGrantableExtras(extras: readonly string[], expanded: boolean): st
       const badge = e ? badgeForLevel(e) : "";
       return `<li class="scope risk-${risk} extra-scope">
           <label class="extra-scope-label">
-            <input type="checkbox" name="extra_scope" value="${escapeHtml(scope)}" />
+            <input type="checkbox" name="extra_scope" value="${escapeHtml(scope)}"${ticked.includes(scope) ? " checked" : ""} />
             <span class="extra-scope-body">
               <span class="scope-head">
                 <code class="scope-name">${escapeHtml(scope)}</code>

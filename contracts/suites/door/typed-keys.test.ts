@@ -646,8 +646,15 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
 
     const before = await vaults();
     for (const bad of [door().vault, "Not A Name", "admin", ""]) {
-      const r = await post(await ask(), { new_vault: bad });
-      expect(r.headers.get("location") ?? "", `new_vault=${bad}`).not.toContain("code=");
+      const r = await post(await ask(), { new_vault: bad, granted_scope_present: "1", granted_scope: "vault:read" });
+      expect(r.headers.get("location"), `new_vault=${bad}`).toBeNull();
+      // the page itself, with why, and as the person left it
+      expect(r.status).toBe(400);
+      const again = await r.text();
+      expect(again).toContain('role="alert"');
+      expect(again).toMatch(new RegExp(`<input[^>]*name="new_vault"[^>]*value="${bad}"`));
+      expect(again).toMatch(/<input[^>]*name="granted_scope"[^>]*value="vault:read"[^>]*checked/);
+      expect(again).not.toMatch(/<input[^>]*name="granted_scope"[^>]*value="vault:write"[^>]*checked/);
     }
     expect(await vaults()).toEqual(before);
 

@@ -62,6 +62,7 @@ import {
   inReachOfAsk,
   isCoveredByGrant,
   isCoveredByGrantForClientName,
+  isFirstPartyBrowserClient,
   recordGrant,
   releaseGrantScopes,
 } from "./grants.ts";
@@ -1317,6 +1318,7 @@ interface CardAgain {
   pick: string;
   newVault: string;
   scopes: readonly string[] | null;
+  extras: readonly string[];
   types: readonly string[];
 }
 
@@ -1822,7 +1824,7 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
         again?.pick,
       ),
       ...(typesAsked ? { types: { names: askedTypes(parsed.types), until: grantEnd(deps.now?.() ?? new Date()) } } : {}),
-      ...(again ? { cardError: again.error, ticked: { scopes: again.scopes, types: again.types } } : {}),
+      ...(again ? { cardError: again.error, ticked: { scopes: again.scopes, extras: again.extras, types: again.types } } : {}),
     }),
     again ? 400 : 200,
     extra,
@@ -1850,9 +1852,9 @@ function ownVaultOffer(db: Database, userId: string, client: OAuthClient, vaultN
   return { name: typed ?? suggestVaultName(client.clientName, vaultNames), ...(made ? { chosen: made } : {}) };
 }
 
-/** Why this app can't be held to types; null when it can. Parachute's own app is the person's whole vault, always. */
+/** Why this app can't be held to types; null when it can. Parachute's own apps are the person's whole vault, always. */
 function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly string[], deps: OAuthDeps): string | null {
-  if (parachuteAppHome(client.clientName, client.redirectUris, resolveBoundOrigins(deps))) return "types: Parachute's own app isn't held to types";
+  if (parachuteAppHome(client.clientName, client.redirectUris, resolveBoundOrigins(deps)) || (client.sameHub && isFirstPartyBrowserClient(client.clientId, client.clientName))) return "types: Parachute's own apps aren't held to types";
   return typesAskProblem(raw, scopes);
 }
 
@@ -2722,6 +2724,12 @@ async function handleConsentSubmit(
     // for both cases.
     return unknownClientResponse(params.clientId, params.redirectUri, deps);
   }
+  const notApproved = () =>
+    htmlError(
+      "App not yet approved",
+      `This client_id is registered but has not been approved. Sign in as admin and approve at /admin/approve-client/${client.clientId}, or send the link to your hub operator.`,
+      403,
+    );
   if (client.status !== "approved") {
     // Defensive: consent only renders for approved clients, so a non-approved
     // status here means the row was unapproved between render and submit (or
@@ -2731,11 +2739,7 @@ async function handleConsentSubmit(
     // canonical recovery post-#277; rc.19 retired the CLI mention from
     // every browser-visible surface so the path advertised here matches
     // what the unauth GET-on-pending page now shows).
-    return htmlError(
-      "App not yet approved",
-      `This client_id is registered but has not been approved. Sign in as admin and approve at /admin/approve-client/${client.clientId}, or send the link to your hub operator.`,
-      403,
-    );
+    return notApproved();
   }
   try {
     requireRegisteredRedirectUri(client, params.redirectUri);
@@ -2762,16 +2766,18 @@ async function handleConsentSubmit(
       params.state,
     );
   }
-  // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen (access ticked
-  // beyond the ask is ticked again by hand). Nothing of it
+  // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
   const cardAgain = (error: CardError): Response => {
+    // drawing the page approves a pending app; one unapproved while this Allow ran stays so
+    if (getClient(db, client.clientId)?.status !== "approved") return notApproved();
     const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);
     return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), req.url).href, { headers: req.headers }), deps, {
       error,
       pick: String(form.get("vault_pick") ?? ""),
       newVault: String(form.get("new_vault") ?? "").slice(0, 64),
       scopes: String(form.get("granted_scope_present") ?? "") === "1" ? boxes : null,
+      extras: form.getAll("extra_scope").map(String),
       types: form.getAll("granted_type").map(String),
     });
   };
