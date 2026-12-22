@@ -105,18 +105,18 @@ describe("update refuses a wrong shape with 400 and leaves the record", () => {
     await store.tagNote(made.id, ["mine"], { skillAuthority: "caller-may" });
     const again = (await (await send("PATCH", "/up", { ...body, content: "two" })).json()) as any;
     expect([again.created, again.content, again.tags.sort()]).toEqual([false, "two", ["a", "b", "mine"]]);
-    // Nothing to add is no change: the note isn't touched.
-    const same = (await (await send("PATCH", "/up", { tags: ["#a", "b"], if_missing: "create", force: true })).json()) as any;
-    expect(same.updatedAt).toBe(again.updatedAt);
   });
 
-  test("an upsert's plain list on a note that is there passes the checks `tags.add` does", async () => {
-    await store.createNote("kept", { path: "up", tags: ["mine"], skillAuthority: "caller-may" });
+  test("an upsert's plain list is held to the caller's tags, and doesn't tell it whether the note has a hidden one", async () => {
+    await store.createNote("kept", { path: "up", tags: ["mine", "hidden"], skillAuthority: "caller-may" });
     ctx.tagScope = { allowed: new Set(["mine"]), raw: ["mine"] };
-    const res = await send("PATCH", "/up", { content: "never", tags: ["mine", "theirs"], if_missing: "create", force: true });
-    expect(res.status).toBe(403);
+    const upsert = (tags: string[], content: string) => send("PATCH", "/up", { content, tags, if_missing: "create", force: true });
+    const [has, hasNot] = [await upsert(["mine", "hidden"], "never"), await upsert(["mine", "other"], "never")];
+    expect([has.status, hasNot.status]).toEqual([403, 403]);
+    expect(await has.text()).toBe(await hasNot.text());
     const after = (await store.getNoteByPath("up"))!;
-    expect([after.content, after.tags]).toEqual(["kept", ["mine"]]);
+    expect([after.content, after.tags!.sort()]).toEqual(["kept", ["hidden", "mine"]]);
+    expect((await upsert(["mine"], "new")).status).toBe(200);
   });
 
   test("the right shapes still write", async () => {

@@ -3025,8 +3025,9 @@ async function handleNotesInner(
       const echoLinksRefused = includeLinksRefusal(echoLinksForm);
       if (echoLinksRefused) return echoLinksRefused;
       const note = await resolveNote(store, idOrPath, scopeVisible);
-      // An upsert's plain list, on a note that is there: the ones it lacks are added, as POST's `if_exists: "update"` does.
-      if (note && Array.isArray(body.tags)) body.tags = { add: body.tags.filter((n: string) => !note.tags?.includes(stripTagHash(n))) };
+      // An upsert's plain list, on a note that is there: added, as POST's `if_exists: "update"` adds it. All of it: the
+      // scope check below refuses a tag outside the caller's scope whether or not the note has it.
+      if (note && Array.isArray(body.tags)) body.tags = { add: body.tags };
       if (Array.isArray(body.links?.add) && (note || body.if_missing === "create")) {
         // D6 on the update and on the if_missing create branch alike (POST checks its creates the same way).
         // The tags it will carry: its own plus `tags.add` less `tags.remove` on an update; on the create branch, the
