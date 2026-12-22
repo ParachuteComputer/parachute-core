@@ -46,19 +46,83 @@ const until = async (ok: () => boolean | Promise<boolean>, what: string) => {
   throw new Error(`timed out waiting for ${what}`);
 };
 
+/** A door whose first record POST (of `id`, when given) lands and whose reply is then lost on the way back. */
+function losesFirstReply(door = fakeDoor(), id?: string) {
+  let lose = 1;
+  const fetch = (async (u: string, init?: RequestInit) => {
+    const r = await door.fetch(u, init);
+    const post = init?.method === "POST" && u.endsWith("/api/records");
+    if (post && (!id || JSON.parse(String(init.body)).id === id) && lose-- > 0) throw new TypeError("reply lost");
+    return r;
+  }) as typeof globalThis.fetch;
+  return { door, fetch };
+}
+
 describe("records", () => {
   test("create makes its id on the client, and a retry after a lost reply (409 id_conflict) is recognised as its own", async () => {
-    const { session, door } = await signedIn();
+    const { door, fetch } = losesFirstReply();
+    const { session } = await signedIn({ fetch }, door);
     const charts = session.records(T);
     const made = await charts.create({ fields: { place: "Lisbon" } });
     expect(made.id).toMatch(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+    expect(made.pending).toBe(true);
     expect(door.records.get(made.id)?.types).toEqual([T]);
-    // The first reply was lost: the same id is sent again and the vault says it's taken.
-    const again = await charts.create({ id: made.id, fields: { place: "Lisbon" } });
-    expect(again.id).toBe(made.id);
-    expect(again.pending).toBeUndefined();
+    // The retry sends the same id, and the vault says it's taken: read back, it is this app's.
+    await session.flush();
+    expect(session.lastError).toBeNull();
+    expect((await charts.get(made.id))?.pending).toBeUndefined();
     expect(door.records.size).toBe(1);
     expect(door.calls.filter((c) => c === `GET /vault/v/api/records/${made.id}`)).toHaveLength(1);
+  });
+
+  test("an id already held by a record this app never sent is refused, even when it can be read (Astra P3)", async () => {
+    const { session, door } = await signedIn();
+    door.put({ id: "settings", types: [T], metadata: { theme: "dark" } });
+    const charts = session.records(T);
+    await expect(charts.create({ id: "settings", fields: { theme: "light" } })).rejects.toMatchObject({ code: "id_conflict", status: 409 });
+    expect(await charts.list()).toEqual([]);
+    expect(door.records.get("settings")?.metadata).toEqual({ theme: "dark" });
+  });
+
+  test("a refused create of an id the cache already holds leaves the cached record as it was", async () => {
+    const { session, door } = await signedIn();
+    const charts = session.records(T);
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    await expect(charts.create({ id: r.id, fields: { place: "Porto" } })).rejects.toMatchObject({ code: "id_conflict" });
+    expect((await charts.list()).map((x) => [x.id, x.fields.place, x.pending])).toEqual([[r.id, "Lisbon", undefined]]);
+    expect((await charts.update(r.id, { fields: { place: "Faro" } })).record.fields.place).toBe("Faro");
+    expect(door.records.get(r.id)?.metadata.place).toBe("Faro");
+  });
+
+  test("an edit queued offline, then a delete of the same record: if the delete is refused, the edit hasn't overwritten the vault's newer copy (Astra P2)", async () => {
+    const { session, door } = await signedIn();
+    const charts = session.records(T);
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    door.failNext(1);
+    await charts.update(r.id, { fields: { place: "Porto" } }); // queued: offline
+    door.failNext(1);
+    await charts.remove(r.id); // queued behind it
+    door.edit(r.id, { fields: { place: "Faro" } }); // someone else, meanwhile
+    door.hooks.intercept = (m) => (m === "DELETE" ? Response.json({ error: "forbidden", error_type: "forbidden" }, { status: 403 }) : undefined);
+    await session.flush();
+    expect(door.records.get(r.id)?.metadata.place).toBe("Faro");
+    expect((await charts.list()).map((x) => x.fields.place)).toEqual(["Faro"]);
+  });
+
+  test("two edits queued offline, then a delete that is refused: both edits land, the second against the first's answer (Astra P2)", async () => {
+    const asked: unknown[] = [];
+    const { session, door } = await signedIn({ onConflict: (c) => void asked.push(c) });
+    const charts = session.records(T);
+    const r = await charts.create({ fields: { n: 0 } });
+    door.failNext(1);
+    await charts.update(r.id, { fields: { n: 1 } });
+    door.failNext(1);
+    await charts.update(r.id, { fields: { n: 2 } });
+    door.failNext(1);
+    await charts.remove(r.id);
+    door.hooks.intercept = (m) => (m === "DELETE" ? Response.json({ error: "forbidden", error_type: "forbidden" }, { status: 403 }) : undefined);
+    await session.flush();
+    expect([door.records.get(r.id)?.metadata.n, asked]).toEqual([2, []]);
   });
 
   test("an id taken by a record this sign-in can't read is not treated as its own", async () => {
@@ -539,16 +603,18 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
   });
 
   test("a retried create whose read-back meets a 500 stays queued, and is confirmed once the vault answers", async () => {
-    const { session, door } = await signedIn();
+    const { door, fetch } = losesFirstReply();
+    const { session } = await signedIn({ fetch }, door);
     const charts = session.records(T);
-    door.put({ id: "01J0000000000000000000000Z", types: [T] }); // the first try landed; its reply was lost
     let once = true;
     door.hooks.intercept = (m, u) => {
       if (m === "GET" && u.pathname.endsWith("/01J0000000000000000000000Z") && once) return (once = false), Response.json({}, { status: 500 });
       return undefined;
     };
-    const local = await charts.create({ id: "01J0000000000000000000000Z" });
+    const local = await charts.create({ id: "01J0000000000000000000000Z" }); // the first try landed; its reply was lost
     expect(local.pending).toBe(true);
+    await session.flush(); // the retry meets id_conflict, and the read-back a 500
+    expect([door.records.size, session.lastError?.status]).toEqual([1, 500]);
     await charts.sync();
     expect((await charts.get("01J0000000000000000000000Z"))!.pending).toBeUndefined();
   });
@@ -616,18 +682,33 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     expect(ended).toEqual(["signed_out"]);
   });
 
-  test("odd answers keep changes queued: the door's refresh answering 404, a read-back answering 408", async () => {
+  test("a create that never left (the token couldn't be renewed) doesn't count as tried: a taken id is still refused", async () => {
     const { session, door, storage } = await signedIn();
+    door.put({ id: "settings", types: [T], metadata: { theme: "dark" } });
+    const charts = session.records(T);
+    storage.local.setItem(GRANT, JSON.stringify({ ...JSON.parse(storage.local.getItem(GRANT)!), expiresAt: Date.now() - 1000 }));
+    door.failNext(1); // the refresh can't reach the door: no POST goes
+    expect((await charts.create({ id: "settings", fields: { theme: "light" } })).pending).toBe(true);
+    expect(door.calls.some((c) => c.startsWith("POST /vault"))).toBe(false);
+    await session.flush();
+    expect(await charts.list()).toEqual([]);
+    expect(door.records.get("settings")?.metadata).toEqual({ theme: "dark" });
+  });
+
+  test("odd answers keep changes queued: the door's refresh answering 404, a read-back answering 408", async () => {
+    const { door, fetch } = losesFirstReply(fakeDoor(), "01J0000000000000000000000Y");
+    const { session, storage } = await signedIn({ fetch }, door);
     const charts = session.records(T);
     const r = await charts.create({ fields: { n: 1 } });
     storage.local.setItem(GRANT, JSON.stringify({ ...JSON.parse(storage.local.getItem(GRANT)!), expiresAt: Date.now() - 1000 }));
     let refresh404 = true;
     door.hooks.intercept = (m, u) => (u.pathname === "/oauth/token" && refresh404 ? ((refresh404 = false), Response.json({}, { status: 404 })) : undefined);
     expect((await charts.update(r.id, { fields: { n: 2 } })).record.pending).toBe(true);
-    door.put({ id: "01J0000000000000000000000Y", types: [T] });
+    expect((await charts.create({ id: "01J0000000000000000000000Y" })).pending).toBe(true); // it landed; its reply was lost
     let readback408 = true;
     door.hooks.intercept = (m, u) => (m === "GET" && u.pathname.endsWith("/01J0000000000000000000000Y") && readback408 ? ((readback408 = false), Response.json({}, { status: 408 })) : undefined);
-    expect((await charts.create({ id: "01J0000000000000000000000Y" })).pending).toBe(true);
+    await session.flush(); // the retry meets id_conflict, and the read-back a 408
+    expect([readback408, (await charts.get("01J0000000000000000000000Y"))!.pending]).toEqual([false, true]);
     door.hooks.intercept = null;
     await charts.sync();
     expect(door.records.get(r.id)!.metadata.n).toBe(2);
@@ -742,8 +823,10 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
   });
 
   test("a captive portal answering the refresh with a 200 page keeps changes queued", async () => {
-    const { session, door, storage } = await signedIn();
+    const { door, fetch } = losesFirstReply();
+    const { session, storage } = await signedIn({ fetch }, door);
     const charts = session.records(T);
+    await charts.create({ id: "01J0000000000000000000000Y" }); // the first try landed; its reply was lost
     const r = await charts.create({ fields: { n: 1 } });
     storage.local.setItem(GRANT, JSON.stringify({ ...JSON.parse(storage.local.getItem(GRANT)!), expiresAt: Date.now() - 1000 }));
     door.hooks.intercept = (m, u) => (u.pathname === "/oauth/token" ? new Response("<html>Sign in to the Wi-Fi</html>") : undefined);

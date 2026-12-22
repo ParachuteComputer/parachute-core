@@ -117,11 +117,14 @@ export function indexedDbCache(idb: IDBFactory): CacheFactory {
         let closed = false;
         let deleted = false;
         db.onversionchange = (e) => ((closed = true), (deleted = e.newVersion === null), db.close());
+        // Done when the transaction commits, not when the request succeeds: it can still abort after that (a full
+        // disk), and then nothing it wrote is there.
         const req = <T>(s: StoreName, mode: IDBTransactionMode, f: (o: IDBObjectStore) => IDBRequest): Promise<T> =>
           new Promise((res, rej) => {
-            const r = f(db.transaction(s, mode).objectStore(s));
-            r.onsuccess = () => res(r.result as T);
-            r.onerror = () => rej(r.error);
+            const t = db.transaction(s, mode);
+            const r = f(t.objectStore(s));
+            t.oncomplete = () => res(r.result as T);
+            t.onabort = t.onerror = () => rej(t.error ?? r.error);
           });
         resolve({
           get closed() {
@@ -143,12 +146,17 @@ export function indexedDbCache(idb: IDBFactory): CacheFactory {
               keys.onerror = values.onerror = () => rej(keys.error ?? values.error);
             });
           },
+          // Resolves once it is deleted. Failed: not deleted, so the cache opens again and a second sign-out retries.
+          // Blocked (a connection not closed yet): the deletion is still pending and goes ahead when that one lets go,
+          // so it stays deleted here; waiting could take for ever (a frozen tab), so it says so instead.
           destroy: () =>
-            new Promise<void>((res) => {
+            new Promise<void>((res, rej) => {
               closed = deleted = true;
               db.close();
               const d = idb.deleteDatabase(name);
-              d.onsuccess = d.onerror = d.onblocked = () => res();
+              d.onsuccess = () => res();
+              d.onerror = () => ((deleted = false), rej(d.error));
+              d.onblocked = () => rej(new ConnectError("cache_blocked", "The cache is held open by another tab"));
             }),
         });
       };

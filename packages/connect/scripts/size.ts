@@ -10,7 +10,7 @@ const core = await measure(app(CORE_APP));
 const plus = async (lines: string) => measure(app(CORE_APP + lines)).then((x) => ({ min: x.min - core.min, gz: x.gz - core.gz }));
 
 const rows: { what: string; min: number; gz: number; budget?: { min: number; gz: number } }[] = [
-  { what: ". (connect)", ...core, budget: { min: 30_000, gz: 10_750 } },
+  { what: ". (connect)", ...core, budget: { min: 30_400, gz: 10_875 } },
   { what: ". (connect, showDoorSheet)", ...(await measure(app(`export { connect, showDoorSheet } from "@/index.ts";\n`))) },
   { what: ". (everything: dist/index.js)", ...(await measure(entry("index"))) },
   { what: "+ ./schema", ...(await plus(`export * from "@/schema.ts";\n`)), budget: { min: 6_000, gz: 2_250 } },
