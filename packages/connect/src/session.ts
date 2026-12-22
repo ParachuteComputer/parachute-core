@@ -474,11 +474,15 @@ const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** Tag names as the vault stores them: without a leading "#", and no blank ones. */
+const tagNames = (l: string[]) => l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean);
+
 /** What the vault must change for an app that `saw` some tags and wants `to`, given the record as it is `now`. As
- *  `{add, remove}`: the vault ignores a plain list on a PATCH, and answers 200. Names are compared as it stores them,
- *  without a leading "#". A tag there that the app never saw stays, and so do the types. */
+ *  `{add, remove}`: the vault ignores a plain list on a PATCH, and answers 200. A tag there that the app
+ *  never saw stays, and so do the types. */
 function tagOps(saw: string[], now: ParachuteRecord, to: string[]): { add: string[]; remove: string[] } {
-  const [was, want] = [saw, to].map((l) => l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean)) as [string[], string[]];
+  const was = tagNames(saw);
+  const want = tagNames(to);
   return {
     add: want.filter((t) => ![...now.tags, ...(now.types ?? [])].includes(t)),
     remove: now.tags.filter((t) => was.includes(t) && !want.includes(t)),
@@ -510,7 +514,9 @@ export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Pa
     if (base.body !== now.body) (clash.body = p.body), names.push("body");
     else free.body = p.body;
   }
-  if (p.tags && Object.values(tagOps(saw, now, p.tags)).flat().length) {
+  // Done when nothing is left to add or remove, unless someone added a tag since `base` that the list doesn't have.
+  const want = tagNames(p.tags ?? []);
+  if (p.tags && (Object.values(tagOps(saw, now, want)).flat().length || now.tags.some((t) => !want.includes(t) && !base.tags.includes(t)))) {
     // A name that is a type now was no tag, or is none any more: a live frame lists types too, and a tag can become one.
     if (!same(base.tags.filter((t) => !now.types?.includes(t)), now.tags)) (clash.tags = p.tags), names.push("tags");
     else free.tags = p.tags;
@@ -793,7 +799,7 @@ export class Collection {
     const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`);
     later(r);
     if (r.status === 404) await (await this.s.cache()).del("records", id);
-    if (r.status !== 200) throw new ConnectError("not_found", `Record ${id} is gone (${r.status})`, r.status, r.body);
+    if (r.status !== 200) throw new ConnectError(r.status === 404 ? "not_found" : (r.body?.error_type ?? "read_refused"), `Couldn't read record ${id} (${r.status})`, r.status, r.body);
     return r;
   }
 

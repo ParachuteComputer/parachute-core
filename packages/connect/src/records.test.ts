@@ -866,6 +866,10 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       expect((await a.charts.update(a.id, { tags: ["mine"] })).rejected).toEqual({ tags: ["mine"] });
       expect(a.inVault().tags).toEqual(["draft", "theirs"]);
 
+      // Also when what the app wanted off is off already: the list isn't the one it gave.
+      a.door.edit(a.id, { tags: ["other"] });
+      expect((await a.charts.update(a.id, { tags: [] })).rejected).toEqual({ tags: [] });
+
       const b = await start(["draft"], { onConflict: (c) => c.local });
       b.door.edit(b.id, { tags: ["draft", "theirs"] });
       expect((await b.charts.update(b.id, { tags: ["mine"] })).rejected).toBeNull();
@@ -969,8 +973,12 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       expect(inVault()).toMatchObject({ tags: ["new"], types: [T, "trip", "done"] });
     });
 
-    test("the record is gone from the vault: refused, and gone from the list", async () => {
+    test("the record can't be read: refused, and gone from the list only when it is gone from the vault", async () => {
       const { door, charts, id } = await start(["draft"]);
+      door.hooks.intercept = (m) => (m === "GET" ? Response.json({ error_type: "scope" }, { status: 403 }) : undefined);
+      await expect(charts.update(id, { tags: ["done"] })).rejects.toMatchObject({ code: "scope", status: 403 });
+      expect((await charts.list()).map((r) => r.tags)).toEqual([["draft"]]);
+      door.hooks.intercept = null;
       door.records.delete(id);
       await expect(charts.update(id, { tags: ["done"] })).rejects.toMatchObject({ code: "not_found" });
       expect(await charts.list()).toEqual([]);
