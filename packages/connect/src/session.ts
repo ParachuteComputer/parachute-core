@@ -82,7 +82,9 @@ interface OutboxItem {
   data?: Record<string, unknown> | Patch;
   /** An update of the tags: the ones the app or the vault's copy had when it was made. */
   saw?: string[];
-  /** Set once a clash is settled (`data` is then what was decided): what of the change isn't to be written. */
+  /** Set once a clash is settled (`data` is then what was decided): the vault's copy it was settled against, and what
+   *  of the change isn't to be written. */
+  base?: ParachuteRecord;
   rejected?: Patch | null;
 }
 
@@ -321,13 +323,17 @@ export class Session {
   }
 
   /** Queue a change and send the queue. Resolves with the vault's copy, or with the local one (pending) when it
-   *  can't go now: offline, or another flush (this page's or another tab's) is sending the queue and will send it. */
-  enqueue<T>(item: OutboxItem, offline: () => T): Promise<T> {
+   *  can't go now: offline, or another flush (this page's or another tab's) is sending the queue and will send it.
+   *  `show` puts the change in the cache first, in the same turn: nothing finds it in one and not yet in the other. */
+  enqueue<T>(item: OutboxItem, offline: () => T, show?: (db: CacheDB) => Promise<void>): Promise<T> {
     if (this.ended) return Promise.reject(new EndedError("ended"));
     const key = outboxKey();
     const done = new Promise<T>((resolve, reject) => this.waiters.set(key, { resolve: resolve as (v: unknown) => void, reject }));
-    void this.cache()
-      .then((db) => db.put("outbox", key, item))
+    void this.turn(async () => {
+      const db = await this.cache();
+      await show?.(db);
+      await db.put("outbox", key, item);
+    })
       .then(() => this.tryFlush())
       .then(() => {
         const w = this.waiters.get(key);
@@ -426,10 +432,16 @@ export class Session {
     return (this.writer ??= new Collection(this, ""));
   }
 
-  private frames: Promise<void> = Promise.resolve();
-  /** Live frames, one at a time across this session's sockets: they share one cache, and each reads it, then writes. */
+  private last: Promise<unknown> = Promise.resolve();
+  /** What reads the cache and then writes it, one at a time: live frames (across this session's sockets), new changes,
+   *  the vault's answers. Never wait for the vault in here. */
+  turn<T>(f: () => Promise<T>): Promise<T> {
+    const p = this.last.then(f);
+    this.last = p.catch(() => {});
+    return p;
+  }
   inOrder(f: () => Promise<void>): void {
-    this.frames = this.frames.then(f).catch(() => {});
+    this.turn(f).catch(() => {});
   }
 
   /** Ids a live `remove` came for that couldn't be settled then: a local change was queued, or the read failed. */
@@ -547,7 +559,7 @@ function unanswered(clash: Patch, answer: Patch): Patch {
   const p = join(clash, {});
   if (answer.body !== undefined) delete p.body;
   if (answer.tags) delete p.tags;
-  for (const k in answer.fields) if (answer.fields[k] !== undefined) delete p.fields?.[k];
+  for (const k in answer.fields) delete p.fields?.[k];
   return join(p, {});
 }
 
@@ -693,14 +705,16 @@ export class Collection {
 
   /** The vault's copy into the cache, shown with the changes still queued for it (all but `sent`), in order. Not at
    *  all when the last of them deletes it. */
-  private async under(rec: ParachuteRecord, sent?: string): Promise<void> {
-    const db = await this.s.cache();
-    let local: ParachuteRecord | null = rec;
-    for (const [key, i] of (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1))) {
-      if (i.id === rec.id && key !== sent) local = i.op === "remove" ? null : { ...applyPatch(local ?? rec, i.data as Patch), pending: true };
-    }
-    if (local) await this.store(rec, local);
-    this.s.changed();
+  private under(rec: ParachuteRecord, sent?: string): Promise<void> {
+    return this.s.turn(async () => {
+      const db = await this.s.cache();
+      let local: ParachuteRecord | null = rec;
+      for (const [key, i] of (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1))) {
+        if (i.id === rec.id && key !== sent) local = i.op === "remove" ? null : { ...applyPatch(local ?? rec, i.data as Patch), pending: true };
+      }
+      if (local) await this.store(rec, local);
+      this.s.changed();
+    });
   }
 
   /** Make a record. Its id is made here, so a retry after a lost reply can't make a second one. */
@@ -722,27 +736,28 @@ export class Collection {
   /** Change some of a record. Always sends `if_updated_at`; never `force`. */
   async update(id: string, patch: Patch): Promise<UpdateResult> {
     if (this.s.ended) throw new EndedError("ended");
-    const db = await this.s.cache();
-    let e = await db.get<Entry>("records", id);
-    if (!e) {
-      await this.get(id);
-      e = await db.get<Entry>("records", id);
+    await this.get(id); // into the cache, if it isn't there
+    const item: OutboxItem = { op: "update", id, data: patch };
+    let local: ParachuteRecord;
+    return this.s.enqueue(item, () => ({ record: local, rejected: null }), async (db) => {
+      const e = await db.get<Entry>("records", id);
       if (!e) throw new ConnectError("not_found", `No record ${id}`, 404);
-    }
-    const local = { ...applyPatch(e.rec, patch), pending: true };
-    await db.put("records", id, { ...e, rec: local } satisfies Entry);
-    this.s.changed();
-    return this.s.enqueue({ op: "update", id, data: patch, saw: [...e.rec.tags, ...(e.server?.tags ?? [])] }, () => ({ record: local, rejected: null }));
+      item.saw = [...e.rec.tags, ...(e.server?.tags ?? [])];
+      local = { ...applyPatch(e.rec, patch), pending: true };
+      await db.put("records", id, { ...e, rec: local } satisfies Entry);
+      this.s.changed();
+    });
   }
 
   /** Delete a record. */
   async remove(id: string): Promise<void> {
     if (this.s.ended) throw new EndedError("ended");
-    const db = await this.s.cache();
-    const was = await db.get<Entry>("records", id);
-    await db.del("records", id);
-    this.s.changed();
-    await this.s.enqueue({ op: "remove", id, data: was as unknown as Patch }, () => undefined);
+    const item: OutboxItem = { op: "remove", id };
+    await this.s.enqueue(item, () => undefined, async (db) => {
+      item.data = (await db.get<Entry>("records", id)) as unknown as Patch;
+      await db.del("records", id);
+      this.s.changed();
+    });
   }
 
   /** A change the vault refused, or can no longer be sent: back to the vault's last word. */
@@ -790,11 +805,10 @@ export class Collection {
       throw new ConnectError(r.body?.error_type ?? r.body?.error ?? "create_refused", `The vault refused the record (${r.status})`, r.status, r.body);
     }
     // update
-    let patch = item.data as Patch;
-    let { saw, rejected = null } = item;
     for (let tries = 0; ; tries++) {
-      const e = await db.get<Entry>("records", item.id);
-      const base = e?.server ?? normalize((await this.mustGet(item.id)).body);
+      const patch = item.data as Patch;
+      let { saw, rejected = null } = item;
+      const base = item.base ?? (await db.get<Entry>("records", item.id))?.server ?? normalize((await this.mustGet(item.id)).body);
       // Read again first: a tag made a type, or renamed, doesn't move `updatedAt`, and removing a type's name from `tags`
       // takes the type off. If anything else changed since `base`, the PATCH meets a 409 as always. Between this read
       // and the PATCH the same can still happen to a tag being removed, and nothing here can tell: only the vault can
@@ -814,21 +828,24 @@ export class Collection {
       // Someone else changed it first. Keep both where they touched different things; ask the app where they clash.
       const now = normalize((await this.mustGet(item.id)).body);
       const { free, clash, names } = splitConflict(base, now, patch, saw);
-      let decided: Patch | null | undefined = null;
+      let answer: Patch | null | undefined;
       if (names.length) {
         this.s.asking = true;
         try {
-          decided = await this.s.onConflict?.({ id: item.id, local: clash, server: now, fields: names });
+          answer = await this.s.onConflict?.({ id: item.id, local: clash, server: now, fields: names });
         } finally {
           this.s.asking = false;
         }
       }
-      const left = unanswered(clash, decided ?? {});
-      if (!isEmpty(left)) rejected = join(rejected ?? {}, left);
-      if (decided?.tags) saw = now.tags;
-      patch = join(free, decided ?? {});
-      await this.s.decide(key, { ...item, data: patch, saw, rejected }, now);
-      if (isEmpty(patch)) {
+      // As it goes over the wire: a part given as undefined isn't answered.
+      const decided: Patch = JSON.parse(JSON.stringify(answer ?? {}));
+      rejected = join(unanswered(rejected ?? {}, decided), unanswered(clash, decided));
+      if (isEmpty(rejected)) rejected = null;
+      if (decided.tags) saw = now.tags;
+      const data = join(free, decided);
+      item = { ...item, data, saw, rejected, base: now };
+      await this.s.decide(key, item, now);
+      if (isEmpty(data)) {
         await this.confirm(now, key);
         return { record: now, rejected } satisfies UpdateResult;
       }

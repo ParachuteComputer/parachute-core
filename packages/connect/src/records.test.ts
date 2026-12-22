@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ConflictHandler, Patch, WebSocketLike } from "./session.ts";
 import { Session, splitConflict } from "./session.ts";
-import { memoryCache } from "./storage.ts";
+import { memoryCache, type CacheFactory } from "./storage.ts";
 import { fakeDoor, signedIn } from "./testing.ts";
 import { TokenKeeper } from "./tokens.ts";
 
@@ -990,8 +990,8 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
 
   // Someone else changed the record first (409), the clash is settled, and then something goes wrong or is still queued.
   describe("after a settled clash", () => {
-    const start = async (onConflict?: ConflictHandler) => {
-      const { session, door } = await signedIn({ onConflict });
+    const start = async (onConflict?: ConflictHandler, extra: Parameters<typeof signedIn>[0] = {}, on = fakeDoor()) => {
+      const { session, door } = await signedIn({ onConflict, ...extra }, on);
       const charts = session.records(T);
       const { id } = await charts.create({ body: "b", fields: { place: "Lisbon", time: "09:00" }, tags: ["draft"] });
       /** The vault is down for every PATCH after the first `n`, until `back()`. */
@@ -1066,6 +1066,73 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       answer = { fields: { time: undefined } };
       clash();
       expect((await charts.update(id, { fields: { time: "12:00" } })).rejected).toEqual({ fields: { time: "12:00" } });
+    });
+
+    test("an answer built from `local` names parts that didn't clash as undefined: those edits are still written", async () => {
+      const { door, charts, id, inVault } = await start(({ local }) => ({ body: local.body, tags: local.tags, fields: { place: local.fields?.place, note: local.fields?.note } }));
+      door.edit(id, { fields: { place: "Theirs" } });
+      expect((await charts.update(id, { body: "mine", tags: ["mine"], fields: { place: "Mine", note: "n" } })).rejected).toBeNull();
+      expect(inVault()).toMatchObject({ content: "mine", tags: ["mine"], metadata: { place: "Mine", note: "n" } });
+    });
+
+    test("a part left out of one answer and written by the next isn't reported as rejected", async () => {
+      const answers: Patch[] = [{ fields: { place: "Both" } }, { fields: { place: "Both 2", time: "11:00" } }];
+      const { door, charts, id, inVault } = await start(() => answers.shift());
+      door.edit(id, { fields: { place: "Theirs", time: "10:30" } });
+      let patches = 0;
+      door.hooks.intercept = (m) => {
+        if (m === "PATCH" && ++patches === 2) door.edit(id, { fields: { place: "Theirs 2" } });
+        return undefined;
+      };
+      expect((await charts.update(id, { fields: { place: "Mine", time: "11:00" } })).rejected).toBeNull();
+      expect(inVault().metadata).toEqual({ place: "Both 2", time: "11:00" });
+    });
+
+    test("the page closes between keeping the decision and the list's copy: nobody is asked again", async () => {
+      let asked = 0;
+      const { session, door, charts, id, downAfter, back, inVault } = await start(() => (asked++, { fields: { place: "Both" } }));
+      const db = await session.cache();
+      const before = await db.get("records", id);
+      door.edit(id, { fields: { place: "Theirs" } });
+      downAfter(1);
+      await charts.update(id, { fields: { place: "Mine" } });
+      await db.put("records", id, before); // the second write never happened
+      back();
+      await session.flush();
+      expect([asked, inVault().metadata.place, (await charts.get(id))!.fields.place]).toEqual([1, "Both", "Both"]);
+    });
+
+    test("an edit made as the one before it is answered stays in the list, and doesn't clash with it", async () => {
+      // B is in the list but not yet in the outbox when A's answer comes.
+      const gate = Promise.withResolvers<void>();
+      let writingB = false;
+      const idb: CacheFactory = async (name) => {
+        const db = await memoryCache(`race:${name}`);
+        return { ...db, put: async (s, k, v) => (s === "outbox" && (v as any).data?.fields?.b && ((writingB = true), await gate.promise), db.put(s, k, v)) };
+      };
+      const answerA = Promise.withResolvers<void>();
+      const real = fakeDoor();
+      let patched = false;
+      const slow = async (u: string, init?: RequestInit) => {
+        const r = await real.fetch(u, init);
+        if (init?.method === "PATCH" && !patched) (patched = true), await answerA.promise;
+        return r;
+      };
+      const asked: string[][] = [];
+      const { door, charts, id } = await start((c) => (asked.push(c.fields), null), { idb, fetch: slow as typeof fetch }, real);
+      const a = charts.update(id, { fields: { place: "A" } });
+      await until(() => patched, "A's PATCH");
+      door.hooks.intercept = (m) => (m === "PATCH" ? Response.json({}, { status: 503 }) : undefined);
+      const b = charts.update(id, { fields: { place: "B", b: 1 } });
+      await until(() => writingB, "B's outbox write");
+      answerA.resolve();
+      await Bun.sleep(20);
+      gate.resolve();
+      await Promise.all([a, b]);
+      expect(await charts.get(id)).toMatchObject({ pending: true, fields: { place: "B", b: 1 } });
+      door.hooks.intercept = null;
+      await charts.sync();
+      expect([door.records.get(id)!.metadata.place, asked]).toEqual(["B", []]);
     });
 
     test.each([
