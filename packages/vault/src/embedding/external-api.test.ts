@@ -182,6 +182,7 @@ describe("ExternalApiEmbeddingProvider: ready only once an embed has worked", ()
     expect(await state(provider)).toBe("ready");
     set(() => jsonResponse({ error: "bad key" }, 401));
     await provider.embed({ texts: ["hello"] }).catch(() => {});
+    await provider.warm(); // the one-word check the failure started
     expect(await state(provider)).toBe("failing");
     set(good);
     await provider.embed({ texts: ["hello"] });
@@ -199,6 +200,7 @@ describe("ExternalApiEmbeddingProvider: ready only once an embed has worked", ()
       refuseAll = false;
       await provider.warm();
       await expect(provider.embed({ texts: ["a very long text"] })).rejects.toThrow(String(status));
+      expect({ status, state: await state(provider) }).toEqual({ status, state: "ready" }); // not even for a moment
       await provider.warm(); // the one-word check the failure started
       expect({ status, state: await state(provider) }).toEqual({ status, state: "ready" });
       refuseAll = true; // now it refuses one short word too: it can't embed at all
@@ -206,6 +208,18 @@ describe("ExternalApiEmbeddingProvider: ready only once an embed has worked", ()
       await provider.warm();
       expect({ status, state: await state(provider) }).toEqual({ status, state: "failing" });
     }
+  });
+
+  test("a check that fails late doesn't undo an embed that worked meanwhile", async () => {
+    let refuse!: (e: Error) => void;
+    let answer: () => Response | Promise<Response> = () => new Promise<Response>((_, reject) => (refuse = reject));
+    const provider = new ExternalApiEmbeddingProvider({ url: "http://x/v1", model: "m", fetchImpl: (async () => answer()) as unknown as typeof fetch });
+    const slow = provider.warm();
+    answer = good;
+    await provider.embed({ texts: ["hello"] });
+    refuse(new Error("timed out"));
+    expect(await slow).toEqual({ ok: true });
+    expect(await state(provider)).toBe("ready");
   });
 
   test("an answer with an empty vector is not a working embed", async () => {

@@ -66,6 +66,8 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   private readonly fetchImpl: typeof fetch;
   /** What the last embed did. The server is outside this process, so nothing else says whether it works. */
   private last: ProviderAvailability | undefined;
+  /** How many requests have worked. */
+  private worked = 0;
   /** The one-word check in flight, if any. */
   private probe: Promise<ProviderAvailability> | undefined;
 
@@ -101,13 +103,22 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
    * or question needs it. Calls that overlap share one request.
    */
   warm(): Promise<ProviderAvailability> {
+    const since = this.worked;
     this.probe ??= this.request({ texts: ["hello"] })
-      .then(
-        () => (this.last = { ok: true }),
-        (err) => (this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) }),
-      )
+      .then(() => this.succeeded(), (err) => this.failed(err, since))
       .finally(() => (this.probe = undefined));
     return this.probe;
+  }
+
+  private succeeded(): ProviderAvailability {
+    this.worked++;
+    return (this.last = { ok: true });
+  }
+
+  /** `since`: `worked` when the request began. A request that fails after a later one worked says nothing about now. */
+  private failed(err: unknown, since: number): ProviderAvailability {
+    if (this.last && this.worked !== since) return this.last;
+    return (this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) });
   }
 
   /** True until an embed has worked or failed: a server nobody has asked yet is not "ready". */
@@ -122,13 +133,15 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
 
   async embed(input: EmbedInput): Promise<EmbedResult> {
     if (this.url && input.texts.length === 0) return { vectors: [], model: this.model, dims: this.dims };
+    const since = this.worked;
     try {
       const result = await this.request(input);
-      this.last = { ok: true };
+      this.succeeded();
       return result;
     } catch (err) {
-      // It may have been this text only (too long, say): one word tells, without holding up whoever asked.
-      this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      // It may have been this text only (too long, say): one word tells, without holding up whoever asked. A server
+      // that answered with an error keeps its state until then; one that didn't answer is failing now.
+      if (!(err instanceof EmbeddingError)) this.failed(err, since);
       void this.warm();
       throw err;
     }

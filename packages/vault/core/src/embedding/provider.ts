@@ -80,7 +80,8 @@ export interface EmbeddingProvider {
    * Optional: load now whatever `embed()` would load on first use (a model), and report the result. The vault calls
    * it once at start, so a provider that can't work says so on /health and the vault's info before any note is
    * written, instead of failing each note in a log line (T-418). The embedding worker calls it again while `failing()`
-   * gives a reason, to notice a server that is back. Never throws.
+   * gives a reason, to notice a server that is back, and after a failed embed in a sweep: not ok ends the sweep. So a
+   * second call must be cheap, and must really ask a server that can go down. Never throws.
    */
   warm?(): Promise<ProviderAvailability>;
   /**
