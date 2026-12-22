@@ -26,7 +26,8 @@ function jwt(claims: Record<string, unknown>): string {
   return `${b({ alg: "none" })}.${b(claims)}.sig`;
 }
 
-export function fakeDoor(opts: { iss?: boolean } = {}) {
+/** `claims` go in the access token, and `scope` is what the door grants. */
+export function fakeDoor(opts: { iss?: boolean; claims?: Record<string, unknown>; scope?: string } = {}) {
   const records = new Map<string, FakeRec>();
   const calls: string[] = [];
   let n = 0;
@@ -44,11 +45,11 @@ export function fakeDoor(opts: { iss?: boolean } = {}) {
 
   let vaultUrl = `${DOOR}/vault/v`;
   const mint = () => {
-    const access = jwt({ sub: "user-1", n: ++n });
+    const access = jwt({ sub: "user-1", n: ++n, ...opts.claims });
     const refresh = `r${n}`;
     live.add(access);
     refreshes.set(refresh, access);
-    return { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 900, scope: "vault:v:read vault:v:write", vault: "v", services: { vault: { url: vaultUrl } } };
+    return { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 900, scope: opts.scope ?? "vault:v:read vault:v:write", vault: "v", services: { vault: { url: vaultUrl } } };
   };
   const json = (status: number, body: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const out = (r: FakeRec) => ({ id: r.id, path: r.path, body: r.content, fields: r.metadata, tags: r.tags, types: r.types, createdAt: r.createdAt, updatedAt: r.updatedAt });
