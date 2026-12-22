@@ -80,7 +80,7 @@ interface OutboxItem {
   op: "create" | "update" | "remove";
   id: string;
   data?: Record<string, unknown> | Patch;
-  /** An update of the tags: the ones the app saw when it made it. */
+  /** An update of the tags: the ones the app or the vault's copy had when it was made. */
   saw?: string[];
 }
 
@@ -456,6 +456,9 @@ async function errorOf(r: Response): Promise<string | undefined> {
   }
 }
 
+/** The tags that aren't types: a live frame, and a copy cached from one by an earlier version, name both in `tags`. */
+const plainTags = (r: Pick<ParachuteRecord, "tags" | "types">) => r.tags.filter((t) => !r.types?.includes(t));
+
 /** The vault's record (or the socket's note, whose `tags` name its types too) in the record words. */
 export function normalize(raw: any): ParachuteRecord {
   const r: ParachuteRecord = {
@@ -463,7 +466,7 @@ export function normalize(raw: any): ParachuteRecord {
     path: raw.path,
     body: raw.body ?? raw.content,
     fields: raw.fields ?? raw.metadata ?? {},
-    tags: (raw.tags ?? []).filter((t: string) => !raw.types?.includes(t)),
+    tags: plainTags({ tags: raw.tags ?? [], types: raw.types }),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -479,14 +482,14 @@ const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** What the vault must change for an app that `saw` some tags and wants `to`. A `{add, remove}`: the vault ignores a plain
- *  list on a PATCH, and answers 200. Names are compared as it stores them, without a leading "#". A tag there that the
- *  app never saw stays, and so does a type: a copy cached by an earlier version may still have types in `tags`. */
+/** What the vault must change for an app that `saw` some tags and wants `to`. As `{add, remove}`: the vault ignores a
+ *  plain list on a PATCH, and answers 200. Names are compared as it stores them, without a leading "#". A tag there that
+ *  the app never saw stays, and so do the types. */
 function tagOps(saw: string[], now: ParachuteRecord, to: string[]): { add: string[]; remove: string[] } {
   const [was, want] = [saw, to].map((l) => l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean)) as [string[], string[]];
   return {
-    add: want.filter((t) => !now.tags.includes(t)),
-    remove: now.tags.filter((t) => was.includes(t) && !want.includes(t) && !now.types?.includes(t)),
+    add: want.filter((t) => ![...now.tags, ...(now.types ?? [])].includes(t)),
+    remove: plainTags(now).filter((t) => was.includes(t) && !want.includes(t)),
   };
 }
 
@@ -516,7 +519,7 @@ export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Pa
     else free.body = p.body;
   }
   if (p.tags && Object.values(tagOps(saw, now, p.tags)).flat().length) {
-    if (!same(base.tags, now.tags)) (clash.tags = p.tags), names.push("tags");
+    if (!same(plainTags(base), plainTags(now))) (clash.tags = p.tags), names.push("tags");
     else free.tags = p.tags;
   }
   return { free, clash, names };
@@ -695,7 +698,7 @@ export class Collection {
     const local = { ...applyPatch(e.rec, patch), pending: true };
     await db.put("records", id, { ...e, rec: local } satisfies Entry);
     this.s.changed();
-    return this.s.enqueue({ op: "update", id, data: patch, saw: e.rec.tags }, () => ({ record: local, rejected: null }));
+    return this.s.enqueue({ op: "update", id, data: patch, saw: [...e.rec.tags, ...(e.server?.tags ?? [])] }, () => ({ record: local, rejected: null }));
   }
 
   /** Delete a record. */
@@ -901,9 +904,10 @@ export class Collection {
       return; // "pong"
     }
     if (f.type === "upsert" && f.note) {
-      // A door on 0.9.1 or older names a new type only in `tags`.
-      const { tags = [], types = [] } = f.note;
-      return this.take(normalize({ ...f.note, types: [...types, ...tags.filter((t: string) => !types.includes(t) && this.s.isType(t))] }));
+      // A door on 0.9.1 or older names a new type only in `tags`: read the record, to tell its types from its tags.
+      const ours = (l?: string[]) => l?.some((t) => this.s.isType(t));
+      if (ours(f.note.tags) && !ours(f.note.types)) return void this.reread(f.note.id);
+      return this.take(normalize(f.note));
     }
     if (f.type !== "remove" || !f.id) return;
     // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
