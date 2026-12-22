@@ -953,19 +953,20 @@ function enforceByteCeiling(db: Database, noteId: string, policy: HistoryPolicy)
 }
 /**
  * One maintenance pass, within a time and a record budget. First the types' history caps (`caps`): records written
- * before their type had one are trimmed to it, at most `maxNotes` a pass, each in its own transaction, so a stopped
- * pass is picked up by the next. Then compaction, when it is on. Trimmed versions count in `versions_dropped`.
+ * before their type had one are trimmed to it, each in its own transaction, so a stopped pass is picked up by the next.
+ * Then compaction, when it is on. `maxNotes` counts the records of both. Trimmed versions count in `versions_dropped`.
+ * `caps` is read again inside each record's transaction, so a cap another connection changed meanwhile is the one kept.
  */
 export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
   noteId?: string;
   budgetMs?: number | null;
   maxNotes?: number | null;
-}, caps: ReadonlyMap<string, number> = new Map()): CompactSummary {
+}, caps: () => ReadonlyMap<string, number> = () => new Map()): CompactSummary {
   const result: CompactSummary = { notes_scanned: 0, notes_compacted: 0, notes_failed: 0, blobs_deltified: 0, versions_dropped: 0, bytes_before: 0, bytes_after: 0, remaining_candidates: 0, remaining_over_limit: 0, duration_ms: 0, stopped_by: "complete" };
   if (!historyTablesPresent(db) || !policy.enabled)
     return { ...result, stopped_by: "disabled" };
   const started = performance.now();
-  const over = recordsOverHistoryCap(db, policy, caps, { noteId: opts?.noteId });
+  const over = recordsOverHistoryCap(db, policy, caps(), { noteId: opts?.noteId });
   result.remaining_over_limit = over.length;
   const budget = opts?.budgetMs === undefined ? policy.compact_budget_ms : opts.budgetMs;
   const max = opts?.maxNotes === undefined ? policy.compact_max_notes : opts.maxNotes;
@@ -986,7 +987,7 @@ export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
       break;
     }
     try {
-      result.versions_dropped += transaction(db, () => pruneVersions(db, note_id, historyPolicyFor(db, note_id, policy, caps))).versionsDeleted;
+      result.versions_dropped += transaction(db, () => pruneVersions(db, note_id, historyPolicyFor(db, note_id, policy, caps()))).versionsDeleted;
       result.remaining_over_limit--;
       trimmed++;
     }
@@ -1006,7 +1007,7 @@ export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
     note_id: string;
   }[];
   for (const candidate of candidates) {
-    if (max !== null && result.notes_scanned >= max) {
+    if (max !== null && trimmed + result.notes_scanned >= max) {
       result.stopped_by = "max_notes";
       break;
     }
@@ -1017,7 +1018,7 @@ export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
     }
     result.notes_scanned++;
     try {
-      const r = compactNote(db, candidate.note_id, historyPolicyFor(db, candidate.note_id, policy, caps));
+      const r = transaction(db, () => compactNote(db, candidate.note_id, historyPolicyFor(db, candidate.note_id, policy, caps())));
       if (r.blobs_deltified || r.versions_dropped)
         result.notes_compacted++;
       result.blobs_deltified += r.blobs_deltified;

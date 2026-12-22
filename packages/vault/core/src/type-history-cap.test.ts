@@ -396,3 +396,49 @@ test("a vault an engine without the column opened last gets it once, and its typ
   expect(cookie()).toBe(after);
   expect(SCHEMA_VERSION).toBe(35);
 });
+
+/**
+ * Two connections on one vault file. `between` runs once, on the other connection, just before this one's next
+ * `BEGIN IMMEDIATE`: what a second process could commit after a check read and before the write took the lock.
+ */
+describe("another connection, between a check and the write", () => {
+  let dir: string;
+  let mine: Database;
+  let theirs: Database;
+  let other: BunSqliteStore;
+  let armed: (() => Promise<void> | void) | null;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "type-history-cap-"));
+    mine = new Database(join(dir, "vault.db"));
+    store = new BunSqliteStore(mine);
+    theirs = new Database(join(dir, "vault.db"));
+    other = new BunSqliteStore(theirs);
+    armed = null;
+    const exec = mine.exec.bind(mine);
+    (mine as unknown as { exec: (sql: string) => unknown }).exec = (sql: string) => {
+      if (armed && /^BEGIN IMMEDIATE/i.test(sql)) {
+        const run = armed;
+        armed = null;
+        void run();
+      }
+      return exec(sql);
+    };
+  });
+  afterEach(() => {
+    theirs.close();
+    mine.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const theirCap = (name: string, max_versions: number | null) => other.upsertTagRecord(name, { kind: "type", max_versions });
+
+  test("a cap taken off during a maintenance pass trims nothing more", async () => {
+    await store.upsertTagRecord("run", { kind: "type" });
+    const ids = [await record(["run"], 12), await record(["run"], 9)];
+    await cap("run", 5);
+    armed = () => theirCap("run", null);
+    const pass = store.compactHistory({ budgetMs: null, maxNotes: null });
+    expect(pass.versions_dropped).toBe(0);
+    expect((await Promise.all(ids.map(kept))).map((v) => v.length)).toEqual([12, 9]);
+  });
+
+});

@@ -1481,7 +1481,7 @@ export class BunSqliteStore implements Store {
   sweepDeletedHistory() { return sweepDeletedHistory(this.db, this.historyPolicy); }
   async countNoteVersions(id: string) { return countNoteVersions(this.db, id); }
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicyFor(id)); }
-  compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts, this.getSchemaConfig().historyCaps); }
+  compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts, () => this.getSchemaConfig().historyCaps); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
   async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; membership?: { types: string[]; tags: string[] } }): Promise<Note> {
     const liveNote = noteOps.getNote(this.db, id);
