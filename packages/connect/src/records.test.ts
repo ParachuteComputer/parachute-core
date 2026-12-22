@@ -186,6 +186,112 @@ describe("records", () => {
     expect(FakeWS.all).toHaveLength(1);
   });
 
+  // The real vault's frames are in contracts/suites/today/connect-live.test.ts. Here, what a test must time itself.
+  const NOTE = { id: "01J0000000000000000000000B", path: "Charts/b", content: "", metadata: { place: "Bern" }, tags: [T], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
+
+  test("live: frames count in the order they came, on one socket and across two", async () => {
+    FakeWS.all = [];
+    const { session } = await signedIn({ WebSocket: FakeWS });
+    const [charts, archive] = [session.records(T, { pathPrefix: "Charts/" }), session.records(T, { pathPrefix: "Archive/" })];
+    charts.subscribe(() => {});
+    archive.subscribe(() => {});
+    await until(() => FakeWS.all.length === 2 && FakeWS.all.every((w) => w.sent.length === 1), "the auth frames");
+    await Bun.sleep(20); // both first syncs, of an empty vault
+    const [a, b] = FakeWS.all as [FakeWS, FakeWS];
+    a.frame({ type: "upsert", note: NOTE });
+    a.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect(await charts.list()).toEqual([]);
+    a.frame({ type: "upsert", note: NOTE });
+    b.frame({ type: "upsert", note: { ...NOTE, path: "Archive/b", updatedAt: "2026-01-01T00:00:01Z" } });
+    a.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect([await charts.list(), (await archive.list()).map((r) => r.path)]).toEqual([[], ["Archive/b"]]);
+    // One socket lags: its old copy, and the remove after it, come when the other has already brought the new one.
+    a.frame({ type: "upsert", note: NOTE });
+    a.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect((await archive.list()).map((r) => r.path)).toEqual(["Archive/b"]);
+    session.close();
+  });
+
+  test("live: a record deleted right after the app's own change to it, before that change is answered, doesn't stay", async () => {
+    FakeWS.all = [];
+    const { session, door } = await signedIn({ WebSocket: FakeWS });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    // The vault takes the change, then someone deletes the record; the app hears of the delete first.
+    door.hooks.intercept = (method) => {
+      if (method !== "PATCH") return;
+      const { content: body, metadata: fields, ...rec } = door.records.get(r.id)!;
+      door.records.delete(r.id);
+      FakeWS.all[0]!.frame({ type: "remove", id: r.id });
+      return Response.json({ ...rec, body, fields: { ...fields, place: "Porto" }, updatedAt: "2027-01-01T00:00:00Z" });
+    };
+    await charts.update(r.id, { fields: { place: "Porto" } });
+    await until(async () => !(await charts.list()).length, "the record to go");
+    expect(await charts.get(r.id)).toBeUndefined();
+    session.close();
+  });
+
+  test("live: a remove from elsewhere whose read fails is tried again at the next sync", async () => {
+    FakeWS.all = [];
+    const { session, door } = await signedIn({ WebSocket: FakeWS });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    door.put({ id: NOTE.id, path: "Archive/b", types: [T] });
+    expect((await charts.get(NOTE.id))?.path).toBe("Archive/b");
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    door.records.delete(NOTE.id);
+    door.failWith(503, 1);
+    FakeWS.all[0]!.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect(await charts.get(NOTE.id)).toBeDefined();
+    await charts.sync();
+    await until(async () => (await charts.get(NOTE.id)) === undefined, "the record to go");
+    session.close();
+  });
+
+  test("live: the folder is the vault's, which ignores case", async () => {
+    FakeWS.all = [];
+    const { session } = await signedIn({ WebSocket: FakeWS });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    FakeWS.all[0]!.frame({ type: "upsert", note: { ...NOTE, path: "charts/b" } });
+    await until(async () => (await charts.list()).length === 1, "the record");
+    FakeWS.all[0]!.frame({ type: "remove", id: NOTE.id });
+    await until(async () => (await charts.list()).length === 0, "it gone");
+    session.close();
+  });
+
+  test("live: a record leaves the folder while a local change to it is queued: the clash is still seen, not written over", async () => {
+    FakeWS.all = [];
+    const asked: string[][] = [];
+    const { session, door } = await signedIn({ WebSocket: FakeWS, onConflict: (c) => (asked.push(c.fields), null) });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    door.failWith(503, 1);
+    await charts.update(r.id, { fields: { place: "mine" } });
+    door.edit(r.id, { fields: { place: "theirs" } });
+    door.records.get(r.id)!.path = "Archive/moved";
+    FakeWS.all[0]!.frame({ type: "remove", id: r.id });
+    await Bun.sleep(20);
+    await session.flush();
+    expect(asked).toEqual([["place"]]);
+    expect(door.records.get(r.id)!.metadata.place).toBe("theirs");
+    expect(await charts.list()).toEqual([]);
+    session.close();
+  });
+
   test("live: a 4401 from an expired token renews it and reconnects", async () => {
     FakeWS.all = [];
     const { session } = await signedIn({ WebSocket: FakeWS });

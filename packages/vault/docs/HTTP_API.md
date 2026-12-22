@@ -130,6 +130,18 @@ deployments should use the hub-JWT path (`parachute auth mint-token`).
 > bearer now gets a `401` pointing you at the hub. Use a hub-issued JWT
 > instead.
 
+**A refused credential is a `401`, and which body says why:**
+
+| What happened | Body |
+|---|---|
+| A revoked token, or a key held to some types that was ended from the door (`DELETE …/statements/<id>`), through the hub | `{"error": "invalid_token", "error_description": "this key has been revoked"}`, and the same in `WWW-Authenticate` |
+| The same token at the vault's own port, past the hub | `{"error": "Unauthorized", "message": "token has been revoked"}` |
+| A key held to some types whose grant the vault no longer has in force, its token not revoked | `{"error": "grant_ended", "message": …}` |
+| No credential, an expired token, or one that isn't valid | `{"error": "Unauthorized", "message": …}`: `API key required`, `this token expired; …`, `Invalid API key`, or what is wrong with the token |
+
+None of them carries `error_type`. Treat any `401` as "renew or sign in again"; `grant_ended` alone doesn't cover a
+revoked key.
+
 ### Scopes
 
 Every authenticated request resolves a `{vault, verb}` pair against the
@@ -196,7 +208,8 @@ with a structured envelope:
 `POST /account/keys {name, vault, can, types: ["recipe"]}` makes a key that reaches only records of those types. Its
 token carries `permissions.grant: "<name>"`; the vault keeps the grant (`GET /api/grants`, `PUT|DELETE /api/grants/<id>`,
 the door's, admin on the whole vault only) and reads it on every request: an ended or unknown grant answers
-`401 grant_ended`; one in force narrows the request to its types as a tag-scoped key is narrowed (search, links,
+`401 grant_ended` (a key ended from the door is revoked there too, and the hub answers first, `401 invalid_token`:
+"Authentication" above); one in force narrows the request to its types as a tag-scoped key is narrowed (search, links,
 counts, files, MCP, the live socket), never admin, and shows no history until versions record their types. Who reaches
 a vault is `GET <hub>/account/vaults/<v>/statements` (every credential a grant row) and `DELETE …/statements/<id>` ends
 one (docs/SPEC-1.0-grants.md, "Settled by the first slice").
@@ -307,13 +320,16 @@ and a computed `displayTitle`.
 ```ts
 {
   id: string;
-  note_id: string;
+  noteId: string;        // `noteId` on /api/records too
   path: string;          // vault-relative; resolve under /storage to fetch bytes
-  mime_type: string;
-  metadata?: Record<string, unknown>;
-  created_at: string;
+  mimeType: string;
+  metadata?: Record<string, unknown>;  // `fields` on /api/records
+  createdAt: string;
 }
 ```
+
+Attaching or removing a file doesn't move the note's `updatedAt`, so a sync that reads what changed since its last
+`updatedAt` doesn't see it. Read the attachment list again.
 
 ### `VaultStats`
 
@@ -699,10 +715,10 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `conflict` | 409 | `note_id`, `path`, `current_updated_at`, `your_updated_at` (or `current_body_rev`, `your_body_rev`) | `if_updated_at` didn't match the note's current `updatedAt`, or `if_body_rev` didn't match its current `body_rev` — someone (or a machine write) changed it first. Re-read and retry. |
 | `skills_changed` | 409 | `expected_skills_rev`, `current_skills_rev` | A write's `if_skills_rev` didn't match the vault's skills revision: a skill changed since that read (T-641). Re-read `GET /api/skills` and retry. A pass whose `skills_pin` withholds skills gets no `current_skills_rev`. |
 | `transition_conflict` | 409 | `note_id`, `path`, `field`, `expected_from`, `to`, `current` | `state_transition`'s compare-and-set: the field's CURRENT value didn't equal `from`. Distinct vocabulary from `conflict` — a value mismatch, not a stale `updated_at` token. |
-| `path_conflict` | 409 | `path` | The requested `path` is already taken by another note (UNIQUE constraint). |
+| `path_conflict` | 409 | `path` | The requested `path` is already taken by another note (UNIQUE constraint). Compared case-sensitively: `Notes/x` and `Notes/X` can both exist, though `path_prefix` and a read by path ignore case. |
 | `id_conflict` | 409 | `id` | A create's caller-chosen `id` is already a record's (or a deleted one's history's), or repeats within the batch (T-679). Names nothing else of that record. |
 | `invalid_id` / `invalid_created_at` | 400 | `field`, `index` (batch) | A create's caller-chosen `id` isn't a ULID, or its `created_at` isn't an ISO-8601 time (T-679). |
-| `ambiguous_path` | 409 | `path`, `candidates` | The `{idOrPath}` (or a `source`/`target`/note reference) matched more than one note sharing a path but differing extension. Pass `extension` to disambiguate, or use the candidate's ID. |
+| `ambiguous_path` | 409 | `path`, `candidates` | The `{idOrPath}` (or a `source`/`target`/note reference) matched more than one note: one path with different extensions, or paths that differ only in case. Pass `extension` to tell extensions apart, or use the candidate's ID. |
 | `schema_validation` | 422 | `violations[]` (`{field, reason, message, strict}`) | One or more `strict: true` field constraints were violated — **or** an `indexed: true` field's TYPE was violated (vault#553 Decision A: an indexed field's type is a query contract, enforced unconditionally, independent of that field's own `strict` flag — a `type_mismatch` violation carries `strict: true` either way). Carries EVERY violation in one response — nothing was written. |
 | `precondition_required` | 428 | `note_id`, `path` | A mutating update needs `if_updated_at` or `force: true` and got neither. Append/prepend-only, transition-only, and body-only updates carrying `if_body_rev` are exempt. |
 | `batch_too_large` | 413 | `limit`, `got` | A batch `create-note`/`update-note`/`POST /notes` exceeded the 500-item cap. |
@@ -752,7 +768,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
-| `not_found` | 404 | `id?`/`note_id?` (varies by endpoint) | Generic resource-not-found: a note, an anchor/source/target note reference, a vault, or (for a tag-scoped session) a note outside the token's allowlist — 404, never 403, so scope boundaries don't leak existence. |
+| `not_found` | 404 | `id?`/`note_id?` (varies by endpoint) | Generic resource-not-found: a note, an anchor/source/target note reference, a vault, or (for a tag-scoped session) a note outside the token's allowlist — 404, never 403, so scope boundaries don't leak existence. An unknown vault's `404` has no `error_type`: `/vault/<name>/…` through the hub is the plain text `not found`, from the vault itself `{"error": "Vault not found", "vault": "<name>"}`. |
 | `method_not_allowed` | 405 | — | The HTTP method isn't supported on this route. |
 | `invalid_json` | 400 | — | The request body failed to parse as JSON. |
 | `invalid_request` | 400 | `field?`, `hint?` | A required param/field is missing or the wrong shape (e.g. `find-path`'s `source`/`target`, tag-merge's `sources`/`target`, a JSON body that parsed but isn't the expected object — `null`/a bare number/an array to `POST /notes`, a non-array `notes` — or a `POST /upload` body that isn't parseable as `multipart/form-data` at all — vault#588). |
@@ -1049,7 +1065,8 @@ scopes and gates, in the words of the MCP record tools (`query-records`, `create
 A person's own field names are never renamed (a field called `content` stays `content` inside `fields`).
 
 - **Writes.** `types` names a record's types (`types: ["task"]`; on PATCH `types: {add, remove}`); `tags` holds plain
-  labels. A user type passed in `tags` (create or patch, single or batch, on REST and on MCP `create-record`/
+  labels, a list on create and `{add, remove}` on PATCH: a flat `tags` list of plain names on PATCH answers `200` and
+  changes no tag. A user type passed in `tags` (create or patch, single or batch, on REST and on MCP `create-record`/
   `update-record`) is auto-filed into `types` (preserving sibling plain tags and any existing `types`, and still
   enforcing tag scope and strict schema validation) with a soft `type_in_tags` warning in the JSON `warnings` array
   (a batch answered as an array carries each record's warnings on that record). On PATCH, a flat `tags` list holding
@@ -1841,12 +1858,18 @@ The first message is `{"type":"auth","token":"..."}`. Then:
 - `snapshot=none` (T-700 F11): no snapshot. One `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame
   says the subscription is live; every change after it arrives. `mode: "none"` means "no snapshot", not "the set is
   empty": keep the set you already hold (from a REST list or a cache). Changes made between your list and that frame
-  are not sent; read the list again after it (or with a `cursor`) if you can't miss one. A tag-scoped or skills-pinned
-  token still gets `remove` when a note leaves its scope. Any other `snapshot` value answers `400 invalid_query`
-  with `field: "snapshot"`.
+  are not sent; read the list again after it (or with a `cursor`) if you can't miss one. Any other
+  `snapshot` value answers `400 invalid_query` with `field: "snapshot"`.
 - Then live frames: `{"type":"upsert","note":{...}}`, `{"type":"remove","id":"..."}`, and
   `{"type":"attachment.transcribed","vault":"...","note_id":"...","note_path":null|"...","attachment_id":"...","path":"...","mime_type":"...","status":"done"|"failed","transcribe_diarize":null|"...","audio_seconds":null|number,"source":"worker"|"attach"|"writeback"}`
   (delivered to subscribers whose scope and query filter cover the owning note whenever an attachment reaches terminal `done` or `failed`).
+- **`remove` means "not in this query now", not "you had it and it's gone".** With or without a snapshot, a line gets
+  `remove` for every changed note its token can see that the query doesn't match, whether or not it ever matched, and
+  for every deleted note its token could see. So an unscoped token's line on `path_prefix=A/` gets a `remove` for each
+  edit to a note in `B/`. A tag-scoped token gets it for notes in its scope; a tag-scoped or skills-pinned one also
+  gets it when a note leaves its scope. If several lines share one cache, drop the note only when your copy of it
+  matched the line the `remove` came on; if it didn't, and no other open line covers it, read the note again (a `404`
+  means it's gone).
 
 `include_content=false` (or `include_body=false`) makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
 unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s,
@@ -2063,7 +2086,7 @@ supports three mutually-exclusive content modes:
   "extension": "md",
   "metadata": { "status": "done" },                  // shallow merge with existing
 
-  "tags": { "add": ["a"], "remove": ["b"] },         // set semantics
+  "tags": { "add": ["a"], "remove": ["b"] },         // set semantics; a plain list answers 200 and changes no tag
   "links": {
     "add":    [{ "target": "<id-or-path>", "relationship": "cites", "metadata": {} }],
     "remove": [{ "target": "<id-or-path>", "relationship": "cites" }],
@@ -2103,7 +2126,9 @@ still applies — `if_updated_at` wins and a mismatch returns `409 conflict`.
 override one you actually passed. To update unconditionally, omit
 `if_updated_at` and send `force: true` alone.
 
-**`updated_at` bumps on every real mutation (vault#555).** A `tags`-only or
+**`updated_at` bumps on every real mutation (vault#555)**, and on a write of the value already there: the same
+content, path, metadata value or tag sent again moves it. A PATCH that names nothing to change (`{"force": true}`)
+doesn't. A `tags`-only or
 `links`-only update bumps `updated_at` exactly like a `content`/`path`/
 `metadata` change does — this held true when the request carried
 `if_updated_at` even before this fix, but a `force: true` tags/links-only

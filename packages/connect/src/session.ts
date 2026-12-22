@@ -386,6 +386,8 @@ export class Session {
       }
     } finally {
       this.draining = false;
+      // After any frame being handled, which may have found a change still queued.
+      this.inOrder(() => this.recheck());
       // Changes left to this flush that it didn't get to: pending, as offline.
       for (const [key, w] of this.waiters) if (w.offline) this.waiters.delete(key), w.resolve(w.offline());
     }
@@ -408,6 +410,27 @@ export class Session {
   private writer: Collection | null = null;
   private collectionFor(): Collection {
     return (this.writer ??= new Collection(this, ""));
+  }
+
+  private frames: Promise<void> = Promise.resolve();
+  /** Live frames, one at a time across this session's sockets: they share one cache, and each reads it, then writes. */
+  inOrder(f: () => Promise<void>): void {
+    this.frames = this.frames.then(f).catch(() => {});
+  }
+
+  /** Ids a live `remove` came for that couldn't be settled then: a local change was queued, or the read failed. */
+  readonly unsure = new Set<string>();
+
+  /** Read those again, after each flush (so at each sync too), but for the ones still queued. */
+  private async recheck(): Promise<void> {
+    if (!this.unsure.size) return;
+    const queued = await this.queued();
+    for (const id of [...this.unsure]) if (!queued.has(id) && this.unsure.delete(id)) void this.collectionFor().reread(id);
+  }
+
+  /** Whether an open live line covers this record. */
+  watches(r: ParachuteRecord): boolean {
+    return [...this.collections].some((c) => c.covers(r));
   }
 
   /** Tell every collection a record changed. */
@@ -440,6 +463,11 @@ export function normalize(raw: any): ParachuteRecord {
   if (r.body === undefined) delete r.body;
   return r;
 }
+
+/** Whether the cached copy `a` is newer than `b`. */
+const newer = (a: ParachuteRecord | null | undefined, b: ParachuteRecord) => !!(a?.updatedAt && b.updatedAt && Date.parse(a.updatedAt) > Date.parse(b.updatedAt));
+
+const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -495,8 +523,16 @@ export class Collection {
   /** Whether a record belongs here: the type (or a subtype of it), under the folder if there is one. */
   has(r: ParachuteRecord): boolean {
     const t = this.type;
-    const typed = [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
-    return typed && (!this.pathPrefix || (r.path ?? "").startsWith(this.pathPrefix));
+    return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
+  }
+
+  /** Whether a record is under the folder, which is all the live line filters by. Like the vault's lists, it ignores the case of A-Z. */
+  private holds(r: ParachuteRecord): boolean {
+    return !this.pathPrefix || fold(r.path ?? "").startsWith(fold(this.pathPrefix));
+  }
+
+  covers(r: ParachuteRecord): boolean {
+    return this.ws?.readyState === 1 && this.holds(r);
   }
 
   /** The records here, from the cache, oldest first. */
@@ -808,7 +844,7 @@ export class Collection {
         () => {},
       );
     };
-    ws.onmessage = (ev: { data: unknown }) => void this.onFrame(String(ev.data));
+    ws.onmessage = (ev: { data: unknown }) => this.s.inOrder(() => this.onFrame(String(ev.data)));
     ws.onerror = () => {};
     ws.onclose = async (ev: { code: number }) => {
       if (this.ws !== ws) return;
@@ -838,24 +874,49 @@ export class Collection {
     } catch {
       return; // "pong"
     }
+    if (f.type === "upsert" && f.note) return this.take(normalize(f.note));
+    if (f.type !== "remove" || !f.id) return;
+    // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
+    // deleted. If the cache has the record in this folder, it is gone from here. If not, another live line says what
+    // became of it; with none, ask the vault.
+    const e = await (await this.s.cache()).get<Entry>("records", f.id);
+    if (!e) return;
+    const rec = e.next ?? e.server ?? e.rec;
+    if (this.holds(rec)) await this.drop(f.id);
+    else if (!this.s.watches(rec)) void this.reread(f.id);
+  }
+
+  /** The vault's copy of a record, from a live frame or a read: into the cache, unless what is there is newer. */
+  private async take(rec: ParachuteRecord): Promise<void> {
     const db = await this.s.cache();
-    if (f.type === "upsert" && f.note) {
-      const rec = normalize(f.note);
-      if (!this.has(rec)) return;
-      // A local change is queued: keep the base it was made against, so its PATCH meets the vault's 409 and the merge
-      // (or onConflict) decides, rather than silently writing over this change.
-      if ((await this.s.queued()).has(rec.id)) {
-        // Read right before writing, so a confirm or edit that landed meanwhile isn't overwritten. No entry: a delete
-        // is queued, and the record must not come back.
-        const e = await db.get<Entry>("records", rec.id);
-        if (e) await db.put("records", rec.id, { ...e, next: rec } satisfies Entry);
-        return;
-      }
-      await this.store(rec);
-      this.s.changed();
-    } else if (f.type === "remove" && f.id) {
-      await db.del("records", f.id);
-      this.s.changed();
-    }
+    const queued = (await this.s.queued()).has(rec.id);
+    // Read right before writing, so a confirm or edit that landed meanwhile isn't overwritten.
+    const e = await db.get<Entry>("records", rec.id);
+    if (newer(e?.next ?? e?.server, rec)) return;
+    // A local change is queued: keep the base it was made against, so its PATCH meets the vault's 409 and the merge
+    // (or onConflict) decides, rather than silently writing over this change. No entry: a delete is queued, and the
+    // record must not come back.
+    if (queued) return e && void (await db.put("records", rec.id, { ...e, next: rec } satisfies Entry));
+    // Not ours, but cached: another collection's, or one that just lost our type. This copy says where it belongs.
+    if (!e && !this.has(rec)) return;
+    await this.store(rec);
+    this.s.changed();
+  }
+
+  /** Gone from here: out of the cache, unless a local change is queued. That keeps its base, as in take(). */
+  private async drop(id: string): Promise<void> {
+    const db = await this.s.cache();
+    // "pending" too: an edit is in the cache a moment before it is in the outbox.
+    if ((await this.s.queued()).has(id) || (await db.get<Entry>("records", id))?.rec.pending) return void this.s.unsure.add(id);
+    await db.del("records", id);
+    this.s.changed();
+  }
+
+  /** Ask the vault what became of a cached record. The answer waits its turn among the frames. */
+  async reread(id: string): Promise<void> {
+    const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`).catch(() => null);
+    if (r?.status === 200) this.s.inOrder(() => this.take(normalize(r.body)));
+    else if (r?.status === 404) this.s.inOrder(() => this.drop(id));
+    else this.s.unsure.add(id);
   }
 }
