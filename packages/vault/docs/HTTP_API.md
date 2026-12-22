@@ -1868,7 +1868,8 @@ The first message is `{"type":"auth","token":"..."}`. Then:
   for every deleted note its token could see. So an unscoped token's line on `path_prefix=A/` gets a `remove` for each
   edit to a note in `B/`. A tag-scoped token gets it for notes in its scope; a tag-scoped or skills-pinned one also
   gets it when a note leaves its scope. If several lines share one cache, drop the note only when your copy of it
-  matched the line the `remove` came on.
+  matched the line the `remove` came on; if it didn't, and no other open line covers it, read the note again (a `404`
+  means it's gone).
 
 `include_content=false` (or `include_body=false`) makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
 unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s,

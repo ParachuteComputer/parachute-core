@@ -382,12 +382,12 @@ export class Session {
             this.settle(key, e, true);
             if (e instanceof EndedError) return;
           }
-          // After any frame being handled, which may have found this change still queued.
-          this.inOrder(async () => void (this.unsure.delete(item.id) && c.reread(item.id)));
         }
       }
     } finally {
       this.draining = false;
+      // After any frame being handled, which may have found a change still queued.
+      this.inOrder(() => this.recheck());
       // Changes left to this flush that it didn't get to: pending, as offline.
       for (const [key, w] of this.waiters) if (w.offline) this.waiters.delete(key), w.resolve(w.offline());
     }
@@ -418,8 +418,15 @@ export class Session {
     this.frames = this.frames.then(f).catch(() => {});
   }
 
-  /** Ids a live `remove` came for while a local change to them was queued: read again once it has gone. */
+  /** Ids a live `remove` came for that couldn't be settled then: a local change was queued, or the read failed. */
   readonly unsure = new Set<string>();
+
+  /** Read those again, after each flush (so at each sync too), but for the ones still queued. */
+  private async recheck(): Promise<void> {
+    if (!this.unsure.size) return;
+    const queued = await this.queued();
+    for (const id of [...this.unsure]) if (!queued.has(id) && this.unsure.delete(id)) void this.collectionFor().reread(id);
+  }
 
   /** Whether an open live line covers this record. */
   watches(r: ParachuteRecord): boolean {
@@ -459,6 +466,8 @@ export function normalize(raw: any): ParachuteRecord {
 
 /** Whether the cached copy `a` is newer than `b`. */
 const newer = (a: ParachuteRecord | null | undefined, b: ParachuteRecord) => !!(a?.updatedAt && b.updatedAt && Date.parse(a.updatedAt) > Date.parse(b.updatedAt));
+
+const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -517,13 +526,13 @@ export class Collection {
     return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
   }
 
-  /** Whether a record is under the folder, which is all the live line filters by. Like the vault, it ignores case. */
+  /** Whether a record is under the folder, which is all the live line filters by. Like the vault's lists, it ignores the case of A-Z. */
   private holds(r: ParachuteRecord): boolean {
-    return !this.pathPrefix || (r.path ?? "").toLowerCase().startsWith(this.pathPrefix.toLowerCase());
+    return !this.pathPrefix || fold(r.path ?? "").startsWith(fold(this.pathPrefix));
   }
 
   covers(r: ParachuteRecord): boolean {
-    return this.live && this.holds(r);
+    return this.ws?.readyState === 1 && this.holds(r);
   }
 
   /** The records here, from the cache, oldest first. */
@@ -896,8 +905,10 @@ export class Collection {
 
   /** Gone from here: out of the cache, unless a local change is queued. That keeps its base, as in take(). */
   private async drop(id: string): Promise<void> {
-    if ((await this.s.queued()).has(id)) return void this.s.unsure.add(id);
-    await (await this.s.cache()).del("records", id);
+    const db = await this.s.cache();
+    // "pending" too: an edit is in the cache a moment before it is in the outbox.
+    if ((await this.s.queued()).has(id) || (await db.get<Entry>("records", id))?.rec.pending) return void this.s.unsure.add(id);
+    await db.del("records", id);
     this.s.changed();
   }
 
@@ -906,5 +917,6 @@ export class Collection {
     const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`).catch(() => null);
     if (r?.status === 200) this.s.inOrder(() => this.take(normalize(r.body)));
     else if (r?.status === 404) this.s.inOrder(() => this.drop(id));
+    else this.s.unsure.add(id);
   }
 }

@@ -237,6 +237,25 @@ describe("records", () => {
     session.close();
   });
 
+  test("live: a remove from elsewhere whose read fails is tried again at the next sync", async () => {
+    FakeWS.all = [];
+    const { session, door } = await signedIn({ WebSocket: FakeWS });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    door.put({ id: NOTE.id, path: "Archive/b", types: [T] });
+    expect((await charts.get(NOTE.id))?.path).toBe("Archive/b");
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    door.records.delete(NOTE.id);
+    door.failWith(503, 1);
+    FakeWS.all[0]!.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect(await charts.get(NOTE.id)).toBeDefined();
+    await charts.sync();
+    await until(async () => (await charts.get(NOTE.id)) === undefined, "the record to go");
+    session.close();
+  });
+
   test("live: the folder is the vault's, which ignores case", async () => {
     FakeWS.all = [];
     const { session } = await signedIn({ WebSocket: FakeWS });
