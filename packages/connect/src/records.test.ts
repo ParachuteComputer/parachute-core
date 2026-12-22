@@ -344,6 +344,22 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     expect(door.records.get(local.id)?.metadata.place).toBe("Quito");
   });
 
+  test("a delete made right after a create or an update, neither awaited, goes after it", async () => {
+    const { session, door } = await signedIn();
+    const charts = session.records(T);
+    const sent = () => door.calls.filter((c) => /^(POST|PATCH|DELETE) .*records/.test(c)).map((c) => c.split(" ")[0]);
+    const id = "01J00000000000000000000009";
+    await Promise.all([charts.create({ id }), charts.remove(id)]);
+    expect([sent(), door.records.size, await charts.list()]).toEqual([["POST", "DELETE"], 0, []]);
+    const r = await charts.create({ fields: { n: 1 } });
+    // The delete is refused, so the edit made before it must be in the vault.
+    door.hooks.intercept = (m) => (m === "DELETE" ? Response.json({ error_type: "scope" }, { status: 403 }) : undefined);
+    const edit = charts.update(r.id, { fields: { n: 2 } });
+    await expect(charts.remove(r.id)).rejects.toMatchObject({ status: 403 });
+    expect((await edit).record.fields.n).toBe(2);
+    expect([door.records.get(r.id)!.metadata.n, (await charts.list()).map((x) => x.fields.n)]).toEqual([2, [2]]);
+  });
+
   test("changes made in the same millisecond go out in the order they were made", async () => {
     const { session, door } = await signedIn();
     const charts = session.records(T);
@@ -1075,6 +1091,12 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       expect(inVault()).toMatchObject({ content: "mine", tags: ["mine"], metadata: { place: "Mine", note: "n" } });
     });
 
+    test("a part the app deletes from `local` before giving it back is left out too: it is reported as rejected", async () => {
+      const { door, charts, id } = await start(({ local }) => (delete local.fields!.time, local));
+      door.edit(id, { fields: { place: "Theirs", time: "10:30" } });
+      expect((await charts.update(id, { fields: { place: "Mine", time: "11:00" } })).rejected).toEqual({ fields: { time: "11:00" } });
+    });
+
     test("a part left out of one answer and written by the next isn't reported as rejected", async () => {
       const answers: Patch[] = [{ fields: { place: "Both" } }, { fields: { place: "Both 2", time: "11:00" } }];
       const { door, charts, id, inVault } = await start(() => answers.shift());
@@ -1168,6 +1190,17 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
       expect(await charts.list()).toEqual([]);
       back();
       await session.flush();
+      expect([door.records.size, await charts.list()]).toEqual([0, []]);
+    });
+
+    test("a refused change with a delete behind it: the record is gone from the list once the delete lands", async () => {
+      const { session, door, charts, id, back } = await start();
+      door.failNext(2);
+      await charts.update(id, { fields: { place: "refused" } });
+      await charts.remove(id);
+      door.hooks.intercept = (m) => (m === "PATCH" ? Response.json({ error_type: "invalid" }, { status: 422 }) : undefined);
+      await session.flush();
+      back();
       expect([door.records.size, await charts.list()]).toEqual([0, []]);
     });
 

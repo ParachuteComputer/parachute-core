@@ -656,16 +656,18 @@ export class Collection {
     let lastSeen = meta?.lastSeen;
     const queuedNow = await this.s.queued();
     for (const raw of changed) {
-      const rec = normalize(raw);
-      const e = await db.get<Entry>("records", rec.id);
-      // Not over a local change (queued, or made since), and not over a newer copy a live frame brought meanwhile.
-      const later = (a?: string) => !!(a && rec.updatedAt && Date.parse(a) > Date.parse(rec.updatedAt));
-      const newer = later(e?.server?.updatedAt);
-      if (!queuedNow.has(rec.id) && !e?.rec.pending && !newer) await this.store(rec);
-      // Skipped for a local change (pending, or queued): keep the vault's copy for a revert, as a live frame does
-      // (catch-up won't list it again), unless a live frame already kept a newer one.
-      else if (e && (e.rec.pending || queuedNow.has(rec.id)) && !newer && !later(e.next?.updatedAt)) await db.put("records", rec.id, { ...e, next: rec } satisfies Entry);
-      if (rec.updatedAt && (!lastSeen || Date.parse(rec.updatedAt) > Date.parse(lastSeen))) lastSeen = rec.updatedAt;
+      await this.s.turn(async () => {
+        const rec = normalize(raw);
+        const e = await db.get<Entry>("records", rec.id);
+        // Not over a local change (queued, or made since), and not over a newer copy a live frame brought meanwhile.
+        const later = (a?: string) => !!(a && rec.updatedAt && Date.parse(a) > Date.parse(rec.updatedAt));
+        const newer = later(e?.server?.updatedAt);
+        if (!queuedNow.has(rec.id) && !e?.rec.pending && !newer) await this.store(rec);
+        // Skipped for a local change (pending, or queued): keep the vault's copy for a revert, as a live frame does
+        // (catch-up won't list it again), unless a live frame already kept a newer one.
+        else if (e && (e.rec.pending || queuedNow.has(rec.id)) && !newer && !later(e.next?.updatedAt)) await db.put("records", rec.id, { ...e, next: rec } satisfies Entry);
+        if (rec.updatedAt && (!lastSeen || Date.parse(rec.updatedAt) > Date.parse(lastSeen))) lastSeen = rec.updatedAt;
+      });
     }
     // Deletions (B7): no scoped "deleted since" feed exists yet, so list the ids still here and drop the rest. A record
     // moved out of the folder looks the same, and is dropped the same.
@@ -712,7 +714,7 @@ export class Collection {
       for (const [key, i] of (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1))) {
         if (i.id === rec.id && key !== sent) local = i.op === "remove" ? null : { ...applyPatch(local ?? rec, i.data as Patch), pending: true };
       }
-      if (local) await this.store(rec, local);
+      await (local ? this.store(rec, local) : db.del("records", rec.id));
       this.s.changed();
     });
   }
@@ -727,31 +729,34 @@ export class Collection {
     if (input.fields) data.fields = input.fields;
     if (input.tags) data.tags = input.tags;
     const local: ParachuteRecord = { id, path, body: input.body, fields: input.fields ?? {}, tags: input.tags ?? [], types: [this.type], pending: true };
-    if (this.s.ended) throw new EndedError("ended");
-    await (await this.s.cache()).put("records", id, { rec: local, server: null } satisfies Entry);
-    this.s.changed();
-    return this.s.enqueue({ op: "create", id, data }, () => local);
+    return this.s.enqueue({ op: "create", id, data }, () => local, async (db) => {
+      await db.put("records", id, { rec: local, server: null } satisfies Entry);
+      this.s.changed();
+    });
   }
 
   /** Change some of a record. Always sends `if_updated_at`; never `force`. */
   async update(id: string, patch: Patch): Promise<UpdateResult> {
-    if (this.s.ended) throw new EndedError("ended");
-    await this.get(id); // into the cache, if it isn't there
     const item: OutboxItem = { op: "update", id, data: patch };
-    let local: ParachuteRecord;
-    return this.s.enqueue(item, () => ({ record: local, rejected: null }), async (db) => {
-      const e = await db.get<Entry>("records", id);
-      if (!e) throw new ConnectError("not_found", `No record ${id}`, 404);
-      item.saw = [...e.rec.tags, ...(e.server?.tags ?? [])];
-      local = { ...applyPatch(e.rec, patch), pending: true };
-      await db.put("records", id, { ...e, rec: local } satisfies Entry);
-      this.s.changed();
+    let local: ParachuteRecord | undefined;
+    const go = () =>
+      this.s.enqueue(item, () => ({ record: local!, rejected: null }), async (db) => {
+        const e = await db.get<Entry>("records", id);
+        if (!e) throw new ConnectError("not_found", `No record ${id}`, 404);
+        item.saw = [...e.rec.tags, ...(e.server?.tags ?? [])];
+        local = { ...applyPatch(e.rec, patch), pending: true };
+        await db.put("records", id, { ...e, rec: local } satisfies Entry);
+        this.s.changed();
+      });
+    // Not in the cache: read it from the vault, then again. Not first, or a change made right after would overtake this.
+    return go().catch(async (e) => {
+      if (local || !(await this.get(id))) throw e;
+      return go();
     });
   }
 
   /** Delete a record. */
   async remove(id: string): Promise<void> {
-    if (this.s.ended) throw new EndedError("ended");
     const item: OutboxItem = { op: "remove", id };
     await this.s.enqueue(item, () => undefined, async (db) => {
       item.data = (await db.get<Entry>("records", id)) as unknown as Patch;
@@ -832,7 +837,7 @@ export class Collection {
       if (names.length) {
         this.s.asking = true;
         try {
-          answer = await this.s.onConflict?.({ id: item.id, local: clash, server: now, fields: names });
+          answer = await this.s.onConflict?.({ id: item.id, local: join(clash, {}), server: now, fields: names });
         } finally {
           this.s.asking = false;
         }

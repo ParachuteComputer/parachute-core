@@ -42,7 +42,7 @@ describe("mcp/types", () => {
     await expect(c.call("create-note", { path: runId("bad"), content: "z", types: [pin] })).rejects.toThrow(/plain tag, not a type/);
     const rest = await operator().post("/notes", { path: runId("r"), content: "r", types: [pin] });
     expect(rest.status).toBe(422);
-    // PATCH: types with tags {add} land; with a tags array (which PATCH ignores on an existing note) they are refused, not dropped.
+    // PATCH: types with tags {add} land; with a tags array (which only an upsert takes) they are refused, not dropped.
     const patched = await operator().patch(`/notes/${enc(path)}`, { tags: { add: [] }, types: { add: [task] }, force: true });
     expect(patched.status).toBe(200);
     // A brand-new name sent as a type over PATCH becomes a type; a plain tag sent as one is refused.
