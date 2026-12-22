@@ -207,20 +207,23 @@ export function validateTypes(
  * `types` (`newTypes`): then its row is made here, as its first record is stored. So the record is typed before
  * anything hears of it (live events, triggers), and a create or batch that is refused or rolled back leaves no type.
  * Another write that only tags with the name makes no type. One name, one space: a plain tag of that name made since
- * this write was validated moves over with its records. Runs inside the caller's transaction (notes.ts tagNote).
+ * this write was validated refuses it, as {@link validateTypes} would have, and the tag is left as it is. Runs inside
+ * the caller's transaction (notes.ts tagNote), so the kind is read under the write lock.
  */
 export function becomesType(db: Database, name: string, newTypes: readonly string[]): boolean {
   if (db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) return true;
   if (!newTypes.includes(name)) return false;
+  if (db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name)) {
+    throw kindError(
+      `"${name}" became a plain tag while this write was on its way, so it isn't made a type. Use tags: ["${name}"], or promote it first: manage-types {action: "promote", name: "${name}"}.`,
+      "types",
+      `manage-types {action: "promote", name: "${name}"}`,
+    );
+  }
   const now = new Date().toISOString();
   db.prepare(
     "INSERT INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
   ).run(name, now, now);
-  if (db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name)) {
-    db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(name);
-    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
-    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
-  }
   return true;
 }
 
