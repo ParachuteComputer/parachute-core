@@ -832,6 +832,159 @@ describe("review fixes (each test reproduces the bug it guards)", () => {
     expect((await charts.get(b.id))!.fields.n).toBe(1);
   });
 
+  // The vault takes `tags: {add, remove}` on a PATCH and silently ignores a plain list, as the fake does.
+  describe("tags on an update", () => {
+    const start = async (tags: string[], extra: Parameters<typeof signedIn>[0] = {}, on = fakeDoor()) => {
+      const { session, door } = await signedIn(extra, on);
+      const charts = session.records(T, { pathPrefix: "Charts/" });
+      const { id } = await charts.create({ fields: { place: "Lisbon" }, tags });
+      return { session, door, charts, id, inVault: () => door.records.get(id)! };
+    };
+
+    test("the list given is the list the vault holds afterwards: some added, some dropped, or none left", async () => {
+      const { charts, id, inVault } = await start(["draft", "family"]);
+      const out = await charts.update(id, { tags: ["family", "done"], fields: { place: "Porto" } });
+      expect(inVault()).toMatchObject({ tags: ["done", "family"], types: [T], metadata: { place: "Porto" } });
+      expect([out.record.tags, out.rejected]).toEqual([["done", "family"], null]);
+      // "#family" is the same tag to the vault, so it is kept, not added and then dropped.
+      await charts.update(id, { tags: ["#family"] });
+      expect(inVault().tags).toEqual(["family"]);
+      await charts.update(id, { tags: [] });
+      expect(inVault().tags).toEqual([]);
+    });
+
+    test("someone else changed another thing: the tags go with the new if_updated_at", async () => {
+      const { door, charts, id, inVault } = await start(["draft"]);
+      door.edit(id, { fields: { place: "Porto" } });
+      expect((await charts.update(id, { tags: ["done"] })).rejected).toBeNull();
+      expect(inVault()).toMatchObject({ tags: ["done"], metadata: { place: "Porto" } });
+    });
+
+    test("someone else changed the tags too: the vault's are kept and the app is told, or onConflict decides", async () => {
+      const a = await start(["draft"]);
+      a.door.edit(a.id, { tags: ["draft", "theirs"] });
+      expect((await a.charts.update(a.id, { tags: ["mine"] })).rejected).toEqual({ tags: ["mine"] });
+      expect(a.inVault().tags).toEqual(["draft", "theirs"]);
+
+      // Also when what the app wanted off is off already: the list isn't the one it gave.
+      a.door.edit(a.id, { tags: ["other"] });
+      expect((await a.charts.update(a.id, { tags: [] })).rejected).toEqual({ tags: [] });
+
+      const b = await start(["draft"], { onConflict: (c) => c.local });
+      b.door.edit(b.id, { tags: ["draft", "theirs"] });
+      expect((await b.charts.update(b.id, { tags: ["mine"] })).rejected).toBeNull();
+      expect(b.inVault().tags).toEqual(["mine"]);
+    });
+
+    test("the same tags in another order are no clash: a retry after a lost reply asks nobody", async () => {
+      const { door, charts, id } = await start(["draft"]);
+      door.edit(id, { tags: ["a", "b"] });
+      expect((await charts.update(id, { tags: ["b", "a"] })).rejected).toBeNull();
+    });
+
+    test("queued behind another change: a tag someone else added meanwhile, which the app never saw, isn't dropped", async () => {
+      const { session, door, charts, id, inVault } = await start(["draft"]);
+      door.failNext(2);
+      await charts.update(id, { fields: { place: "Porto" } });
+      await charts.update(id, { tags: ["draft", "mine"] });
+      door.edit(id, { tags: ["draft", "theirs"] });
+      await session.flush();
+      expect(inVault()).toMatchObject({ tags: ["draft", "mine", "theirs"], metadata: { place: "Porto" } });
+    });
+
+    test("that change lands but its reply is lost: the retry finds it done, and asks nobody", async () => {
+      const asked: string[][] = [];
+      let lose = false;
+      const real = fakeDoor();
+      const lossy = async (u: string, init?: RequestInit) => {
+        const r = await real.fetch(u, init);
+        if (!lose || init?.method !== "PATCH" || !String(init.body).includes('"tags"') || r.status !== 200) return r;
+        lose = false;
+        throw new TypeError("reply lost");
+      };
+      const { session, charts, id, inVault } = await start(["draft"], { fetch: lossy as typeof fetch, onConflict: (c) => (asked.push(c.fields), c.local) }, real);
+      real.failNext(2);
+      await charts.update(id, { fields: { place: "Porto" } });
+      await charts.update(id, { tags: ["draft", "mine", ""] });
+      real.edit(id, { tags: ["draft", "theirs"] });
+      lose = true;
+      await session.flush();
+      expect([lose, session.lastError?.code]).toEqual([false, "offline"]);
+      await session.flush();
+      expect([asked, inVault().tags, (await session.queued()).size]).toEqual([[], ["draft", "mine", "theirs"], 0]);
+    });
+
+    test("a tag added and taken off again while offline is off", async () => {
+      const { session, door, charts, id, inVault } = await start(["draft"]);
+      door.failNext(2);
+      await charts.update(id, { tags: ["draft", "mine"] });
+      await charts.update(id, { tags: ["draft"] });
+      await session.flush();
+      expect(inVault().tags).toEqual(["draft"]);
+    });
+
+    test("queued behind a change the vault refuses: its tags are all written, not only what it added to the refused one", async () => {
+      const { session, door, charts, id, inVault } = await start(["draft"]);
+      door.failNext(2);
+      await charts.update(id, { tags: ["draft", "a"], fields: { place: "refused" } });
+      await charts.update(id, { tags: ["draft", "a", "b"] });
+      let first = true;
+      door.hooks.intercept = (m) => (m === "PATCH" && first ? ((first = false), Response.json({ error_type: "invalid" }, { status: 422 })) : undefined);
+      await session.flush();
+      expect(inVault().tags).toEqual(["a", "b", "draft"]);
+      // The same when the refused one took a tag off, and the next leaves it out too.
+      door.failNext(2);
+      await charts.update(id, { tags: ["a", "b"], fields: { place: "refused" } });
+      await charts.update(id, { tags: ["a"] });
+      first = true;
+      await session.flush();
+      expect(inVault().tags).toEqual(["a"]);
+    });
+
+    // A live frame is in the note words: its `tags` name the record's types too.
+    test.each([
+      ["", [T, "memo"]],
+      [" from a door on 0.9.1 or older, the first record of two new types", []],
+      [" from such a door, the first of one new type", [T]],
+    ])("after a live frame%s: an update takes no type off, and asks nobody about one", async (_, types) => {
+      FakeWS.all = [];
+      const { door, charts, id, inVault } = await start(["draft"], { WebSocket: FakeWS });
+      inVault().types.push("memo");
+      charts.subscribe(() => {});
+      await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+      await Bun.sleep(20);
+      door.edit(id, { fields: { place: "live" } });
+      const { path, updatedAt, metadata } = inVault();
+      FakeWS.all[0]!.frame({ type: "upsert", note: { id, path, content: "", metadata, tags: [T, "draft", "memo"], types, updatedAt } });
+      await until(async () => (await charts.get(id))!.fields.place === "live", "the frame");
+      if (types.length === 2) expect((await charts.get(id))!.tags).toEqual(["draft"]);
+      door.edit(id, { fields: { place: "Porto" } });
+      const out = await charts.update(id, { tags: ["done"] });
+      expect([out.rejected, inVault().tags, inVault().types]).toEqual([null, ["done"], [T, "memo"]]);
+    });
+
+    test("a tag made a type since, which doesn't move updatedAt: the type stays on, left out of the list or named in it", async () => {
+      const { charts, id, inVault } = await start(["draft", "trip"]);
+      Object.assign(inVault(), { tags: ["draft"], types: [T, "trip"] });
+      await charts.update(id, { tags: ["trip", "done"] });
+      expect(inVault()).toMatchObject({ tags: ["done"], types: [T, "trip"] });
+      Object.assign(inVault(), { tags: [], types: [T, "trip", "done"] });
+      await charts.update(id, { tags: ["new"] });
+      expect(inVault()).toMatchObject({ tags: ["new"], types: [T, "trip", "done"] });
+    });
+
+    test("the record can't be read: refused, and gone from the list only when it is gone from the vault", async () => {
+      const { door, charts, id } = await start(["draft"]);
+      door.hooks.intercept = (m) => (m === "GET" ? Response.json({ error_type: "scope" }, { status: 403 }) : undefined);
+      await expect(charts.update(id, { tags: ["done"] })).rejects.toMatchObject({ code: "scope", status: 403 });
+      expect((await charts.list()).map((r) => r.tags)).toEqual([["draft"]]);
+      door.hooks.intercept = null;
+      door.records.delete(id);
+      await expect(charts.update(id, { tags: ["done"] })).rejects.toMatchObject({ code: "not_found" });
+      expect(await charts.list()).toEqual([]);
+    });
+  });
+
   test("a field the vault holds as null counts as deleted: deleting it again asks nobody", () => {
     const rec = (fields: Record<string, unknown>) => ({ id: "x", path: "x", body: "", fields, tags: [], updatedAt: "" }) as any;
     expect(splitConflict(rec({ place: "Lisbon" }), rec({ place: null, n: 2 }), { fields: { place: null } }).names).toEqual([]);

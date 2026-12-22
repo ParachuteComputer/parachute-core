@@ -23,6 +23,7 @@ export interface ParachuteRecord {
 export interface Patch {
   body?: string;
   fields?: Record<string, unknown>;
+  /** All the tags it should have afterwards: one left out is taken off. The record's types stay. */
   tags?: string[];
 }
 
@@ -79,6 +80,8 @@ interface OutboxItem {
   op: "create" | "update" | "remove";
   id: string;
   data?: Record<string, unknown> | Patch;
+  /** An update of the tags: the ones the app or the vault's copy had when it was made. */
+  saw?: string[];
 }
 
 interface Waiter {
@@ -448,14 +451,14 @@ async function errorOf(r: Response): Promise<string | undefined> {
   }
 }
 
-/** The vault's record (or the socket's note) in the record words. */
+/** The vault's record (or the socket's note, whose `tags` name its types too) in the record words. */
 export function normalize(raw: any): ParachuteRecord {
   const r: ParachuteRecord = {
     id: raw.id,
     path: raw.path,
     body: raw.body ?? raw.content,
     fields: raw.fields ?? raw.metadata ?? {},
-    tags: raw.tags ?? [],
+    tags: (raw.tags ?? []).filter((t: string) => !raw.types?.includes(t)),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   };
@@ -471,6 +474,21 @@ const fold = (path: string) => path.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** Tag names as the vault stores them: without a leading "#", and no blank ones. */
+const tagNames = (l: string[]) => l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean);
+
+/** What the vault must change for an app that `saw` some tags and wants `to`, given the record as it is `now`. As
+ *  `{add, remove}`: the vault ignores a plain list on a PATCH, and answers 200. A tag there that the app
+ *  never saw stays, and so do the types. */
+function tagOps(saw: string[], now: ParachuteRecord, to: string[]): { add: string[]; remove: string[] } {
+  const was = tagNames(saw);
+  const want = tagNames(to);
+  return {
+    add: want.filter((t) => ![...now.tags, ...(now.types ?? [])].includes(t)),
+    remove: now.tags.filter((t) => was.includes(t) && !want.includes(t)),
+  };
+}
+
 export function applyPatch(rec: ParachuteRecord, p: Patch): ParachuteRecord {
   const next: ParachuteRecord = { ...rec, fields: { ...rec.fields } };
   if (p.body !== undefined) next.body = p.body;
@@ -480,7 +498,7 @@ export function applyPatch(rec: ParachuteRecord, p: Patch): ParachuteRecord {
 }
 
 /** Split a local patch by what the vault changed between `base` and `now`: the part to send, and the clashes. */
-export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Patch): { free: Patch; clash: Patch; names: string[] } {
+export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Patch, saw = base.tags): { free: Patch; clash: Patch; names: string[] } {
   const free: Patch = {};
   const clash: Patch = {};
   const names: string[] = [];
@@ -496,8 +514,11 @@ export function splitConflict(base: ParachuteRecord, now: ParachuteRecord, p: Pa
     if (base.body !== now.body) (clash.body = p.body), names.push("body");
     else free.body = p.body;
   }
-  if (p.tags && !same(p.tags, now.tags)) {
-    if (!same(base.tags, now.tags)) (clash.tags = p.tags), names.push("tags");
+  // Done when nothing is left to add or remove, unless someone added a tag since `base` that the list doesn't have.
+  const want = tagNames(p.tags ?? []);
+  if (p.tags && (Object.values(tagOps(saw, now, want)).flat().length || now.tags.some((t) => !want.includes(t) && !base.tags.includes(t)))) {
+    // A name that is a type now was no tag, or is none any more: a live frame lists types too, and a tag can become one.
+    if (!same(base.tags.filter((t) => !now.types?.includes(t)), now.tags)) (clash.tags = p.tags), names.push("tags");
     else free.tags = p.tags;
   }
   return { free, clash, names };
@@ -672,7 +693,7 @@ export class Collection {
     const local = { ...applyPatch(e.rec, patch), pending: true };
     await db.put("records", id, { ...e, rec: local } satisfies Entry);
     this.s.changed();
-    return this.s.enqueue({ op: "update", id, data: patch }, () => ({ record: local, rejected: null }));
+    return this.s.enqueue({ op: "update", id, data: patch, saw: [...e.rec.tags, ...(e.server?.tags ?? [])] }, () => ({ record: local, rejected: null }));
   }
 
   /** Delete a record. */
@@ -732,10 +753,14 @@ export class Collection {
     // update
     let patch = item.data as Patch;
     let rejected: Patch | null = null;
+    let saw = item.saw;
     for (let tries = 0; ; tries++) {
       const e = await db.get<Entry>("records", item.id);
       const base = e?.server ?? normalize((await this.mustGet(item.id)).body);
-      const r = await this.s.api("PATCH", at, { ...patch, if_updated_at: base.updatedAt });
+      // Read again first: a tag made a type, or renamed, doesn't move `updatedAt`, and removing a type's name from `tags`
+      // takes the type off. If anything else changed since `base`, the PATCH meets a 409 as always.
+      const tags = patch.tags && tagOps(saw ?? base.tags, normalize((await this.mustGet(item.id)).body), patch.tags);
+      const r = await this.s.api("PATCH", at, { ...patch, tags, if_updated_at: base.updatedAt });
       later(r);
       if (r.status === 200) {
         const rec = normalize(r.body);
@@ -748,7 +773,7 @@ export class Collection {
       }
       // Someone else changed it first. Keep both where they touched different things; ask the app where they clash.
       const now = normalize((await this.mustGet(item.id)).body);
-      const { free, clash, names } = splitConflict(base, now, patch);
+      const { free, clash, names } = splitConflict(base, now, patch, saw);
       let decided: Patch | null | undefined = null;
       if (names.length) {
         this.s.asking = true;
@@ -759,6 +784,7 @@ export class Collection {
         }
       }
       if (names.length && !decided) rejected = clash;
+      if (decided?.tags) saw = now.tags;
       patch = { ...free, ...decided, fields: { ...free.fields, ...decided?.fields } };
       if (!Object.keys(patch.fields!).length) delete patch.fields;
       await this.store(now, applyPatch(now, patch));
@@ -772,7 +798,8 @@ export class Collection {
   private async mustGet(id: string): Promise<Reply> {
     const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`);
     later(r);
-    if (r.status !== 200) throw new ConnectError("not_found", `Record ${id} is gone (${r.status})`, r.status, r.body);
+    if (r.status === 404) await (await this.s.cache()).del("records", id);
+    if (r.status !== 200) throw new ConnectError(r.status === 404 ? "not_found" : (r.body?.error_type ?? "read_refused"), `Couldn't read record ${id} (${r.status})`, r.status, r.body);
     return r;
   }
 

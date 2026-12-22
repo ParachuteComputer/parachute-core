@@ -21,6 +21,9 @@ export interface FakeRec {
 let clock = Date.parse("2026-12-19T10:00:00.000Z");
 const tick = () => new Date((clock += 1000)).toISOString();
 
+/** Tag names as the vault stores and answers them: no leading "#", each once, in order. */
+const tagNames = (l: string[]) => [...new Set(l.map((t) => t.replace(/^[#\s]+/, "").trim()).filter(Boolean))].sort();
+
 function jwt(claims: Record<string, unknown>): string {
   const b = (o: unknown) => btoa(JSON.stringify(o)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
   return `${b({ alg: "none" })}.${b(claims)}.sig`;
@@ -125,7 +128,7 @@ export function fakeDoor(opts: { iss?: boolean; claims?: Record<string, unknown>
     if (rest === "/records" && method === "POST") {
       if (records.has(body.id)) return json(409, { error: "id_conflict", error_type: "id_conflict", id: body.id });
       const at = tick();
-      const r: FakeRec = { id: body.id, path: body.path ?? body.id, content: body.body ?? "", metadata: body.fields ?? {}, tags: body.tags ?? [], types: body.types ?? [], createdAt: at, updatedAt: at };
+      const r: FakeRec = { id: body.id, path: body.path ?? body.id, content: body.body ?? "", metadata: body.fields ?? {}, tags: tagNames(body.tags ?? []), types: body.types ?? [], createdAt: at, updatedAt: at };
       records.set(r.id, r);
       return json(201, out(r));
     }
@@ -143,7 +146,12 @@ export function fakeDoor(opts: { iss?: boolean; claims?: Record<string, unknown>
       if (body.if_updated_at !== r.updatedAt) return json(409, { error: "conflict", error_type: "conflict", current_updated_at: r.updatedAt });
       for (const [k, v] of Object.entries(body.fields ?? {})) v === null ? delete r.metadata[k] : (r.metadata[k] = v);
       if (body.body !== undefined) r.content = body.body;
-      if (body.tags) r.tags = body.tags;
+      // As the vault does it: {add, remove}, the removals last, and one that names a type takes the type off. A plain
+      // list is answered 200 and changes no tag.
+      const { add = [], remove = [] } = Array.isArray(body.tags) ? {} : (body.tags ?? {});
+      const off = tagNames(remove);
+      r.tags = tagNames([...r.tags, ...add]).filter((t) => !off.includes(t));
+      r.types = r.types.filter((t) => !off.includes(t));
       r.updatedAt = tick();
       return json(200, out(r));
     }
@@ -171,10 +179,11 @@ export function fakeDoor(opts: { iss?: boolean; claims?: Record<string, unknown>
       vaultUrl = u;
     },
     /** A change made by someone else, straight in the vault. */
-    edit(id: string, ch: { fields?: Record<string, unknown>; content?: string }) {
+    edit(id: string, ch: { fields?: Record<string, unknown>; content?: string; tags?: string[] }) {
       const r = records.get(id)!;
       Object.assign(r.metadata, ch.fields ?? {});
       if (ch.content !== undefined) r.content = ch.content;
+      if (ch.tags) r.tags = tagNames(ch.tags);
       r.updatedAt = tick();
     },
     put(r: Partial<FakeRec> & { id: string; types: string[] }) {

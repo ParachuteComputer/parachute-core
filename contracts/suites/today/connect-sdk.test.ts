@@ -20,7 +20,7 @@
 // (/api/records, the account's token list), so there it is skipped rather than red.
 import { afterAll, describe, expect, test } from "bun:test";
 import { checkUrl } from "../../harness/guard.ts";
-import { operator, runId, safeFetch, services } from "../lib.ts";
+import { operator, putType, runId, safeFetch, services } from "../lib.ts";
 import { adminSession } from "../oauth.ts";
 import { connect, memoryCache, MemoryKV, type Connector, type Session, type WebSocketLike } from "../../../packages/connect/src/index.ts";
 
@@ -189,6 +189,7 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
       navigate: (u) => void (opened = u),
       onConflict: (c) => {
         conflicts.push(c);
+        if (c.local.tags) return null;
         return { fields: { place: `${c.server.fields.place} (kept), ${c.local.fields!.place} (mine)` } };
       },
     });
@@ -275,6 +276,36 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((Array.isArray(all.body) ? all.body : all.body.records).filter((r: any) => r.id === made.id)).toHaveLength(1);
   });
 
+  test("tags: the list an update gives is the list the vault holds, also after a live frame, and the record keeps its types", async () => {
+    const inVault = async (id: string) => {
+      const { tags, types, fields } = (await operator().get(`/records/${id}`)).body;
+      return { tags, types, fields };
+    };
+    const made = await charts.create({ fields: { place: "Evora" }, tags: ["draft", "family"] });
+    expect(await inVault(made.id)).toEqual({ tags: ["draft", "family"], types: [TYPE], fields: { place: "Evora" } });
+
+    // Another writer's change comes over the socket, whose `tags` name the record's types too.
+    const heard = frames.length;
+    expect((await operator().patch(`/records/${made.id}`, { fields: { place: "Faro" }, tags: { add: ["theirs"] }, force: true })).status).toBe(200);
+    const live = await until(() => frames.slice(heard).find((f) => f.type === "upsert" && f.note?.id === made.id && f.note.tags.includes("theirs")), "the upsert frame");
+    expect(live.note.tags).toContain(TYPE);
+    await until(async () => (await charts.get(made.id))?.fields.place === "Faro", "the frame in the cache");
+    expect((await charts.get(made.id))!.tags).toEqual(["draft", "family", "theirs"]);
+
+    const out = await charts.update(made.id, { tags: ["#family", "done"], fields: { place: "Porto" } });
+    expect(out.rejected).toBeNull();
+    expect(out.record.tags).toEqual(["done", "family"]);
+    expect(await inVault(made.id)).toEqual({ tags: ["done", "family"], types: [TYPE], fields: { place: "Porto" } });
+    // The person makes one of the tags a type. That doesn't move `updatedAt`, so no 409 tells the app.
+    const promoted = `${RUN}-trip`;
+    const before = (await charts.update(made.id, { tags: ["family", promoted] })).record.updatedAt;
+    expect((await putType(operator(), promoted, {})).status).toBeLessThan(300);
+    expect((await operator().get(`/records/${made.id}`)).body).toMatchObject({ tags: ["family"], types: [promoted, TYPE].sort(), updatedAt: before });
+    await charts.update(made.id, { tags: [] });
+    expect(await inVault(made.id)).toEqual({ tags: [], types: [promoted, TYPE].sort(), fields: { place: "Porto" } });
+    await charts.remove(made.id);
+  });
+
   test("remove: the SDK deletes; another writer's delete arrives as a live remove", async () => {
     const extra = await charts.create({ fields: { place: "Evora" } });
     await charts.remove(extra.id);
@@ -313,6 +344,19 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     ]);
     expect((await operator().get(`/records/${mine}`)).body.fields).toEqual({ place: "Faro (kept), Braga (mine)", time: "06:45" });
     expect((await charts.get(mine))!.fields.place).toBe("Faro (kept), Braga (mine)");
+  });
+
+  test("tags while away: a change elsewhere is kept beside them; tags changed on both sides go to onConflict, and nothing is dropped unsaid", async () => {
+    const tags = async () => (await operator().get(`/records/${mine}`)).body.tags;
+    const patch = async (body: object) => expect((await operator().patch(`/records/${mine}`, { ...body, force: true })).status).toBe(200);
+    await patch({ fields: { time: "07:00" } });
+    expect((await charts.update(mine, { tags: ["mine"] })).rejected).toBeNull();
+    expect((await operator().get(`/records/${mine}`)).body).toMatchObject({ tags: ["mine"], types: [TYPE], fields: { time: "07:00" } });
+    await patch({ tags: { add: ["theirs"] } });
+    // This app's onConflict keeps the vault's tags, so its own come back as rejected.
+    expect((await charts.update(mine, { tags: ["mine", "more"] })).rejected).toEqual({ tags: ["mine", "more"] });
+    expect(conflicts.at(-1)).toMatchObject({ id: mine, fields: ["tags"], local: { tags: ["mine", "more"] }, server: { tags: ["mine", "theirs"] } });
+    expect(await tags()).toEqual(["mine", "theirs"]);
   });
 
   test("catch-up: what changed while away is loaded, and a record deleted while away is dropped by the id pass (B7)", async () => {
