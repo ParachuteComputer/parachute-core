@@ -1,7 +1,7 @@
 # Is core's copy of the applet kit's parts (packages/vault/core/src/applet-parts.generated.ts) still the app's?
 # Checks out ParachuteComputer/parachute at next beside core and runs scripts/sync-applet-parts.ts --check: the
-# catalogue text (docs/PARTS.md), the part names (src/applet/kits/partLevel.ts) and the code checker's exports
-# (applets/parachute.d.ts). A red run means the app changed its kit: run the script against a checkout and open a pull
+# catalogue text (docs/PARTS.md, docs/SCREENS.md and the calls in docs/WRITE-AN-APPLET.md's parts table), the part
+# names (src/applet/kits/partLevel.ts) and the code checker's exports (applets/parachute.d.ts). A red run means the app changed its kit: run the script against a checkout and open a pull
 # request. It is not in contracts.yml on purpose: a pull request into core shouldn't go red because the app moved.
 # Pull requests run --self-check (contracts.yml, packages). GitHub runs a schedule only from the default branch (main).
 name: applet-parts-drift

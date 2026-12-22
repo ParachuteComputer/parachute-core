@@ -184,6 +184,38 @@ describe("when the site is down", () => {
     expect(sitePage.note).toStartWith("Offline copy:");
     expect(((await tool.execute({ search: "change the look theme" })) as { markdown: string }).markdown).toContain("`build/change-the-look`");
     expect(((await tool.execute({ search: "standalone website oauth pkce" })) as { markdown: string }).markdown).toContain("`build/a-website`");
+    // T-1256: build/theme-and-looks resolves offline and is found by what someone asks for
+    const looks = (await tool.execute({ topic: "build/theme-and-looks" })) as { markdown: string; note: string };
+    expect(looks.markdown).toStartWith("# Theme materials and Looks");
+    expect(looks.markdown).toContain("Parachute/Looks/<Name>");
+    expect(looks.note).toStartWith("Offline copy:");
+    expect(((await tool.execute({ search: "looks materials" })) as { markdown: string }).markdown).toContain("`build/theme-and-looks`");
+    expect(((await tool.execute({ search: "stylesheet css" })) as { markdown: string }).markdown).toContain("`build/theme-and-looks`");
+    expect(((await tool.execute({ topic: "build/theme-and-looks#a-stylesheet" })) as { markdown: string }).markdown).toContain("fenced `css` blocks");
+    // T-1256 Slice 5: build/change-your-frame resolves offline and is found by what someone asks for
+    const frame = (await tool.execute({ topic: "build/change-your-frame" })) as { markdown: string; note: string };
+    expect(frame.markdown).toStartWith("# Change your frame");
+    expect(frame.markdown).toContain("Parachute/Frame");
+    expect(frame.note).toStartWith("Offline copy:");
+    expect(((await tool.execute({ search: "frame navigation" })) as { markdown: string }).markdown).toContain("`build/change-your-frame`");
+    // the catalogue's sections are one topic's anchors: the eight screens, one of them, the layout classes, a call
+    for (const [anchor, start, has] of [
+      ["screens", "### Screens", "#### Planner screen"],
+      ["tracker-screen", "#### Tracker screen", "<Ring"],
+      ["record-screen", "#### Record screen", "<Facts"],
+      ["record", "### Record", "**When.**"],
+      ["layout", "### Layout", "#### pa-cols"],
+      ["compose-a-screen", "## Compose a screen", "#### Form screen"],
+      ["when", "### when", "`when.ymd()`"],
+    ] as const) {
+      const part = (await tool.execute({ topic: `build/components#${anchor}` })) as { markdown: string; page: string };
+      expect(part.markdown, anchor).toStartWith(start);
+      expect(part.markdown, anchor).toContain(has);
+      expect(part.page, anchor).toEndWith(`#${anchor}`);
+    }
+    const missed = (await tool.execute({ topic: "build/components#nothing-here" })) as { markdown: string; note: string };
+    expect(missed.markdown).toStartWith("# Components");
+    expect(missed.note).toMatch(/^Offline copy: .* No section "#nothing-here" on this page; here is all of it\.$/);
   });
 
   test("a site that has no fix pages yet (404): the built-in copy, said so; an older site's list naming no docs pages: the built-in list", async () => {

@@ -24,6 +24,8 @@ export const BUILD_TOPICS = {
   parts: "build/components",
   examples: "build/applet-examples",
   look: "build/change-the-look",
+  looks: "build/theme-and-looks",
+  frame: "build/change-your-frame",
   website: "build/a-website",
 } as const;
 
@@ -41,6 +43,8 @@ export interface AppletLinks {
   parts: string;
   /** the three worked examples */
   examples: string;
+  /** the eight whole screens to start from (in the catalogue); left out: the catalogue, under "Screens" */
+  screens?: string;
 }
 
 /** Where it should live. `links` names the recipes as this channel reaches them. */
@@ -234,70 +238,65 @@ export const APPLET_EXAMPLE = {
 } as const;
 
 /**
- * Make it look like Parachute (T-476; craft rules T-685). Kit parts handle interactive controls, theme
- * tokens, and Light/Dark/Daylight support; one small scoped `<style>` block built strictly on theme tokens handles
- * spatial hierarchy (compact KPI strips, "Right Now" focal spotlight, desktop master-detail split-pane collapsing to a
- * phone `<Drawer>`). Every worked exemplar is checked by the app's own checker (`scripts/check-applet.ts --strict`).
+ * Make it look like Parachute (T-476; craft T-685; composition-first Kit v2.5, T-1256): the short form of the app
+ * guide's "Make it look like Parachute" and "What to leave out" (ParachuteComputer/parachute docs/WRITE-AN-APPLET.md).
+ * The parts carry the look, Light, Dark and Daylight; a layout of the applet's own uses the kit's layout classes and
+ * type roles, and the theme's tokens for anything else.
  */
 export function appletLook(links: AppletLinks): string {
   return `## Make it look like Parachute
 
-Parachute's kit parts (\`Page\`, \`Button\`, \`Tabs\`, \`Search\`, \`Drawer\`, \`Fields\`, \`Write\`, \`Note\`, \`Meter\`, \`Tag\`, \`Choice\`, \`toast\`) give you accessible controls, theme tokens, and automatic Light, Dark, and Daylight support. **Kit parts handle controls; your scoped layout CSS handles spatial hierarchy.**
+An applet looks like the rest of Parachute with no CSS of its own, and it may have a layout of its own as well. Three
+steps, in this order:
 
-Do **not** dump \`<Figure>\`, \`<Field>\`, and \`<List>\` into one narrow stacked column unless the person explicitly asked for a bare list. Every day-one applet should feel calm, scannable, and purposefully composed on both a phone (\`390px\`) and a computer (\`1280px\`) — using **one small scoped \`<style>\` block built strictly on theme tokens** plus kit parts for all interactive controls. Before you write an element or a style, check the catalogue: ${links.parts} lists every part with when to use it, what to use instead, its props and an example. Whole applets to copy from: ${links.examples}.
+1. **Draw it with the parts.** \`Page\` is the screen: its title, its width, a column that scrolls (\`wide\` for a board
+   or two columns). \`Section\` names a group and \`Lead\` says the one thing the screen is about. \`List\` holds rows,
+   \`Card\` a block that stands apart, \`Field\`, \`Search\` and \`Write\` take words, \`Button\` acts (one \`primary\` on a
+   screen), \`Tabs\` switch places, \`Table\` and \`Fields\` show records, \`Facts\` reads them, \`Spark\`, \`Bars\`, \`Ring\`
+   and \`Trend\` chart them, \`Empty\`, \`Loading\` and \`Problem\` say what state it is in, \`Callout\` says what to know or
+   do, \`Drawer\` holds a detail or a short form, and \`toast\` says what an action did. Each follows the person's theme,
+   light and dark, Daylight, on a phone and a computer. Every part, with when to use it and the code that draws it:
+   ${links.parts}.
+2. **Plain HTML is drawn too**, for text in TSX (a heading, a paragraph). What a part draws (a button, an input, a
+   list, a link) is the part.
+3. **Your own layout is welcome** (a week of days, a hero with a picture beside a list), the safe way:
+   - **One root class** on the screen (\`<Page className="habits">\`), and every rule of yours starts with it
+     (\`.habits .week\`), so your names never meet the kit's.
+   - **Layout with the kit's classes first** (\`pa-stack\`, \`pa-cluster\`, \`pa-aside\`, \`pa-cols\`, \`pa-grid\`,
+     \`pa-actions\`), then grid and flex of your own.
+   - **Text with the type roles**, never a \`font:\` of your own: \`pa-t-display\`, \`pa-t-title\`, \`pa-t-head\`,
+     \`pa-t-lead\`, \`pa-t-body\`, \`pa-t-small\`, \`pa-t-label\`, and \`pa-t-num\` for figures that line up.
+   - **Colour, space, corners and depth from tokens**, never fixed values: \`var(--ink)\`, \`var(--ink-muted)\`,
+     \`var(--line)\`, \`var(--accent)\`, \`var(--accent-fill)\`, \`var(--surface)\`, \`var(--fill)\`; \`var(--s1)\` …
+     \`var(--s6)\`, \`var(--pad)\`, \`var(--gap)\`; \`var(--border-w)\`; \`var(--radius-card)\`, \`var(--radius-control)\`;
+     \`var(--shadow-card)\`. A fixed colour or size breaks in dark and in Daylight.
 
-### The 7 craft rules (Light, Dark & Daylight)
-
-1. **One focal action in \`<Page aside>\` — never an empty inline form above the list.**
-   Put the main creation flow (\`Log session\`, \`Add book\`, \`New entry\`) in \`<Page aside={<Button kind="primary">…</Button>}>\` opening a \`<Drawer>\`. Keep the top of the screen dedicated to what matters *right now*. Use \`<Page wide>\` whenever the screen has metrics, cards, or two columns.
-2. **Compact KPI strips, never orphan 2+1 \`<Figure>\` stacks.**
-   On a phone, three tall stacked \`<Figure>\` cards push real content below the fold; on a standard \`<Page>\`, \`pa-grid\` wraps 3 figures into an awkward 2+1 row. Use a compact token-styled strip (\`grid-template-columns: repeat(3, minmax(0, 1fr))\` or \`repeat(2, 1fr)\` on narrow phones) with \`font-variant-numeric: tabular-nums\` and crisp \`16×16\` inline SVG icons (\`stroke="currentColor"\`, \`fill="none"\`).
-3. **One "Right Now" focal block at the top.**
-   Surface the single highest-signal item above the list: today's next session, today's habit progress ring, or currently reading books with inline progress. Style callouts with \`background: var(--accent-fill)\`, \`border: var(--border-w) solid var(--card-border)\`, and \`border-left: 4px solid var(--accent-solid)\`.
-4. **Master-detail split on desktop, \`<Drawer>\` on phone.**
-   Don't waste half of a \`1280px\` desktop screen on a single narrow list. Use a responsive two-column grid (\`grid-template-columns: minmax(290px, 360px) minmax(0, 1fr)\`) that shows the selected item's detail workspace on desktop and collapses cleanly to 1 column + \`<Drawer>\` below \`860px\`.
-5. **Pair the three bundled fonts intentionally.**
-   - \`var(--display)\` (Fraunces): page titles, KPI numbers, section/dossier headings.
-   - \`var(--serif)\` (Literata): notes, reflections, pull-quotes, session excerpts (\`line-height: 1.55\`).
-   - \`var(--sans)\` (Instrument Sans): labels, metadata, timestamps, buttons, compact cards.
-6. **Build Daylight-proof & theme-token-pure from line one.**
-   Never hardcode hex/RGB colours, pixel font sizes, or custom transition durations. Use only theme tokens (\`--ground\`, \`--surface\`, \`--fill\`, \`--tint\`, \`--accent-fill\`, \`--ink\`, \`--ink-muted\`, \`--accent\`, \`--primary\`, \`--accent-solid\`, \`--on-accent\`, \`--accent-text\`, \`--line\`, \`--line-strong\`, \`--card-border\`, \`--current-bg\`, \`--current-ink\`, \`--border-w\`, \`--divider-w\`, \`--radius-card\`, \`--radius-control\`, \`--radius-pill\`, \`--shadow-card\`, \`--s1\`–\`--s6\`, \`--fs-*\`, \`--t-*\`, \`--ease-*\`).
-   - **Daylight check:** In Daylight (\`data-daylight="true"\`), \`--surface\`, \`--fill\`, and \`--accent-fill\` collapse to \`#ffffff\`, and \`--line\`/\`--accent-solid\` collapse to \`#000000\`. Always give cards and tiles \`border: var(--border-w) solid var(--card-border)\`, invert badges/avatars inside selected rows under \`:root[data-daylight="true"]\`, and distinguish SVG progress tracks from active arcs by **stroke weight** (e.g. \`strokeWidth="2"\` track vs \`strokeWidth="6"\` active arc), never colour alone.
-   - **Phone touch targets:** Inside \`@media (max-width: 640px)\`, ensure \`.pa-search, .pa-field input, .pa-tab, .pa-seg > button, .pa-button { min-height: 44px; }\` and interactive rows have \`min-height: 44px\`.
-7. **Vault data modeling rules (zero runtime 400/403 surprises).**
-   - **Keep \`fields\` flat:** The applet vault bridge (\`fieldsOf\`) accepts plain values (\`string | number | boolean\`, or \`null\` to remove a field) and flat arrays of strings, numbers or booleans (no \`null\`, 100 items at most: trim old ones, e.g. \`doneDays.slice(-60)\`). **Never** store nested objects inside \`fields\` (e.g. \`history: { "2026-12-17": true }\` fails with \`400 bad_params\` on create/update).
-   - **Types/tags on write:** Only pass \`types\`/\`tags\` declared in \`fields.opens\` for that folder; put freeform user labels or topics in \`fields\` (e.g. \`fields.topic\` or \`fields.themes\`).
-   - **Dates without \`Intl\`/\`Date\` getters:** Show dates with \`when.short(t)\`, \`when.day(t)\`, or \`when.date(t)\`. Today as a field holds it is \`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-17"); dates of that shape compare as text. A weekday's first letters are \`when.date(key).slice(0, 2)\` (never \`when.short(t).slice(…)\`: yesterday's says \`"Ye"\`). Never \`getFullYear\`, \`toISOString().slice\`, \`toLocaleDateString\` or \`Intl\`.
-
-### Quick layout cookbook
-
-| Pattern | Token-safe CSS |
-|---|---|
-| 3-up KPI strip | \`display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s3);\` |
-| Desktop split-pane | \`display: grid; grid-template-columns: minmax(290px, 360px) minmax(0, 1fr); gap: var(--s5); align-items: start;\` (stack at \`@media (max-width: 860px)\`) |
-| Card grid | \`display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: var(--s4);\` |
-| Elevated surface | \`padding: var(--s4); background: var(--surface); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card);\` |
-| Pull-quote / spotlight | \`padding: var(--s3) var(--s4); background: var(--accent-fill); border: var(--border-w) solid var(--card-border); border-left: 4px solid var(--accent-solid); border-radius: var(--radius-card);\` |
-| Monochrome SVG icon | \`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">…</svg>\` |
+\`\`\`css
+.habits .week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--s2); }
+.habits .day { padding: var(--s2); border: var(--border-w) solid var(--line); border-radius: var(--radius-control); }
+.habits .day[data-done] { background: var(--accent-fill); color: var(--accent-text); }
+\`\`\`
 
 ### Parts for common asks
 
 | They ask for | Build it with |
 |---|---|
-| a status tag, a coloured label, a pill | \`<Tag>Active</Tag>\` in a row's \`meta\` or \`aside\`; \`<Tag wants>Overdue</Tag>\` for the one that wants them, or \`under: "Overdue"\` across the foot of a row that wants them as a whole. A tag is always a word: colour alone never carries meaning. |
-| big numbers, a dashboard | A compact token-styled KPI strip (see the cookbook above) so metrics sit side by side above the fold; or \`<Figure label="Overdue" value={1} />\` in a \`pa-grid\` on \`<Page wide>\`. |
-| a progress bar | \`<Meter value={3} of={5} label="Stretch: 3 of 5" />\`, with the numbers in words beside it (\`<Row quiet>\`), or a Daylight-safe inline SVG ring with distinct track vs arc stroke weights. A run of days is \`<Days counts={…} />\`. |
-| two things on one line, a word at each end | \`<Row>\` (\`quiet\` for the small line under a title) inside a \`Card\` or \`Drawer\`, or scoped token CSS grid/flex for multi-column layouts and custom cards. |
-| a board, kanban, columns | \`<Page wide>\`, a \`pa-grid\` (or responsive CSS grid), one \`List\` per column; a row's \`onPress\` opens a \`Drawer\` that moves it. |
-| a detail workspace, a panel, a popup | Desktop master-detail split-pane collapsing to a \`Drawer\` on phone; creation flows in \`<Page aside>\` opening a \`Drawer\`. |
-| a form; a date, number or choice to pick | \`Fields\` (\`kind\`: \`date\`, \`number\`, \`choice\`, \`yesno\`, \`text\`), each changed where it stands. One line with its button: \`Field\`. Longer text: \`Write\`. |
-| a table | \`Table\`. |
-| a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`, or a 7-day cadence dot grid. |
-| tabs, filters | \`Tabs\`. |
+| a dashboard, big numbers | a \`Lead\` for the one that matters (with a \`Ring\` as its \`media\`), a \`StatGrid\` for three or four, a chart in a \`Section\` |
+| a chart, a trend | \`Spark\` (a line in a row), \`Bars\` (amounts against each other or a limit), \`Ring\` (how far along), \`Trend\` (lines over time). Each says its finding in words (\`label\`) |
+| a status tag, a coloured label, a pill | \`<Tag tone="warning">Late</Tag>\` in a row's \`meta\` or \`aside\`, or \`under: "Late"\` across a row's foot. A tag is always a word: colour alone never carries meaning |
+| a progress bar | \`<Meter value={3} of={5} label="Stretch: 3 of 5" />\`, or a \`Ring\`, with the numbers in words beside it |
+| a board, kanban, columns | a \`plain\` \`Lead\` with how far along, then \`Board\` with \`onMove\` on \`<Page wide>\`; a card's \`onPress\` opens a \`Drawer\` with its \`Facts\` |
+| a list and a detail, a master-detail | \`Split\`: a \`List\` beside the record open from it on a computer, one at a time on a phone |
+| a record's facts | \`Facts\` to read them, \`Fields\` to change them where they stand |
+| a history, a log, a journal | \`Timeline\`, under a heading a day; \`Write\` to add one |
+| a calendar, a month, dates ahead | \`Month\` (a count a day, a day to pick), with an agenda \`List\` beside it in \`pa-cols\`; a run of days is \`Days\` |
+| a warning, a note in the page | \`Callout\` with a \`tone\`; what went wrong with a read is \`Problem\` |
+| a form; a date, number or choice to pick | \`Section\`s of \`Fields\` (\`kind\`: \`date\`, \`number\`, \`choice\`, \`yesno\`, \`text\`), \`Choice\`, \`Switch\`, one \`primary\` \`Button\`, \`Said\` for what it did. One line with its button: \`Field\`. Longer text: \`Write\` |
+| a table | \`Table\` |
+| tabs, filters | \`Tabs\` for places; \`ChipGroup\` to narrow a list |
+| an icon | \`<Icon name="wallet" />\` from the app's set (\`IconName\`; 85 more by domain at level 25: \`wallet\`, \`footprints\`, \`utensils\`, \`plane\`, \`sun\`, \`music\`, \`user\`, \`briefcase\`, \`sofa\` …). Never emoji where an \`Icon\` exists |
+| an amount, a percent, money | \`num.count\`, \`num.percent\`, \`num.money(x, "EUR")\`; a date or time is \`when\` |
 | "make it pretty", dark, blue, rounded, or a brand style | The look is the person's, set once for the whole app. By default (when they didn't ask for a specific style), build on the parts and theme tokens with no hardcoded colour, font, size, corner or shadow of your own. When they ask to change the app's look (or say yes to "It follows your Parachute look; want me to change the look itself?"), read and update \`Parachute/Theme\` directly (\`docs {topic: "build/change-the-look"}\`) — it restyles the app and every applet live. When they ask for a style meant for this one applet alone, follow **Your own style** below. |
-
-\`Tag\`, \`Figure\`, \`Meter\` and \`Row\` are the app's level 12: an applet that uses one gives its record \`"needs": 12\`,
-so an older app asks the person to update instead of breaking.
 
 ### Your own style
 
@@ -321,17 +320,55 @@ Follow four rules whenever you write custom styling:
 3. **Still / reduced motion:** animate only on the theme's motion times, or guard animations behind \`still()\` / \`@media (prefers-reduced-motion: reduce)\`.
 4. **Nothing fetched:** fetch nothing from external networks — no CDN fonts, external stylesheets, or remote image URLs (the frame blocks all network requests). Embed custom fonts or images as \`data:\` URLs or inline SVG.
 
-Check before you save. None of these is in the code:
+### What to leave out
 
-- \`<button>\`, \`<input>\`, \`<select>\`, \`<textarea>\`, \`<ul>\`, \`<ol>\`, \`<a>\`, \`<h1>\`, \`<main>\`: each has a part.
-- a hex, \`rgb()\` or named colour, a \`font-size\`/\`fontSize\` outside \`var(--fs-…)\`, a raw \`font-family\` outside \`var(--display|--serif|--sans|--mono)\`, or \`border-radius: 999px\` (use \`var(--radius-pill)\`) — unless the person asked for a style of their own; then follow **Your own style** above.
-- a transition time or curve of your own that ignores still/reduced-motion; an external font/image URL; an \`<img>\` without \`width\` and \`height\`.
-- your own "Loading…" or error text: \`Loading\`, \`Problem\` and \`toast\` say those.
+Check the screen against this list before you hand it over. Each is a thing a made screen doesn't do:
+
+- every block in a card, or a card inside a card (a group is a \`Section\`);
+- three equal stat tiles and nothing else (say what they mean: a \`Lead\`, a chart, what needs the person);
+- the page's title said again in a card under it;
+- an icon on every row that means nothing, or emoji where an \`Icon\` exists;
+- everything centred, or labels in capitals everywhere;
+- a gradient, or a tone used as decoration (a tone is a status, with a word or an icon);
+- a second \`primary\` button;
+- made-up sample rows left in;
+- an empty screen that says only "Nothing yet" (say what will be here, and give the action that starts it);
+- a computer's width filled by one stretched phone column (\`Page\` keeps a reading measure; \`wide\` with \`pa-aside\`
+  or \`pa-cols\` for more);
+- a fixed colour, size or font anywhere: it must read in light, in dark and in Daylight's black and white;
+- \`<button>\`, \`<input>\`, \`<select>\`, \`<textarea>\`, \`<ul>\`, \`<ol>\`, \`<a>\`, \`<h1>\`, \`<main>\`: each has a part;
+- your own "Loading…" or error text (\`Loading\`, \`Problem\` and \`toast\` say those), or a date formatted by hand
+  (\`getFullYear\`, \`toISOString().slice\`, \`toLocaleDateString\`, \`Intl\`: use \`when\`);
+- a transition time or curve of your own that ignores still; an external font or picture URL; an \`<img>\` without
+  \`width\` and \`height\`.
+
+And keep what a person expects: one title, with the content starting at the top (no empty hero, no big gaps); every
+state has words (\`Loading\`, \`Empty\` with what to do, \`Problem\` with Try again, a \`toast\` after an action); it works
+at 390 px (a phone) and 1440 px (a computer); motion of your own asks \`still()\`.
+
+### Older apps
+
+Each device's app updates on its own time, so an applet meets older apps. A part above the floor (level 1) needs
+\`"needs": <its level>\` in \`fields\` (a bare number), or a fallback; with it, an older app says "Update Parachute to
+open …" instead of breaking. The highest level the applet uses is the one it says:
+
+- **24:** \`Section\`, \`Lead\`, \`Callout\`, \`Facts\`, \`Spark\`, \`Bars\`, \`Ring\`, \`num\`, \`when.md\`, \`.month\`,
+  \`.until\` and \`.duration\`; \`Card\`'s \`kicker\`, \`aside\`, \`footer\`, \`media\`, \`level\`, \`tone\` and \`onPress\`;
+  \`Empty\`'s \`title\` and \`action\`; a List row's \`done\`; \`Meter\`'s \`tone\`, \`limit\` and \`over\`; \`Figure\`'s
+  \`plain\`; \`ChipGroup\`'s \`labelled\`; \`Choice\` with five to seven; the \`pa-stack\`, \`pa-cluster\`, \`pa-aside\`,
+  \`pa-cols\` and \`pa-t-*\` classes.
+- **25:** \`Trend\`, \`Board\`, \`Timeline\` and \`Month\`; \`Lead\`'s \`plain\` and \`Days\`' \`tone\`; \`when.monthShort\`,
+  \`.weekday\` and a bare \`when.stamp()\`; and the 85 icons by domain (\`wallet\` to \`heart-filled\`: an older app
+  draws nothing for them).
+- Earlier: \`Icon\`, \`StatGrid\`, \`Switch\`, \`ChipGroup\`, \`Split\` and \`Mark\` are 23; \`Attachments\` and the media
+  parts 19; \`Figure\`, \`Tag\`, \`Meter\` and \`Row\` 12; \`Drawer\` 4; \`Table\` and \`Fields\` 3. Each part's level is
+  beside it in ${links.parts}.
 `;
 }
 
 /** The applet recipe, without its heading. `links`: where its parts catalogue and worked examples are on this channel. */
 export function appletRecipe(links: AppletLinks): string {
+  const screens = links.screens ?? `${links.parts}, under "Screens"`;
   return `An applet is a small screen in the Parachute app, and it is **one record** in the vault. You make it with
 \`create-record\` and change it with \`update-record\`. There is no build step: the app reads the record, shows the
 person a card with what it asks for, and runs it after they tap **Allow**. You can't allow it for them.
@@ -343,6 +380,45 @@ that runs in the app. A write connection is refused (\`applet_needs_admin\`), a 
 
 **Vocabulary:** **theme** (tokens) → **parts** (the kit) → **components** (vault records) → **applets** (screens) →
 **setups** (which applets, where: the bar and its groups); styles use **theme tokens** and **your own CSS**.
+
+## Compose the screen
+
+Before any code, say in one sentence what the screen is for, and make that the first thing seen. The parts make a
+screen look like Parachute; these rules make it look made.
+
+1. **One focal point.** The thing the screen is for comes first: a \`Lead\` (the one figure or state, in the display
+   face), a \`StatGrid\` when three or four numbers matter equally, or the thing itself (the note, the list for today).
+2. **Three levels of type, at least:** the \`Page\` title, a \`Section\` title per group, then the body. Labels are the
+   fourth. If everything is one size, nothing is read first.
+3. **Group by nearness, then by a \`Section\`, then by a surface.** Most things need no box. At most two surfaces deep: a
+   box inside a box is almost always a \`Section\`.
+4. **A number as a figure, a set of numbers as a chart.** \`Figure\` and \`StatGrid\` for one value; \`Spark\`, \`Bars\`,
+   \`Ring\` or \`Trend\` when the shape says it faster than rows do. A chart says its finding in words (\`label\`).
+5. **Use the width.** On a computer, put side by side what belongs together (\`Page wide\` with \`pa-aside\`, \`pa-cols\`,
+   \`Split\` or \`Board\`). On a phone, one column, the action in reach.
+6. **Spend the accent once or twice:** the next thing to do (one \`primary\` button) and the one figure that matters. A
+   tone (\`success\`, \`warning\`, \`danger\`, \`info\`) means a status, never decoration. Marks that aren't the point
+   take \`tone: "neutral"\` (\`Bars\`, \`Trend\`, \`Days\`, \`Month\`, \`Meter\`).
+7. **Design the empty screen:** say what this will become and give the one action that starts it (\`Empty\` with
+   \`title\` and \`action\`).
+
+**Pick an archetype.** Most applets are one of these. Each is a whole screen built from the parts and checked against
+the kit (${screens}); start from the nearest and change what is yours.
+
+| Archetype | For | Built from |
+|---|---|---|
+| Dashboard | "how am I doing" | \`Lead\` with a \`Ring\`, \`StatGrid\`, \`Bars\` in a \`Section\`, a short \`List\` of what needs you |
+| Tracker | habits, a log, a streak | \`Lead\` with a \`Ring\`, today's rows with \`check\` and \`done\`, \`Days\` |
+| Board | stages of work | a \`plain\` \`Lead\` (an opening with no box), \`ChipGroup\`, \`Board\` with \`onMove\`, a \`Drawer\` for a card |
+| Collection | recipes, books, places | \`Search\`, \`ChipGroup\`, \`Card\`s with \`onPress\` in \`pa-grid\`, \`Empty\` with an action |
+| Record | one thing in full | \`Split\`, its \`Note\`, \`Facts\`, a \`Timeline\` in a \`Section\` |
+| Feed | a journal, a room, notes over time | \`Write\`, a \`Timeline\` under a heading a day (\`Write dock\` on a screen of its own) |
+| Planner | dates ahead | \`Callout\` for what is late, \`Month\`, an agenda \`List\`, in \`pa-cols\` |
+| Form | adding or setting up | \`Section\`s, \`Field\`, \`Choice\`, \`Switch\`, one \`primary\` \`Button\`, \`Said\` |
+
+The layout classes (\`pa-stack\`, \`pa-cluster\`, \`pa-aside\`, \`pa-cols\`, \`pa-grid\`, \`pa-actions\`, the \`pa-t-*\` type
+roles) are there too, each with an example. Most of these parts are the app's level 24 or 25: give the record the
+\`"needs"\` it uses (**Older apps**, below). Before you hand it over, check it against **What to leave out** (below).
 
 ## The record
 
@@ -393,29 +469,45 @@ that runs in the app. A write connection is refused (\`applet_needs_admin\`), a 
 - A record the applet adds gets its type from \`opens\` (under "More"), not from the write: \`types\` or \`tags\`
   that \`opens\` doesn't name for that folder are refused (\`status: 403\`), so leave them out or name them there.
 - A record's name is the last part of its \`path\`; there is no \`title\`.
+- **Keep state in fields**, not in the body: a box the person ticks is a field (\`fields: { status: "done" }\`), so the
+  vault, the note view and any AI read the same value. A field holds text (up to 10,000 characters), a number, yes/no,
+  \`null\` (which removes it), a list of up to 400 texts, numbers or yes/no (a year of daily check-ins), or a list of up
+  to 200 small objects of those, up to 24 keys each (\`ingredients: [{ name, qty, checked }]\`). No deeper than that: an
+  object inside an object is refused (\`400\`, \`bad_params\`, naming the field). At most 50 fields, the lists of
+  objects 64 KB together. An app from before Kit v2 takes only lists of up to 100 plain values.
+- **Dates:** show them with \`when\` (\`when.short(t)\`, \`when.day(t)\`, \`when.date(t)\`, \`when.weekday(t)\`,
+  \`when.monthShort(t)\`: 25). A day as a key (a habit's
+  check-in, a day's note) is \`when.ymd()\` (\`"2026-11-17"\`, the day where the person is; \`when.ymd(t)\` another's),
+  never the UTC day \`toISOString().slice(0, 10)\` gives in the evening; dates of that shape compare as text. Never
+  \`getFullYear\`, \`toLocaleDateString\` or \`Intl\`.
 - An applet never deletes, never changes another applet or any code record, and reaches nothing outside its folders.
 
 ## The parts (from \`"parachute"\`)
 
-Draw interactive controls with these; they follow the person's theme (Light, Dark and Daylight). Don't write a raw
-\`<input>\` or \`<button>\` where a part fits. Use one small scoped \`<style>\` block built strictly on theme tokens for
-spatial layout (below); when the person asks for a custom look, follow **Your own style** below.
+Draw the screen with these; they follow the person's theme (Light, Dark and Daylight). Don't write a raw \`<input>\` or
+\`<button>\` where a part fits.
 
 | Part | Props |
 |---|---|
-| \`<Page title onRefresh>\` | the screen. \`onRefresh\` is your load function: pull down to read again |
-| \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, under?, glyph?, check?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`under\` words across its foot for what wants the person ("Overdue"), \`check: false\` an empty circle to tick and \`true\` a tick. A row with \`onPress\` is a button |
+| \`<Page title onRefresh wide? aside?>\` | the screen. \`onRefresh\` is your load function: pull down to read again. \`wide\` for a board or columns; \`aside\` an action at the title's right |
+| \`<Section title note? aside?>\` | a titled group: the second level of type (level 24) |
+| \`<Lead title value? kicker? note? media? actions? plain? />\` | the screen's one focal block: its figure or state in the display face, a \`Ring\` as \`media\` (level 24); \`plain\` sets it on the page with no box (25) |
+| \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, under?, icon?, check?, done?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`under\` words across its foot for what wants the person ("Overdue"), \`check: false\` an empty circle to tick and \`true\` a tick, \`done\` struck through. A row with \`onPress\` is a button |
 | \`<Field label placeholder? action onAction />\` | one line to write on, with its button: \`onAction(text)\` on the button or Enter. It clears itself after |
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
-| \`<Empty>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet, reading, and what went wrong with Try again |
-| \`<Card title>\`, \`<Tabs label tabs current onChange />\` | a block apart; places to switch between (\`tabs: [{ key, label }]\`) |
-| \`<Figure label value note? />\`, \`<Tag wants?>\`, \`<Meter value of label />\`, \`<Row quiet?>\` | a figure that matters; a status as a word; how far along; things on one line (level 12: give the record \`"needs": 12\`) |
+| \`<Empty title? action?>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet (what it will become, and the action that starts it), reading, and what went wrong with Try again |
+| \`<Card title onPress?>\`, \`<Tabs label tabs current onChange />\`, \`<Drawer open onClose title>\` | a block apart; places to switch between; a panel from the foot for a detail or a short form |
+| \`<StatGrid items />\`, \`<Figure label value />\`, \`<Facts items />\` | three or four figures in a strip (23); one figure (12); a record's facts to read (24) |
+| \`<Spark values label />\`, \`<Bars items label format? />\`, \`<Ring value of label />\`, \`<Trend series label format? formatX? />\` | a line in a row, amounts, how far along (24); lines over time (25). \`label\` says the finding in words; \`format\` writes each figure, \`formatX\` each x under a \`Trend\`; a bar or line that isn't the point takes \`tone: "neutral"\` |
+| \`<Split list detail open />\`, \`<Board label columns onMove? />\`, \`<Timeline label items />\`, \`<Month month … />\` | a list and the record open from it (23); stages as columns, what happened day by day, a month to walk and pick from (25) |
+| \`<Callout tone? title?>\`, \`<Tag tone?>\`, \`<Meter value of label />\` | a note in the flow (24); a status as a word; how far along |
 | \`toast(text, { error? })\` | a short word after an action |
-| \`when.short(t)\`, \`when.day(t)\`, \`when.full(t)\` | every date and time. Never format one yourself |
+| \`when.short(t)\`, \`when.day(t)\`, \`when.ymd()\`; \`num.count(x)\`, \`num.money(x, "EUR")\` | every date and time; every number and amount (\`num\`: 24). Never format one yourself |
 
-These are the ones most applets need. Every part (\`Drawer\`, \`Fields\`, \`Table\`, \`Days\`, \`Search\`, \`Write\`, \`Note\`,
-\`Attachments\`, \`Gallery\`, \`Player\`, \`useSettings\` and the rest), with its props: ${links.parts}. A part or prop
-that isn't there doesn't exist; don't guess.
+These are the ones most applets need. Every part and call (\`Fields\`, \`Table\`, \`Days\`, \`Search\`, \`Write\`, \`Note\`,
+\`Choice\`, \`Switch\`, \`ChipGroup\`, \`Icon\`, \`Attachments\`, \`useSettings\` and the rest), with its props, its level and
+an example, the layout classes, and the eight screens: ${links.parts}. A part or prop that isn't there doesn't exist;
+don't guess.
 
 ## Your own parts, and big applets
 
@@ -502,9 +594,9 @@ update-record {
 
 ## More
 
-- Every part, with when to use it, its props and an example: ${links.parts}. Three whole applets (a practice desk
-  with KPI strip, spotlight and split-pane; a daily rhythm tracker with SVG progress ring and 7-day cadence grid; a
-  minimal task list): ${links.examples}.
+- Every part, with when to use it, its props and an example, and eight whole screens: ${links.parts}. Three whole
+  applets (a client practice desk on \`Split\`, \`Facts\` and a \`Timeline\`; a habit tracker with a \`Lead\`, a \`Ring\`
+  and \`Days\`; a minimal task list): ${links.examples}.
 - \`opens: [{ "type": "task", "path": "Tasks/" }]\`: records the applet adds in that folder get that type, and
   one tapped elsewhere in the app opens in this applet. The card says both.
 - Asks of the app (\`app\`: \`open\`, \`links\`, \`save\`, \`attach\`, \`storage\`), several screens, search,
@@ -515,63 +607,42 @@ update-record {
 }
 
 /** The recipe as the \`docs\` tool serves it: its companions are docs topics. */
-export const DOCS_APPLET_LINKS: AppletLinks = { parts: `\`docs {topic: "${BUILD_TOPICS.parts}"}\``, examples: `\`docs {topic: "${BUILD_TOPICS.examples}"}\`` };
+export const DOCS_APPLET_LINKS: AppletLinks = {
+  parts: `\`docs {topic: "${BUILD_TOPICS.parts}"}\``,
+  examples: `\`docs {topic: "${BUILD_TOPICS.examples}"}\``,
+  screens: `\`docs {topic: "${BUILD_TOPICS.parts}#screens"}\``,
+};
 /** The applet recipe as the \`docs\` tool serves it. */
 export const APPLET_RECIPE = appletRecipe(DOCS_APPLET_LINKS);
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Three worked examples (T-476; craft examples T-685): whole applets to copy from, leading with high-craft
-// responsive layouts (Practice Desk and Rhythm Grid) plus the minimal bare-list Tasks shape. Each is checked by the
-// app's own checker with no finding (\`npx vite-node scripts/check-applet.ts … --strict\` in ParachuteComputer/parachute)
-// and verified in the live Parachute shell across Light, Dark, and Daylight; the contract suite writes each through the
-// door with no warning.
+// Three worked examples (T-476; T-685; rebuilt on Kit v2.5 for T-1256): whole applets to copy from, two of them the
+// app's own archetypes (docs/SCREENS.md: Record and Tracker) with a vault behind them, and the minimal Tasks shape. Each
+// is checked by the app's own checker with no finding and nothing from its leave-out list
+// (`npx vite-node scripts/check-applet.ts … --strict --craft` in ParachuteComputer/parachute) and type-checks against
+// its applets/parachute.d.ts; the contract suite writes each through the door with no warning.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** Practice Desk: `<Page wide>` with focal `<Page aside>` drawer creation, compact 3-up KPI strip, spotlight callout,
- *  and desktop master-detail split-pane collapsing to a phone `<Drawer>`. */
+/** Practice Desk, the Record archetype: a `StatGrid` of the practice, a `Split` of clients and the one open (its
+ *  `Facts`, its note and a `Timeline` of its sessions), one primary action opening a `Drawer`. Level 25. */
 export const PRACTICE_DESK_EXAMPLE_CODE = `import { useEffect, useState } from "react";
-import { Button, Drawer, Empty, Fields, Loading, Note, Page, Problem, ready, Search, Tag, toast, vault, when, Write } from "parachute";
+import { Button, Drawer, Empty, Facts, Fields, List, Loading, Note, Page, Problem, ready, Section, Split, StatGrid, Timeline, toast, vault, when, Write } from "parachute";
 
-type Client = { id: string; path: string; updatedAt: string | null; body?: string; fields?: { status?: string; focus?: string; nextSession?: string } };
+type Client = { id: string; path: string; updatedAt: string | null; body?: string; fields?: { status?: string; focus?: string } };
 type Session = { id: string; path: string; updatedAt: string | null; body?: string; fields?: { client?: string; date?: string; status?: string; followUp?: string; followUpDone?: boolean } };
 
-const titleOf = (p: string, prefix: string) => p.replace(prefix, "");
-const today = () => when.stamp(Date.now()).slice(0, 10);
-const initials = (s: string) => s.split(/\\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]?.toUpperCase() ?? "").join("") || "?";
-
-const CSS = \`
-.pd-wrap { display: grid; gap: var(--s4); }
-.pd-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s3); }
-.pd-kpi { display: grid; gap: var(--s1); padding: var(--s3) var(--s4); background: var(--surface); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
-.pd-kpi-l { display: flex; justify-content: space-between; align-items: center; font: 600 var(--fs-label)/1.2 var(--sans); color: var(--ink-muted); }
-.pd-kpi-v { font: 600 var(--fs-title)/1.05 var(--display); color: var(--ink); font-variant-numeric: tabular-nums; }
-.pd-spot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s4); background: var(--accent-fill); border: var(--border-w) solid var(--card-border); border-left: 4px solid var(--accent-solid); border-radius: var(--radius-card); }
-.pd-split { display: grid; grid-template-columns: minmax(280px, 350px) minmax(0, 1fr); gap: var(--s5); align-items: start; }
-.pd-rail { display: grid; gap: var(--s2); min-width: 0; }
-.pd-pane { display: grid; gap: var(--s4); padding: var(--s5); background: var(--surface); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); min-width: 0; }
-.pd-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: var(--s3); min-height: 52px; padding: var(--s3); background: var(--surface); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); cursor: pointer; }
-.pd-row-on { background: var(--current-bg); border-color: var(--accent-solid); color: var(--current-ink); }
-.pd-av { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: var(--radius-pill); background: var(--fill); border: var(--border-w) solid var(--line-strong); font: 600 var(--fs-label)/1 var(--sans); color: var(--ink); }
-.pd-row-on .pd-av { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
-:root[data-daylight="true"] .pd-row-on .pd-av { background: var(--current-ink); border-color: var(--current-ink); color: var(--current-bg); }
-.pd-name { font: 600 var(--fs-body)/1.3 var(--sans); display: block; }
-.pd-sub { font: 400 var(--fs-small)/1.3 var(--sans); color: var(--ink-muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pd-row-on .pd-sub { color: inherit; }
-.pd-note { padding: var(--s3) var(--s4); background: var(--ground); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); font: 400 var(--fs-body)/1.55 var(--serif); }
-.pd-desk { display: grid; }
-@media (max-width: 860px) { .pd-split { grid-template-columns: minmax(0, 1fr); } .pd-desk { display: none; } }
-@media (max-width: 640px) { .pd-kpi { padding: var(--s2) var(--s3); } .pd-kpi-v { font-size: var(--fs-head); } .pa-search, .pa-button { min-height: 44px; } }
-\`;
+const nameOf = (path: string) => path.replace("Clients/", "");
+// a session names its client as written: "alice" is Alice's
+const same = (a: unknown, b: string) => typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+const wordsOf = (body?: string) => (body ?? "").replace(/^#\\s+[^\\n]+\\n+/, "").trim();
 
 export default function PracticeDesk() {
   const [clients, setClients] = useState<Client[] | null>(null);
-  const [sessions, setSessions] = useState<Session[] | null>(null);
-  const [err, setErr] = useState<unknown>(null);
-  const [q, setQ] = useState("");
-  const [selId, setSelId] = useState<string | null>(null);
-  const [mobOpen, setMobOpen] = useState(false);
-  const [logOpen, setLogOpen] = useState(false);
-  const [draft, setDraft] = useState({ client: "", date: today(), followUp: "", notes: "" });
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [logging, setLogging] = useState(false);
+  const [draft, setDraft] = useState({ client: "", date: when.ymd(), followUp: "", notes: "" });
 
   const load = async () => {
     try {
@@ -579,228 +650,184 @@ export default function PracticeDesk() {
         vault.queryRecords({ pathPrefix: "Clients/", includeFields: true, includeBody: true, limit: 50 }),
         vault.queryRecords({ pathPrefix: "Sessions/", includeFields: true, includeBody: true, limit: 50 }),
       ]);
-      const list = (c as Client[]).sort((a, b) => a.path.localeCompare(b.path));
-      setClients(list);
+      setClients((c as Client[]).sort((a, b) => a.path.localeCompare(b.path)));
       setSessions(s as Session[]);
-      setSelId((p) => p ?? list[0]?.id ?? null);
-      setErr(null);
-    } catch (e) { setErr(e); }
+      setError(null);
+    } catch (e) { setError(e); }
   };
   useEffect(() => { ready().then(load); }, []);
 
-  const saveSession = async () => {
-    const who = draft.client;
-    if (!who) return;
+  const logFor = (client: string) => { setDraft({ client, date: when.ymd(), followUp: "", notes: "" }); setLogging(true); };
+  const save = async () => {
+    if (!draft.client) { toast("Pick the client first", { error: true }); return; }
     try {
       await vault.createRecord({
-        path: \`Sessions/\${draft.date} \${who} \${when.path(Date.now(), true).slice(11)}\`,
-        body: \`# \${who} — \${draft.date}\\n\\n\${draft.notes.trim() || "Session logged."}\\n\`,
-        fields: { client: who, date: draft.date, status: "completed", followUp: draft.followUp.trim(), followUpDone: false },
+        path: \`Sessions/\${draft.date} \${draft.client} \${when.path(Date.now(), true).slice(11)}\`,
+        body: \`# \${draft.client}, \${draft.date}\\n\\n\${draft.notes.trim() || "Session logged."}\\n\`,
+        fields: { client: draft.client, date: draft.date, status: "done", followUp: draft.followUp.trim(), followUpDone: false },
       });
-      toast(\`Logged session for \${who}\`);
-      setLogOpen(false);
-      setDraft({ client: who, date: today(), followUp: "", notes: "" });
+      toast(\`Logged a session with \${draft.client}\`);
+      setLogging(false);
       await load();
-    } catch { toast("Couldn't save session", { error: true }); }
+    } catch { toast("Couldn't save the session", { error: true }); }
   };
 
-  if (err) return <Page title="Practice Desk"><Problem error={err} onRetry={load}>Couldn't read practice notes.</Problem></Page>;
-  if (!clients || !sessions) return <Page title="Practice Desk"><Loading>Opening desk…</Loading></Page>;
+  if (error) return <Page title="Practice Desk"><Problem error={error} onRetry={load}>Couldn't read your clients.</Problem></Page>;
+  if (!clients) return <Page title="Practice Desk"><Loading /></Page>;
 
-  const sorted = [...sessions].sort((a, b) => (b.fields?.date ?? "").localeCompare(a.fields?.date ?? ""));
-  const nextUp = sessions.filter((s) => s.fields?.status === "upcoming" && (s.fields?.date ?? "") >= today())
-    .sort((a, b) => (a.fields?.date ?? "").localeCompare(b.fields?.date ?? ""))[0];
-  const openFu = sorted.filter((s) => s.fields?.followUp && !s.fields?.followUpDone);
-  const shown = clients.filter((c) => !q.trim() || \`\${c.path} \${c.fields?.focus ?? ""}\`.toLowerCase().includes(q.toLowerCase()));
-  const sel = clients.find((c) => c.id === selId) ?? clients[0] ?? null;
-  const selName = sel ? titleOf(sel.path, "Clients/") : "";
-  const selSessions = sorted.filter((s) => (s.fields?.client ?? "").toLowerCase() === selName.toLowerCase());
-  const dossier = sel ? (
-    <>
-      <div><span className="pd-name">{selName}</span><span className="pd-sub">{sel.fields?.focus}</span></div>
-      {selSessions.slice(0, 3).map((s) => (
-        <article key={s.id} className="pd-note">
-          <span className="pd-kpi-l">{s.fields?.date ? when.date(s.fields.date) : ""}</span>
-          <p>{(s.body ?? "").replace(/^#\\s+[^\\n]+\\n+/, "").trim()}</p>
-        </article>
-      ))}
-      {sel.body && <Note body={sel.body.replace(/^#\\s+[^\\n]+\\n+/, "")} path={sel.path} />}
-    </>
-  ) : null;
+  const today = when.ymd();
+  const newest = [...sessions].sort((a, b) => (b.fields?.date ?? "").localeCompare(a.fields?.date ?? ""));
+  const upcoming = newest.filter((s) => s.fields?.status === "upcoming" && (s.fields?.date ?? "") >= today).reverse();
+  const followUps = newest.filter((s) => s.fields?.followUp && !s.fields?.followUpDone);
+  const client = clients.find((c) => c.id === open);
+  const name = client ? nameOf(client.path) : "";
+  const theirs = newest.filter((s) => same(s.fields?.client, name));
+  const next = upcoming.find((s) => same(s.fields?.client, name));
 
   return (
-    <Page title="Practice Desk" kicker={when.date(new Date())} wide onRefresh={load} aside={<Button kind="primary" onClick={() => { setDraft((d) => ({ ...d, client: selName })); setLogOpen(true); }}>Log session</Button>}>
-      <style>{CSS}</style>
-      <div className="pd-wrap">
-        <div className="pd-kpis">
-          <div className="pd-kpi"><span className="pd-kpi-l">Active clients</span><span className="pd-kpi-v">{clients.filter((c) => (c.fields?.status ?? "active") === "active").length}</span></div>
-          <div className="pd-kpi"><span className="pd-kpi-l">Sessions</span><span className="pd-kpi-v">{sessions.length}</span></div>
-          <div className="pd-kpi"><span className="pd-kpi-l">Open follow-ups</span><span className="pd-kpi-v">{openFu.length}</span></div>
-        </div>
-        {nextUp && (
-          <section className="pd-spot" aria-label="Next session">
-            <div>
-              <span className="pd-kpi-l">Up next · {nextUp.fields?.date ? when.day(nextUp.fields.date) : "Scheduled"}</span>
-              <span className="pd-name">{nextUp.fields?.client}</span>
-              <span className="pd-sub">{nextUp.fields?.followUp || "Review previous session notes"}</span>
-            </div>
-            <Button kind="primary" small onClick={() => { setDraft((d) => ({ ...d, client: nextUp.fields?.client || selName })); setLogOpen(true); }}>Prep &amp; log</Button>
-          </section>
-        )}
-        <div className="pd-split">
-          <div className="pd-rail">
-            <Search label="Filter clients" placeholder="Search clients…" live={150} value={q} onChange={setQ} onSearch={setQ} />
-            {shown.length === 0 ? <Empty>No matching clients.</Empty> : shown.map((c) => {
-              const name = titleOf(c.path, "Clients/");
-              const on = sel?.id === c.id;
-              return (
-                <div key={c.id} role="button" tabIndex={0} aria-current={on ? "true" : undefined} className={\`pd-row\${on ? " pd-row-on" : ""}\`}
-                  onClick={() => { setSelId(c.id); if (window.innerWidth <= 860) setMobOpen(true); }}
-                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelId(c.id); if (window.innerWidth <= 860) setMobOpen(true); } }}>
-                  <span className="pd-av">{initials(name)}</span>
-                  <div><span className="pd-name">{name}</span><span className="pd-sub">{c.fields?.focus ?? "Coaching"}</span></div>
-                  <Tag>{c.fields?.status ?? "active"}</Tag>
-                </div>
-              );
-            })}
-          </div>
-          <section className="pd-pane pd-desk" aria-label="Client dossier">{dossier ?? <Empty>Select a client.</Empty>}</section>
-        </div>
-      </div>
-      <Drawer open={mobOpen && !!sel} onClose={() => setMobOpen(false)} title={selName}><div className="pd-wrap">{dossier}</div></Drawer>
-      <Drawer open={logOpen} onClose={() => setLogOpen(false)} title="Log session">
-        <Fields label="Session" onSave={(k, v) => setDraft((d) => ({ ...d, [k]: v }))} fields={[
-          { name: "client", label: "Client", kind: "choice", choices: clients.map((c) => titleOf(c.path, "Clients/")), value: draft.client },
+    <Page title="Practice Desk" wide onRefresh={load} aside={<Button kind="primary" icon="plus" onClick={() => logFor(name)}>Log a session</Button>}>
+      <StatGrid label="Your practice" items={[
+        { key: "active", label: "Active clients", value: clients.filter((c) => (c.fields?.status ?? "active") === "active").length, icon: "users" },
+        { key: "next", label: "Next session", value: upcoming[0]?.fields?.date ? when.until(upcoming[0].fields.date) : "None booked", delta: upcoming[0]?.fields?.client, icon: "calendar" },
+        { key: "follow", label: "Open follow-ups", value: followUps.length, tone: followUps.length ? "warning" : undefined, icon: "flag" },
+      ]} />
+      <Split open={!!client} onBack={() => setOpen(null)} backLabel="Clients"
+        empty={<Empty icon="user" title="Pick a client" action={{ label: "Log a session", onPress: () => logFor("") }}>Their notes, facts and sessions open here.</Empty>}
+        list={clients.length
+          ? <List label="Clients" rows={clients.map((c) => ({ key: c.id, title: nameOf(c.path), meta: c.fields?.focus, current: c.id === open, onPress: () => setOpen(c.id) }))} />
+          : <Empty icon="user" title="No clients yet" action={{ label: "Log a session", onPress: () => logFor("") }}>A note in Clients/ for each person you work with shows here.</Empty>}
+        detail={client && (
+          <>
+            <Section title={name} note={client.fields?.focus} aside={<Button small icon="plus" onClick={() => logFor(name)}>Log</Button>}>
+              <Facts columns={3} items={[
+                { label: "Status", value: client.fields?.status ?? "active", icon: "user" },
+                { label: "Next session", value: next?.fields?.date ? when.until(next.fields.date) : "None booked", icon: "calendar" },
+                { label: "Sessions", value: theirs.length, icon: "clock" },
+              ]} />
+              {wordsOf(client.body) ? <Note path={client.path} body={wordsOf(client.body)} /> : null}
+            </Section>
+            <Section title="Sessions" note="Newest first">
+              {theirs.length
+                ? <Timeline label={\`Sessions with \${name}\`} items={theirs.map((s) => ({
+                    key: s.id, at: s.fields?.date ?? s.updatedAt ?? "",
+                    title: s.fields?.status === "upcoming" ? "Booked" : "Session",
+                    meta: s.fields?.followUp ? \`Follow up: \${s.fields.followUp}\` : undefined,
+                    body: wordsOf(s.body) || undefined,
+                    icon: s.fields?.status === "upcoming" ? "calendar" : "check-circle",
+                  }))} />
+                : <Empty title="No sessions yet" action={{ label: "Log the first", onPress: () => logFor(name) }}>Each session you log shows here.</Empty>}
+            </Section>
+          </>
+        )} />
+      <Drawer open={logging} onClose={() => setLogging(false)} title="Log a session">
+        <Fields label="Session" onSave={(k, v) => setDraft((d) => ({ ...d, [k]: String(v ?? "") }))} fields={[
+          { name: "client", label: "Client", kind: "choice", choices: clients.map((c) => nameOf(c.path)), value: draft.client },
           { name: "date", label: "Date", kind: "date", value: draft.date },
           { name: "followUp", label: "Follow-up", kind: "text", value: draft.followUp },
         ]} />
-        <Write label="Notes" labelled value={draft.notes} onChange={(notes) => setDraft((d) => ({ ...d, notes }))} onSend={saveSession} send="Save session" />
+        <Write label="Notes" labelled value={draft.notes} onChange={(notes) => setDraft((d) => ({ ...d, notes }))} onSend={save} send="Save session" />
       </Drawer>
     </Page>
   );
 }
 `;
 
-/** Rhythm Grid: Daylight-proof inline SVG progress ring, flat `doneDays: string[]` persistence, 7-day cadence grid,
- *  `<Page aside>` drawer creation, and 2-column desktop reflection composer. */
+/** Rhythm Grid, the Tracker archetype: a `Lead` with a `Ring` for today, the habits as rows to tick, four weeks of
+ *  `Days`, a check-in in a `Section`; ticked days kept as one flat list field. Level 24. */
 export const RHYTHM_GRID_EXAMPLE_CODE = `import { useEffect, useState } from "react";
-import { Button, Choice, Drawer, Empty, Field, Loading, Page, Problem, ready, toast, vault, when, Write } from "parachute";
+import { Button, Choice, Days, Drawer, Empty, Field, Lead, List, Loading, Page, Problem, ready, Ring, Section, toast, vault, when, Write } from "parachute";
 
 type Habit = { id: string; path: string; updatedAt: string | null; fields?: { doneDays?: string[]; cue?: string } };
+type Energy = "low" | "steady" | "bright";
 const DAY_MS = 86_400_000;
-const todayKey = () => when.stamp(Date.now()).slice(0, 10);
-const last7 = () => Array.from({ length: 7 }, (_, i) => {
-  // from today's noon, so a daylight-saving hour never lands two columns on one date
-  const key = when.stamp((when.parse(todayKey())?.getTime() ?? Date.now()) + DAY_MS / 2 - (6 - i) * DAY_MS).slice(0, 10);
-  return { key, short: i === 6 ? "Now" : when.date(key).slice(0, 2) };
-});
-
-function Ring({ done, total }: { done: number; total: number }) {
-  const r = 26, c = 2 * Math.PI * r, dash = total > 0 ? c * Math.min(1, done / total) : 0;
-  return (
-    <svg width="68" height="68" viewBox="0 0 68 68" role="img" aria-label={\`\${done} of \${total} complete today\`}>
-      <circle cx="34" cy="34" r={r} fill="none" stroke="var(--line)" strokeWidth="2" />
-      <circle cx="34" cy="34" r={r} fill="none" stroke="var(--accent-solid)" strokeWidth="6" strokeLinecap="round" strokeDasharray={\`\${dash} \${c}\`} transform="rotate(-90 34 34)" />
-      <text x="34" y="38" textAnchor="middle" fill="var(--ink)" fontFamily="var(--display)" fontWeight="600" fontSize="var(--fs-lead)">{done}/{total}</text>
-    </svg>
-  );
-}
-
-const CSS = \`
-.rg-wrap { display: grid; gap: var(--s4); }
-.rg-hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s4); padding: var(--s4); background: var(--surface); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
-.rg-hero-l { display: flex; align-items: center; gap: var(--s4); }
-.rg-h2 { margin: 0; font: 600 var(--fs-head)/1.2 var(--display); color: var(--ink); }
-.rg-sub { margin: var(--s1) 0 0; font: 400 var(--fs-small)/1.35 var(--sans); color: var(--ink-muted); }
-.rg-cols { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr); gap: var(--s5); align-items: start; }
-.rg-card { display: grid; gap: var(--s2); padding: var(--s4); background: var(--surface); border: var(--border-w) solid var(--card-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
-.rg-hdr { display: flex; justify-content: space-between; padding-bottom: var(--s2); border-bottom: var(--divider-w) solid var(--line); font: 600 var(--fs-label)/1.2 var(--sans); color: var(--ink-muted); }
-.rg-days { display: grid; grid-template-columns: repeat(7, 20px); gap: var(--s1); padding-right: var(--s2); text-align: center; }
-.rg-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s3); min-height: 48px; padding: var(--s2); border-radius: var(--radius-control); cursor: pointer; }
-.rg-dot { width: 18px; height: 18px; border-radius: var(--radius-control); border: var(--border-w) solid var(--line-strong); background: var(--fill); display: inline-grid; place-items: center; }
-.rg-dot-on { background: var(--accent-solid); border-color: var(--accent-solid); }
-.rg-dot-in { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--on-accent); }
-@media (max-width: 860px) { .rg-cols { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 640px) { .rg-hdr .rg-days, .rg-days > :not(:last-child) { display: none; } .rg-days { grid-template-columns: 20px; padding-right: 0; } .pa-button, .pa-seg > button { min-height: 44px; } }
-\`;
+const nameOf = (path: string) => path.replace("Habits/", "");
+// the ticked days, or none when the field holds something else (a field written by hand)
+const daysOf = (h: Habit) => (Array.isArray(h.fields?.doneDays) ? h.fields.doneDays : []);
+// the last n days as keys, oldest first: from today's noon, so a daylight-saving hour never lands two on one date
+const lastDays = (n: number) => {
+  const noon = (when.parse(when.ymd())?.getTime() ?? Date.now()) + DAY_MS / 2;
+  return Array.from({ length: n }, (_, i) => when.ymd(noon - (n - 1 - i) * DAY_MS));
+};
+// days in a row ticked, up to today (or yesterday, while today is still open)
+const streakOf = (done: Set<string>) => {
+  const days = lastDays(366).reverse();
+  let n = 0;
+  for (const day of done.has(days[0]!) ? days : days.slice(1)) { if (!done.has(day)) break; n++; }
+  return n;
+};
 
 export default function RhythmGrid() {
   const [habits, setHabits] = useState<Habit[] | null>(null);
-  const [err, setErr] = useState<unknown>(null);
-  const [energy, setEnergy] = useState<"low" | "steady" | "bright">("steady");
-  const [note, setNote] = useState("");
-  const [addOpen, setAddOpen] = useState(false);
-  const days = last7();
-  const today = todayKey();
+  const [error, setError] = useState<unknown>(null);
+  const [adding, setAdding] = useState(false);
+  const [energy, setEnergy] = useState<Energy>("steady");
+  const [line, setLine] = useState("");
+  const today = when.ymd();
 
-  const load = () => vault.queryRecords({ pathPrefix: "Habits/", includeFields: true, limit: 50 }).then((r) => { setHabits(r as Habit[]); setErr(null); }, setErr);
+  const load = () => vault.queryRecords({ pathPrefix: "Habits/", includeFields: true, limit: 50 }).then((r) => { setHabits(r as Habit[]); setError(null); }, setError);
   useEffect(() => { ready().then(load); }, []);
 
   const toggle = async (h: Habit) => {
     if (!h.updatedAt) return;
-    const prev = Array.isArray(h.fields?.doneDays) ? h.fields.doneDays : [];
-    const on = !prev.includes(today);
-    // a field's list holds 100 at most: keep the last 60 days
-    const doneDays = on ? [...prev, today].slice(-60) : prev.filter((d) => d !== today);
+    const was = daysOf(h);
+    const on = !was.includes(today);
+    // a field's list holds 400 at most: keep the last year
+    const doneDays = on ? [...was, today].slice(-366) : was.filter((d) => d !== today);
     try {
       const saved: Habit = await vault.updateRecord(h.id, { if_updated_at: h.updatedAt, fields: { doneDays } });
       setHabits((all) => all?.map((x) => (x.id === saved.id ? saved : x)) ?? all);
-      toast(on ? "Checked off" : "Unchecked");
-    } catch { toast("Couldn't update habit: pull to refresh", { error: true }); }
+    } catch { toast("Not saved: it changed somewhere else. Pull to read again.", { error: true }); }
   };
-
   const add = async (name: string) => {
     if (!name.trim()) return;
     try {
-      await vault.createRecord({ path: \`Habits/\${name.trim()}\`, body: \`# \${name.trim()}\\n\`, fields: { doneDays: [], cue: "Daily rhythm" } });
+      await vault.createRecord({ path: \`Habits/\${name.trim()}\`, body: "", fields: { doneDays: [] } });
       toast(\`Added \${name.trim()}\`);
-      setAddOpen(false);
+      setAdding(false);
       await load();
-    } catch { toast("Couldn't add habit", { error: true }); }
+    } catch { toast("Not added: is there one by that name?", { error: true }); }
   };
-
-  const keepNote = async () => {
-    if (!note.trim()) return;
+  const checkIn = async () => {
+    if (!line.trim()) return;
     try {
-      await vault.createRecord({ path: \`Checkins/\${today} \${when.path(Date.now(), true).slice(11)}\`, body: \`# Reflection\\n\\n\${note.trim()}\\n\`, fields: { date: today, energy } });
-      setNote("");
-      toast("Reflection kept");
-    } catch { toast("Couldn't save reflection", { error: true }); }
+      await vault.createRecord({ path: \`Checkins/\${when.path(Date.now(), true)}\`, body: line.trim(), fields: { date: today, energy } });
+      setLine("");
+      toast("Kept");
+    } catch { toast("Couldn't keep it", { error: true }); }
   };
 
-  if (err) return <Page title="Rhythm Grid"><Problem error={err} onRetry={load}>Couldn't read habits.</Problem></Page>;
-  if (!habits) return <Page title="Rhythm Grid"><Loading>Loading rhythm…</Loading></Page>;
+  if (error) return <Page title="Rhythm"><Problem error={error} onRetry={load}>Couldn't read your habits.</Problem></Page>;
+  if (!habits) return <Page title="Rhythm"><Loading /></Page>;
 
-  const done = habits.filter((h) => (h.fields?.doneDays ?? []).includes(today)).length;
+  const done = habits.filter((h) => daysOf(h).includes(today)).length;
+  const counts = lastDays(28).map((day) => habits.filter((h) => daysOf(h).includes(day)).length);
   return (
-    <Page title="Rhythm Grid" kicker={when.date(new Date())} wide onRefresh={load} aside={<Button kind="primary" onClick={() => setAddOpen(true)}>Add habit</Button>}>
-      <style>{CSS}</style>
-      <div className="rg-wrap">
-        <section className="rg-hero">
-          <div className="rg-hero-l"><Ring done={done} total={habits.length} /><div><h2 className="rg-h2">{done} of {habits.length} done today</h2><p className="rg-sub">Tap any row to toggle today.</p></div></div>
-        </section>
-        <div className="rg-cols">
-          <section className="rg-card" aria-label="Habits">
-            <div className="rg-hdr"><span>HABITS</span><div className="rg-days">{days.map((d) => <span key={d.key}>{d.short}</span>)}</div></div>
-            {habits.length === 0 ? <Empty>Add your first habit above.</Empty> : habits.map((h) => {
-              const set = new Set(h.fields?.doneDays ?? []);
-              return (
-                <div key={h.id} role="button" tabIndex={0} aria-pressed={set.has(today)} className="rg-row"
-                  onClick={() => toggle(h)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(h); } }}>
-                  <div><div>{h.path.replace("Habits/", "")}</div><div className="rg-sub">{h.fields?.cue ?? ""}</div></div>
-                  <div className="rg-days">{days.map((d) => <span key={d.key} className={\`rg-dot\${set.has(d.key) ? " rg-dot-on" : ""}\`}>{set.has(d.key) && <span className="rg-dot-in" />}</span>)}</div>
-                </div>
-              );
-            })}
-          </section>
-          <section className="rg-card" aria-label="Check-in">
-            <h2 className="rg-h2">Quick check-in</h2>
-            <Choice label="Energy" value={energy} onChange={setEnergy} options={[{ value: "low", label: "Low" }, { value: "steady", label: "Steady" }, { value: "bright", label: "Bright" }]} />
-            <Write label="Reflection" labelled placeholder="One sentence from today…" value={note} onChange={setNote} onSend={keepNote} send="Keep" />
-          </section>
-        </div>
-      </div>
-      <Drawer open={addOpen} onClose={() => setAddOpen(false)} title="Add habit"><Field label="Habit name" placeholder="e.g. Morning walk" action="Add" onAction={add} /></Drawer>
+    <Page title="Rhythm" onRefresh={load}>
+      <Lead kicker={when.date(Date.now())} title="Done today" value={\`\${done} of \${habits.length}\`} note="A tick keeps a streak going."
+        media={<Ring value={done} of={habits.length} label={\`Today: \${done} of \${habits.length} habits done\`}><span className="pa-t-head">{done}</span></Ring>} />
+      <Section title="Habits" aside={habits.length ? <Button small icon="plus" onClick={() => setAdding(true)}>Add</Button> : null}>
+        {habits.length
+          ? <List label="Today's habits" hideLabel rows={habits.map((h) => {
+              const days = new Set(daysOf(h));
+              const streak = streakOf(days);
+              return { key: h.id, title: nameOf(h.path), meta: streak > 1 ? \`\${streak}-day streak\` : h.fields?.cue, check: days.has(today), done: days.has(today), onPress: () => toggle(h) };
+            })} />
+          : <Empty icon="check-circle" title="No habits yet" action={{ label: "Add a habit", onPress: () => setAdding(true) }}>Each habit gets a tick a day, and a streak.</Empty>}
+      </Section>
+      <Section title="Last four weeks" note="A tile a day, deeper for more done">
+        <Days label="Habits done a day" counts={counts} />
+      </Section>
+      <Section title="Check in">
+        <Choice label="Energy" value={energy} onChange={setEnergy} options={[
+          { value: "low", label: "Low", says: "A slow day: one habit is enough." },
+          { value: "steady", label: "Steady", says: "An ordinary day." },
+          { value: "bright", label: "Bright", says: "A good day to start something." },
+        ]} />
+        <Write label="A line about today" labelled placeholder="What stood out?" value={line} onChange={setLine} onSend={checkIn} send="Keep" />
+      </Section>
+      <Drawer open={adding} onClose={() => setAdding(false)} title="Add a habit">
+        <Field label="Habit" placeholder="Morning walk" action="Add" onAction={add} />
+      </Drawer>
     </Page>
   );
 }
@@ -815,7 +842,7 @@ export const PRACTICE_DESK_EXAMPLE = {
     slug: "practice-desk",
     name: "Practice Desk",
     glyph: "✦",
-    note: "clients, upcoming session prep, and quick session logging",
+    note: "clients, their sessions and what to follow up, a tap to log one",
     access: [
       {
         vault: "here",
@@ -829,7 +856,7 @@ export const PRACTICE_DESK_EXAMPLE = {
       { type: "client", path: "Clients/" },
       { type: "session", path: "Sessions/" },
     ],
-    needs: 12,
+    needs: 25,
   },
   body: PRACTICE_DESK_EXAMPLE_CODE,
 } as const;
@@ -843,7 +870,7 @@ export const RHYTHM_GRID_EXAMPLE = {
     slug: "rhythm-grid",
     name: "Rhythm Grid",
     glyph: "☼",
-    note: "daily habits with a 7-day cadence strip and quick reflection",
+    note: "today's habits, a tick each, four weeks at a glance and a line to check in",
     access: [
       {
         vault: "here",
@@ -857,7 +884,7 @@ export const RHYTHM_GRID_EXAMPLE = {
       { type: "habit", path: "Habits/" },
       { type: "checkin", path: "Checkins/" },
     ],
-    needs: 12,
+    needs: 24,
   },
   body: RHYTHM_GRID_EXAMPLE_CODE,
 } as const;
@@ -865,14 +892,14 @@ export const RHYTHM_GRID_EXAMPLE = {
 /** The examples an AI is handed, in order: what each shows, its record, its code. */
 export const APPLET_EXAMPLES_LIST = [
   {
-    title: "Client practice desk (KPI strip, spotlight & split-pane)",
-    shows: "`<Page wide>` with focal `<Button kind=\"primary\">` in `aside`, a compact 3-up KPI strip with `tabular-nums`, an \"Up next\" spotlight callout, a responsive desktop master-detail split-pane collapsing to a phone `<Drawer>`, Literata serif session excerpts, Daylight-safe token styling, and flat-field `vault.createRecord`.",
+    title: "A client practice desk (the Record screen)",
+    shows: "`Page wide` with one primary action in `aside` opening a `Drawer` to log a session (`Fields` and `Write`); a `StatGrid` of the practice; a `Split` of clients beside the one open, as its `Facts`, its note (`Note`) and a `Timeline` of its sessions in `Section`s; `Empty` with a title and an action; dates with `when.ymd` and `when.until`. It uses `Timeline`, so its record says `\"needs\": 25`.",
     record: PRACTICE_DESK_EXAMPLE,
     code: PRACTICE_DESK_EXAMPLE_CODE,
   },
   {
-    title: "Daily rhythm (SVG progress ring, 7-day cadence grid & check-in)",
-    shows: "a Daylight-proof inline SVG progress ring (`strokeWidth=\"2\"` track vs `strokeWidth=\"6\"` active arc), flat `doneDays: string[]` persistence respecting `fieldsOf()`, a 7-day habit cadence grid using `when.stamp().slice(0, 10)` and `when.date().slice(0, 2)`, `<Page aside>` drawer creation, and a 2-column desktop reflection composer (`Choice` + `Write`).",
+    title: "A habit tracker (the Tracker screen)",
+    shows: "a `Lead` with a `Ring` for today, the habits as `List` rows with `check` and `done` and a streak, four weeks of `Days`, and a check-in (`Choice` and `Write`) in `Section`s; the ticked days kept as one flat list field (`doneDays`, the last year) keyed by `when.ymd()`. Its parts are level 24 (`\"needs\": 24`).",
     record: RHYTHM_GRID_EXAMPLE,
     code: RHYTHM_GRID_EXAMPLE_CODE,
   },
@@ -898,7 +925,8 @@ create-record ${JSON.stringify({ ...e.record, body: "<the code below, as one str
 ${e.code}\`\`\`
 `;
   return `Three whole applets, each a record the Parachute app runs as written. Copy the nearest one and change it: the
-folder, the fields (use the vault's own: \`list-types\`), the words. Every part they use, and the rest: ${links.parts}.
+folder, the fields (use the vault's own: \`list-types\`), the words. Every part they use, and the rest, with eight whole
+screens to start from (a dashboard, a board, a collection, a feed, a planner, a form and these two): ${links.parts}.
 
 ${APPLET_EXAMPLES_LIST.map(one).join("\n")}`;
 }
@@ -937,6 +965,7 @@ create-record {
 | Key | Values |
 |---|---|
 | \`look\` | \`"paper"\` or \`"ink"\`, the two base looks |
+| \`palette\` | optional: \`"studio"\` (with \`look: "ink"\`), \`"gallery"\` or \`"broadsheet"\` (with \`look: "paper"\`), three more of the app's Looks |
 | \`scheme\` | \`"system"\`, \`"light"\`, or \`"dark"\` |
 | \`accent\` | a preset (\`terracotta\`, \`slate\`, \`sage\`, \`plum\`, \`ochre\`, \`graphite\`) or a hex colour (\`"#2f5470"\`) |
 | \`corners\` | \`"sharp"\`, \`"soft"\`, or \`"round"\` |
@@ -945,6 +974,7 @@ create-record {
 | \`daylight\` | \`true\` or \`false\` (high-contrast monochrome mode for e-ink and bright sun; drops colour overrides) |
 | \`fonts\` | \`{ serif?, sans?, mono?, display? }\` — family names the device has, or the app's own Fraunces, Literata and Instrument Sans. Never \`url()\` or \`var()\`; a theme fetches no external fonts. |
 | \`colors\` / \`dark\` | optional light (\`colors\`) and dark (\`dark\`) colour overrides for \`bg\`, \`surface\`, \`text\`, \`muted\`, \`line\`, \`accent\`, \`danger\`. Keep readable contrast (at least WCAG AA) between text/muted and bg/surface. |
+| \`materials\` | optional: corners, borders, shadows, the type scale, motion times, a gradient and texture for the page's ground, each in its own form (\`docs {topic: "${BUILD_TOPICS.looks}"}\`) |
 
 Do **not** write a \`tokens\` map: it is a v1 key kept only for old themes, and the app reads nothing from it but a corner
 and a primary-colour hint.
@@ -957,10 +987,366 @@ exact same keys above and overlays the personal theme whenever that setup is act
 (\`query-records { type: "parachute/setup", include_fields: true }\`) and update \`fields: { theme: { ... } }\` with
 \`if_updated_at\`.
 
+## A whole Look to try
+
+To offer a look without changing theirs, write it to \`Parachute/Looks/<Name>\`: they preview it and keep it or not.
+How, and the five Looks the app carries: \`docs {topic: "${BUILD_TOPICS.looks}"}\`.
+
 ## One applet or different screens
 
 - A bespoke style for **one applet alone**: \`docs {topic: "${BUILD_TOPICS.applet}"}\` ("Your own style").
-- Different **screens and navigation** (vault list, note view, Open with): a custom frame (\`Parachute/Frame\`), not a theme.
+- Different **screens** (the home screen, a vault, a note, Open with) or a different way of drawing the bar's places: a
+  frame of their own (\`Parachute/Frame\`), not a theme: \`docs {topic: "${BUILD_TOPICS.frame}"}\`. Which places
+  are on the bar is their setup's \`bar\` (\`Parachute/Setups/<slug>\`, older \`Parachute/Bundles/<slug>\`).
+- **Any CSS** beyond the keys above: a stylesheet in a Look, \`docs {topic: "${BUILD_TOPICS.looks}#a-stylesheet"}\`.
+`;
+
+/** The looks the app carries, a theme's materials, how an AI offers a whole Look without changing the person's, its
+ *  stylesheet, and what no look can restyle (`build/theme-and-looks`; T-1256, from the app's docs/THEME.md and
+ *  docs/LOOK.md). A Look is an ordinary record in `Parachute/Looks/`: the folder makes it one, with no type or tag. */
+export const THEME_AND_LOOKS_RECIPE = `The person's look is one record, \`Parachute/Theme\` (changing it: \`docs {topic: "${BUILD_TOPICS.look}"}\`).
+This page is what sits around it: the five Looks the app carries, the materials a theme can set, how to offer a whole
+Look without changing theirs, a stylesheet of real CSS, and what no look can restyle.
+
+## Five Looks
+
+Settings → Look has five Looks, each a whole set of values (base look, palette, accent, corners, density, fonts and
+materials):
+
+| Look | What it is like | \`look\` / \`palette\` |
+|---|---|---|
+| Paper | warm linen and espresso: the default | \`paper\` |
+| Ink | cool stone, flat and exact | \`ink\` |
+| Studio | a drafting table: crisp, square, tracked capital labels | \`ink\` / \`studio\` |
+| Gallery | soft white cards afloat on pale grey, round corners | \`paper\` / \`gallery\` |
+| Broadsheet | a printed page: large serif heads, strong rules, no corners | \`paper\` / \`broadsheet\` |
+
+\`palette\` picks the family and \`look\` stays the nearer base, so an older app draws it in that base and keeps
+\`palette\`. Every colour is derived from these values and held to WCAG AA contrast (4.5:1 for text, 3:1 for controls).
+
+## Materials
+
+An optional \`materials\` object beside the other keys, in \`Parachute/Theme\`, a setup's \`theme\` or a Look. Each
+value has its own form; a value outside it is ignored without an error, and the built-in one stands. No value takes
+\`url(\`, \`var(\`, \`attr(\`, \`env(\`, \`image-set(\`, a \`;\`, a brace, a comment or a backslash.
+
+| Key | Takes | Sets |
+|---|---|---|
+| \`radius\` | \`{ control, input, card }\`: \`0\`–\`28px\` each (a number is px); \`control\` may be \`"pill"\` | the corners, in place of the \`corners\` dial's |
+| \`border\` | \`"1px"\`, \`"1.5px"\` or \`"2px"\` | borders and dividers |
+| \`shadow\` | \`{ card, sheet, seg }\`: \`"none"\`, or one to three layers of \`[inset] <x> <y> [<blur> [<spread>]] <colour>\`, each length within ±64px | the depth of cards, sheets and the segmented control |
+| \`type\` | \`titleWeight\` \`300\`–\`800\`; \`scale\` \`1.125\`–\`1.333\`; \`titleTrack\` \`-0.04em\`–\`0.04em\`; \`label\` \`"plain"\`, \`"caps"\` or \`"small-caps"\` | the title's weight and tracking, every text size as steps of the scale, how labels are set |
+| \`motion\` | \`quick\`, \`state\`, \`sheet\`: \`0\`–\`400\` ms; \`ease\`: the four numbers of a cubic-bezier (x \`0\`–\`1\`) | the times and the arriving curve. Still is still whatever they say |
+| \`ground\` | \`linear-gradient(…)\` or \`radial-gradient(…)\`: an optional direction or shape, then two to six colours | the page's ground; its colours are clamped so text keeps 4.5:1 on it |
+| \`texture\`, \`textureStrength\` | \`"none"\`, \`"grain"\`, \`"linen"\`, \`"dots"\` or \`"grid"\`; \`0\`–\`0.12\` (\`0.05\` if left out) | a fine texture over the ground, drawn in the ink |
+
+\`\`\`json
+"materials": {
+  "radius": { "control": "pill", "input": "12px", "card": "20px" },
+  "border": "1.5px",
+  "shadow": { "card": "0 1px 2px rgb(0 0 0 / 0.1), 0 12px 32px -12px rgb(0 0 0 / 0.34)", "sheet": "none" },
+  "type": { "titleWeight": 650, "scale": 1.25, "label": "small-caps" },
+  "motion": { "quick": 120, "state": 160, "sheet": 240 },
+  "texture": "grain",
+  "textureStrength": 0.06
+}
+\`\`\`
+
+- Change colours with \`accent\` and \`colors\` / \`dark\`, not a gradient: \`ground\` is for the page's ground only.
+- Daylight keeps the corners and the type, and draws its own borders: no shadows, no gradient, no texture.
+- A setup's \`theme\` may carry materials too; each value it gives wins over the person's.
+- An older app ignores \`materials\` and keeps the key as it is.
+- \`faces\` (a font file attached to the theme record) is read and checked but not drawn yet: leave it out.
+
+## Offer a Look without changing theirs
+
+When the person wants to try a look, or you want to offer one, write it as a Look of its own instead of changing
+\`Parachute/Theme\`. Writing it changes nothing on screen: the app offers it on the line above the bar (*Claude made a
+look: Harbor · Preview*) and under **Yours** in Settings → Look. They preview it on their own device, flip between
+**Mine** and **Preview** on any screen, and tap **Keep** or not; Keep saves the look they had as
+\`Parachute/Looks/Previous\`, so one tap brings it back.
+
+\`\`\`json
+create-record {
+  "path": "Parachute/Looks/Harbor",
+  "fields": {
+    "by": "Claude",
+    "look": "ink",
+    "accent": "#2f5470",
+    "corners": "round",
+    "density": "roomy",
+    "materials": { "shadow": { "card": "0 1px 2px rgb(0 0 0 / 0.12), 0 10px 28px -12px rgb(0 0 0 / 0.4)" }, "texture": "grain" }
+  },
+  "body": "A calm, dark blue look with soft depth.\\n\\n\`\`\`css\\n.pa-card { border-inline-start: 3px solid var(--accent); }\\n\`\`\`\\n"
+}
+\`\`\`
+
+- A Look is an ordinary record in their home vault at \`Parachute/Looks/<Name>\`, with no type and no tag: the folder
+  makes it a Look, and the last part of the path is its name. The app follows the folder live; you find the Looks
+  there with \`query-records { path_prefix: "Parachute/Looks/", include_fields: true }\`.
+- The theme's keys sit at the top of \`fields\`, the same keys as \`Parachute/Theme\`; \`by\` (40 characters at most) is
+  who made it, shown beside its name. Its stylesheet, if it has one, is in fenced \`css\` blocks in its body
+  ([A stylesheet](#a-stylesheet)), and is previewed and kept with it.
+- To change a Look you offered, read it and \`update-record\` with \`if_updated_at\`. Leave alone
+  \`Parachute/Looks/Previous\` (the app's way back) and the Looks the person saved.
+- Tell them its name, and that they can preview it in Settings → Look, under Yours, and keep it or not. Write it into
+  \`Parachute/Theme\` only when they ask you to make it theirs.
+
+## A stylesheet
+
+A Look, and \`Parachute/Theme\` itself, can carry real CSS: fenced \`css\` blocks in its body. The app joins the blocks
+in order; the words around them are for people and are ignored. A body with no \`css\` block has no stylesheet.
+
+\`\`\`css
+.pa-card { box-shadow: 0 1px 0 var(--line), 0 18px 40px -22px rgb(0 0 0 / .35); }
+.launcher-group { margin-block: 14px; }
+@keyframes settle { from { transform: translateY(6px); opacity: .85; } }
+.pa-list li { animation: settle var(--t-state) var(--ease-out) both; }
+\`\`\`
+
+- **Propose it as a Look.** A stylesheet runs on a device only while it is previewed there, or after the person taps
+  **Keep** there. One written straight into \`Parachute/Theme\` waits on every device: the line above the bar says *Your
+  look has changed* with **Preview**, and the device keeps drawing the look it kept. A kept sheet is held on the device
+  by its hash, so it works offline; **Off on this device** in Settings → Look turns it off there.
+- **Where it runs:** the frame's screens (the home screen, Applets, a vault, a note, Open with) and each applet's own
+  screen. Never in Daylight or under **Built-in look here**, and never on what the app keeps for itself: Settings,
+  the bar, the PIN, the idle lock, the update line and every card that asks the person something; not in an embed or
+  an applet's section in Settings.
+- **What it may do:** any CSS inside the frame: selectors, nesting, \`@media\`, \`@supports\`, \`@container\`,
+  \`@layer\`, \`@keyframes\`, \`@property\`, \`@starting-style\`, \`@scope\`. It wins over the kit and the frame's
+  screens; an applet's own CSS wins over it unless it says \`!important\`. The contrast clamp holds for the dials and
+  materials, not for what a stylesheet writes: its legibility is yours.
+- **What is cut:** anything that could load or send. \`url()\` (except a still \`data:\` image: JPEG, PNG, WebP or a
+  plain SVG), \`image()\`, \`image-set()\`, \`src()\`, \`element()\`, \`@import\`, \`@font-face\` (a look's fonts are
+  \`fonts\`), \`@namespace\`, \`@page\` and any other at-rule: the declaration holding one is cut, its neighbours stay.
+  A sheet over 64 KB or 2,000 rules, nested more than 64 deep, or whose braces, brackets or strings don't close is
+  refused whole, and Settings → Look says why.
+- **Still is still:** with reduce motion, on an e-paper screen, under a \`still\` theme or in Daylight, nothing a
+  stylesheet animates moves.
+- **While a stylesheet runs, the frame asks first** before a link out, a write or a save, on the app's own sheet.
+- Change colours with the dials (\`accent\`, \`colors\`), and write rules on the tokens (\`var(--accent)\`,
+  \`var(--surface)\`, \`var(--line)\`). Check it in light and dark, and know that Daylight draws without it.
+
+## What no look restyles
+
+What asks the person something, or is their way back, is always drawn in Parachute's built-in look, under any theme,
+setup theme or Look preview: approval cards, every sheet, the way to Settings and Settings itself, the lock screen, the
+line that offers an update or a Look preview, and the self-test. Only density (their text size) stays theirs. So no
+look can hide or disguise an approval, and Settings → Look always stays readable. Don't try to restyle these from a
+theme, a frame or an applet.
+
+If a look ever makes the app hard to read: Settings → Look → **Built-in look here** draws the built-in look on that
+device until it is turned off; on the web, \`?look=built-in\` in the address does the same for one visit.
+`;
+
+/** How to change the person's frame (`build/change-your-frame`; T-1256, from the app's docs/CHANGE-YOUR-FRAME.md and
+ *  docs/NAVIGATION.md): the screens around their notes as one record, its files and components, pages of its own at
+ *  `/f/<slug>`, and its own navigation in the bounded `Bar` slot. Core types the record `parachute/frame`. */
+export const FRAME_RECIPE = `The **frame** is the screens around the person's notes in the Parachute app: the home screen, Applets, a vault, a
+note and **Open with…**. The app has a built-in frame. Theirs is **one record** in their home vault, \`Parachute/Frame\`:
+a TSX module that may have files beside it, import their components, add pages of its own and draw the navigation.
+Sign-ins, grants and approval cards stay the app's, and so do Applets, the Inbox and Settings: no frame can hide them.
+
+A frame is for arranging the app's own screens. Colours, type and spacing are the look
+(\`docs {topic: "${BUILD_TOPICS.look}"}\`); one new screen over their records is an applet
+(\`docs {topic: "${BUILD_TOPICS.applet}"}\`).
+
+## The recipe
+
+1. **Read what is there:** \`query-records { type: "parachute/frame", include_fields: true }\` in the home vault. If a
+   frame comes back, change that one with \`update-record\` and \`if_updated_at\` (one frame per vault; if
+   \`Parachute/Frame\` is taken by a record without the type, read it and ask the person). If none does,
+   start from the built-in frame: the person taps Settings → You → Frame → **Make this mine** (it copies the built-in
+   frame in as \`Parachute/Frame\`), or you write one from its code,
+   [src/frame/default-frame.tsx](https://github.com/ParachuteComputer/parachute/blob/next/src/frame/default-frame.tsx).
+2. **Write the module.** Its **default export is the frame**, a React component. It may import only \`react\`,
+   \`react-dom\`, \`react-dom/client\`, \`react/jsx-runtime\`, \`react-router\` and \`@parachute/frame\`, plus its own
+   files and the home vault's components ([Files and components](#files-and-components)). Keep the routes you don't
+   change: \`/applets\`, \`/v/:vault\`, \`/v/:vault/n/:id\` and \`*\`. Draw \`<Sheet />\` once.
+3. **Check it** where you can run the app's code: \`npx vite-node scripts/check-applet.ts --frame Frame.tsx\` in a
+   checkout of the app (its own files in \`Frame/\` beside it) says whether it compiles, has a frame to show, imports
+   only what a frame may, and draws the navigation. Everything \`@parachute/frame\` gives is typed in
+   [src/frame/parachute-frame.d.ts](https://github.com/ParachuteComputer/parachute/blob/next/src/frame/parachute-frame.d.ts).
+4. **Say what changed** in one plain line, \`change_note\` in its fields ("Added a week page"). The card shows it above
+   the code's diff.
+5. **Tell the person.** Nothing runs until they tap **Use it** on the card their app shows the next time it reads the
+   frame; where frames run sealed, they can **Preview it first**. You can't approve it for them.
+
+## The record
+
+| Part | What goes in it |
+|---|---|
+| \`path\` | \`Parachute/Frame\`. Its files are records under it: \`Parachute/Frame/<name>\` |
+| \`extension\` | \`"tsx"\` (or \`"jsx"\`) |
+| \`types\` | \`["parachute/frame"]\` (\`parachute-frame\` is this type's old name: write the type, never the tag) |
+| \`fields\` | \`change_note\`: one line on what this version changes. \`based_on\`, set by Make this mine: leave it as it is |
+| \`body\` | the module |
+
+\`\`\`json
+create-record {
+  "path": "Parachute/Frame",
+  "extension": "tsx",
+  "types": ["parachute/frame"],
+  "fields": { "change_note": "A home screen of what changed lately, a week page, and the places by name" },
+  "body": "<the module below>"
+}
+\`\`\`
+
+The frame runs inside the app's router, so \`react-router\`'s \`Routes\`, \`Route\`, \`Link\`, \`useParams\` and
+\`useLocation\` work. It runs sealed: no network, no storage of its own, no reach into the app's page. It reads the
+person's vaults through \`@parachute/frame\` (read only), and it moves them only on a tap.
+
+\`\`\`tsx
+import { useEffect } from "react";
+import { Link, Route, Routes, useLocation } from "react-router";
+import { Card, closeSheet, Empty, installLongPress, Launcher, Loading, NoteRoute, noteHref, Sheet, titleOf, useBar, useHome, useVaultQuery, useVaults, VaultView } from "@parachute/frame";
+
+function Presses() {
+  const location = useLocation();
+  useEffect(() => installLongPress(), []);
+  useEffect(() => { closeSheet(); }, [location.key]);
+  return null;
+}
+
+function NoteRouteKeyed() {
+  const location = useLocation();
+  return <NoteRoute key={location.key} />;
+}
+
+/** Notes in the main vault changed since \`since\` (an ISO date), newest first. */
+function Changed({ since, limit }: { since?: string; limit: number }) {
+  const home = useVaults().find((v) => v.home) ?? null;
+  const read = useVaultQuery(home, (r) => r.queryNotes({ orderBy: "updated_at", sort: "desc", limit }), [home?.key, limit]);
+  if (!home || read.state === "loading") return <Loading />;
+  if (read.state === "error") return <p>{read.error}</p>;
+  const notes = read.data.filter((n) => !since || (n.updatedAt ?? n.createdAt) >= since);
+  if (notes.length === 0) return <Empty>Nothing changed.</Empty>;
+  return <ul>{notes.map((n) => <li key={n.id}><Link to={noteHref(home.key, n.id)}>{titleOf(n)}</Link></li>)}</ul>;
+}
+
+function Today() {
+  const { bar } = useHome();
+  return (
+    <main className="screen">
+      <h1>Today</h1>
+      <Card title="Lately"><Changed limit={8} /></Card>
+      <Card title="On your bar"><p>{bar.length} applets pinned. <Link to="/applets">All applets</Link> · <Link to="/f/week">This week</Link></p></Card>
+    </main>
+  );
+}
+
+function Week() {
+  const since = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  return (
+    <main className="screen">
+      <h1>This week</h1>
+      <Changed since={since} limit={50} />
+      <p><Link to="/">Back to today</Link></p>
+    </main>
+  );
+}
+
+/** The navigation: the bar's places, by name. Applets, the Inbox and Settings are drawn beside it by the app. */
+export function Bar() {
+  const bar = useBar();
+  if (!bar) return null;
+  const column = bar.layout === "column";
+  return (
+    <nav aria-label="Places" style={{ display: "flex", flexDirection: column ? "column" : "row", gap: 8, padding: 8, overflow: "auto" }}>
+      {bar.places.map((p) => (
+        <Link key={p.href} to={p.href} aria-current={p.current ? "page" : undefined} style={{ fontWeight: p.current ? 700 : 400, whiteSpace: "nowrap" }}>
+          {p.name}{p.count > 0 ? \` (\${p.count})\` : ""}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+export default function Frame() {
+  return (
+    <>
+      <Presses />
+      <Routes>
+        <Route path="/" element={<Today />} />
+        <Route path="/f/week" element={<Week />} />
+        <Route path="/applets" element={<Launcher />} />
+        <Route path="/v/:vault" element={<VaultView />} />
+        <Route path="/v/:vault/n/:id" element={<NoteRouteKeyed />} />
+        <Route path="*" element={<Today />} />
+      </Routes>
+      <Sheet />
+    </>
+  );
+}
+\`\`\`
+
+## Files and components
+
+- **Files of its own**, beside it: \`import { Week } from "./week"\` reads \`Parachute/Frame/week\` (TSX or JSX), and
+  \`import "./styles.css"\` reads the CSS record \`Parachute/Frame/styles\`. A name is lower-case letters, digits and
+  \`-\`, up to 40 characters; up to 24 files. Files may import each other and the runtime, not components.
+- **Components of the home vault:** \`import Clock from "component:clock"\` reads the component whose id is \`clock\`
+  from the main vault (its own, not a pointer to someone else's). A component may import only the runtime; up to 8.
+- Everything a frame imports is read with it and is **inside what the person approves**: a change to the frame, a file
+  or a component makes the card ask again, and says what changed.
+
+## Pages of its own: \`/f/<slug>\`
+
+A frame can add pages at \`/f/<slug>\`: one lower-case word, or words joined by \`-\` (\`/f/week\`,
+\`/f/reading-list\`). Add a \`<Route path="/f/week" … />\` and link to it; \`call("nav.go", { to: "/f/week" })\` works
+on a tap. A slug the app uses for itself (\`/f/settings\`, \`/f/applets\`, \`/f/inbox\` and the like) is refused, so a
+frame's page can never pass for one of the app's own screens.
+
+## Its own navigation: \`Bar\`
+
+Export a component named **\`Bar\`** from the frame's module and it draws the bar's places its own way, in a slot the
+app gives it:
+
+- It runs in a second sealed frame, in the box the places take: a strip at the foot on a phone, a column at the side
+  from 960 px. **Applets, the Inbox and Settings stay the app's own**, beside the slot and outside it, in the app's
+  look: it can't cover, move or remove them.
+- \`useBar()\` tells it what to draw: \`places\` (each with \`href\`, \`name\`, \`glyph\`, \`count\`, \`current\`, and
+  \`home\` or \`fresh\`), \`here\`, and \`layout\` (\`"strip"\` or \`"column"\`); null until the app has said. A
+  \`<Link to={place.href}>\` goes there on a tap, or to a page of the frame's own. That is all it can do: it reads no
+  vault, pins nothing, writes nothing and opens nothing outside the app.
+- If it throws, leaves its page or goes quiet for 10 seconds, the app's own places come back, and Settings → You →
+  Frame offers **Try its navigation again**. A frame without \`Bar\` keeps the app's own places.
+- The card tells the person **Draws your navigation.** for a frame that has one.
+- \`Bar\` *imported* from \`@parachute/frame\` is something else: a screen's top bar, with Back and a title.
+
+Whether every app gives a frame this slot is still to be decided: it is built, and waits on that decision. Offer
+the person their own navigation as something to try, not a promise.
+
+## What \`@parachute/frame\` gives
+
+- Screens: \`Launcher\` (Applets, \`/applets\`), \`NotesHome\`, \`VaultView\`, \`NoteRoute\` (key it by
+  \`location.key\`), \`NoteView { note?, above? }\`, \`NoVault\`, and \`Sheet\` (Open with…; draw it once) with
+  \`openSheet\`, \`closeSheet\` and \`installLongPress\`.
+- Reading: \`useVaults\`, \`useVault\`, \`useVaultQuery(vault, (reader) => …, deps)\` (\`{ state, data }\`),
+  \`readerFor\`, \`useApplets\`, \`useDefaults\`, \`useOpenWith\`, \`useHome\` (the bar's pins, the home applet, groups),
+  \`useShownAgain\`, and \`noteHref\`, \`titleOf\`, \`folderOf\`.
+- On a tap only: \`pinApplet\`, \`startApplet\`, and \`call(method, params)\` for anything else.
+- Inside your \`Bar\`: \`useBar\`.
+- The kit's parts (\`Note\`, \`Markdown\`, \`List\`, \`Card\`, \`Field\`, \`Empty\`, \`Page\`, \`Loading\`, \`Problem\`,
+  \`Button\` and the rest), in the person's look: \`docs {topic: "${BUILD_TOPICS.parts}"}\`.
+
+Three whole frames (a home dashboard, a grouped launcher with its own navigation, a reading-first note screen):
+[docs/CHANGE-YOUR-FRAME.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/CHANGE-YOUR-FRAME.md).
+
+## What the person sees, and the way back
+
+- A frame runs only once the app's self-test has passed on the device. The card says first **Can read all your
+  vaults.**, then the change note, **See code diff**, what changed in what it imports, and each file and component by
+  name. On a device that holds their key, **Use it** is a signed approval of that exact code.
+- **Preview it first**, where frames run sealed, runs it under the app's own line *Preview · not approved*: it can
+  read, to draw itself, and everything that moves or writes is refused.
+- If the frame stops with an error, the built-in one takes its place until its code changes, and Settings says what
+  it said. If only its \`Bar\` stops, only the navigation goes back to the app's own.
+- The way back is always theirs: Settings → You → Frame → **Use the built-in frame** (theirs stays in the vault), or
+  deleting the record \`Parachute/Frame\`.
+
+The bar's places, the first screen and groups are the person's setup, not the frame: \`Parachute/Setups/<slug>\`
+(older \`Parachute/Bundles/<slug>\`; \`docs {topic: "${BUILD_TOPICS.look}"}\` says how a setup takes its own look).
 `;
 
 /** How to build a standalone OAuth website on a person's vault (`build/a-website`). */
