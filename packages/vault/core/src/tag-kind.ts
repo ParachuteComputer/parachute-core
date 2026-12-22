@@ -177,7 +177,6 @@ export function validateTypes(
   opts: { member?: boolean; warnings?: LegacyNameWarning[] } = {},
 ): string[] {
   const kinds = tagKinds(db);
-  const pending = PENDING.get(db);
   const rawList = [...new Set(names.map(stripTagHash).filter(Boolean))];
   const out: string[] = [];
   for (const raw of rawList) {
@@ -192,7 +191,7 @@ export function validateTypes(
         { member: true },
       );
     }
-    if (kinds.get(name) === "tag" && !pending?.has(name)) {
+    if (kinds.get(name) === "tag") {
       throw kindError(
         `"${name}" is a plain tag, not a type. Use tags: ["${name}"], or promote it first: manage-types {action: "promote", name: "${name}"}.`,
         "types",
@@ -204,36 +203,16 @@ export function validateTypes(
   return out;
 }
 
-/** Types writes in flight are making, per database: types to validateTypes, and to {@link becomesType} as they land. */
-const PENDING = new WeakMap<Database, Map<string, number>>();
-
-/** Hold `names` as pending types for the length of a write; returns the release. */
-export function holdTypes(db: Database, names: string[]): () => void {
-  if (!names.length) return () => {};
-  let map = PENDING.get(db);
-  if (!map) PENDING.set(db, (map = new Map()));
-  for (const n of names) map.set(n, (map.get(n) ?? 0) + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    for (const n of names) {
-      const c = (map!.get(n) ?? 1) - 1;
-      if (c > 0) map!.set(n, c);
-      else map!.delete(n);
-    }
-  };
-}
-
 /**
- * Is `name` a type for a membership being written now? Yes if `types` has it, or if a write in flight named it in
- * `types` ({@link holdTypes}): then its row is made here, in that write's own transaction. So the record is typed
- * before anything hears of it (live events, triggers), and a refused or rolled-back write leaves no type behind.
- * One name, one space: a plain tag of that name made meanwhile moves over with its records.
+ * Is `name` a type for a membership being written now? Yes if `types` has it, or if this very write names it in
+ * `types` (`newTypes`): then its row is made here, as its first record is stored. So the record is typed before
+ * anything hears of it (live events, triggers), and a create or batch that is refused or rolled back leaves no type.
+ * Another write that only tags with the name makes no type. One name, one space: a plain tag of that name made since
+ * this write was validated moves over with its records.
  */
-export function becomesType(db: Database, name: string): boolean {
+export function becomesType(db: Database, name: string, newTypes: readonly string[]): boolean {
   if (db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) return true;
-  if (!PENDING.get(db)?.has(name)) return false;
+  if (!newTypes.includes(name)) return false;
   transaction(db, () => {
     const now = new Date().toISOString();
     db.prepare(
@@ -366,7 +345,10 @@ export function prepareTypes(
   const translated = validateTypes(db, added, { member: opts.member, warnings: opts.warnings });
   // Rewrite any translated parachute-* names in item.types before merging
   const rewritten = rewriteItemTypes(item, mode, opts.warnings);
-  return { item: mergeTypesIntoTags(rewritten, mode), types: translated };
+  const merged = mergeTypesIntoTags(rewritten, mode);
+  // A name the same update also takes off never stays on the record, so it makes no type.
+  const removed = mode === "update" ? (merged.tags as { remove: string[] }).remove : [];
+  return { item: merged, types: translated.filter((t) => !removed.includes(t)) };
 }
 
 function rewriteItemTypes(

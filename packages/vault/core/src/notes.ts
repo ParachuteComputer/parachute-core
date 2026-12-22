@@ -104,7 +104,7 @@ export function generateId(): string {
 export function createNote(
   db: Database,
   content: string,
-  opts?: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
+  opts?: { id?: string; path?: string; tags?: string[]; types?: string[]; /** Of `tags`, the names this write makes types (tag-kind.ts becomesType). */ newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
 ): Note {
   const id = opts?.id ?? generateId();
   const createdAt = opts?.created_at ?? new Date().toISOString();
@@ -162,7 +162,7 @@ export function createNote(
     typeNote(db, id, opts.types);
   }
   if (opts?.tags && opts.tags.length > 0) {
-    tagNote(db, id, opts.tags);
+    tagNote(db, id, opts.tags, opts.newTypes);
   }
 
   return getNote(db, id)!;
@@ -3135,10 +3135,10 @@ export function untypeNote(db: Database, noteId: string, types: string[]): void 
 }
 
 /**
- * Attach names to a note. If a name is in `types`, or this write names it as one, its membership lands in `record_types`
+ * Attach names to a note. If a name is in `types`, or this write names it as one (`newTypes`), its membership lands in `record_types`
  * (preserving one-name-one-space and 0.8 note-door compat); otherwise it lands in `tags` + `note_tags`.
  */
-export function tagNote(db: Database, noteId: string, tags: string[]): void {
+export function tagNote(db: Database, noteId: string, tags: string[], newTypes: readonly string[] = []): void {
   const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
@@ -3146,7 +3146,7 @@ export function tagNote(db: Database, noteId: string, tags: string[]): void {
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
-    if (becomesType(db, tag)) {
+    if (becomesType(db, tag, newTypes)) {
       insertRecordType.run(noteId, tag);
     } else {
       insertTag.run(tag);
@@ -4647,6 +4647,7 @@ export function createNotes(db: Database, inputs: BulkNoteInput[]): Note[] {
 }
 
 export function batchTag(db: Database, noteIds: string[], tags: string[]): number {
+  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
   const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
@@ -4655,7 +4656,7 @@ export function batchTag(db: Database, noteIds: string[], tags: string[]): numbe
 
   transaction(db, () => {
     const typeFlags = bareTags.map((tag) => {
-      const isT = becomesType(db, tag);
+      const isT = !!isTypeStmt.get(tag);
       if (!isT) insertTag.run(tag);
       return isT;
     });

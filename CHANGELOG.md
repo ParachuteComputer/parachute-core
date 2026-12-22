@@ -28,7 +28,8 @@ the wire-level detail.
   `invalid_path`), as record paths already were.
 - **A live socket on `/api/subscribe?type=…` hears the first record of a new type.** The write that makes a type now
   stores the record typed before announcing it. Before, that event said `types: []` with the name only in `tags`, so a
-  `?type=` subscription missed the record.
+  `?type=` subscription missed the record. A socket on a parent (`?type=com.example`) also hears a type made under it
+  later (`com.example/chart`), and `?exclude_type=com.example` leaves it out, as a list does.
 
 ## 0.9.1 (2026-12-21)
 

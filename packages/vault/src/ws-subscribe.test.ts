@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { rmSync } from "fs";
+import { generateMcpTools } from "../core/src/mcp.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { vaultDir, writeVaultConfig, type VaultConfig } from "./config.ts";
@@ -995,6 +996,60 @@ describe("WS live-query — ?type= and the write that makes the type", () => {
     expect([only.note.content, only.note.tags]).toEqual(["inside", ["work/eng"]]); // the type's name is outside its tags too
     all.close();
     scoped.close();
+  });
+
+  it("a parent type hears the first record of a new type under it, and exclude_type keeps one out", async () => {
+    const h = await open("type=com.example", "good");
+    const without = await open("exclude_type=com.example", "good");
+    expect((await write({ content: "near name", types: ["com.examples"] })).status).toBe(201);
+    expect((await write({ content: "chart", types: ["com.example/chart"] })).status).toBe(201);
+    expect((await write({ content: "plain" })).status).toBe(201);
+    expect((await h.nextMessage()).note.content).toBe("chart");
+    expect([(await without.nextMessage()).note.content, (await without.nextMessage()).note.content]).toEqual(["near name", "plain"]);
+    h.close();
+    without.close();
+  });
+
+  it("a tag written beside a refused write that named it as a type stays a tag", async () => {
+    await write({ content: "taken", path: "Same" });
+    const [refused, tagged] = await Promise.all([
+      write({ content: "a", path: "Same", types: ["com.example/chart"] }),
+      write({ content: "b", tags: ["com.example/chart"] }),
+    ]);
+    expect([refused.status, tagged.status]).toEqual([409, 201]);
+    expect(store.db.prepare("SELECT 1 FROM types WHERE name = 'com.example/chart'").get()).toBeNull();
+  });
+
+  it("every REST and MCP write that names a new type stores its record typed", async () => {
+    const rest = async (method: string, sub: string, body: unknown) => {
+      const r = await handleNotes(new Request(`http://vault.test/api/notes${sub}`, { method, body: JSON.stringify(body) }), store, sub, VAULT);
+      expect(r.status).toBeLessThan(300);
+    };
+    const tool = (name: string) => generateMcpTools(store, { skillAuthority: "caller-may" }).find((t) => t.name === name)!;
+    for (const path of ["R2", "M2"]) await store.createNote("there", { path, skillAuthority: "owner-below-door" });
+    await rest("POST", "", { path: "R1", content: "x", types: ["r1"] });
+    await rest("POST", "", { path: "R2", content: "x", types: ["r2"], if_exists: "update" });
+    await rest("PATCH", "/R3", { content: "x", types: ["r3"], if_missing: "create" });
+    await rest("PATCH", "/R3", { types: { add: ["r4"] }, force: true });
+    await tool("create-note").execute({ path: "M1", content: "x", types: ["m1"] });
+    await tool("create-note").execute({ path: "M2", content: "x", types: ["m2"], if_exists: "update" });
+    await tool("update-note").execute({ id: "M3", content: "x", types: ["m3"], if_missing: "create" });
+    await tool("update-note").execute({ id: "M3", types: { add: ["m4"] }, force: true });
+    const typed = await Promise.all(["R1", "R2", "R3", "M1", "M2", "M3"].map(async (p) => ((await store.getNoteByPath(p)) ?? (await store.getNote(p)))?.types));
+    expect(typed).toEqual([["r1"], ["r2"], ["r3", "r4"], ["m1"], ["m2"], ["m3", "m4"]]);
+    expect(store.db.prepare("SELECT name FROM tags").all()).toEqual([]);
+  });
+
+  it("an update that adds and takes off a new name makes no type", async () => {
+    const { id } = (await (await write({ content: "x" })).json()) as { id: string };
+    const r = await handleNotes(
+      new Request(`http://vault.test/api/notes/${id}`, { method: "PATCH", body: JSON.stringify({ types: { add: ["fleeting"], remove: ["fleeting"] }, force: true }) }),
+      store,
+      `/${id}`,
+      VAULT,
+    );
+    expect(r.status).toBe(200);
+    expect(store.db.prepare("SELECT 1 FROM types WHERE name = 'fleeting'").get()).toBeNull();
   });
 
   it("a refused batch makes no type and announces nothing", async () => {

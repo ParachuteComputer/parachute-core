@@ -57,6 +57,7 @@
 import type { Note, QueryOpts, Store } from "./types.js";
 import { SUPPORTED_OPS } from "./query-operators.js";
 import { expandTypePrefixNames, expandTypeQuerySets } from "./notes.js";
+import { stripTagHash } from "./tag-hierarchy.js";
 
 const OPS_SET: ReadonlySet<string> = new Set<string>(SUPPORTED_OPS);
 
@@ -248,11 +249,14 @@ export async function buildLiveMatcher(store: Store, opts: QueryOpts): Promise<L
 
   // Schema 34 (T-643): mirror `opts.types` and `opts.excludeTypes` against `note.types`
   // (expanded via `expandTypeQuerySets` / `expandTypePrefixNames`, matching `queryNotes`).
-  let typeSet: ReadonlySet<string> | null = null;
+  // The sets hold the names there are now; a `root/...` type made later is matched by its prefix, as a query run
+  // then would find it.
+  const typeRoots = (names: string[] | undefined) => (names ?? []).map(stripTagHash).filter(Boolean).map((n) => `${n}/`);
+  let types: TypeNames | null = null;
   if (opts.types && opts.types.length > 0) {
     if (store.db) {
       const sets = expandTypeQuerySets(store.db, opts.types);
-      typeSet = new Set(sets.flat());
+      types = { names: new Set(sets.flat()), prefixes: typeRoots(opts.types) };
     } else {
       const expanded = new Set<string>();
       for (const t of opts.types) {
@@ -260,14 +264,15 @@ export async function buildLiveMatcher(store: Store, opts: QueryOpts): Promise<L
         set.add(t);
         for (const x of set) expanded.add(x);
       }
-      typeSet = expanded;
+      types = { names: expanded, prefixes: typeRoots(opts.types) };
     }
   }
-  let excludeTypeSet: ReadonlySet<string> | null = null;
+  let excludeTypes: TypeNames | null = null;
   if (opts.excludeTypes && opts.excludeTypes.length > 0) {
-    excludeTypeSet = new Set(
-      store.db ? expandTypePrefixNames(store.db, opts.excludeTypes) : opts.excludeTypes,
-    );
+    excludeTypes = {
+      names: new Set(store.db ? expandTypePrefixNames(store.db, opts.excludeTypes) : opts.excludeTypes),
+      prefixes: typeRoots(opts.excludeTypes),
+    };
   }
 
   const matcher: LiveMatcher = {
@@ -276,10 +281,20 @@ export async function buildLiveMatcher(store: Store, opts: QueryOpts): Promise<L
     tagMatch,
     excludeTags,
     match(note: Note): boolean {
-      return matchAgainst(note, opts, tagSets, tagMatch, excludeTags, typeSet, excludeTypeSet);
+      return matchAgainst(note, opts, tagSets, tagMatch, excludeTags, types, excludeTypes);
     },
   };
   return matcher;
+}
+
+/** A `type` filter: its names as expanded at subscribe time, and the `root/` prefixes that cover types made since. */
+interface TypeNames {
+  names: ReadonlySet<string>;
+  prefixes: string[];
+}
+
+function namesType(f: TypeNames, type: string): boolean {
+  return f.names.has(type) || f.prefixes.some((p) => type.startsWith(p));
 }
 
 function matchAgainst(
@@ -288,20 +303,20 @@ function matchAgainst(
   tagSets: string[][],
   tagMatch: "all" | "any",
   excludeTags: string[],
-  typeSet: ReadonlySet<string> | null,
-  excludeTypeSet: ReadonlySet<string> | null,
+  types: TypeNames | null,
+  excludeTypes: TypeNames | null,
 ): boolean {
   const noteTags = note.tags ?? [];
   const noteTypes = note.types ?? [];
 
   // ---- types (Schema 34: ANY listed type or subtype/prefix against record_types) ----
-  if (typeSet !== null && typeSet.size > 0) {
-    if (!noteTypes.some((t) => typeSet.has(t))) return false;
+  if (types !== null && types.names.size > 0) {
+    if (!noteTypes.some((t) => namesType(types, t))) return false;
   }
 
   // ---- excludeTypes (Schema 34: exclude any listed type or prefix) ----
-  if (excludeTypeSet !== null && excludeTypeSet.size > 0) {
-    if (noteTypes.some((t) => excludeTypeSet.has(t))) return false;
+  if (excludeTypes !== null && excludeTypes.names.size > 0) {
+    if (noteTypes.some((t) => namesType(excludeTypes, t))) return false;
   }
 
   // ---- tags ----

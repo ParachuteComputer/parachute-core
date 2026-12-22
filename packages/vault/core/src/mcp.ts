@@ -105,7 +105,7 @@ import {
 import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
 import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
-import { attachNameWarnings, attachNearTypeWarnings, foldTypeFilter, holdTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds, translateTagNames, type LegacyNameWarning } from "./tag-kind.js";
+import { attachNameWarnings, attachNearTypeWarnings, foldTypeFilter, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds, translateTagNames, type LegacyNameWarning } from "./tag-kind.js";
 import { allowsSkillWrite, AppletWriteError, hasAppletType, isSkillTags, refuseAppletWrite, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { computeSkillsRev, isValidIfSkillsRev, SkillsConflictError, skillsHiddenForPin, withSerializedAsyncTxn } from "./skills-rev.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
@@ -937,6 +937,9 @@ export interface GenerateMcpToolsOpts {
    */
   standing?: BuiltinWriteStanding;
 }
+
+/** The names a create-note/update-note call's `types` may make types, by its prepared params. */
+const newTypesOf = new WeakMap<Record<string, unknown>, string[]>();
 
 /**
  * Generate the consolidated MCP tools for a vault. Surface (13):
@@ -2286,7 +2289,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
 
           if (incomingTags.length > 0) {
-            await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority, standing: writeStanding });
+            await store.tagNote(result.id, incomingTags, { newTypes: newTypesOf.get(params), skillAuthority: callerSkillAuthority, standing: writeStanding });
             // Note: applySchemaDefaults also runs in the outer batch loop for
             // this note (it's not in `noMutateIds` — only "ignore" hits are),
             // so this inline call is redundant. Harmless (idempotent — fills
@@ -2392,6 +2395,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               note = await store.createNote(item.content as string ?? "", {
                 path: item.path as string | undefined,
                 tags: item.tags as string[] | undefined,
+                newTypes: newTypesOf.get(params),
                 metadata: createMeta,
                 created_at: item.created_at as string | undefined,
                 ...(extension !== undefined ? { extension } : {}),
@@ -2822,7 +2826,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 if (createOpts.id !== undefined && (resolveVisibility !== undefined || ULID_REGEX.test(createOpts.id)) && countNoteVersions(db, createOpts.id) > 0) {
                   throw new noteOps.IdConflictError(createOpts.id);
                 }
-                const created = await store.createNote(content, { ...createOpts, ...linkOpt, skillAuthority: callerSkillAuthority, standing: writeStanding });
+                const created = await store.createNote(content, { ...createOpts, newTypes: newTypesOf.get(params), ...linkOpt, skillAuthority: callerSkillAuthority, standing: writeStanding });
                 await applySchemaDefaults(store, db, [created.id], created.tags ?? [], callerSkillAuthority);
                 // Defer links.add resolution to the second pass (vault#555)
                 // — same reasoning as create-note.
@@ -3173,7 +3177,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // --- Tags ---
             const tagsOp = item.tags as { add?: string[]; remove?: string[] } | undefined;
             if (tagsOp?.add?.length) {
-              await store.tagNote(note.id, tagsOp.add, { skillAuthority: callerSkillAuthority, standing: writeStanding });
+              await store.tagNote(note.id, tagsOp.add, { newTypes: newTypesOf.get(params), skillAuthority: callerSkillAuthority, standing: writeStanding });
               await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority);
             }
             if (tagsOp?.remove?.length) {
@@ -4441,8 +4445,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     });
   }
   // T-318 §8a: `types` on create-note / update-note. Validated and merged into the tags before the write; made
-  // types as their first record is stored, in its transaction (tag-kind.ts becomesType), so a refused or rolled-back
-  // write (a batch included) leaves no type record.
+  // types as their first record is stored (`newTypes`, tag-kind.ts becomesType), so a refused create or batch leaves
+  // no type record.
   for (const [name, mode] of [["create-note", "create"], ["update-note", "update"]] as const) {
     const tool = tools.find((t) => t.name === name);
     if (!tool) continue;
@@ -4458,15 +4462,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       const prepared = prepareCallTypes(db, params, mode, { member: opts?.member === true, warnings: nameWarnings });
       // 0.9.2: a new type one letter from an existing one is kept, with a warning naming it.
       const near = nearTypeWarnings(db, prepared.types);
-      const release = holdTypes(db, prepared.types);
-      try {
-        const out = await execute(prepared.params);
-        if (!prepared.types.length) return attachNameWarnings(hint(out), nameWarnings);
-        const declared = opts?.declareTypeFields === true && opts?.member !== true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
-        return attachNameWarnings(hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared)), nameWarnings);
-      } finally {
-        release();
-      }
+      newTypesOf.set(prepared.params, prepared.types);
+      const out = await execute(prepared.params);
+      if (!prepared.types.length) return attachNameWarnings(hint(out), nameWarnings);
+      const declared = opts?.declareTypeFields === true && opts?.member !== true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
+      return attachNameWarnings(hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared)), nameWarnings);
     };
   }
   // T-318 §4: `query-notes {path_between}` is find-path under its 0.9 name. Dispatched here so every runtime that
