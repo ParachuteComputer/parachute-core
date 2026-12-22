@@ -126,8 +126,10 @@ someone who takes the backup disk or the copy in the cloud gets nothing. It also
 without `parachute-backup.key`: keep two copies of it, away from the box and from the backups.
 
 The box needs the `age` program (`apt`, `dnf`, `pacman` or `brew install age`; the longer `age1pq1…` keys need age 1.3
-or newer) and `tar`. If the key is mistyped, `age` isn't there or it fails, the backup fails and `backup status` says why. It is
-never written unencrypted instead.
+or newer) and `tar`. Set the key in `parachute.yaml`, as above: a variable set for the service only
+(`PARACHUTE_BACKUP_ENCRYPT_TO`) isn't seen by a `backup now` you run yourself, which then warns that it wasn't
+encrypted. If the key is mistyped or set under a misspelt name, or `age` isn't there or fails, the backup fails and
+`backup status` says why. It is never written unencrypted instead.
 
 ```
 ~/.parachute-backups/

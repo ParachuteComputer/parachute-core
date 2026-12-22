@@ -3,7 +3,7 @@
 // are skipped here, and fail there. Made-up data and keys made for the run.
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { backupCommand, backupHealth, backupSettings, listSnapshots, prune, runBackup, SEALED_INDEX, snapshotName, sweepFiles } from "./backup.ts";
@@ -77,6 +77,7 @@ describe("encryption asked for that can't be done never becomes a plain backup",
     ["a misspelt setting", `backup:\n  encrypt-to: ${PUBLIC}\n`],
     ["the setting under another block", `backup:\n  schedule: \"04:30\"\nserver:\n  encrypt_to: ${PUBLIC}\n`],
     ["a misspelt block", `backups:\n  encrypt_to: ${PUBLIC}\n`],
+    ["a misspelt setting in a file broken by it", `backup:\n\tencypt_to: ${PUBLIC}\n`],
     ["the key under some other name", `# encrypt_to\nbackup:\n  age_recipient: ${PUBLIC}\n`],
     ["a file broken elsewhere", `backup:\n  encrypt_to: ${PUBLIC}\n\tdir: /x\n`],
   ])("%s: the run fails and writes nothing; status says failed", (_what, text) => {
@@ -84,9 +85,19 @@ describe("encryption asked for that can't be done never becomes a plain backup",
     yaml(h.home, text);
     const r = runBackup(h.home, { now: day(0), env: {} });
     expect(r.result).toBe("failed");
-    expect(r.error).toContain("encrypt");
+    expect(r.error).toMatch(/encrypt/);
     expect(files(h.dir)).toEqual([]);
     expect(backupHealth(h.home, {}, day(0))).toMatchObject({ status: "failed", detail: expect.stringContaining("encrypt") });
+  });
+
+  test.each([
+    ["misspelt", { PARACHUTE_BACKUP_ENCRYPTTO: PUBLIC }],
+    ["under another name", { PARACHUTE_BACKUP_AGE_RECIPIENT: PUBLIC }],
+    ["left empty", { PARACHUTE_BACKUP_ENCRYPT_TO: "" }],
+  ])("the variable %s: the run fails and writes nothing", (_what, env) => {
+    const h = makeHome();
+    expect(runBackup(h.home, { now: day(0), env })).toMatchObject({ result: "failed", error: expect.stringContaining("PARACHUTE_BACKUP_ENCRYPT_TO") });
+    expect(files(h.dir)).toEqual([]);
   });
 
   test("a vault named after encryption asks for none", () => {
@@ -234,9 +245,14 @@ describe("encrypted", () => {
     runBackup(h2.home, { now: day(0), env: to(mine.to) });
     const [only] = files(join(h2.dir, "files"));
     drop(h2);
+    renameSync(h2.dir, `${h2.dir}-moved`); // the folder moved to another disk
+    h2.dir = `${h2.dir}-moved`;
+    yaml(h2.home, `backup:\n  dir: ${h2.dir}\n`);
     expect(runBackup(h2.home, { now: day(1), env: to(key(`later-${seq}`).to) })).toMatchObject({ result: "ok", swept: 0 });
     expect(runBackup(h2.home, { now: day(2), env: {} })).toMatchObject({ result: "ok", swept: 0 });
     expect(files(join(h2.dir, "files"))).toContain(only!);
+    expect(run(["now"], h2.home, to(mine.to)).said).not.toContain("this one is not");
+    expect(run(["now"], h2.home).said).toContain("the last backup was encrypted and this one is not");
   });
 
   withAge("room is checked for all it holds at once: the copy, its tar and the archive on one disk", () => {

@@ -178,9 +178,12 @@ export function backupSettings(home: string, env: NodeJS.ProcessEnv = process.en
   else if (owner && !owner.mine) dirProblem = `the backup folder ${dir} is refused: ${owner.who}. Set backup.dir (env ${ENV.dir}) to a folder of this home's own, or, if the folder is this home's, remove ${join(dir, OWNER_FILE)}`;
   const postHook = pick("backup.post_hook", ENV.postHook);
   const encryptTo = pick("backup.encrypt_to", ENV.encryptTo)?.trim();
-  const encryptProblem = encryptTo !== undefined ? wrongRecipient(encryptTo) : wantsEncryption(home, broken);
+  const encryptProblem = encryptTo !== undefined ? wrongRecipient(encryptTo) : wantsEncryption(home, broken, env);
   return { schedule, dir, ...(dirProblem ? { dirProblem } : {}), ...(postHook ? { postHook } : {}), ...(encryptProblem ? { encryptProblem } : encryptTo ? { encryptTo } : {}) };
 }
+
+/** The look of an age public key, whatever it was set as. */
+const AGE_KEY = /^\s*age1[a-z0-9]{20}/i;
 
 const wrongRecipient = (v: string): string | undefined => {
   const p = recipientProblem(v);
@@ -188,20 +191,24 @@ const wrongRecipient = (v: string): string | undefined => {
 };
 
 /**
- * No usable `backup.encrypt_to`, yet parachute.yaml may be asking for one: a file that can't be read or is broken with
- * the word in it, a misspelt or misplaced key (`encrypt-to`, `encrypt_to` under another block), or an age key set under
- * some other name. Said, so the backup stops rather than being written plain.
+ * No usable `backup.encrypt_to`, yet someone may be asking for one: the variable left empty or misspelt; or in
+ * parachute.yaml, a file that can't be read or is broken with the word or an age key in it, a misspelt or misplaced key
+ * (`encrypt-to`, `encrypt_to` under another block), or an age key set under some other name. Said, so the backup stops
+ * rather than being written plain.
  */
-function wantsEncryption(home: string, broken: string | undefined): string | undefined {
+function wantsEncryption(home: string, broken: string | undefined, env: NodeJS.ProcessEnv): string | undefined {
+  if (env[ENV.encryptTo] !== undefined) return `${ENV.encryptTo} is set and empty; give it an age public key, or unset it for backups that aren't encrypted`;
+  const stray = Object.keys(env).find((k) => k.startsWith("PARACHUTE_") && env[k] && (/ENCR?YPT/i.test(k) || AGE_KEY.test(env[k]!)));
+  if (stray) return `the variable ${stray} is no setting; the one that encrypts backups is ${ENV.encryptTo}`;
   let text: string;
   try {
     text = readText(home);
   } catch (err) {
     return `parachute.yaml can't be read (${errText(err)}), so whether backups are to be encrypted isn't known`;
   }
-  if (broken !== undefined) return /^[^#\n]*encrypt/im.test(text) ? `parachute.yaml asks for encrypted backups and can't be read: ${broken}` : undefined;
+  if (broken !== undefined) return /^[^#\n]*(encrypt|\bage1[a-z0-9]{20})/im.test(text) ? `parachute.yaml asks for encrypted backups and can't be read: ${broken}` : undefined;
   const { spans, values } = parse(text);
-  const odd = [...spans.keys()].find((k) => /encrypt[^.]*$/i.test(k) && !/^vaults\.[^.]+$/.test(k)) ?? [...values].find(([, { value }]) => [value].flat().some((v) => /^age1[a-z0-9]{20}/i.test(v)))?.[0];
+  const odd = [...spans.keys()].find((k) => /encrypt[^.]*$/i.test(k) && !/^vaults\.[^.]+$/.test(k)) ?? [...values].find(([, { value }]) => [value].flat().some((v) => AGE_KEY.test(v)))?.[0];
   return odd ? `parachute.yaml sets "${odd}", which is no setting; the one that encrypts backups is backup.encrypt_to` : undefined;
 }
 
@@ -243,6 +250,8 @@ export interface LastBackup {
   encrypted_to?: string;
   /** With `encrypted_to`: the snapshots still in the folder from before, which are not encrypted. */
   plain_snapshots?: number;
+  /** The last backup was encrypted and this one, with no key set, is not. */
+  encryption_ended?: true;
   /** The last run that ended ok (this one, or carried from before). */
   last_ok_at?: string;
   error?: string;
@@ -750,6 +759,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
   try {
     if (s.dirProblem) throw new BackupError(s.dirProblem);
     if (s.encryptProblem) throw new BackupError(`${s.encryptProblem}. Nothing was backed up`);
+    if (!s.encryptTo && prev?.encrypted_to) result.encryption_ended = true;
     const seal = s.encryptTo ? { to: s.encryptTo, age: ageFor(s.encryptTo, env, opts.findAge) } : undefined;
     if (!existsSync(join(home, "hub.db")) && homeVaults(home).length === 0) throw new BackupError(`${home} has no hub.db and no vault: nothing to back up`);
     // A folder this makes is 0700; one the person chose and made is left as they made it (what goes in it is 0700/0600).
@@ -871,8 +881,8 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
 
     // 3. Files: every attachment path the copied databases name, into files/<vault>/ once.
     const indexPath = join(s.dir, "files", "index.json");
-    const index: Index = seal ? readSealedIndex(home, s.dir, seal.to) : (readJson(indexPath) ?? {});
-    const saveIndex = () => (seal ? writeJsonAtomic(join(home, SEALED_INDEX), { dir: real(s.dir), encrypted_to: seal.to, files: index }) : writeJsonAtomic(indexPath, index));
+    const index: Index = seal ? readSealedIndex(home, seal.to) : (readJson(indexPath) ?? {});
+    const saveIndex = () => (seal ? writeJsonAtomic(join(home, SEALED_INDEX), { encrypted_to: seal.to, files: index }) : writeJsonAtomic(indexPath, index));
     const plan: { vault: string; path: string; key: string; src: string; size: number; mtime: number }[] = [];
     for (const v of copied) {
       const root = assetsRoot(home, v, env);
@@ -1044,12 +1054,13 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
 type Index = Record<string, { size: number; mtime_ms?: number; sha256: string; file?: string; /** The encrypted copy itself. */ sealed?: { size: number; sha256: string } }>;
 
 /**
- * The home's index of encrypted copies in this folder. Made for another key than `to`, its entries lose their time, so
- * each file is encrypted again; one whose file is gone from the home keeps its old copy (sweepFiles).
+ * The home's index of encrypted copies. Their names are random, so it holds in a backup folder that moved, and names
+ * nothing in another one. Made for another key than `to`, its entries lose their time, so each file is encrypted again;
+ * one whose file is gone from the home keeps its old copy (sweepFiles).
  */
-function readSealedIndex(home: string, dir: string, to?: string): Index {
-  const v = readJson(join(home, SEALED_INDEX)) as { dir?: string; encrypted_to?: string; files?: Index } | undefined;
-  if (v?.dir !== real(dir) || !v.files) return {};
+function readSealedIndex(home: string, to?: string): Index {
+  const v = readJson(join(home, SEALED_INDEX)) as { encrypted_to?: string; files?: Index } | undefined;
+  if (!v?.files) return {};
   if (to !== undefined && v.encrypted_to !== to) for (const e of Object.values(v.files)) delete e.mtime_ms;
   return v.files;
 }
@@ -1385,7 +1396,7 @@ export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = p
   const filesDir = join(dir, "files");
   const indexPath = join(filesDir, "index.json");
   const index: Index = readJson(indexPath) ?? {};
-  const encrypted = sealed ?? readSealedIndex(home, dir);
+  const encrypted = sealed ?? readSealedIndex(home);
   for (const v of homeVaults(home)) {
     const root = assetsRoot(home, v, env);
     let paths: Map<string, boolean>;
@@ -1609,6 +1620,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     else if (r.result === "ok") {
       out(`Backed up: ${r.snapshot} (${mb(r.bytes)} written; ${plural(r.files_copied, "file")} copied, ${r.files_reused} already there${r.files_missing ? `, ${r.files_missing} missing on disk` : ""}${r.pruned ? `; ${plural(r.pruned, "old snapshot")} removed` : ""})`);
       if (r.encrypted_to) out(`Encrypted to ${shortKey(r.encrypted_to)}. Only its private key opens it.`);
+      if (r.encryption_ended) err("parachute backup: WARNING: the last backup was encrypted and this one is not: no backup.encrypt_to is set here. If only the service has it (an env var), set it in parachute.yaml, so every backup reads it");
       if (r.plain_snapshots) err(`parachute backup: WARNING: ${plainLeft(r.plain_snapshots)}`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
       for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back.`);
