@@ -2149,7 +2149,16 @@ export interface PubkeyChallenge {
     content: string;
     tags: string[][];
   };
+  /**
+   * Present when the account already holds a key: what that key signs to let
+   * the new one in, instead of the password. `NEW_KEY_PLACEHOLDER` in `content`
+   * stands for the new key.
+   */
+  approval_template?: PubkeyChallenge["event_template"];
 }
+
+/** Replaced by the new key's hex pubkey in `approval_template.content`. */
+export const NEW_KEY_PLACEHOLDER = "{new_key}";
 
 export interface SignedNostrEvent {
   id: string;
@@ -2238,20 +2247,27 @@ export async function startPubkeyChallenge(csrf: string): Promise<PubkeyChalleng
 /**
  * POST /api/account/pubkeys/verify — present a signed NIP-01 event.
  *
- * First-link requires `password` (401 `password_required` if omitted). That
+ * A key not yet linked to the account needs `password`, or an `approval`
+ * signed by a linked key (401 `password_required` if both are omitted). That
  * 401 is NOT a gone session — surface it; only a message that isn't a
  * step-up / proof failure bounces to login.
  */
 export async function verifyPubkeyLink(
   csrf: string,
-  opts: { event: SignedNostrEvent; label?: string; password?: string },
+  opts: {
+    event: SignedNostrEvent;
+    label?: string;
+    password?: string;
+    approval?: SignedNostrEvent;
+  },
 ): Promise<LinkedPubkeyResult> {
   const body: Record<string, unknown> = { event: opts.event };
   if (opts.label !== undefined) body.label = opts.label;
   if (opts.password !== undefined) body.password = opts.password;
+  if (opts.approval !== undefined) body.approval = opts.approval;
   const res = await postAccount("/pubkeys/verify", csrf, body);
   if (res.status === 401) {
-    // Session-gone vs first-link step-up / bad proof. Discriminate on the
+    // Session-gone vs step-up / bad proof. Discriminate on the
     // structured `error` code, not English in `error_description` — a copy
     // tweak of password_required must not bounce the operator to /login.
     const text = await res.text();

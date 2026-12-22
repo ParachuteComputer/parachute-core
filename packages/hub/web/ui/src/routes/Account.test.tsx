@@ -568,7 +568,7 @@ describe("Account — Nostr key link stepper", () => {
     ).toHaveTextContent(/confirm/i);
   });
 
-  it("posts the pasted event + first-link password with its explanation", async () => {
+  it("posts the pasted event + password with its explanation", async () => {
     vi.mocked(api.getMe).mockResolvedValue(meSignedIn(false));
     vi.mocked(api.startPubkeyChallenge).mockResolvedValue(challenge);
     vi.mocked(api.verifyPubkeyLink).mockResolvedValue({
@@ -634,9 +634,16 @@ describe("Account — Nostr key link stepper", () => {
     expect(screen.queryByTestId("account-pubkeys-notice")).toBeNull();
   });
 
-  it("omits the password field when the account already holds a key", async () => {
+  /** An account that already holds key `bb…`, taken to step 3 with `event`. */
+  async function toConfirmWithLinkedKey(event: api.SignedNostrEvent) {
     vi.mocked(api.getMe).mockResolvedValue(meSignedIn(false));
-    vi.mocked(api.startPubkeyChallenge).mockResolvedValue(challenge);
+    vi.mocked(api.startPubkeyChallenge).mockResolvedValue({
+      ...challenge,
+      approval_template: {
+        ...challenge.event_template,
+        content: `Let another key in.\nNew key: ${api.NEW_KEY_PLACEHOLDER}`,
+      },
+    });
     vi.mocked(api.listAccountPubkeys).mockResolvedValue([
       {
         pubkey: "bb".repeat(32),
@@ -646,18 +653,86 @@ describe("Account — Nostr key link stepper", () => {
         last_verified_at: "2026-08-25T12:00:00.000Z",
       },
     ]);
+    vi.mocked(api.verifyPubkeyLink).mockResolvedValue({
+      linked: true,
+      relinked: false,
+      pubkey: event.pubkey,
+      label: null,
+      proof_event_id: "cc".repeat(32),
+      linked_at: "2026-08-25T12:00:00.000Z",
+      last_verified_at: "2026-08-25T12:00:00.000Z",
+    });
     renderRoute();
     await expand("account-pubkeys");
+    await screen.findByTestId("account-pubkeys-list");
     fireEvent.click(await screen.findByTestId("account-pubkey-link"));
     fireEvent.click(await screen.findByTestId("account-pubkey-statement-continue"));
     fireEvent.change(await screen.findByTestId("account-pubkey-event"), {
-      target: { value: JSON.stringify(signedEvent) },
+      target: { value: JSON.stringify(event) },
     });
     fireEvent.click(screen.getByTestId("account-pubkey-paste-continue"));
-
     await screen.findByTestId("account-pubkey-step-confirm");
+  }
+
+  it("asks for the password when the account already holds a key", async () => {
+    await toConfirmWithLinkedKey(signedEvent);
+    expect(screen.getByTestId("account-pubkey-password-why")).toHaveTextContent(
+      /stolen browser session/i,
+    );
+    fireEvent.change(screen.getByTestId("account-pubkey-password"), {
+      target: { value: "correct-horse-battery" },
+    });
+    fireEvent.click(screen.getByTestId("account-pubkey-verify"));
+    await waitFor(() =>
+      expect(api.verifyPubkeyLink).toHaveBeenCalledWith("csrf-abc", {
+        event: signedEvent,
+        password: "correct-horse-battery",
+      }),
+    );
+  });
+
+  it("without a password, a linked key approves the new one", async () => {
+    await toConfirmWithLinkedKey(signedEvent);
+    fireEvent.click(screen.getByTestId("account-pubkey-use-approval"));
     expect(screen.queryByTestId("account-pubkey-password")).toBeNull();
-    expect(screen.queryByTestId("account-pubkey-password-why")).toBeNull();
+    // The statement to sign names the new key.
+    expect(screen.getByTestId("account-pubkey-approval-statement")).toHaveTextContent(
+      `New key: ${signedEvent.pubkey}`,
+    );
+
+    // Everything another signer needs is on the page, the challenge included.
+    expect(screen.getByTestId("account-pubkey-approval-template")).toHaveTextContent(
+      challenge.challenge,
+    );
+
+    // Nothing pasted yet: refused here, not posted.
+    fireEvent.click(screen.getByTestId("account-pubkey-verify"));
+    expect(await screen.findByTestId("account-pubkeys-form-error")).toBeInTheDocument();
+    expect(api.verifyPubkeyLink).not.toHaveBeenCalled();
+
+    const approval = { ...signedEvent, pubkey: "bb".repeat(32) };
+    fireEvent.change(screen.getByTestId("account-pubkey-approval-event"), {
+      target: { value: JSON.stringify(approval) },
+    });
+    fireEvent.click(screen.getByTestId("account-pubkey-verify"));
+    await waitFor(() =>
+      expect(api.verifyPubkeyLink).toHaveBeenCalledWith("csrf-abc", {
+        event: signedEvent,
+        approval,
+      }),
+    );
+  });
+
+  it("asks for nothing extra when the key is already linked", async () => {
+    await toConfirmWithLinkedKey({ ...signedEvent, pubkey: "bb".repeat(32) });
+    expect(screen.queryByTestId("account-pubkey-password")).toBeNull();
+    expect(screen.queryByTestId("account-pubkey-use-approval")).toBeNull();
+
+    // Unlinked elsewhere since the list loaded: the hub refuses, the field appears.
+    vi.mocked(api.verifyPubkeyLink).mockRejectedValue(new Error("Enter your current password"));
+    vi.mocked(api.listAccountPubkeys).mockResolvedValue([]);
+    fireEvent.click(screen.getByTestId("account-pubkey-verify"));
+    expect(await screen.findByTestId("account-pubkey-password")).toBeInTheDocument();
   });
 
   it("rejects non-JSON at the sign step (no POST, stays on step 2)", async () => {
@@ -668,6 +743,13 @@ describe("Account — Nostr key link stepper", () => {
     fireEvent.click(await screen.findByTestId("account-pubkey-link"));
     fireEvent.click(await screen.findByTestId("account-pubkey-statement-continue"));
     fireEvent.change(await screen.findByTestId("account-pubkey-event"), {
+      target: { value: "{}" },
+    });
+    fireEvent.click(screen.getByTestId("account-pubkey-paste-continue"));
+    await waitFor(() =>
+      expect(screen.getByTestId("account-pubkeys-form-error")).toHaveTextContent(/signed NIP-01/i),
+    );
+    fireEvent.change(screen.getByTestId("account-pubkey-event"), {
       target: { value: "not-json" },
     });
     fireEvent.click(screen.getByTestId("account-pubkey-paste-continue"));

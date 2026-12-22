@@ -547,7 +547,7 @@ describe("verifyPubkeyLink", () => {
     sig: "c",
   };
 
-  it("surfaces first-link password_required instead of bouncing to login", async () => {
+  it("surfaces password_required instead of bouncing to login", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>

@@ -30,8 +30,8 @@
  *     `parachute:host:*`.
  *   - Nostr keys — list / link / unlink, driven by a three-step guided
  *     ceremony (see `PubkeysSection`). A linked key signs in as this user
- *     (for a hub admin: full admin), so the copy says so. First-link is
- *     password-gated.
+ *     (for a hub admin: full admin), so the copy says so. Every new key needs
+ *     the hub password, or approval by a key already linked.
  *
  * ## Why the list fetches are hoisted
  *
@@ -51,6 +51,7 @@ import {
   type AccountTokenListing,
   type MeResponse,
   type MintedAccountToken,
+  NEW_KEY_PLACEHOLDER,
   type PubkeyChallenge,
   type SignedNostrEvent,
   type TwoFactorStart,
@@ -1012,7 +1013,8 @@ function summarizePubkeys(list: PubkeyListState): string {
  *   sign      → NIP-07 extension (primary when present) or paste a signed
  *               event (primary when absent, tucked behind a disclosure when
  *               an extension is available).
- *   confirm   → optional label + first-link password step-up + submit.
+ *   confirm   → optional label + step-up (the hub password, or a signature from
+ *               a key already linked) + submit.
  *
  * The wire protocol is unchanged (challenge → sign → verify); the steps are
  * purely how the same three moves are surfaced. Cancel from any step returns
@@ -1052,7 +1054,7 @@ function parseSignedEvent(
   } catch {
     return { ok: false, message: "Signed event is not valid JSON." };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (typeof (parsed as { pubkey?: unknown } | null)?.pubkey !== "string") {
     return { ok: false, message: "Paste a signed NIP-01 event object." };
   }
   return { ok: true, event: parsed as SignedNostrEvent };
@@ -1095,18 +1097,37 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
   const [unlink, setUnlink] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Password step-up is required on the FIRST link. Show the field unless we
-  // already know this account holds a key; a failed list still shows it
-  // (server ignores the extra password on a subsequent link).
-  const firstLink = list.kind !== "ok" || list.pubkeys.length === 0;
+  /** Approving with a linked key instead of typing the password. */
+  const [approving, setApproving] = useState(false);
+  const [approvalJson, setApprovalJson] = useState("");
+  const [awaitingApproval, setAwaitingApproval] = useState(false);
+
+  // Every new key needs the step-up. Only proving a key that is already linked
+  // doesn't; when the list failed to load, ask (the hub ignores the extra).
+  const alreadyLinked =
+    link.kind === "confirm" &&
+    list.kind === "ok" &&
+    list.pubkeys.some((k) => k.pubkey === link.event.pubkey);
+  const approvalTemplate = link.kind === "confirm" ? link.challenge.approval_template : undefined;
+  const approvalContent =
+    link.kind === "confirm" && approvalTemplate
+      ? approvalTemplate.content.replace(NEW_KEY_PLACEHOLDER, link.event.pubkey)
+      : "";
   const nip07 = hasNip07();
+
+  /** Forget the step-up: an approval names one new key and one challenge. */
+  function resetStepUp() {
+    setPassword("");
+    setApproving(false);
+    setApprovalJson("");
+  }
 
   function resetFlow() {
     setLink({ kind: "idle" });
     setEventJson("");
     setShowPaste(false);
     setLabel("");
-    setPassword("");
+    resetStepUp();
     setErr(null);
   }
 
@@ -1122,7 +1143,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
       // With no extension the paste path IS the path — open it by default.
       setShowPaste(!nip07);
       setLabel("");
-      setPassword("");
+      resetStepUp();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1168,9 +1189,43 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
     setLink({ kind: "confirm", challenge: link.challenge, event: parsed.event });
   }
 
+  async function onApproveWithExtension(): Promise<void> {
+    const nostr = hasNip07();
+    if (!nostr || !approvalTemplate) return;
+    setErr(null);
+    setBusy(true);
+    setAwaitingApproval(true);
+    try {
+      const signed = await nostr.signEvent({
+        ...approvalTemplate,
+        content: approvalContent,
+        created_at: Math.floor(Date.now() / 1000),
+      });
+      setApprovalJson(JSON.stringify(signed, null, 2));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      setAwaitingApproval(false);
+    }
+  }
+
   async function onVerify(e: FormEvent): Promise<void> {
     e.preventDefault();
     if (busy || link.kind !== "confirm") return;
+    let stepUp: { password?: string; approval?: SignedNostrEvent } = {};
+    if (alreadyLinked) {
+      // Nothing to add; the fields are hidden.
+    } else if (approving) {
+      const parsed = parseSignedEvent(approvalJson);
+      if (!parsed.ok) {
+        setErr(parsed.message);
+        return;
+      }
+      stepUp = { approval: parsed.event };
+    } else if (password) {
+      stepUp = { password };
+    }
     setErr(null);
     setNotice(null);
     setBusy(true);
@@ -1178,7 +1233,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
       const result = await verifyPubkeyLink(csrf, {
         event: link.event,
         ...(label.trim() ? { label: label.trim() } : {}),
-        ...(password ? { password } : {}),
+        ...stepUp,
       });
       resetFlow();
       setNotice(
@@ -1189,6 +1244,9 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
       reload();
     } catch (e2) {
       setErr(e2 instanceof Error ? e2.message : String(e2));
+      // The list said this key is linked, and the hub refused: it may have been
+      // unlinked elsewhere. Look again, so the password field shows if it's needed.
+      if (alreadyLinked) reload();
     } finally {
       setBusy(false);
     }
@@ -1421,7 +1479,69 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
                   data-testid="account-pubkey-label"
                 />
               </label>
-              {firstLink ? (
+              {alreadyLinked ? null : approving ? (
+                <div data-testid="account-pubkey-approval">
+                  <p>
+                    Sign this with a key that is <strong>already linked</strong> to your account.
+                    {nip07 ? " Switch your extension to that key first." : null} Finish by{" "}
+                    <code>{formatDate(link.challenge.expires_at)}</code>, or start over.
+                  </p>
+                  <pre
+                    className="statement-box"
+                    data-testid="account-pubkey-approval-statement"
+                    style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                  >
+                    <code>{approvalContent}</code>
+                  </pre>
+                  {nip07 ? (
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={busy}
+                        onClick={() => void onApproveWithExtension()}
+                        data-testid="account-pubkey-approval-nip07"
+                      >
+                        {awaitingApproval ? "Waiting for signer…" : "Sign with browser extension"}
+                      </button>
+                    </div>
+                  ) : null}
+                  <details>
+                    <summary>The event to sign (JSON)</summary>
+                    <pre
+                      className="statement-box"
+                      data-testid="account-pubkey-approval-template"
+                      style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                    >
+                      <code>
+                        {JSON.stringify({ ...approvalTemplate, content: approvalContent }, null, 2)}
+                      </code>
+                    </pre>
+                  </details>
+                  <label>
+                    Signed approval (JSON)
+                    <textarea
+                      value={approvalJson}
+                      onChange={(e) => setApprovalJson(e.target.value)}
+                      rows={6}
+                      spellCheck={false}
+                      className="account-event-input"
+                      data-testid="account-pubkey-approval-event"
+                    />
+                  </label>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={busy}
+                      onClick={resetStepUp}
+                      data-testid="account-pubkey-use-password"
+                    >
+                      Use my password instead
+                    </button>
+                  </div>
+                </div>
+              ) : (
                 <>
                   <label>
                     Your hub password
@@ -1434,20 +1554,39 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
                     />
                   </label>
                   <p className="dim" data-testid="account-pubkey-password-why">
-                    First link asks for your hub password so a stolen browser session can't bind a
-                    key to your account.
+                    Linking a key asks for your hub password, so a stolen browser session can't add
+                    one to your account.
                   </p>
+                  {approvalTemplate ? (
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          setPassword("");
+                          setApproving(true);
+                        }}
+                        data-testid="account-pubkey-use-approval"
+                      >
+                        No password? Approve with a linked key
+                      </button>
+                    </div>
+                  ) : null}
                 </>
-              ) : null}
+              )}
               <div className="actions">
                 <button type="submit" disabled={busy} data-testid="account-pubkey-verify">
-                  {busy ? "Verifying…" : "Link key"}
+                  {busy && !awaitingApproval ? "Verifying…" : "Link key"}
                 </button>
                 <button
                   type="button"
                   className="secondary"
                   disabled={busy}
-                  onClick={() => setLink({ kind: "sign", challenge: link.challenge })}
+                  onClick={() => {
+                    resetStepUp();
+                    setLink({ kind: "sign", challenge: link.challenge });
+                  }}
                   data-testid="account-pubkey-back-sign"
                 >
                   Back

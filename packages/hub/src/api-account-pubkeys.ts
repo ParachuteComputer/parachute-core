@@ -47,6 +47,10 @@
  *     THIS user, is unconsumed, and is unexpired — consumed atomically with
  *     the link write
  *
+ * Linking a NEW key also takes something a browser session doesn't hold: the
+ * account's current password, or an approval signed by a key already linked to
+ * the account (see `approvalStatement`). A stolen session alone can't add a key.
+ *
  * Four independent defenses stack here. Against REPLAY: the server-issued
  * single-use challenge (primary), the `created_at` window, and the `u`/`method`
  * binding that stops a NIP-98 signature harvested for another service — or
@@ -89,6 +93,7 @@ import {
 } from "./nostr-event.ts";
 import {
   type LinkedPubkey,
+  findPubkeyLink,
   issuePubkeyChallenge,
   linkPubkey,
   listUserPubkeys,
@@ -191,6 +196,30 @@ export function linkageStatement(origin: string, username: string): string {
     `Account: ${JSON.stringify(username)}`,
     "",
     "Signing binds the Nostr public key in this event to the account named above, on this hub. Do not sign if that account is not yours.",
+  ].join("\n");
+}
+
+/** Where the new key's hex pubkey goes in the `approval_template` that `/challenge` hands out. */
+export const NEW_KEY_PLACEHOLDER = "{new_key}";
+
+/**
+ * What an already-linked key signs to let another key in: the other way past
+ * the password step-up. It exists for key-only accounts, whose password is
+ * random and known to nobody (`grant-access.ts`, `nostr-http-auth.ts`), and
+ * works for any account: a linked key can already sign in as its user.
+ *
+ * It names the new key, so an approval can't be spent on a different one, and
+ * its wording differs from `linkageStatement`, so neither signature passes for
+ * the other. Same username rule: callers run `unlinkableUsername` first.
+ */
+function approvalStatement(origin: string, username: string, newKey: string): string {
+  return [
+    `${origin} asks you to let another Nostr key sign in to your Parachute account.`,
+    "",
+    `Account: ${JSON.stringify(username)}`,
+    `New key: ${newKey}`,
+    "",
+    "Sign with a key already linked to this account. The new key will be able to do everything you can. Do not sign if you did not ask to link it.",
   ].join("\n");
 }
 
@@ -344,6 +373,11 @@ function handleChallenge(
 
   const issued = issuePubkeyChallenge(deps.db, user.id, now());
   const origin = requestOrigin(req);
+  const tags = [
+    ["u", `${origin}${PUBKEY_VERIFY_PATH}`],
+    ["method", "POST"],
+    ["challenge", issued.challenge],
+  ];
   return json(200, {
     challenge: issued.challenge,
     expires_at: issued.expiresAt,
@@ -352,12 +386,18 @@ function handleChallenge(
       // The legible statement — see `linkageStatement`. A signer that shows
       // the user what they are about to sign shows them this sentence.
       content: linkageStatement(origin, user.username),
-      tags: [
-        ["u", `${origin}${PUBKEY_VERIFY_PATH}`],
-        ["method", "POST"],
-        ["challenge", issued.challenge],
-      ],
+      tags,
     },
+    // Only an account that holds a key can approve with one.
+    ...(listUserPubkeys(deps.db, user.id).length > 0
+      ? {
+          approval_template: {
+            kind: NOSTR_AUTH_KIND,
+            content: approvalStatement(origin, user.username, NEW_KEY_PLACEHOLDER),
+            tags,
+          },
+        }
+      : {}),
   });
 }
 
@@ -377,7 +417,7 @@ function requestOrigin(req: Request): string {
 }
 
 /**
- * POST /verify {event, label?} — the proof step.
+ * POST /verify {event, label?, password? | approval?} — the proof step.
  *
  * Order is load-bearing and cheap-to-expensive:
  *
@@ -391,8 +431,9 @@ function requestOrigin(req: Request): string {
  *      from the SESSION's user and the `u` tag's already-validated origin
  *   5. rate limit (before any curve math)
  *   6. NIP-01 id recomputation, then BIP-340 verification
- *   6b. first-link password step-up (HIGH-2 — only when the account has zero
- *      linked keys; reuses the `/2fa/disable` password + rate-limit posture)
+ *   6b. step-up for a key not yet linked to this account (HIGH-2): the current
+ *      password (reusing the `/2fa/disable` password + rate-limit posture), or
+ *      `approval`, an event signed by a key that is already linked
  *   7. challenge consumption + link write, atomically
  *
  * Nothing before step 7 writes to the database, so every rejection above
@@ -490,44 +531,20 @@ async function handleVerify(
     );
   }
 
-  // 6b. First-link step-up (hub#833 HIGH-2). Linking the FIRST key to an
-  //     account is a consequential, durable state change: every later write by
-  //     that user can resolve to this key, and once linked it becomes the
-  //     oldest-wins primary. A session cookie alone must not authorize that —
-  //     a hijacked session could otherwise bind an ATTACKER-held key to a
-  //     victim who has no key yet, poisoning attribution with no prior consent.
-  //     So the FIRST link re-confirms the current password, the same step-up
-  //     `/2fa/disable` and `/password` require, reusing the same argon2id rate-
-  //     limit bucket. Subsequent links do NOT: the user has already proved
-  //     possession of a key on this account, oldest-wins keeps the primary
-  //     stable, and a later link can neither displace it nor forge a new
-  //     primary. Placed AFTER proof-of-possession so a hijacked session with no
-  //     valid signed event never reaches the argon2id verify, and BEFORE the
-  //     commit so a wrong password never consumes the challenge.
-  if (listUserPubkeys(deps.db, user.id).length === 0) {
-    const password = typeof body.password === "string" ? body.password : "";
-    if (!password) {
-      return jsonError(
-        401,
-        "password_required",
-        "Re-enter your current password to link your first key to this account.",
-      );
-    }
-    if (password.length > PASSWORD_MAX_LEN) {
-      return jsonError(
-        413,
-        "password_too_long",
-        `Password must be ≤ ${PASSWORD_MAX_LEN} characters.`,
-      );
-    }
-    // Rate-limit before argon2id — a stolen session must not get an unbounded
-    // grind window (shares the `/password` + `/2fa/disable` bucket).
-    const pwGate = changePasswordRateLimiter.checkAndRecord(user.id, now());
-    if (!pwGate.allowed) return tooManyAttempts(pwGate.retryAfterSeconds ?? 1);
-    const fullUser = getUserById(deps.db, user.id);
-    if (fullUser === null || !(await verifyPassword(fullUser, password))) {
-      return jsonError(401, "invalid_credentials", "That password is incorrect.");
-    }
+  // 6b. Step-up (hub#833 HIGH-2). A linked key signs in as the user with no
+  //     password or second factor, and keeps doing so after every session is
+  //     signed out. A session cookie alone must not buy that, whether the
+  //     account holds no key or several: a stolen session could otherwise link
+  //     the thief's own key. Proving a key that is already linked here adds
+  //     nothing, so it skips this. Placed AFTER proof-of-possession so a
+  //     request with no valid signed event never reaches the argon2id verify,
+  //     and BEFORE the commit so a refusal never consumes the challenge.
+  if (findPubkeyLink(deps.db, event.pubkey)?.userId !== user.id) {
+    const refused =
+      body.approval !== undefined && body.approval !== null
+        ? checkApproval(body.approval, event.pubkey, challenge, req, user, deps, now())
+        : await checkPassword(body.password, user.id, deps, now);
+    if (refused) return refused;
   }
 
   // 7. Commit.
@@ -565,6 +582,78 @@ async function handleVerify(
   }
 
   return json(200, { linked: true, relinked: result.relinked, ...linkWire(result.link) });
+}
+
+/**
+ * The password half of the step-up. Null when it passes, else the refusal.
+ */
+async function checkPassword(
+  raw: unknown,
+  userId: string,
+  deps: AccountPubkeysDeps,
+  now: () => Date,
+): Promise<Response | null> {
+  const password = typeof raw === "string" ? raw : "";
+  if (!password) {
+    return jsonError(
+      401,
+      "password_required",
+      listUserPubkeys(deps.db, userId).length > 0
+        ? "Enter your current password to link this key, or approve it with a key already linked to this account."
+        : "Enter your current password to link this key.",
+    );
+  }
+  if (password.length > PASSWORD_MAX_LEN) {
+    return jsonError(
+      413,
+      "password_too_long",
+      `Password must be ≤ ${PASSWORD_MAX_LEN} characters.`,
+    );
+  }
+  // Rate-limit before argon2id — a stolen session must not get an unbounded
+  // grind window (shares the `/password` + `/2fa/disable` bucket).
+  const gate = changePasswordRateLimiter.checkAndRecord(userId, now());
+  if (!gate.allowed) return tooManyAttempts(gate.retryAfterSeconds ?? 1);
+  const fullUser = getUserById(deps.db, userId);
+  if (fullUser === null || !(await verifyPassword(fullUser, password))) {
+    return jsonError(401, "invalid_credentials", "That password is incorrect.");
+  }
+  return null;
+}
+
+/**
+ * The linked-key half of the step-up: `raw` must be an event over THIS
+ * ceremony's challenge, carrying `approvalStatement` for THIS new key, signed
+ * by a key linked to THIS account. Null when it passes. One refusal for every
+ * failure. The challenge's own validity is settled at the commit, which
+ * consumes it once for both events.
+ */
+function checkApproval(
+  raw: unknown,
+  newKey: string,
+  challenge: string,
+  req: Request,
+  user: PubkeyCeremonyUser,
+  deps: AccountPubkeysDeps,
+  now: Date,
+): Response | null {
+  const refused = () =>
+    jsonError(
+      401,
+      "approval_invalid",
+      "The approval must be signed by a key already linked to this account, for this new key and this challenge.",
+    );
+  const parsed = parseNostrEvent(raw);
+  if (!parsed.ok) return refused();
+  const approval = parsed.event;
+  const binding = checkBinding(approval, req, deps, now);
+  if (!binding.ok) return refused();
+  if (tagValue(approval, "challenge") !== challenge) return refused();
+  if (approval.content !== approvalStatement(binding.origin, user.username, newKey)) {
+    return refused();
+  }
+  if (findPubkeyLink(deps.db, approval.pubkey)?.userId !== user.id) return refused();
+  return verifyNostrEvent(approval).ok ? null : refused();
 }
 
 /**
