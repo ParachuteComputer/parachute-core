@@ -137,7 +137,7 @@ deployments should use the hub-JWT path (`parachute auth mint-token`).
 | A revoked token, or a key held to some types that was ended from the door (`DELETE …/statements/<id>`), through the hub | `{"error": "invalid_token", "error_description": "this key has been revoked"}`, and the same in `WWW-Authenticate` |
 | The same token at the vault's own port, past the hub | `{"error": "Unauthorized", "message": "token has been revoked"}` |
 | A key held to some types whose grant the vault no longer has in force, its token not revoked | `{"error": "grant_ended", "message": …}` |
-| No credential, or one that isn't valid | `{"error": "Unauthorized", "message": "API key required"}` or `"Invalid API key"` |
+| No credential, an expired token, or one that isn't valid | `{"error": "Unauthorized", "message": …}`: `API key required`, `this token expired; …`, `Invalid API key`, or what is wrong with the token |
 
 None of them carries `error_type`. Treat any `401` as "renew or sign in again"; `grant_ended` alone doesn't cover a
 revoked key.

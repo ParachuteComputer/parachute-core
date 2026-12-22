@@ -207,6 +207,47 @@ describe("records", () => {
     a.frame({ type: "remove", id: NOTE.id });
     await Bun.sleep(20);
     expect([await charts.list(), (await archive.list()).map((r) => r.path)]).toEqual([[], ["Archive/b"]]);
+    // One socket lags: its old copy, and the remove after it, come when the other has already brought the new one.
+    a.frame({ type: "upsert", note: NOTE });
+    a.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect((await archive.list()).map((r) => r.path)).toEqual(["Archive/b"]);
+    session.close();
+  });
+
+  test("live: a record deleted right after the app's own change to it, before that change is answered, doesn't stay", async () => {
+    FakeWS.all = [];
+    const { session, door } = await signedIn({ WebSocket: FakeWS });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    // The vault takes the change, then someone deletes the record; the app hears of the delete first.
+    door.hooks.intercept = (method) => {
+      if (method !== "PATCH") return;
+      const { content: body, metadata: fields, ...rec } = door.records.get(r.id)!;
+      door.records.delete(r.id);
+      FakeWS.all[0]!.frame({ type: "remove", id: r.id });
+      return Response.json({ ...rec, body, fields: { ...fields, place: "Porto" }, updatedAt: "2027-01-01T00:00:00Z" });
+    };
+    await charts.update(r.id, { fields: { place: "Porto" } });
+    await until(async () => !(await charts.list()).length, "the record to go");
+    expect(await charts.get(r.id)).toBeUndefined();
+    session.close();
+  });
+
+  test("live: the folder is the vault's, which ignores case", async () => {
+    FakeWS.all = [];
+    const { session } = await signedIn({ WebSocket: FakeWS });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    FakeWS.all[0]!.frame({ type: "upsert", note: { ...NOTE, path: "charts/b" } });
+    await until(async () => (await charts.list()).length === 1, "the record");
+    FakeWS.all[0]!.frame({ type: "remove", id: NOTE.id });
+    await until(async () => (await charts.list()).length === 0, "it gone");
     session.close();
   });
 

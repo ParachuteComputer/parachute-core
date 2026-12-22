@@ -382,6 +382,8 @@ export class Session {
             this.settle(key, e, true);
             if (e instanceof EndedError) return;
           }
+          // After any frame being handled, which may have found this change still queued.
+          this.inOrder(async () => void (this.unsure.delete(item.id) && c.reread(item.id)));
         }
       }
     } finally {
@@ -416,6 +418,14 @@ export class Session {
     this.frames = this.frames.then(f).catch(() => {});
   }
 
+  /** Ids a live `remove` came for while a local change to them was queued: read again once it has gone. */
+  readonly unsure = new Set<string>();
+
+  /** Whether an open live line covers this record. */
+  watches(r: ParachuteRecord): boolean {
+    return [...this.collections].some((c) => c.covers(r));
+  }
+
   /** Tell every collection a record changed. */
   changed(): void {
     for (const c of this.collections) c.emit();
@@ -446,6 +456,9 @@ export function normalize(raw: any): ParachuteRecord {
   if (r.body === undefined) delete r.body;
   return r;
 }
+
+/** Whether the cached copy `a` is newer than `b`. */
+const newer = (a: ParachuteRecord | null | undefined, b: ParachuteRecord) => !!(a?.updatedAt && b.updatedAt && Date.parse(a.updatedAt) > Date.parse(b.updatedAt));
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -504,9 +517,13 @@ export class Collection {
     return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
   }
 
-  /** Whether a record is under the folder, which is all the live line filters by. */
+  /** Whether a record is under the folder, which is all the live line filters by. Like the vault, it ignores case. */
   private holds(r: ParachuteRecord): boolean {
-    return !this.pathPrefix || (r.path ?? "").startsWith(this.pathPrefix);
+    return !this.pathPrefix || (r.path ?? "").toLowerCase().startsWith(this.pathPrefix.toLowerCase());
+  }
+
+  covers(r: ParachuteRecord): boolean {
+    return this.live && this.holds(r);
   }
 
   /** The records here, from the cache, oldest first. */
@@ -848,31 +865,46 @@ export class Collection {
     } catch {
       return; // "pong"
     }
+    if (f.type === "upsert" && f.note) return this.take(normalize(f.note));
+    if (f.type !== "remove" || !f.id) return;
+    // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
+    // deleted. If the cache has the record in this folder, it is gone from here. If not, another live line says what
+    // became of it; with none, ask the vault.
+    const e = await (await this.s.cache()).get<Entry>("records", f.id);
+    if (!e) return;
+    const rec = e.next ?? e.server ?? e.rec;
+    if (this.holds(rec)) await this.drop(f.id);
+    else if (!this.s.watches(rec)) void this.reread(f.id);
+  }
+
+  /** The vault's copy of a record, from a live frame or a read: into the cache, unless what is there is newer. */
+  private async take(rec: ParachuteRecord): Promise<void> {
     const db = await this.s.cache();
-    if (f.type === "upsert" && f.note) {
-      const rec = normalize(f.note);
-      // Not ours, but cached: another collection's, or one that just lost our type. The newer copy says where it belongs.
-      if (!this.has(rec) && !(await db.get("records", rec.id))) return;
-      // A local change is queued: keep the base it was made against, so its PATCH meets the vault's 409 and the merge
-      // (or onConflict) decides, rather than silently writing over this change.
-      if ((await this.s.queued()).has(rec.id)) {
-        // Read right before writing, so a confirm or edit that landed meanwhile isn't overwritten. No entry: a delete
-        // is queued, and the record must not come back.
-        const e = await db.get<Entry>("records", rec.id);
-        if (e) await db.put("records", rec.id, { ...e, next: rec } satisfies Entry);
-        return;
-      }
-      await this.store(rec);
-      this.s.changed();
-    } else if (f.type === "remove" && f.id) {
-      // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
-      // deleted. So it only counts for a record the cache has in this folder; elsewhere it's another collection's.
-      const e = await db.get<Entry>("records", f.id);
-      if (!e || !this.holds(e.next ?? e.server ?? e.rec)) return;
-      // A local change is queued: keep its base, as above. The vault's answer to it says what became of the record.
-      if ((await this.s.queued()).has(f.id)) return;
-      await db.del("records", f.id);
-      this.s.changed();
-    }
+    const queued = (await this.s.queued()).has(rec.id);
+    // Read right before writing, so a confirm or edit that landed meanwhile isn't overwritten.
+    const e = await db.get<Entry>("records", rec.id);
+    if (newer(e?.next ?? e?.server, rec)) return;
+    // A local change is queued: keep the base it was made against, so its PATCH meets the vault's 409 and the merge
+    // (or onConflict) decides, rather than silently writing over this change. No entry: a delete is queued, and the
+    // record must not come back.
+    if (queued) return e && void (await db.put("records", rec.id, { ...e, next: rec } satisfies Entry));
+    // Not ours, but cached: another collection's, or one that just lost our type. This copy says where it belongs.
+    if (!e && !this.has(rec)) return;
+    await this.store(rec);
+    this.s.changed();
+  }
+
+  /** Gone from here: out of the cache, unless a local change is queued. That keeps its base, as in take(). */
+  private async drop(id: string): Promise<void> {
+    if ((await this.s.queued()).has(id)) return void this.s.unsure.add(id);
+    await (await this.s.cache()).del("records", id);
+    this.s.changed();
+  }
+
+  /** Ask the vault what became of a cached record. The answer waits its turn among the frames. */
+  async reread(id: string): Promise<void> {
+    const r = await this.s.api("GET", `/api/records/${encodeURIComponent(id)}`).catch(() => null);
+    if (r?.status === 200) this.s.inOrder(() => this.take(normalize(r.body)));
+    else if (r?.status === 404) this.s.inOrder(() => this.drop(id));
   }
 }

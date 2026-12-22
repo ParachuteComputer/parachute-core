@@ -6,7 +6,7 @@
 //
 // The SDK is the client under test (as in connect-sdk.test.ts; the session is restored from a pass, as in
 // connect-schema.test.ts). Where it runs: on the candidate, as connect-sdk.test.ts and for the same reason.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { checkUrl } from "../../harness/guard.ts";
 import { operator, pass, runId, safeFetch, services } from "../lib.ts";
 import { connect, memoryCache, MemoryKV, type Collection, type Session, type WebSocketLike } from "../../../packages/connect/src/index.ts";
@@ -18,16 +18,17 @@ const OTHER = `memo-${RUN}`;
 const CHARTS = `${RUN}/Charts/`;
 const ARCHIVE = `${RUN}/Archive/`;
 
-/** Every frame of every socket, with the folder its line watches. */
-const frames: { line: string | null; f: any }[] = [];
+/** Every frame of the test's sockets, with the folder its line watches. */
+let frames: { line: string | null; f: any }[] = [];
 class Socket extends WebSocket implements WebSocketLike {
   constructor(url: string) {
     checkUrl(url.replace(/^ws/, "http"));
     super(url);
     const line = new URL(url).searchParams.get("path_prefix");
+    const seen = frames; // a late frame of an earlier test's socket stays with that test
     this.addEventListener("message", (e) => {
       try {
-        frames.push({ line, f: JSON.parse(String(e.data)) });
+        seen.push({ line, f: JSON.parse(String(e.data)) });
       } catch {}
     });
   }
@@ -35,7 +36,10 @@ class Socket extends WebSocket implements WebSocketLike {
 
 let n = 0;
 const sessions: Session[] = [];
-afterAll(() => sessions.forEach((x) => x.close()));
+afterEach(() => {
+  for (const x of sessions.splice(0)) x.close();
+  frames = [];
+});
 
 async function app(): Promise<Session> {
   const token = await pass({ level: "write" });
@@ -86,7 +90,8 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     let from = frames.length;
     await change(id, { fields: { place: "Porto" } });
     expect(await next(CHARTS, id, from)).toBe("remove");
-    expect(await has(archive, id)).toBe(true);
+    // Nobody watches the archive, so the SDK asks the vault what became of the record.
+    await until(async () => (await archive.list())[0]?.fields.place === "Porto", "the change, though only the other folder is live");
     // Both lines open: the archive's own line brings each change, whichever line's frame comes first.
     await watch(archive);
     for (const place of ["Faro", "Braga", "Evora"]) {
@@ -95,6 +100,18 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
       expect([await next(CHARTS, id, from), await next(ARCHIVE, id, from)]).toEqual(["remove", "upsert"]);
       expect((await archive.list()).map((r) => r.fields.place)).toEqual([place]);
     }
+  });
+
+  test("a record cached from a folder nobody watches: deleted in the vault, it goes from the cache too", async () => {
+    const session = await app();
+    const charts = session.records(TYPE, { pathPrefix: CHARTS });
+    const id = await make(ARCHIVE, "read once");
+    expect((await charts.get(id))?.fields.place).toBe("Lisbon");
+    await watch(charts);
+    const from = frames.length;
+    expect((await operator().del(`/records/${id}`)).status).toBe(200);
+    expect(await next(CHARTS, id, from)).toBe("remove");
+    await until(async () => (await charts.get(id)) === undefined, "the cache to drop it");
   });
 
   test("a change that still matches keeps the record; one that moves it, retypes it or deletes it takes it out", async () => {
