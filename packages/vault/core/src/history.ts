@@ -954,7 +954,8 @@ function enforceByteCeiling(db: Database, noteId: string, policy: HistoryPolicy)
 /**
  * One maintenance pass, within a time and a record budget. First the types' history caps (`caps`): records written
  * before their type had one are trimmed to it, each in its own transaction, so a stopped pass is picked up by the next.
- * Then compaction, when it is on. `maxNotes` counts the records of both. Trimmed versions count in `versions_dropped`.
+ * Then compaction, when it is on. `maxNotes` counts the records trimmed and compacted together (a trim that fails
+ * doesn't count). Trimmed versions count in `versions_dropped`.
  * `caps` is read again inside each record's transaction, so a cap another connection changed meanwhile is the one kept.
  */
 export function compactVault(db: Database, policy: HistoryPolicy, opts?: {
