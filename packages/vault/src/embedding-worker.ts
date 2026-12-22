@@ -99,10 +99,12 @@ export class EmbeddingWorker {
    * without this filter a blank note would re-enter `getNotesPendingEmbedding`
    * every sweep forever (nothing to write makes it "pending" again next
    * pass), hammering a provider that may reject empty input outright.
+   *
+   * Resolves false only when the provider was asked and failed.
    */
-  async embedNote(store: Store, note: Note): Promise<void> {
-    if (!this.provider) return; // off switch — see EmbeddingWorkerOpts.provider
-    if (typeof note.content !== "string") return;
+  async embedNote(store: Store, note: Note): Promise<boolean> {
+    if (!this.provider) return true; // off switch — see EmbeddingWorkerOpts.provider
+    if (typeof note.content !== "string") return true;
     const db = store.db;
     const chunks = chunkNoteForEmbedding({ path: note.path, content: note.content });
     const existing = getNoteVectorRows(db, note.id);
@@ -115,14 +117,14 @@ export class EmbeddingWorker {
     // prunes any leftover rows from before the note went empty.
     deleteObsoleteVectorRows(db, note.id, plan.obsoleteIxs);
 
-    if (plan.stale.length === 0) return; // no-op edit (or nothing embeddable) — zero provider calls
+    if (plan.stale.length === 0) return true; // no-op edit (or nothing embeddable) — zero provider calls
 
     const avail = await this.provider.available();
-    if (!avail.ok || this.stopped) return; // not configured/ready — leave stale, retried later
+    if (!avail.ok || this.stopped) return true; // not configured/ready — leave stale, retried later
 
     try {
       const { vectors } = await this.provider.embed({ texts: plan.stale.map((c) => c.text) });
-      if (this.stopped) return; // stopped while the provider worked: its store may be closed now
+      if (this.stopped) return true; // stopped while the provider worked: its store may be closed now
       for (let i = 0; i < plan.stale.length; i++) {
         const chunk = plan.stale[i]!;
         const vector = vectors[i];
@@ -131,9 +133,11 @@ export class EmbeddingWorker {
       }
     } catch (err) {
       this.logger.error(`[embedding] embed failed for note ${note.id}:`, err);
-      // Leave stale — idempotent: the next edit (or the sweep) re-derives
-      // the same plan and retries.
+      // Leave stale. A record with no vector is retried by the sweep; one that has vectors keeps them, and is
+      // retried when it is next saved.
+      return false;
     }
+    return true;
   }
 
   /** Event-path entry point — called from the registered `onNote` hook. */
@@ -188,8 +192,10 @@ export class EmbeddingWorker {
         if (this.stopped) break;
         const note = await store.getNote(row.id);
         if (!note) continue; // deleted between the scan and now
-        await this.embedNote(store, note);
-        if (provider.failing?.() !== undefined) return { processed, vaults: vaults.length }; // it went down: the next sweep asks again
+        // A failed embed is either this record's text or the server: one word tells. If the server is down, the rest
+        // wait for the next sweep; if not, they don't wait for this record.
+        const embedded = await this.embedNote(store, note);
+        if (!embedded && provider.warm && !(await provider.warm()).ok) return { processed, vaults: vaults.length };
         processed++;
       }
     }

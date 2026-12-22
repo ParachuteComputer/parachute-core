@@ -9,7 +9,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Changed (what is embedded; no schema change)
 - Each embedded section starts with the record's name (the last segment of `path`, at most 120 characters), then a blank line, within the same size.
   `content_hash` is over that text. Existing vectors are neither dropped nor swept: they answer until their record is next
-  saved (any field), which embeds it again; an embed that fails keeps the old one. A rename embeds again, a move to
+  saved (any field), which embeds it again; an embed that fails keeps the old one until the next save after that. A rename embeds again, a move to
   another folder doesn't. A record with no path, and one with a blank body, are as before.
   New in core for other hosts' drains: `chunkNoteForEmbedding` (`embedding/chunker.ts`).
 
@@ -17,8 +17,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `external-api` (`EMBEDDING_API_URL`): `embeddings` on `/health`, `/vault/<name>/api/health` and `GET /api/vault` was
   `{enabled: true, state: "ready"}` whenever a URL was set. The state now follows the last embed: `loading` before the first,
   `failing` (`enabled: false`, `error` for a caller with a pass) after one fails, `ready` after one works. The start embeds
-  one word; while failing, the 30 s sweep asks again with one word before it tries waiting records. When it
-  answers a record's text with an error, one word decides whether that was the text or the server. `available()` is unchanged, so searches still try.
+  one word; while failing, the 30 s sweep asks again with one word before it tries waiting records. After any failed embed
+  one word decides whether it was that text or the server; a sweep goes on past a bad text and stops for a server that is down. `available()` is unchanged, so searches still try.
 
 ### Added (search rows; no schema change)
 - `similarity` (cosine of the best section, -1 to 1) on hits found by meaning: `semantic`, and `search_mode: "hybrid"` (also

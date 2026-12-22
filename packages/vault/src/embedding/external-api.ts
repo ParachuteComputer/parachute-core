@@ -65,7 +65,9 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   /** What the last embed did. The server is outside this process, so nothing else says whether it works. */
-  private last: { ok: boolean; reason?: string } | undefined;
+  private last: ProviderAvailability | undefined;
+  /** The one-word check in flight, if any. */
+  private probe: Promise<ProviderAvailability> | undefined;
 
   constructor(opts: ExternalApiEmbeddingProviderOpts) {
     this.url = opts.url?.trim() ? opts.url.trim().replace(/\/$/, "") : undefined;
@@ -94,17 +96,18 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
     return { ok: true };
   }
 
-  /** Embed one word now, so a server that is down or refuses us is known before any record or question needs it. */
-  async warm(): Promise<ProviderAvailability> {
-    try {
-      await this.request({ texts: ["hello"] });
-      this.last = { ok: true };
-      return { ok: true };
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      this.last = { ok: false, reason };
-      return { ok: false, reason };
-    }
+  /**
+   * Embed one word now and record whether that worked, so a server that is down or refuses us is known before any record
+   * or question needs it. Calls that overlap share one request.
+   */
+  warm(): Promise<ProviderAvailability> {
+    this.probe ??= this.request({ texts: ["hello"] })
+      .then(
+        () => (this.last = { ok: true }),
+        (err) => (this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) }),
+      )
+      .finally(() => (this.probe = undefined));
+    return this.probe;
   }
 
   /** True until an embed has worked or failed: a server nobody has asked yet is not "ready". */
@@ -112,7 +115,7 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
     return this.last === undefined;
   }
 
-  /** Why the last embed failed; undefined once one works. */
+  /** Why the last embed failed; undefined once one works, the one-word check after a failure included. */
   failing(): string | undefined {
     return this.last?.ok === false ? this.last.reason : undefined;
   }
@@ -124,9 +127,9 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
       this.last = { ok: true };
       return result;
     } catch (err) {
-      // An error the server answered with may be about this text only (too long, say): one word tells which.
-      if (err instanceof EmbeddingError && err.httpStatus !== undefined) await this.warm();
-      else this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      // It may have been this text only (too long, say): one word tells, without holding up whoever asked.
+      this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      void this.warm();
       throw err;
     }
   }
