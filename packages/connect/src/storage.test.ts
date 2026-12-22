@@ -84,4 +84,19 @@ describe("the IndexedDB cache", () => {
     expect(await charts.list()).toEqual([]);
     expect(door.records.size).toBe(0);
   });
+
+  test("sign-out says so when the cache couldn't be deleted (Astra P7)", async () => {
+    const { idb } = fakeIdb({ del: "fails" });
+    const { session } = await signedIn({ idb });
+    await session.records(T).create({ fields: { n: 1 } });
+    await expect(session.signOut()).rejects.toThrow("UnknownError");
+  });
+
+  test("sign-out waits for a deletion another tab's open connection holds up, and resolves once it is done (Astra P7)", async () => {
+    const { idb, data } = fakeIdb({ del: "blocked" });
+    const { session } = await signedIn({ idb });
+    await session.records(T).create({ fields: { n: 1 } });
+    await session.signOut();
+    expect(data.size).toBe(0);
+  });
 });

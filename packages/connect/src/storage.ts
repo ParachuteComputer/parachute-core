@@ -146,12 +146,15 @@ export function indexedDbCache(idb: IDBFactory): CacheFactory {
               keys.onerror = values.onerror = () => rej(keys.error ?? values.error);
             });
           },
+          // Resolves once it is deleted. Blocked by another tab's open connection, it waits: that tab closes on
+          // versionchange, and the deletion goes ahead.
           destroy: () =>
-            new Promise<void>((res) => {
+            new Promise<void>((res, rej) => {
               closed = deleted = true;
               db.close();
               const d = idb.deleteDatabase(name);
-              d.onsuccess = d.onerror = d.onblocked = () => res();
+              d.onsuccess = () => res();
+              d.onerror = () => rej(d.error);
             }),
         });
       };
