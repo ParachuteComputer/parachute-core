@@ -84,6 +84,16 @@ describe("records", () => {
     expect(door.records.get("settings")?.metadata).toEqual({ theme: "dark" });
   });
 
+  test("a refused create of an id the cache already holds leaves the cached record as it was", async () => {
+    const { session, door } = await signedIn();
+    const charts = session.records(T);
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    await expect(charts.create({ id: r.id, fields: { place: "Porto" } })).rejects.toMatchObject({ code: "id_conflict" });
+    expect((await charts.list()).map((x) => [x.id, x.fields.place, x.pending])).toEqual([[r.id, "Lisbon", undefined]]);
+    expect((await charts.update(r.id, { fields: { place: "Faro" } })).record.fields.place).toBe("Faro");
+    expect(door.records.get(r.id)?.metadata.place).toBe("Faro");
+  });
+
   test("an edit queued offline, then a delete of the same record: if the delete is refused, the edit hasn't overwritten the vault's newer copy (Astra P2)", async () => {
     const { session, door } = await signedIn();
     const charts = session.records(T);

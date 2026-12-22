@@ -745,7 +745,8 @@ export class Collection {
     if (input.tags) data.tags = input.tags;
     const local: ParachuteRecord = { id, path, body: input.body, fields: input.fields ?? {}, tags: input.tags ?? [], types: [this.type], pending: true };
     return this.s.enqueue({ op: "create", id, data }, () => local, async (db) => {
-      await db.put("records", id, { rec: local, server: null } satisfies Entry);
+      // Over a copy of the vault's already here (an id that may be taken), keep it: a refusal goes back to it.
+      await db.put("records", id, { server: null, ...(await db.get<Entry>("records", id)), rec: local } satisfies Entry);
       this.s.changed();
     });
   }
@@ -822,8 +823,7 @@ export class Collection {
           throw new ConnectError("offline", `The vault answered ${back.status}; will retry`, back.status);
         }
       }
-      await db.del("records", item.id);
-      this.s.changed();
+      // Refused: the flush reverts the cache (to the vault's copy, when it had one).
       throw new ConnectError(r.body?.error_type ?? r.body?.error ?? "create_refused", `The vault refused the record (${r.status})`, r.status, r.body);
     }
     // update
