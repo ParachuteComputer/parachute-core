@@ -41,8 +41,8 @@ export async function startBoxDoor(info: CandidateInfo, opts: { keep?: boolean; 
 
 /**
  * Link a sign-in key to the box admin's account, the box's own way: ask for a challenge, sign the event the hub
- * hands back, present it with the admin's password again, since it is the account's first key
- * (`/api/account/pubkeys/challenge`, then `/verify`; cookie session and CSRF). A cloud-style
+ * hands back, present it with the admin's password again, which every new key needs (or approval by a key already
+ * linked) (`/api/account/pubkeys/challenge`, then `/verify`; cookie session and CSRF). A cloud-style
  * door links a key with one call on the account door instead; the difference is named in deliberate.json.
  */
 export async function linkOwnerKeyOnBox(hub: string, session: { cookie: string; csrf: string }, secretKey: string, password: string): Promise<void> {

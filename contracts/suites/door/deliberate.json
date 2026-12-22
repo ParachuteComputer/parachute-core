@@ -266,7 +266,7 @@
       "status": "drift",
       "review_by": "2027-02-01",
       "owner": "core 0.9.1 keys (T-414): one way to link and list a sign-in key",
-      "why": "A cloud-style door lists and links the account's sign-in keys at `/account/pubkeys` with the account credential. A box does it in its browser session at `/api/account/pubkeys` (a challenge, then the password again for the first key). Signing in with a linked key is the same call on both."
+      "why": "A cloud-style door lists and links the account's sign-in keys at `/account/pubkeys` with the account credential. A box does it in its browser session at `/api/account/pubkeys` (a challenge, then the password again, or approval by a key already linked, for every new key). Signing in with a linked key is the same call on both."
     },
     {
       "id": "revoked-app-key-reply",
