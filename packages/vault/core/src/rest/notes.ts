@@ -495,8 +495,10 @@ function foldRestTypes(
 
 /**
  * R3-P2-10..13: the shape of a write's `tags`, `types` and `metadata` (`fields` on /api/records), checked before
- * anything reads them. `tags`/`types` are lists of names (on update also `{add, remove}` of lists); `metadata` is a
- * plain object. A wrong shape is a 400 naming the field, never a 500 and never stored. Batch items too.
+ * anything reads them. `tags`/`types` are lists of names. On update they are `{add, remove}` of lists; a plain list of
+ * `types` adds, and one of `tags` is taken only by an upsert (`if_missing: "create"`), which may be a create (T-1439:
+ * elsewhere it was answered 200 and dropped, and it can't mean "these and no others" without taking types off).
+ * `metadata` is a plain object. A wrong shape is a 400 naming the field, never a 500 and never stored. Batch items too.
  */
 function writeShapeRefusal(body: unknown, mode: "create" | "update"): Response | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
@@ -506,7 +508,8 @@ function writeShapeRefusal(body: unknown, mode: "create" | "update"): Response |
   const one = (item: Record<string, unknown>, at: string): Response | null => {
     for (const key of ["tags", "types"] as const) {
       const v = item[key];
-      if (v === undefined || v === null || names(v)) continue;
+      const opsOnly = mode === "update" && key === "tags" && item.if_missing !== "create";
+      if (v === undefined || v === null || (names(v) && !opsOnly)) continue;
       const list = key === "tags" ? 'a list of names, e.g. ["work"]' : 'a list of type names, e.g. ["task"]';
       if (mode === "update" && typeof v === "object" && !Array.isArray(v)) {
         const ops = v as Record<string, unknown>;
@@ -515,7 +518,8 @@ function writeShapeRefusal(body: unknown, mode: "create" | "update"): Response |
         }
         continue;
       }
-      return refuse(`${at}${key}`, mode === "update" ? `${list}, or {add: [...], remove: [...]}` : list);
+      const ops = key === "tags" ? '{add: ["work"], remove: ["draft"]}' : `${list}, or {add: [...], remove: [...]}`;
+      return refuse(`${at}${key}`, mode === "update" ? ops : list);
     }
     const m = item.metadata;
     if (m !== undefined && m !== null && (typeof m !== "object" || Array.isArray(m))) {
@@ -2997,8 +3001,8 @@ async function handleNotesInner(
       }
       const badPatchShape = writeShapeRefusal(parsedBody.body, "update");
       if (badPatchShape) return badPatchShape;
-      // A tags array on PATCH is ignored on an existing note (and the if_missing create path takes {add} as well),
-      // so types go with tags: {add, remove}, or alone, on every branch; mixing them is refused, never dropped.
+      // Only an upsert gets here with a tags array. Beside types it is refused, on both of its branches: types go with
+      // tags: {add, remove}, or alone.
       if ((parsedBody.body as any)?.types !== undefined && Array.isArray((parsedBody.body as any)?.tags)) {
         return json({ error: "send types with tags: {add, remove}, or alone", error_type: "tag_kind", field: "types", hint: "tags: {add: [...]}, types: {add: [...]}" }, 400);
       }
@@ -3021,6 +3025,8 @@ async function handleNotesInner(
       const echoLinksRefused = includeLinksRefusal(echoLinksForm);
       if (echoLinksRefused) return echoLinksRefused;
       const note = await resolveNote(store, idOrPath, scopeVisible);
+      // An upsert's plain list, on a note that is there: the ones it lacks are added, as POST's `if_exists: "update"` does.
+      if (note && Array.isArray(body.tags)) body.tags = { add: body.tags.filter((n: string) => !note.tags?.includes(stripTagHash(n))) };
       if (Array.isArray(body.links?.add) && (note || body.if_missing === "create")) {
         // D6 on the update and on the if_missing create branch alike (POST checks its creates the same way).
         // The tags it will carry: its own plus `tags.add` less `tags.remove` on an update; on the create branch, the

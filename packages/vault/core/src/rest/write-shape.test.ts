@@ -66,6 +66,9 @@ describe("create refuses a wrong shape with 400", () => {
 describe("update refuses a wrong shape with 400 and leaves the record", () => {
   const bad: Array<[string, Record<string, unknown>, string]> = [
     ["tags as a string", { tags: "a,b" }, "tags"],
+    ["tags as a plain list", { tags: ["a"] }, "tags"],
+    ["tags as an empty list", { tags: [] }, "tags"],
+    ["tags as a plain list beside types", { tags: ["a"], types: { add: ["memo"] } }, "tags"],
     ["tags.add as a string", { tags: { add: "a,b" } }, "tags.add"],
     ["tags.remove with a number", { tags: { remove: [42] } }, "tags.remove"],
     ["types as a string", { types: "a,b" }, "types"],
@@ -80,12 +83,48 @@ describe("update refuses a wrong shape with 400 and leaves the record", () => {
       const after = (await store.getNote(note.id))!;
       expect(after.content).toBe("kept");
       expect(after.metadata).toEqual({ amount: 1 });
+      expect(after.tags).toEqual(["keep"]);
     });
   }
+
+  // The hint used to recommend the plain list that a PATCH then ignored.
+  test("the hint for wrong tags is a change that works when it is sent", async () => {
+    const note = await store.createNote("kept", { tags: ["keep"], skillAuthority: "caller-may" });
+    const { hint } = (await (await send("PATCH", `/${note.id}`, { tags: ["work"], force: true })).json()) as { hint: string };
+    expect(hint).toBe('send `tags` as {add: ["work"], remove: ["draft"]}');
+    expect((await send("PATCH", `/${note.id}`, { tags: { add: ["work"], remove: ["draft"] }, force: true })).status).toBe(200);
+    expect((await store.getNote(note.id))!.tags!.sort()).toEqual(["keep", "work"]);
+  });
+
+  // `if_missing: "create"` sends one body for both cases, so its list is the tags to make the note with.
+  test("an upsert takes a plain list: the note is made with it, and one that is there gets the ones it lacks", async () => {
+    const body = { content: "one", tags: ["#a", "b"], if_missing: "create", force: true };
+    const made = (await (await send("PATCH", "/up", body)).json()) as any;
+    expect([made.created, made.tags.sort()]).toEqual([true, ["a", "b"]]);
+    await store.untagNote(made.id, ["b"], { skillAuthority: "caller-may" });
+    await store.tagNote(made.id, ["mine"], { skillAuthority: "caller-may" });
+    const again = (await (await send("PATCH", "/up", { ...body, content: "two" })).json()) as any;
+    expect([again.created, again.content, again.tags.sort()]).toEqual([false, "two", ["a", "b", "mine"]]);
+    // Nothing to add is no change: the note isn't touched.
+    const same = (await (await send("PATCH", "/up", { tags: ["#a", "b"], if_missing: "create", force: true })).json()) as any;
+    expect(same.updatedAt).toBe(again.updatedAt);
+  });
+
+  test("an upsert's plain list on a note that is there passes the checks `tags.add` does", async () => {
+    await store.createNote("kept", { path: "up", tags: ["mine"], skillAuthority: "caller-may" });
+    ctx.tagScope = { allowed: new Set(["mine"]), raw: ["mine"] };
+    const res = await send("PATCH", "/up", { content: "never", tags: ["mine", "theirs"], if_missing: "create", force: true });
+    expect(res.status).toBe(403);
+    const after = (await store.getNoteByPath("up"))!;
+    expect([after.content, after.tags]).toEqual(["kept", ["mine"]]);
+  });
 
   test("the right shapes still write", async () => {
     const note = await store.createNote("kept", { tags: ["keep"], skillAuthority: "caller-may" });
     const res = await send("PATCH", `/${note.id}`, { content: "new", tags: { add: ["b"], remove: ["keep"] }, metadata: { amount: 2 }, force: true });
     expect(res.status).toBe(200);
+    // A plain list of types adds them.
+    const typed = (await (await send("PATCH", `/${note.id}`, { types: ["memo"], force: true })).json()) as any;
+    expect(typed.types).toEqual(["memo"]);
   });
 });

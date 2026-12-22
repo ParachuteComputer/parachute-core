@@ -1065,9 +1065,10 @@ scopes and gates, in the words of the MCP record tools (`query-records`, `create
 A person's own field names are never renamed (a field called `content` stays `content` inside `fields`).
 
 - **Writes.** `types` names a record's types (`types: ["task"]`; on PATCH `types: {add, remove}`); `tags` holds plain
-  labels, a list on create and `{add, remove}` on PATCH: a flat `tags` list of plain names on PATCH answers `200` and
-  changes no tag. A user type passed in `tags` (create or patch, single or batch, on REST and on MCP `create-record`/
-  `update-record`) is auto-filed into `types` (preserving sibling plain tags and any existing `types`, and still
+  labels, a list on create and `{add, remove}` on PATCH, where a flat `tags` list of plain names is refused
+  (`400 invalid_request`, `field: "tags"`; 0.9.1 and older answered `200` and changed no tag). An upsert
+  (`if_missing: "create"`) takes one, see `PATCH` below. A user type passed in `tags` (create or patch, single or
+  batch, on REST and on MCP `create-record`/`update-record`) is auto-filed into `types` (preserving sibling plain tags and any existing `types`, and still
   enforcing tag scope and strict schema validation) with a soft `type_in_tags` warning in the JSON `warnings` array
   (a batch answered as an array carries each record's warnings on that record). On PATCH, a flat `tags` list holding
   a type becomes `types: {add}` plus `tags: {add}` for the plain names beside it. A type's name in `tags` beside a
@@ -2086,7 +2087,7 @@ supports three mutually-exclusive content modes:
   "extension": "md",
   "metadata": { "status": "done" },                  // shallow merge with existing
 
-  "tags": { "add": ["a"], "remove": ["b"] },         // set semantics; a plain list answers 200 and changes no tag
+  "tags": { "add": ["a"], "remove": ["b"] },         // set semantics; a plain list is refused (400), except with if_missing
   "links": {
     "add":    [{ "target": "<id-or-path>", "relationship": "cites", "metadata": {} }],
     "remove": [{ "target": "<id-or-path>", "relationship": "cites" }],
@@ -2165,7 +2166,9 @@ loops that want one endpoint for both branches; the response carries
 without a second lookup. The create branch returns `200`, not `201` — the
 response is "the note as it now exists", same contract as the update
 path. `links.add` is applied on the create branch (mirrors MCP), `links.remove`
-is ignored.
+is ignored. `tags` may be a plain list here, since one body serves both branches:
+the note is made with it, and a note that exists gets the names it lacks and
+keeps the rest (as `if_exists: "update"` does on POST).
 
 **Response shape.** Defaults to the full `Note` plus `validation_status`
 (when any tag declares fields) plus `created: true|false`.

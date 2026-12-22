@@ -47,6 +47,32 @@ describe("a wrong-shaped record write is a 400 naming the field", () => {
     expect(after.body.content).toBe("kept");
     expect(after.body.metadata).toEqual({ amount: 1 });
   });
+
+  // T-1439: a plain list was answered 200 and dropped, and the 400 for a malformed one recommended it.
+  test("a PATCH with tags as a plain list is a 400 that says {add, remove}, and changes nothing; an upsert takes one", async () => {
+    const [keep, more] = [runId("keep"), runId("more")];
+    const path = `${runId("shape")}/tags`;
+    const upsert = { body: "kept", tags: [keep], if_missing: "create", force: true };
+    const made = await owner.patch(`/records/${enc(path)}`, upsert);
+    expect(made.status, made.text.slice(0, 200)).toBe(200);
+    expect(made.body.tags).toEqual([keep]);
+    for (const [route, words] of [["/records", { body: "never" }], ["/notes", { content: "never" }]] as const) {
+      for (const tags of [[more], []]) {
+        const r = await owner.patch(`${route}/${enc(made.body.id)}`, { ...words, tags, force: true });
+        expect(r.status, r.text.slice(0, 200)).toBe(400);
+        expect(r.body).toMatchObject({ error_type: "invalid_request", field: "tags" });
+        expect(r.body.hint).toContain("{add: [");
+        expect(r.body.hint).not.toContain("a list of names");
+      }
+    }
+    expect((await owner.get(`/records/${enc(made.body.id)}`)).body).toMatchObject({ body: "kept", tags: [keep] });
+    // The upsert's one body is for both cases: what is there already keeps its tags and gets the ones it lacks.
+    const again = await owner.patch(`/records/${enc(path)}`, { ...upsert, body: "again", tags: [more] });
+    expect(again.status, again.text.slice(0, 200)).toBe(200);
+    expect(again.body).toMatchObject({ id: made.body.id, body: "again", tags: [keep, more].sort() });
+    const changed = await owner.patch(`/records/${enc(path)}`, { tags: { add: [], remove: [keep] }, force: true });
+    expect(changed.body.tags).toEqual([more]);
+  });
 });
 
 // R4-P2-05/06: a type's `fields` is a map from field name to its declaration. A string or a list was spread into the
