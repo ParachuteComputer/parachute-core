@@ -51,6 +51,8 @@ function admits(allowOrigin: string | null): boolean {
 
 /** The app loses its network after this many more PATCHes. */
 let patchesLeft = Infinity;
+/** The next record POST reaches the vault, and its reply is lost on the way back. */
+let loseNextCreateReply = false;
 
 /** The fetch a page on APP_ORIGIN has (no cookies: the SDK uses the default credentials mode). */
 async function browserFetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
@@ -97,6 +99,10 @@ async function browserFetch(input: string | URL | Request, init: RequestInit = {
   entry.status = r.status;
   entry.allowOrigin = r.headers.get("access-control-allow-origin");
   if (call === "POST /oauth/register") registered = await r.clone().json();
+  if (call === "POST /vault/<vault>/api/records" && loseNextCreateReply) {
+    loseNextCreateReply = false;
+    throw new TypeError("the reply was lost");
+  }
   if (!admits(entry.allowOrigin)) {
     entry.refused = `response Access-Control-Allow-Origin is ${entry.allowOrigin}`;
     throw new TypeError(`CORS: ${call}: ${entry.refused}`);
@@ -263,8 +269,15 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((await charts.list()).map((r) => r.id)).toEqual([other.body.id]);
   });
 
-  test("create: a client-made ULID; a retry after a lost reply (409 id_conflict) is recognised as the same record", async () => {
-    const made = await charts.create({ body: "Born at dawn.", fields: { place: "Lisbon", time: "06:10" } });
+  test("create: a client-made ULID; a retry after a lost reply (409 id_conflict) is recognised as the same record, and a taken id is not", async () => {
+    // The POST lands, and its reply is lost: the create waits in the outbox, and the retry meets 409 id_conflict.
+    loseNextCreateReply = true;
+    const lost = await charts.create({ body: "Born at dawn.", fields: { place: "Lisbon", time: "06:10" } });
+    expect(lost.pending).toBe(true);
+    const before = seen.length;
+    await session.flush();
+    expect(seen.slice(before).map((c) => `${c.call} ${c.status}`)).toEqual(["POST /vault/<vault>/api/records 409", "GET /vault/<vault>/api/records/<id> 200"]);
+    const made = (await charts.get(lost.id))!;
     mine = made.id;
     expect(made.id).toMatch(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
     expect(made.pending).toBeUndefined();
@@ -275,10 +288,9 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect(inVault.body.fields).toEqual({ place: "Lisbon", time: "06:10" });
     expect(inVault.body.types).toEqual([TYPE]);
 
-    const before = seen.length;
-    const again = await charts.create({ id: made.id, fields: { place: "Lisbon", time: "06:10" } });
-    expect(again.id).toBe(made.id);
-    expect(seen.slice(before).map((c) => `${c.call} ${c.status}`)).toEqual(["POST /vault/<vault>/api/records 409", "GET /vault/<vault>/api/records/<id> 200"]);
+    // A create of an id the vault already holds, which this app never sent, is refused, not taken as its own.
+    await expect(charts.create({ id: made.id, fields: { place: "Porto" } })).rejects.toMatchObject({ code: "id_conflict", status: 409 });
+    expect((await operator().get(`/records/${made.id}`)).body.fields).toEqual({ place: "Lisbon", time: "06:10" });
     const all = await operator().get(`/records?type=${encodeURIComponent(TYPE)}&path_prefix=${encodeURIComponent(FOLDER)}&limit=100`);
     expect((Array.isArray(all.body) ? all.body : all.body.records).filter((r: any) => r.id === made.id)).toHaveLength(1);
   });
