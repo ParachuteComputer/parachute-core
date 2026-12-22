@@ -70,6 +70,7 @@ owner gives an AI a key held to some types, and sees and ends everything that re
 | S11 | **An app asks to be held to types with `types` on the authorize request** (names separated by spaces, beside `vault:read` / `vault:write` of one vault; BYOP slice 1). The page shows them, the person may untick some or leave the app at read, and Allow files a door grant (S2, S3) that ends in a year. Refused, never widened: no type or a bad one, an admin or account scope beside it. No remembered consent: the page is always shown. The app's stored `permissions` are copied into each token unread. Without `types` nothing changes. | §7.3 |
 | S12 | **A vault made at Allow:** where the page asks which vault, the hub's owner may pick a new one and name it. It is made before anything is granted; a name in use is refused, except the vault this app's own Allow made in the last 15 minutes (a retry). | new |
 | S13 | **`GET /vault/<name>/api/vault` carries `grant`** (§7.1) for a caller under a grant, and no such field for one with the whole vault. | §7.1 |
+| S14 | **A person holds an app that named no types (Claude, ChatGPT) to some.** Where S11's `types` are absent and the ask is for read or write of a vault, the page offers "Only some types". Ticked, Allow grants nothing yet: the page comes back listing that vault's types, none ticked, and from there it is S11 word for word (one door grant, up to 64 types, a year, no remembered consent). The page starts ticked, with the same types, for an app this person last held to some. Refused with the reason on the page: account access alone, a new vault, a vault with no types. Not offered to Parachute's own apps. The page's own `only_types=1` on the address keeps the tick through a sign-in; it can only narrow. No stored row or token changes. | §7.3 |
 
 **Decided 11-13: A, the freeze.** Fixed for good: the five event numbers (37440 grant, 7440 revoke, 37441 link, 37442
 claim, 37443 the vault's own record); §2.1's grant layout (the meaning in canonical JSON content, the grant frame
@@ -804,8 +805,8 @@ that the signed-in owner agreed.
   grant born narrow at 1.0 never has a 0.9 row; and a signed member is never written into the 0.9 role tables.
   Otherwise a rollback to 0.9 would hand the same app or person the whole vault.
 - At 1.0 the consent screen offers types and verbs, and says what the connection will see [decided, SPEC §3.4].
-  Built for an app that asks (S11): types, at read or at read and change. A person holding an app that didn't ask,
-  and verbs per type, are not built.
+  Built for an app that asks (S11): types, at read or at read and change; and for a person holding an app that
+  didn't ask (S14). Verbs per type are not built.
 
 ### 7.4 Refusals
 

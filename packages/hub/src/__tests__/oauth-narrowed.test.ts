@@ -37,6 +37,8 @@ let vaults: string[];
 /** The stub vault: its grants by `<vault>/<id>`, and what it answers a PUT with. */
 let grants: Map<string, { types: Record<string, string[]>; expires_at: string }>;
 let putStatus: number;
+/** The types each stub vault says it has; null answers 500. */
+let vaultHas: string[] | null;
 let created: string[];
 let create: (name: string) => Promise<ProvisionVaultResult>;
 let deps: OAuthDeps;
@@ -50,6 +52,7 @@ beforeEach(async () => {
   vaults = ["default", "work"];
   grants = new Map();
   putStatus = 201;
+  vaultHas = ["task", "diary", "project/note", "parachute"];
   created = [];
   create = async (name) => {
     if (vaults.includes(name)) return { ok: true, created: false, entry: {} as never, createJson: null };
@@ -64,6 +67,7 @@ beforeEach(async () => {
       services: [{ name: "parachute-vault", port: 1940, paths: vaults.map((v) => `/vault/${v}`), health: "/health", version: "0.9.0" }],
     }),
     forward: async (req) => {
+      if (req.method === "GET" && new URL(req.url).pathname === "/vault/work/api/types") return vaultHas ? Response.json(vaultHas.map((name) => ({ name, count: 1 }))) : new Response(null, { status: 500 });
       const m = /^\/vault\/([^/]+)\/api\/grants\/([^/]+)$/.exec(new URL(req.url).pathname);
       if (!m) return undefined;
       const at = `${m[1]}/${m[2]}`;
@@ -281,6 +285,156 @@ describe("Allow, for an app held to types", () => {
     // making a vault is the owner's
     expect((await allow(asks(id), [["vault_pick", ":new:"], ["new_vault", "bobs"]])).status).toBe(403);
     expect(created).toEqual([]);
+  });
+});
+
+describe("an app that names no types (Claude, ChatGPT), held to some by the person", () => {
+  /** The ask as Claude's: the connector's own vault, admin beside read and write. */
+  const claude = (id: string) => asks(id, { scope: "vault:work:read vault:work:write vault:work:admin" });
+  const ONLY: [string, string][] = [["only_types", "1"], ["granted_scope_present", "1"], ["granted_scope", "vault:work:read"], ["granted_scope", "vault:work:write"]];
+  const hidden = (html: string, name: string) => new RegExp(`type="hidden" name="${name}" value="([^"]*)"`).exec(html)?.[1] ?? "";
+  /** Ticks "Only some types"; the page that comes back, and the ask as its form posts it. */
+  const pick = async (id: string, form = ONLY, ask = claude(id)) => {
+    const res = await allow(ask, form);
+    const html = await res.text();
+    return { status: res.status, html, next: { ...ask, scope: hidden(html, "scope"), types: hidden(html, "types") } };
+  };
+
+  test("the page offers it, unticked; left so, the app gets the whole vault as before", async () => {
+    const id = app("Claude");
+    const html = await get(claude(id)).text();
+    expect(html).toContain('name="only_types"');
+    expect(box(html, "only_types", "1")).toBe(false);
+    const got = await redeem(id, await allow(claude(id), ONLY.slice(1)));
+    expect((await validateAccessToken(db, got.body.access_token, ISSUER)).payload.permissions).toBeUndefined();
+    expect(got.body.scope).toBe("vault:work:read vault:work:write");
+    expect(grants.size).toBe(0);
+  });
+
+  test("ticked, the vault's own types come back to pick from, none ticked and nothing granted; the picked ones are what it gets", async () => {
+    const id = app("Claude");
+    const page = await pick(id, [...ONLY, ["granted_scope", "vault:work:admin"], ["extra_scope", "account:self:admin"]]);
+    expect(page.status).toBe(200);
+    nothingKept(id);
+    for (const t of ["task", "diary", "project/note"]) expect([t, box(page.html, "granted_type", t)]).toEqual([t, false]);
+    expect(page.html).not.toContain('name="granted_type" value="parachute"'); // no grant may name it
+    expect(page.next.scope).toBe("vault:work:read vault:work:write"); // nothing beside read and write rides along
+    expect(page.html).not.toContain('name="only_types"');
+
+    const got = await redeem(id, await allow(page.next, [...ONLY.slice(1), ["granted_type", "task"]]));
+    expect(got.status).toBe(200);
+    expect([...grants.values()].map((g) => g.types)).toEqual([{ task: ["read", "create", "update", "delete"] }]);
+    const { payload } = await validateAccessToken(db, got.body.access_token, ISSUER);
+    expect(`work/${(payload.permissions as { grant: string }).grant}`).toBe([...grants.keys()][0] as string);
+    expect(findGrant(db, userId, id)).toBeNull();
+  });
+
+  test("asked again, by it or another registration of it, the page starts from what it was held to; never from a stranger's of its name", async () => {
+    const id = app("Claude");
+    await redeem(id, await allow((await pick(id)).next, [...ONLY.slice(1), ["granted_type", "task"]]));
+    for (const again of [id, app("Claude")]) {
+      expect(box(await get(claude(again)).text(), "only_types", "1")).toBe(true);
+      const page = await pick(again);
+      expect([box(page.html, "granted_type", "task"), box(page.html, "granted_type", "diary")]).toEqual([true, false]);
+    }
+    const stranger = registerClient(db, { redirectUris: ["https://elsewhere.example/cb"], clientName: "Claude" }).client.clientId;
+    expect(box(await get({ ...claude(stranger), redirect_uri: "https://elsewhere.example/cb" }).text(), "only_types", "1")).toBe(false);
+    // given the whole vault since, it starts there
+    await redeem(id, await allow(claude(id), ONLY.slice(1)));
+    db.prepare("DELETE FROM grants").run();
+    expect(box(await get(claude(id)).text(), "only_types", "1")).toBe(false);
+  });
+
+  test("a vault with more types than one app may have lists them all; too many ticked asks again", async () => {
+    vaultHas = Array.from({ length: 70 }, (_, i) => `t${i}`);
+    const id = app("Claude");
+    const page = await pick(id);
+    expect(page.html.match(/name="granted_type"/g)).toHaveLength(70);
+    const all = vaultHas.map((t): [string, string] => ["granted_type", t]);
+    await saysAgain(await allow(page.next, [...ONLY.slice(1), ...all]), "types_many");
+    nothingKept(id);
+    expect((await redeem(id, await allow(page.next, [...ONLY.slice(1), ...all.slice(0, 64)]))).status).toBe(200);
+  });
+
+  test.each([
+    ["every vault picked", { scope: "vault:read vault:write" }, [["vault_pick", ":account:"]], "types_pick_vault"],
+    ["a new vault picked", { scope: "vault:read vault:write" }, [["vault_pick", ":new:"], ["new_vault", "fresh"]], "types_new_vault"],
+    ["only admin ticked", {}, [["granted_scope_present", "1"], ["granted_scope", "vault:work:admin"]], "types_level"],
+  ] as [string, Record<string, string>, [string, string][], CardError][])("%s: it says so, keeps the choice and grants nothing", async (_what, over, form, card) => {
+    const id = app("Claude");
+    const html = await saysAgain(await allow({ ...claude(id), ...over }, [["only_types", "1"], ...form]), card);
+    expect(box(html, "only_types", "1")).toBe(true);
+    expect(created).toEqual([]);
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test("a vault with no types, or one that doesn't answer: nothing is granted, never the whole vault instead", async () => {
+    const id = app("Claude");
+    vaultHas = [];
+    await saysAgain(await allow(claude(id), ONLY), "types_empty");
+    vaultHas = null;
+    await saysAgain(await allow(claude(id), ONLY), "types_unknown");
+    vaultHas = ["meeting note", "réunion"];
+    await saysAgain(await allow(claude(id), ONLY), "types_unnamable");
+    nothingKept(id);
+  });
+
+  test("a type whose name a grant can't hold is left out and said to be, never split into two others", async () => {
+    vaultHas = ["meeting", "meeting note", "réunion"];
+    const id = app("Claude");
+    const page = await pick(id);
+    expect(page.status).toBe(200);
+    expect(page.next.types).toBe("meeting");
+    expect(page.html).toContain("2 more types can't be picked");
+    // said again with the page after a slip
+    const again = await saysAgain(await allow({ ...page.next, types_of: "work", types_unnamable: "2" }, ONLY.slice(1)), "types_none");
+    expect(again).toContain("2 more types can't be picked");
+  });
+
+  test("signed out while picking: after the sign-in it starts over with the box ticked, never with every type ticked", async () => {
+    const id = app("Claude");
+    const page = await pick(id);
+    expect(hidden(page.html, "types_of")).toBe("work");
+    const signedIn = cookie;
+    cookie = `${CSRF_COOKIE_NAME}=t`;
+    const login = await allow({ ...page.next, types_of: "work" }, [...ONLY.slice(1), ["granted_type", "task"]]);
+    expect(login.status).toBe(401);
+    const html = await login.text();
+    expect(html).not.toContain('name="types"');
+    const back = await handleAuthorizePost(
+      db,
+      new Request(`${ISSUER}/oauth/authorize`, {
+        method: "POST",
+        body: new URLSearchParams([...[...html.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m): [string, string] => [m[1]!, m[2]!]), ["__csrf", "t"], ["username", "owner"], ["password", "pw"]]),
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie, origin: ISSUER },
+      }),
+      deps,
+    );
+    expect(back.status).toBe(302);
+    cookie = signedIn;
+    const first = await get(Object.fromEntries(new URL(back.headers.get("location") as string, ISSUER).searchParams)).text();
+    expect(box(first, "only_types", "1")).toBe(true);
+    expect(first).not.toContain('name="granted_type"');
+    nothingKept(id);
+  });
+
+  test("a person who doesn't reach the vault is shown none of its types", async () => {
+    const bob = (await createUser(db, "bob", "pw", { allowMulti: true })).id;
+    setUserVaults(db, bob, ["default"]);
+    cookie = `${CSRF_COOKIE_NAME}=t; ${buildSessionCookie(createSession(db, { userId: bob }).id, 86400)}`;
+    const page = await pick(app("Claude"));
+    expect(page.status).toBe(400);
+    expect(page.html).not.toContain("diary");
+  });
+
+  test("not offered where it can't hold: Parachute's own app, the whole account, or two vaults", async () => {
+    const own = registerClient(db, { redirectUris: ["http://127.0.0.1/cb"], clientName: "Parachute" }).client.clientId;
+    const offered = async (p: Record<string, string>) => (await get(p).text()).includes('name="only_types"');
+    expect(await offered({ ...claude(own), redirect_uri: "http://127.0.0.1/cb" })).toBe(false);
+    expect(await offered(asks(app(), { scope: "account:vaults" }))).toBe(false);
+    expect(await offered(asks(app(), { scope: "vault:work:read vault:default:read" }))).toBe(false);
+    expect((await allow({ ...claude(own), redirect_uri: "http://127.0.0.1/cb" }, ONLY)).status).toBe(400);
   });
 });
 

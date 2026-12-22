@@ -83,6 +83,8 @@ export interface AuthorizeFormParams {
    * asked for none. Carried like `resource`, so the ask survives a sign-in and is never widened on the way.
    */
   types?: string | null;
+  /** The person had ticked "Only some types": carried through a sign-in, so the page starts with it ticked. */
+  onlyTypes?: boolean;
 }
 
 export interface LoginViewProps {
@@ -213,17 +215,27 @@ export interface ConsentViewProps {
    * scope is ungrantable, Approve renders disabled.
    */
   ungrantableScopes?: Readonly<Record<string, string>>;
-  /** The app asks to be held to these types (oauth-narrowed.ts): the page lists them, ticked, and until when. */
-  types?: { names: readonly string[]; until: Date };
+  /** The app asks to be held to these types (oauth-narrowed.ts): the page lists them, ticked, and until when.
+   *  `pickIn`: the person asked to pick them; they are this vault's types. */
+  types?: { names: readonly string[]; until: Date; pickIn?: { vault: string; unnamable: number } };
+  /** The app asks for a vault without naming types: the page offers "Only some types", ticked when `on`. */
+  onlyTypes?: { on: boolean };
   /** Allow couldn't go through and granted nothing: why, above the form. */
   cardError?: CardError;
-  /** With `cardError`: the boxes the person had left ticked (`scopes` null: the page drew none). */
+  /** The boxes the person had left ticked (`scopes` null: the page drew none). */
   ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[] };
 }
 
 /** Why the consent page came back. */
 export const CARD_ERRORS = {
   types_none: "No type was ticked, so nothing was granted. Tick at least one, then Approve, or Deny.",
+  types_many: "An app can be held to at most 64 types. Tick fewer; nothing was granted.",
+  types_level: "An app held to some types needs read, or read and write, of one vault. Tick that, then Approve. Nothing was granted.",
+  types_pick_vault: "An app held to some types reaches one vault. Pick which below. Nothing was granted.",
+  types_new_vault: "A new vault has no types to pick from yet. Give the app all of it, or pick a vault that has some. Nothing was granted.",
+  types_empty: "That vault has no types yet, so there are none to pick. Nothing was granted.",
+  types_unnamable: "An app can't be held to any of that vault's types: it can be held only to names in plain letters, with no space. Nothing was granted.",
+  types_unknown: "The vault didn't say which types it has, so nothing was granted. Try again in a few minutes.",
   types_refused: "The vault can't hold an app to one of these types, so nothing was granted.",
   vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
   vault_taken: "That vault name is in use, so nothing was granted. Choose another name, or pick that vault if it is listed.",
@@ -401,6 +413,7 @@ export function renderLogin(props: LoginViewProps): string {
         <input type="hidden" name="__action" value="login" />
         ${renderCsrfHiddenInput(csrfToken)}
         ${renderHiddenInputs(params)}
+        ${params.onlyTypes ? `<input type="hidden" name="only_types" value="1" />` : ""}
         <label class="field">
           <span class="field-label">Username</span>
           <input type="text" name="username" autocomplete="username" autofocus required />
@@ -460,6 +473,7 @@ export function renderConsent(props: ConsentViewProps): string {
     nothingTicked,
     ungrantableScopes,
     types,
+    onlyTypes,
     cardError,
     ticked,
   } = props;
@@ -524,7 +538,7 @@ export function renderConsent(props: ConsentViewProps): string {
     ? ""
     : renderGrantableExtras(grantableExtras ?? [], extrasExpanded, ticked?.extras);
   const pickerSection = vaultPicker && !allRequestedUngrantable ? renderVaultPicker(vaultPicker) : "";
-  const typesSection = types && !allRequestedUngrantable ? renderTypes(types, ticked?.types) : "";
+  const typesSection = allRequestedUngrantable ? "" : types ? renderTypes(types, ticked?.types) : onlyTypes ? renderOnlyTypes(onlyTypes.on) : "";
   const levelsSection = vaultLevels ? renderVaultLevels(vaultLevels) : "";
   // Approve is disabled when the picker can't yield a valid vault. The
   // empty-vault branch (no vaults registered) is the original case. A
@@ -652,6 +666,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${uniqueScopes.length > 0 ? `<input type="hidden" name="granted_scope_present" value="1" />` : ""}
         ${drawnUnticked ? `<input type="hidden" name="drawn_unticked" value="1" />` : ""}
         ${nothingTicked ? `<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted. Tick what this app may do, then Approve, or Deny.</p>` : ""}
+        ${types?.pickIn && !cardError ? `<p class="pick-types-note" role="status">Tick what this app may reach in <code>${escapeHtml(types.pickIn.vault)}</code>, then Approve.</p>` : ""}
         ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
@@ -661,6 +676,8 @@ export function renderConsent(props: ConsentViewProps): string {
         <input type="hidden" name="__action" value="consent" />
         ${renderCsrfHiddenInput(csrfToken)}
         ${renderHiddenInputs(params)}
+        ${types?.pickIn ? `<input type="hidden" name="types_of" value="${escapeHtml(types.pickIn.vault)}" />
+        <input type="hidden" name="types_unnamable" value="${types.pickIn.unnamable}" />` : ""}
         ${typesSection}
         ${pickerSection}
         ${levelsSection}
@@ -715,7 +732,7 @@ function renderVaultLevels(levels: ReadonlyArray<{ vault: string; max: "read" | 
  * What an app that asked for types reaches: each type ticked, for the person to untick (never to add), at the one level
  * the permissions above give. Posts `granted_type`.
  */
-function renderTypes({ names, until }: { names: readonly string[]; until: Date }, ticked: readonly string[] = names): string {
+function renderTypes({ names, until, pickIn }: NonNullable<ConsentViewProps["types"]>, ticked: readonly string[] = names): string {
   const rows = names
     .map(
       (t) => `
@@ -732,7 +749,23 @@ function renderTypes({ names, until }: { names: readonly string[]; until: Date }
           <p class="picker-help">Only records of these types and the types under them.</p>
           <div class="vault-options">${rows}
           </div>
+          ${pickIn?.unnamable ? `<p class="picker-help">${pickIn.unnamable === 1 ? "1 more type can't" : `${pickIn.unnamable} more types can't`} be picked: an app can be held only to names in plain letters, with no space.</p>` : ""}
           <p class="picker-help reaches-until">Until ${day}.</p>
+        </section>`;
+}
+
+/** For an app that asked for a vault and named no types (Claude, ChatGPT): the person may hold it to some. */
+function renderOnlyTypes(on: boolean): string {
+  return `
+        <section class="vault-picker reaches">
+          <h2 class="scopes-title">What it reaches</h2>
+          <p class="picker-help">Every record in the vault, unless you tick this.</p>
+          <div class="vault-options">
+            <label class="vault-option">
+              <input type="checkbox" name="only_types" value="1"${on ? " checked" : ""} />
+              <span class="vault-option-name">Only some types. You pick them next.</span>
+            </label>
+          </div>
         </section>`;
 }
 
@@ -2032,6 +2065,7 @@ const STYLES = `
   .new-vault-name { display: block; padding: 0.1rem 0.1rem 0; }
   .new-vault-name .picker-help { display: block; margin: 0.35rem 0 0; }
   .vault-options:not(:has(input[value="${VAULT_PICK_NEW}"]:checked)) .new-vault-name { display: none; }
+  .pick-types-note { margin: 0 0 1rem; font-weight: 600; }
   .reaches-until { margin: 0.6rem 0 0; }
   .vault-picker-empty .picker-help { color: ${PALETTE.danger}; }
   .vault-picker-empty .picker-help code { color: ${PALETTE.fg}; }

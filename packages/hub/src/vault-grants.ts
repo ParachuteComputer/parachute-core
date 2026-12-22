@@ -246,9 +246,13 @@ async function vaultAdminBearer(deps: VaultGrantsDeps, sub: string, vault: strin
 }
 
 /** Call the vault's grants API through the hub's own proxy; the vault's reply, or null when it can't be reached. */
-export async function callVaultGrants(deps: VaultGrantsDeps, sub: string, vault: string, method: "PUT" | "DELETE", id: string, body?: unknown): Promise<Response | null> {
+export const callVaultGrants = (deps: VaultGrantsDeps, sub: string, vault: string, method: "PUT" | "DELETE", id: string, body?: unknown) =>
+  callVault(deps, sub, vault, method, `grants/${encodeURIComponent(id)}`, body);
+
+/** The same for any of the vault's `/api/<path>`, as its admin. */
+export async function callVault(deps: VaultGrantsDeps, sub: string, vault: string, method: "GET" | "PUT" | "DELETE", path: string, body?: unknown): Promise<Response | null> {
   if (!deps.forward) return null;
-  const url = new URL(`/vault/${encodeURIComponent(vault)}/api/grants/${encodeURIComponent(id)}`, deps.issuer);
+  const url = new URL(`/vault/${encodeURIComponent(vault)}/api/${path}`, deps.issuer);
   const req = new Request(url.toString(), {
     method,
     headers: { authorization: `Bearer ${await vaultAdminBearer(deps, sub, vault)}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },

@@ -41,6 +41,15 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - Three nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
   `vault_owners.made_for_client`. Older releases ignore them.
 
+### Added ("Only some types" on the consent page, for an app that names none; hub.db stays at 24)
+- When `GET /oauth/authorize` carries no `types` and asks for `vault:read` / `vault:write`, the page has a checkbox,
+  `only_types`. `POST /oauth/authorize` with `only_types=1` grants nothing: it answers 200 with the page drawn again as if
+  the app had asked for every type of the chosen vault (read from the vault's `GET /api/types`), none ticked. The
+  next Allow is the one above, unchanged: `permissions.grant` in the token, no consent remembered.
+- Scopes beside the vault's read and write (admin, account) are dropped when it is ticked. More than 64 types ticked, a new vault, a vault
+  with no types, or one that doesn't answer brings the page back (400) with the reason.
+- Not offered to Parachute's own apps. An app last held to types starts with the box ticked and the same types.
+
 ### Changed (shared-vault invites: "Read & write" no longer hides admin)
 - An invite to an existing vault (`POST /api/invites` with `provision_vault: false`) now defaults to `role: "member"`
   (read and write, no admin) instead of `"write"`, which carries admin (`vaultVerbsForRole`). `"member"` joins
