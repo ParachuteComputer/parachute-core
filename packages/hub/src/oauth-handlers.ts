@@ -2762,7 +2762,8 @@ async function handleConsentSubmit(
       params.state,
     );
   }
-  // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
+  // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen (access ticked
+  // beyond the ask is ticked again by hand). Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
   const cardAgain = (error: CardError): Response => {
     const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);

@@ -221,12 +221,12 @@ export interface ConsentViewProps {
   ticked?: { scopes: readonly string[] | null; types: readonly string[] };
 }
 
-/** Why the consent page came back. Named in the address, worded here, so an address can't put its own words on it. */
+/** Why the consent page came back. */
 export const CARD_ERRORS = {
   types_none: "No type was ticked, so nothing was granted. Tick at least one, then Approve, or Deny.",
   types_refused: "The vault can't hold an app to one of these types, so nothing was granted.",
   vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
-  vault_taken: "There is already a vault with that name, so nothing was granted. Choose another name, or pick that vault.",
+  vault_taken: "That vault name is in use, so nothing was granted. Choose another name, or pick that vault if it is listed.",
   vault_failed: "The vault couldn't be made, so nothing was granted. Try again.",
   grant_failed: "The vault didn't answer, so nothing was granted. Try again.",
 } as const;

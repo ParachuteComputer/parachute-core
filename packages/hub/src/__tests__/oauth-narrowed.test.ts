@@ -14,6 +14,7 @@ import { getClient, registerClient } from "../clients.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
 import { findGrant, recordGrant } from "../grants.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { setSetting } from "../hub-settings.ts";
 import { findRefreshToken, validateAccessToken } from "../jwt-sign.ts";
 import { type OAuthDeps, handleAuthorizeGet, handleAuthorizePost, handleRevoke, handleToken } from "../oauth-handlers.ts";
 import { typesAskProblem } from "../oauth-narrowed.ts";
@@ -168,6 +169,13 @@ describe("Allow, for an app held to types", () => {
     nothingKept(id);
   });
 
+  test("a vault name still reserved after a rename brings the page back too", async () => {
+    const id = app();
+    setSetting(db, "vault_rename_reserved:work" as never, new Date(Date.now() + 60_000).toISOString());
+    await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed");
+    nothingKept(id);
+  });
+
   test("a type the vault itself won't grant comes back as that", async () => {
     putStatus = 400;
     await saysAgain(await allow(asks(app(), { types: "task" }), WORK), "types_refused");
@@ -281,7 +289,7 @@ describe("a vault of the app's own, made at Allow", () => {
     nothingKept(id);
   });
 
-  test("pressed twice, one vault is made and one authorization is left", async () => {
+  test("pressed twice, one vault is made and both answers are for it", async () => {
     const id = app();
     const both = await Promise.all([allow(asks(id, { types: "task" }), NEW("fresh")), allow(asks(id, { types: "task" }), NEW("fresh"))]);
     expect(both.map((r) => r.status)).toEqual([302, 302]);

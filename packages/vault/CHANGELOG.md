@@ -8,7 +8,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ### Added (`grant` on `GET /api/vault`; no schema change)
 - A caller under a grant gets `grant: {id, types, deny, expires_at}`: its own, and no one else's. A whole-vault caller
-  gets no `grant` field. In core, a door passes it as `handleVault`'s `opts.grantId`.
+  gets no `grant` field. In core, a door must pass the token's grant id as `handleVault`'s
+  `opts.grantId`: without it a held caller gets no `grant` and reads as one with the whole vault.
 
 ### Security (T-685 round 5b: tag-scoped keys read no history; no schema change)
 - REST `GET /notes|records/:id/versions`, `/versions/:ix`, `/imports/:ix` and `POST /restore` answer

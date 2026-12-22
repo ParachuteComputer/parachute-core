@@ -12,7 +12,8 @@
  *     one it refuses (auth-codes.ts NARROWED_PKCE).
  *   - No consent is remembered for it, and the ones that would let a hub skip the page for the whole vault go
  *     (`narrowApp`). So the page is always shown, and only a pressed Allow files a grant.
- * One app has one authorization per vault: narrowing ends what the app held there before, unless the new one covers it.
+ * Narrowing ends what this client held in the vault before, unless the new Allow covers it (a second device with the
+ * same types keeps its own). An older registration under the same name is another client: its tokens go on.
  */
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
@@ -91,10 +92,14 @@ export async function fileAppGrant(
 ): Promise<{ id: string } | { error: "grant_failed" | "types_refused" }> {
   const id = newGrantId(ask.clientName);
   const verbs = ask.scopes.includes(`vault:${ask.vault}:write`) ? [...GRANT_VERBS_WRITE] : [...GRANT_VERBS_READ];
+  // a vault name just freed by a rename is still reserved, and signing for it throws
   const filed = await callVaultGrants(vaultDeps(db, deps), FILED_BY, ask.vault, "PUT", id, {
     grantee: `key:${id}`,
     types: Object.fromEntries(ask.types.map((t) => [t, verbs])),
     expires_at: grantEnd(deps.now?.() ?? new Date()).toISOString(),
+  }).catch((e) => {
+    console.warn(`[grants] no call to ${ask.vault}: ${e instanceof Error ? e.message : String(e)}`);
+    return undefined;
   });
   if (filed?.status === 201 || filed?.status === 200) return { id };
   console.warn(`[grants] ${ask.vault} didn't take an app's grant (${filed ? `${filed.status} ${(await filed.text().catch(() => "")).slice(0, 200)}` : "unreachable"})`);
@@ -138,7 +143,8 @@ function grantOfCode(c: { scopes: string; permissions: string | null }): AppGran
  * it held of that vault that the new grant doesn't cover ends: its refresh families (one that also reached other vaults
  * whole goes too; the app asks again there), its codes (a used one may be a redeem still signing: gone, the mint stops),
  * and every remembered consent a hub could skip the page on: its own, that of an app of the same name it shares a
- * redirect home with (grants.ts findGrantByClientName), and its mark as the owner's own app (`same_hub`). Returns the
+ * redirect home with (grants.ts findGrantByClientName), and its mark as the owner's own app (`same_hub`: 0.9 skips the
+ * page on it for everyone, so it goes whoever pressed Allow; that only takes trust away). Returns the
  * grants to end at the vault.
  */
 export function narrowApp(db: Database, app: { userId: string; clientId: string; vault: string; scopes: readonly string[]; types: readonly string[] }, now: Date): AppGrant[] {

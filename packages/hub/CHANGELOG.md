@@ -21,7 +21,8 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   vault. The consent page lists them, the person may untick some, and Allow files a door grant at the vault
   (`permissions.grant`), as a key made with `types` has. `invalid_request` when it can't be held: no type, a bad or
   repeated one, a type of Parachute's own, any other scope beside it, or Parachute's own app asking. A request without `types` is answered as before.
-- Such an app is always shown the page; no consent is remembered for it, and what it held in that vault before ends.
+- Such an app is always shown the page; no consent is remembered for it, and what that client held in
+  the vault before ends, and so does its mark as an app the hub's owner registered (0.9 would skip the page on it).
   Its refresh rows and codes are kept in a form 0.9.1 and earlier can't mint from, so going back never gives it the
   whole vault. `POST /oauth/revoke` ends the grant at the vault too.
 - The consent page's vault picker offers the hub's owner a new vault for the app. It is made before anything is
