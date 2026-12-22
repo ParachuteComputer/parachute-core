@@ -61,13 +61,16 @@ last door this browser used.
     the vault's 409 `id_conflict` is answered by reading the id back, and it counts as the app's own only if it reads.
   - `update` sends only what changed, with `if_updated_at`, never `force`. On 409 `conflict` it reads the record again:
     changes to different fields are both kept; where both sides changed the same field, `onConflict` decides. By
-    default the vault's value wins and `update` returns the local value as `rejected`.
+    default the vault's value wins and `update` returns the local value as `rejected`; the same goes for a clashing
+    part the answer leaves out. The decision takes the change's place in the outbox, so if the vault can't be reached
+    just then, the decision is what goes later.
   - `tags` in an `update` is the whole list the record should have. The SDK sends it as `{add, remove}`, since the
-    vault ignores a plain list on a `PATCH` and answers 200. Tags changed on both sides are a clash, as a field is. But
-    renaming a tag in the vault doesn't count as a change of its records, and a change queued behind another one meets
-    the vault's newer copy: then every tag listed is written, and one the app never saw stays. Leaving a type out of
-    `tags` doesn't take it off, so the SDK reads the record again just before it writes. The vault files a type's name
-    listed there under `types`.
+    vault refuses a plain list on a `PATCH` (0.9.1 and older answer 200 and ignore it). Tags changed on both sides are
+    a clash, as a field is. But renaming a tag in the vault doesn't count as a change of its records, and a change
+    queued behind another one meets the vault's newer copy: then every tag listed is written, and one the app never saw
+    stays. Leaving a type out of `tags` doesn't take it off, so the SDK reads the record again just before it writes. (A
+    tag made a type in the moment between that read and the write still comes off if the list leaves it out: only the
+    vault could prevent that.) The vault files a type's name listed there under `types`.
   - `sync` loads what changed since the newest change seen (`meta[updated_at][gte]`, paged by cursor), then lists
     the ids still there and drops the rest: the vault has no scoped "deleted since" feed yet (B7). A record moved out
     of the folder is dropped the same way.
