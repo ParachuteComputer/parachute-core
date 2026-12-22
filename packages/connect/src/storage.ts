@@ -117,11 +117,14 @@ export function indexedDbCache(idb: IDBFactory): CacheFactory {
         let closed = false;
         let deleted = false;
         db.onversionchange = (e) => ((closed = true), (deleted = e.newVersion === null), db.close());
+        // Done when the transaction commits, not when the request succeeds: it can still abort after that (a full
+        // disk), and then nothing it wrote is there.
         const req = <T>(s: StoreName, mode: IDBTransactionMode, f: (o: IDBObjectStore) => IDBRequest): Promise<T> =>
           new Promise((res, rej) => {
-            const r = f(db.transaction(s, mode).objectStore(s));
-            r.onsuccess = () => res(r.result as T);
-            r.onerror = () => rej(r.error);
+            const t = db.transaction(s, mode);
+            const r = f(t.objectStore(s));
+            t.oncomplete = () => res(r.result as T);
+            t.onabort = t.onerror = () => rej(t.error ?? r.error);
           });
         resolve({
           get closed() {

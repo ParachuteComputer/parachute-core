@@ -1,0 +1,87 @@
+import { describe, expect, test } from "bun:test";
+import { indexedDbCache } from "./storage.ts";
+import { signedIn } from "./testing.ts";
+
+const T = "dev.example.natal/chart";
+
+/** Just enough IndexedDB to show when it says yes: a request succeeds before its transaction commits, and a
+ *  transaction can still abort after that (a full disk, say), undoing its writes. `deleteDatabase` can be blocked
+ *  for a while, or fail. */
+function fakeIdb(o: { abort?: (store: string, mode: string) => boolean; del?: "fails" | "blocked" } = {}) {
+  const data = new Map<string, Map<unknown, unknown>>();
+  const db = {
+    objectStoreNames: { contains: (s: string) => data.has(s) },
+    createObjectStore: (s: string) => data.set(s, new Map()),
+    close() {},
+    onversionchange: null,
+    transaction(s: string, mode: string) {
+      const m = data.get(s)!;
+      const before = new Map(m);
+      let open = 0;
+      const tx: any = { error: null };
+      const req = (f: () => unknown) => {
+        const r: any = {};
+        open++;
+        queueMicrotask(() => {
+          r.result = f();
+          r.onsuccess?.();
+          if (--open) return;
+          setTimeout(() => {
+            if (!o.abort?.(s, mode)) return tx.oncomplete?.();
+            m.clear();
+            for (const [k, v] of before) m.set(k, v);
+            tx.error = new Error("QuotaExceededError");
+            tx.onabort?.();
+          });
+        });
+        return r;
+      };
+      tx.objectStore = () => ({
+        get: (k: unknown) => req(() => m.get(k)),
+        put: (v: unknown, k: unknown) => req(() => (m.set(k, structuredClone(v)), k)),
+        delete: (k: unknown) => req(() => void m.delete(k)),
+        getAll: () => req(() => [...m.values()]),
+        getAllKeys: () => req(() => [...m.keys()]),
+      });
+      return tx;
+    },
+  };
+  const factory = {
+    open() {
+      const r: any = { result: db };
+      setTimeout(() => (data.size || r.onupgradeneeded?.(), r.onsuccess?.()));
+      return r;
+    },
+    deleteDatabase() {
+      const r: any = {};
+      setTimeout(() => {
+        if (o.del === "fails") return (r.error = new Error("UnknownError")), r.onerror?.();
+        if (o.del === "blocked") r.onblocked?.();
+        setTimeout(() => (data.clear(), r.onsuccess?.()), o.del === "blocked" ? 20 : 0);
+      });
+      return r;
+    },
+  };
+  return { idb: factory as unknown as IDBFactory, data };
+}
+
+describe("the IndexedDB cache", () => {
+  test("a write that aborts after its request succeeded is a failed write (Astra P4)", async () => {
+    let armed = true;
+    const { idb } = fakeIdb({ abort: (s, mode) => s === "outbox" && mode === "readwrite" && armed && !(armed = false) });
+    const db = await indexedDbCache(idb)("x");
+    await db.put("records", "a", { n: 1 });
+    await expect(db.put("outbox", "k", { op: "create" })).rejects.toThrow("QuotaExceededError");
+    expect(await db.all("outbox")).toEqual([]);
+  });
+
+  test("a change whose outbox entry doesn't commit is refused, and isn't left in the cache as pending (Astra P4)", async () => {
+    let armed = true;
+    const { idb } = fakeIdb({ abort: (s, mode) => s === "outbox" && mode === "readwrite" && armed && !(armed = false) });
+    const { session, door } = await signedIn({ idb });
+    const charts = session.records(T);
+    await expect(charts.create({ fields: { place: "Lisbon" } })).rejects.toThrow("QuotaExceededError");
+    expect(await charts.list()).toEqual([]);
+    expect(door.records.size).toBe(0);
+  });
+});

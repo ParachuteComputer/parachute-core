@@ -334,6 +334,11 @@ export class Session {
       await show?.(db);
       await db.put("outbox", key, item);
     })
+      // Not queued (the outbox write failed): take back what `show` put in the cache.
+      .catch(async (e) => {
+        await this.collectionFor().revert(item);
+        throw e;
+      })
       .then(() => this.tryFlush())
       .then(() => {
         const w = this.waiters.get(key);
