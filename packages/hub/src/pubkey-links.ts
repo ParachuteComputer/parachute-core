@@ -27,7 +27,7 @@
  * A linked key signs in as its user. On the **NIP-98 HTTP auth** path
  * (`nostr-http-auth.ts`, hub#833 (c)) this table is the principal map: a
  * request signed by `pubkey` authenticates as `user_id`, with no password or
- * TOTP. For the hub admin that includes the full-admin account token
+ * TOTP. For a hub admin that includes the full-admin account token
  * (`account-token.ts`). The browser key door (`nostr-login.ts`) reads the same
  * table. A key adds nothing to a password sign-in; there it only labels tokens.
  * Unlink stops future sign-ins with that key; it does not end sessions or

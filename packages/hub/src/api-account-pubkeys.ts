@@ -67,7 +67,7 @@
  *
  *   - sign requests with NIP-98 (`nostr-http-auth.ts`) at `/mcp` and the admin
  *     API, authorized as that user, with no password, session or TOTP;
- *   - if the user is the hub admin, mint the account token at
+ *   - if the user is a hub admin, mint the account token at
  *     `POST /account/token` (`account-token.ts`): `account:self:admin`,
  *     `parachute:host:admin` and `parachute:host:auth`, again with no TOTP;
  *   - open a browser session at `/api/auth/nostr/*` (`nostr-login.ts`), which
