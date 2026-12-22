@@ -41,7 +41,7 @@ import {
 import { generateUlid, ULID_REGEX } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
-import { tagKinds, typeNamesAmong } from "./tag-kind.js";
+import { becomesType, tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
 import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
 import type { SchemaField } from "./schema-defaults.js";
@@ -104,7 +104,7 @@ export function generateId(): string {
 export function createNote(
   db: Database,
   content: string,
-  opts?: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
+  opts?: { id?: string; path?: string; tags?: string[]; types?: string[]; /** Of `tags`, the names this write makes types (tag-kind.ts becomesType). */ newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
 ): Note {
   const id = opts?.id ?? generateId();
   const createdAt = opts?.created_at ?? new Date().toISOString();
@@ -162,7 +162,7 @@ export function createNote(
     typeNote(db, id, opts.types);
   }
   if (opts?.tags && opts.tags.length > 0) {
-    tagNote(db, id, opts.tags);
+    tagNote(db, id, opts.tags, opts.newTypes);
   }
 
   return getNote(db, id)!;
@@ -3135,25 +3135,27 @@ export function untypeNote(db: Database, noteId: string, types: string[]): void 
 }
 
 /**
- * Attach names to a note. If a name already exists in `types`, its membership lands in `record_types`
+ * Attach names to a note. If a name is in `types`, or this write names it as one (`newTypes`), its membership lands in `record_types`
  * (preserving one-name-one-space and 0.8 note-door compat); otherwise it lands in `tags` + `note_tags`.
  */
-export function tagNote(db: Database, noteId: string, tags: string[]): void {
-  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+export function tagNote(db: Database, noteId: string, tags: string[], newTypes: readonly string[] = []): void {
   const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
 
-  for (const raw of tags) {
-    const tag = stripTagHash(raw);
-    if (tag === "") continue;
-    if (isTypeStmt.get(tag)) {
-      insertRecordType.run(noteId, tag);
-    } else {
-      insertTag.run(tag);
-      insertNoteTag.run(noteId, tag);
+  // One transaction: the name's kind is read under the write lock, and a type is kept only with its record.
+  transaction(db, () => {
+    for (const raw of tags) {
+      const tag = stripTagHash(raw);
+      if (tag === "") continue;
+      if (becomesType(db, tag, newTypes)) {
+        insertRecordType.run(noteId, tag);
+      } else {
+        insertTag.run(tag);
+        insertNoteTag.run(noteId, tag);
+      }
     }
-  }
+  });
 }
 
 /** Remove memberships from `note_tags` and (for note-door compat) `record_types`. */

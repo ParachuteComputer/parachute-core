@@ -907,7 +907,7 @@ export class BunSqliteStore implements Store {
    * `syncWikilinks` recomputes a note's wikilink rows, unresolved and ambiguous
    * rows from scratch, so the final pass gives the same result.
    */
-  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
     const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
@@ -2100,7 +2100,7 @@ export class BunSqliteStore implements Store {
 
   // ---- Tags & Types ----
 
-  async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+  async tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     const existing = noteOps.getNote(this.db, noteId);
     const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
     if (!allowsSkillWrite(opts?.skillAuthority)) {
@@ -2122,7 +2122,7 @@ export class BunSqliteStore implements Store {
         standing: opts?.standing,
       });
     }
-    noteOps.tagNote(this.db, noteId, tags);
+    noteOps.tagNote(this.db, noteId, tags, opts?.newTypes);
   }
 
   async untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
