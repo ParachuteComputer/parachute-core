@@ -643,11 +643,12 @@ const MIGRATIONS: readonly Migration[] = [
       --   resolution, but does NOT rewrite registry rows: an audit record
       --   states what was true when the token was minted. The two reads
       --   answer different questions — "which key does this account hold
-      --   now?" (user_pubkeys) vs "which key was this credential minted
-      --   under?" (tokens.subject_pubkey).
+      --   now?" (user_pubkeys) vs "which key was this account's primary when
+      --   the token was minted?" (tokens.subject_pubkey).
       --
-      --   NOT authorization: nothing in the hub grants any authority from a
-      --   linked key. \`sub\` remains the only principal the scope checks read.
+      --   This column is NOT authorization: no scope check reads it, only
+      --   \`sub\`. The link itself IS a way in: a key in \`user_pubkeys\`
+      --   signs in as its user (NIP-98 and the key door; pubkey-links.ts).
       CREATE TABLE user_pubkeys (
         pubkey TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

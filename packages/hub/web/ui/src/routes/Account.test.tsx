@@ -527,8 +527,10 @@ describe("Account — Nostr key link stepper", () => {
 
     // Step 0 — the "why", and no protocol jargon in sight.
     expect(await screen.findByTestId("account-pubkeys-empty")).toBeInTheDocument();
-    expect(screen.getByTestId("account-pubkeys")).toHaveTextContent(/attribution label/i);
-    expect(screen.getByTestId("account-pubkeys")).toHaveTextContent(/does not log you in/i);
+    expect(screen.getByTestId("account-pubkeys")).toHaveTextContent(/can sign in as you/i);
+    expect(screen.getByTestId("account-pubkeys")).toHaveTextContent(
+      /full admin access.*only link a key you hold yourself/i,
+    );
     expect(screen.queryByTestId("account-pubkey-steps")).toBeNull();
 
     // Step 1 — the statement.
@@ -616,10 +618,20 @@ describe("Account — Nostr key link stepper", () => {
       }),
     );
     expect(await screen.findByTestId(`account-pubkey-row-${"aa".repeat(32)}`)).toBeInTheDocument();
-    expect(screen.getByTestId("account-pubkeys-notice")).toHaveTextContent(/grants nothing/i);
+    expect(screen.getByTestId("account-pubkeys-notice")).toHaveTextContent(
+      /can now sign in as you/i,
+    );
     // Flow reset to idle.
     expect(screen.getByTestId("account-pubkey-link")).toBeInTheDocument();
     expect(screen.queryByTestId("account-pubkey-steps")).toBeNull();
+
+    // Unlinking takes the "can now sign in" notice away with the key.
+    vi.mocked(api.unlinkAccountPubkey).mockResolvedValue(true);
+    vi.mocked(api.listAccountPubkeys).mockResolvedValue([]);
+    fireEvent.click(screen.getByTestId(`account-pubkey-unlink-${"aa".repeat(32)}`));
+    fireEvent.click(screen.getByTestId(`account-pubkey-unlink-confirm-${"aa".repeat(32)}`));
+    expect(await screen.findByTestId("account-pubkeys-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("account-pubkeys-notice")).toBeNull();
   });
 
   it("omits the password field when the account already holds a key", async () => {
@@ -758,7 +770,9 @@ describe("Account — Nostr key link stepper", () => {
     await expand("account-pubkeys");
     const row = `account-pubkey-unlink-${"bb".repeat(32)}`;
     fireEvent.click(await screen.findByTestId(row));
-    expect(screen.getByTestId("account-pubkeys-list")).toHaveTextContent(/tokens are not revoked/i);
+    expect(screen.getByTestId("account-pubkeys-list")).toHaveTextContent(
+      /tokens it already has are not ended/i,
+    );
     fireEvent.click(screen.getByTestId(`account-pubkey-unlink-confirm-${"bb".repeat(32)}`));
     await waitFor(() =>
       expect(api.unlinkAccountPubkey).toHaveBeenCalledWith("csrf-abc", "bb".repeat(32)),

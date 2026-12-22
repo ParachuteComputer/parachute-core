@@ -28,8 +28,9 @@
  *
  * What it does NOT prove, and the response must not be read as claiming: that
  * the request which produced any given write was itself signed by that key.
- * Nobody authenticates with a Nostr key in phase 1 — that is the doc's phase-1c
- * (signed writes), deliberately not built here.
+ * A linked key can sign in as this subject (NIP-98 and the key door; see
+ * `pubkey-links.ts`), but so can a password, and this endpoint doesn't say
+ * which one a write came through.
  *
  * ## Auth + disclosure posture
  *

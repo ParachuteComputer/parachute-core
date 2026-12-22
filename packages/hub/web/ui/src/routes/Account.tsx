@@ -29,8 +29,9 @@
  *     stays at `/admin/tokens`. JWT shown once. Cookie+CSRF, cannot mint
  *     `parachute:host:*`.
  *   - Nostr keys — list / link / unlink, driven by a three-step guided
- *     ceremony (see `PubkeysSection`). A linked key is an attribution label;
- *     it grants nothing. First-link is password-gated.
+ *     ceremony (see `PubkeysSection`). A linked key signs in as this user
+ *     (for a hub admin: full admin), so the copy says so. First-link is
+ *     password-gated.
  *
  * ## Why the list fetches are hoisted
  *
@@ -1183,7 +1184,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
       setNotice(
         result.relinked
           ? `Re-verified ${truncatePubkey(result.pubkey)}.`
-          : `Linked ${truncatePubkey(result.pubkey)}. A linked key grants nothing — it is an attribution label.`,
+          : `Linked ${truncatePubkey(result.pubkey)}. This key can now sign in as you. If that isn't what you want, unlink it below.`,
       );
       reload();
     } catch (e2) {
@@ -1199,6 +1200,8 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
     setBusy(true);
     try {
       await unlinkAccountPubkey(csrf, pubkey);
+      // A "can now sign in as you" notice is false once the key is gone.
+      setNotice(null);
       setUnlink(null);
       reload();
     } catch (e) {
@@ -1242,9 +1245,17 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
   return (
     <>
       <p className="muted">
-        Linking a Nostr key lets this hub recognize things you sign with it — signed requests from
-        your agents or apps — as yours. It's an attribution label: it does not log you in, mint a
-        token, or widen a scope. Unlinking does not revoke tokens.
+        A linked Nostr key can sign in as you. Apps that sign requests with it don't need your
+        password or a two-factor code, and what they do is recorded as yours. If you're an admin of
+        this hub, the key has full admin access to it.
+      </p>
+      <p>
+        <strong>Only link a key you hold yourself.</strong> Don't link someone else's key, or an
+        agent's, unless you want them to have all the access you have.
+      </p>
+      <p className="muted">
+        Unlinking stops new sign-ins with the key. It does not end sessions or revoke tokens it
+        already has.
       </p>
 
       {notice ? (
@@ -1273,7 +1284,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
               <h3>Get the statement</h3>
               <p>
                 The hub wrote this one-time statement naming your account and this hub. Signing it
-                proves you hold the key — nothing else.
+                proves you hold the key. The key can sign in as you once you confirm in step 3.
               </p>
               <pre
                 className="statement-box"
@@ -1398,7 +1409,7 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
               <p>
                 Signed by{" "}
                 <code data-testid="account-pubkey-signer">{truncatePubkey(link.event.pubkey)}</code>
-                . Linking records that this key is yours.
+                . Once linked, this key can sign in as you.
               </p>
               <label>
                 Label (optional)
@@ -1488,8 +1499,9 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
                 {unlink === k.pubkey ? (
                   <div className="error-banner" style={{ marginTop: "0.5rem" }}>
                     <p>
-                      Unlink <code>{truncatePubkey(k.pubkey)}</code>? Attribution proofs already
-                      written stay; tokens are not revoked.
+                      Unlink <code>{truncatePubkey(k.pubkey)}</code>? It won't be able to sign in as
+                      you any more. Sessions and tokens it already has are not ended, and the record
+                      of the link stays.
                     </p>
                     <div className="actions">
                       <button
