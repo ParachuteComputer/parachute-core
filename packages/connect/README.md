@@ -65,7 +65,9 @@ last door this browser used.
   - `sync` loads what changed since the newest change seen (`meta[updated_at][gte]`, paged by cursor), then lists
     the ids still there and drops the rest: the vault has no scoped "deleted since" feed yet (B7). A record moved out
     of the folder is dropped the same way.
-  - Live: `<vault>/api/subscribe`, authenticated by its first frame, re-authenticated before the token expires.
+  - Live: `<vault>/api/subscribe`, authenticated by its first frame, re-authenticated before the token expires. The
+    vault sends `remove` for every changed record outside the folder a socket watches, so a `remove` takes a record out
+    of the cache only when the cache has it in that folder.
 - **Ends cleanly**: a 401 `grant_ended`, a refused refresh, or a socket closed 4401 whose refresh is refused clears
   the tokens and calls `onEnded` once. A sign-in made in another tab ends this tab's session without touching that
   one; `resume()` then returns a session for it. Signing in again as the same person keeps the session. The cache

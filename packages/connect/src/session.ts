@@ -410,6 +410,12 @@ export class Session {
     return (this.writer ??= new Collection(this, ""));
   }
 
+  private frames: Promise<void> = Promise.resolve();
+  /** Live frames, one at a time across this session's sockets: they share one cache, and each reads it, then writes. */
+  inOrder(f: () => Promise<void>): void {
+    this.frames = this.frames.then(f).catch(() => {});
+  }
+
   /** Tell every collection a record changed. */
   changed(): void {
     for (const c of this.collections) c.emit();
@@ -495,8 +501,12 @@ export class Collection {
   /** Whether a record belongs here: the type (or a subtype of it), under the folder if there is one. */
   has(r: ParachuteRecord): boolean {
     const t = this.type;
-    const typed = [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
-    return typed && (!this.pathPrefix || (r.path ?? "").startsWith(this.pathPrefix));
+    return this.holds(r) && [...(r.types ?? []), ...r.tags].some((x) => x === t || x.startsWith(`${t}/`));
+  }
+
+  /** Whether a record is under the folder, which is all the live line filters by. */
+  private holds(r: ParachuteRecord): boolean {
+    return !this.pathPrefix || (r.path ?? "").startsWith(this.pathPrefix);
   }
 
   /** The records here, from the cache, oldest first. */
@@ -808,7 +818,7 @@ export class Collection {
         () => {},
       );
     };
-    ws.onmessage = (ev: { data: unknown }) => void this.onFrame(String(ev.data));
+    ws.onmessage = (ev: { data: unknown }) => this.s.inOrder(() => this.onFrame(String(ev.data)));
     ws.onerror = () => {};
     ws.onclose = async (ev: { code: number }) => {
       if (this.ws !== ws) return;
@@ -841,7 +851,8 @@ export class Collection {
     const db = await this.s.cache();
     if (f.type === "upsert" && f.note) {
       const rec = normalize(f.note);
-      if (!this.has(rec)) return;
+      // Not ours, but cached: another collection's, or one that just lost our type. The newer copy says where it belongs.
+      if (!this.has(rec) && !(await db.get("records", rec.id))) return;
       // A local change is queued: keep the base it was made against, so its PATCH meets the vault's 409 and the merge
       // (or onConflict) decides, rather than silently writing over this change.
       if ((await this.s.queued()).has(rec.id)) {
@@ -854,6 +865,12 @@ export class Collection {
       await this.store(rec);
       this.s.changed();
     } else if (f.type === "remove" && f.id) {
+      // The vault sends this for every changed record outside the line's folder, as well as for one that left it or was
+      // deleted. So it only counts for a record the cache has in this folder; elsewhere it's another collection's.
+      const e = await db.get<Entry>("records", f.id);
+      if (!e || !this.holds(e.next ?? e.server ?? e.rec)) return;
+      // A local change is queued: keep its base, as above. The vault's answer to it says what became of the record.
+      if ((await this.s.queued()).has(f.id)) return;
       await db.del("records", f.id);
       this.s.changed();
     }

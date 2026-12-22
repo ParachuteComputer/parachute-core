@@ -186,6 +186,52 @@ describe("records", () => {
     expect(FakeWS.all).toHaveLength(1);
   });
 
+  // The real vault's frames are in contracts/suites/today/connect-live.test.ts. Here, what a test must time itself.
+  const NOTE = { id: "01J0000000000000000000000B", path: "Charts/b", content: "", metadata: { place: "Bern" }, tags: [T], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
+
+  test("live: frames count in the order they came, on one socket and across two", async () => {
+    FakeWS.all = [];
+    const { session } = await signedIn({ WebSocket: FakeWS });
+    const [charts, archive] = [session.records(T, { pathPrefix: "Charts/" }), session.records(T, { pathPrefix: "Archive/" })];
+    charts.subscribe(() => {});
+    archive.subscribe(() => {});
+    await until(() => FakeWS.all.length === 2 && FakeWS.all.every((w) => w.sent.length === 1), "the auth frames");
+    await Bun.sleep(20); // both first syncs, of an empty vault
+    const [a, b] = FakeWS.all as [FakeWS, FakeWS];
+    a.frame({ type: "upsert", note: NOTE });
+    a.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect(await charts.list()).toEqual([]);
+    a.frame({ type: "upsert", note: NOTE });
+    b.frame({ type: "upsert", note: { ...NOTE, path: "Archive/b", updatedAt: "2026-01-01T00:00:01Z" } });
+    a.frame({ type: "remove", id: NOTE.id });
+    await Bun.sleep(20);
+    expect([await charts.list(), (await archive.list()).map((r) => r.path)]).toEqual([[], ["Archive/b"]]);
+    session.close();
+  });
+
+  test("live: a record leaves the folder while a local change to it is queued: the clash is still seen, not written over", async () => {
+    FakeWS.all = [];
+    const asked: string[][] = [];
+    const { session, door } = await signedIn({ WebSocket: FakeWS, onConflict: (c) => (asked.push(c.fields), null) });
+    const charts = session.records(T, { pathPrefix: "Charts/" });
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    charts.subscribe(() => {});
+    await until(() => FakeWS.all[0]?.sent.length === 1, "the auth frame");
+    await Bun.sleep(20);
+    door.failWith(503, 1);
+    await charts.update(r.id, { fields: { place: "mine" } });
+    door.edit(r.id, { fields: { place: "theirs" } });
+    door.records.get(r.id)!.path = "Archive/moved";
+    FakeWS.all[0]!.frame({ type: "remove", id: r.id });
+    await Bun.sleep(20);
+    await session.flush();
+    expect(asked).toEqual([["place"]]);
+    expect(door.records.get(r.id)!.metadata.place).toBe("theirs");
+    expect(await charts.list()).toEqual([]);
+    session.close();
+  });
+
   test("live: a 4401 from an expired token renews it and reconnects", async () => {
     FakeWS.all = [];
     const { session } = await signedIn({ WebSocket: FakeWS });
