@@ -263,6 +263,17 @@ describe("write access can't change a record's types so that it keeps fewer vers
     expect((await store.restoreNoteVersion(id, 11, admin)).types).toEqual(["essay"]);
   });
 
+  test("nor under a smaller cap than it was deleted with, before its history is over it; under the same one it can", async () => {
+    const id = await record(["essay"], 2);
+    await store.deleteNote(id, own);
+    await expect(store.createNote("again", { id, types: ["run"], ...write })).rejects.toThrow("needs admin");
+    await store.createNote("again", { id, types: ["essay"], ...write });
+    const capped = await record(["run"], 2);
+    await store.deleteNote(capped, own);
+    await store.createNote("again", { id: capped, types: ["run"], ...write });
+    expect(await types(capped)).toEqual(["run"]);
+  });
+
   test("its own type can't take its records under a smaller cap, by a parent or a merge", async () => {
     const me = { by: "me", via: "key:w" };
     const problem = (name: string) => writeTypeProblem(db, name, { parent_names: ["run"] }, me, false);

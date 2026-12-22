@@ -668,7 +668,7 @@ export function writeMergeProblem(
     }
   }
   // A merged source is gone, and the types that named it as a parent lose the cap it passed down.
-  const falls = capFalls(db, { gone: (sources as unknown[]).filter((s): s is string => typeof s === "string" && s !== target) });
+  const falls = capFalls(db, { gone: (sources as unknown[]).filter((s): s is string => typeof s === "string" && s !== to) });
   if (falls) return needs(`Merging these types (${falls.why})`);
   return null;
 }

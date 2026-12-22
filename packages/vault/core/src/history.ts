@@ -122,7 +122,7 @@ export class HistoryCapError extends Error {
   /** `back`: a deleted record is brought back, by a restore or a create with its id; else its types change. */
   constructor(back = false) {
     super(back
-      ? "Bringing this deleted record back needs admin: it kept more past versions than its types' max_versions allows, and the rest would be deleted for good. Nothing was changed."
+      ? "Bringing this deleted record back needs admin: it would keep fewer past versions than it did, and the rest would be deleted for good. Nothing was changed."
       : "Changing this record's types so that it keeps fewer past versions needs admin: the versions over the types' max_versions would be deleted for good. Nothing was changed.");
     this.name = "HistoryCapError";
     if (!back) this.field = "types";

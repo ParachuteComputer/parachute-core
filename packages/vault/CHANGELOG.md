@@ -12,9 +12,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `builtin_type_locked`. The answer to setting or clearing one carries `over_limit: {records, versions}`. A write pass also can't
   bring existing records under a cap by re-parent, rename or merge, nor its own type's under a smaller one.
 - A record write without admin that would lower the record's effective ceiling by changing its types answers
-  403 `insufficient_scope` (`required_scope: "vault:admin"`), whole: `PATCH`, `if_exists` update/replace, batches, MCP
-  `update-record`/`create-record`. So does a restore, or a create with a deleted record's id, whose kept versions are
-  over the cap. One check in the store, `assertTypeChangeKeepsHistory`; both doors call it before the body is written.
+  403 `insufficient_scope` (`required_scope: "vault:admin"`), whole: `PATCH`, `if_exists` update/replace, batches; MCP
+  `update-record`/`create-record` refuse with `insufficient_scope`. So does a restore, or a create with a deleted record's
+  id, under a smaller cap than it was deleted with, or one its kept versions are over. One check in the store, `assertTypeChangeKeepsHistory`; both doors call it before the body is written.
 - A record's cap is its type's, else the nearest ancestor's; with several types it applies only when all have one, and
   the largest wins. Effective ceiling `min(history.max_versions, cap)` and floor `min(history.min_versions, cap)`.
   Version numbers are never reused.

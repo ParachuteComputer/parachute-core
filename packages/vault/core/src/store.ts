@@ -2147,8 +2147,9 @@ export class BunSqliteStore implements Store {
   }
 
   /**
-   * The same for a record made again under a deleted one's id, by a restore or a create. A deleted record's history is
-   * under no cap, and what its types were may have changed since, so this asks what the types it has now would trim.
+   * The same for a record made again under a deleted one's id, by a restore or a create: it may not follow a smaller cap
+   * than the types it was deleted with. Those may have been capped since, while a deleted record's history is under no
+   * cap, so nor may the types it has now have anything to trim.
    */
   private assertRecreateKeepsHistory(noteId: string, opts: { skillAuthority?: SkillAuthority; standing?: BuiltinWriteStanding } | undefined): void {
     if (this.mayDropHistory(opts) || !historyTablesPresent(this.db)) return;
@@ -2158,7 +2159,9 @@ export class BunSqliteStore implements Store {
     const over = this.db
       .prepare("SELECT 1 FROM (SELECT op FROM note_versions WHERE note_id = ? ORDER BY version_ix DESC LIMIT -1 OFFSET ?) WHERE op <> 'delete' LIMIT 1")
       .get(noteId, keep);
-    if (over) throw new HistoryCapError(true);
+    const had = this.db.prepare("SELECT 1 FROM note_versions WHERE note_id = ? LIMIT 1").get(noteId);
+    const was = restorableMembership(this.db, deletedMembership(this.db, noteId)).types;
+    if (over || (had && keep < this.versionsKept(was))) throw new HistoryCapError(true);
   }
 
   async tagNote(noteId: string, tags: string[], opts: { newTypes?: readonly string[]; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
