@@ -1040,16 +1040,9 @@ describe("WS live-query — ?type= and the write that makes the type", () => {
     expect(store.db.prepare("SELECT name FROM tags").all()).toEqual([]);
   });
 
-  it("an update that adds and takes off a new name makes no type", async () => {
-    const { id } = (await (await write({ content: "x" })).json()) as { id: string };
-    const r = await handleNotes(
-      new Request(`http://vault.test/api/notes/${id}`, { method: "PATCH", body: JSON.stringify({ types: { add: ["fleeting"], remove: ["fleeting"] }, force: true }) }),
-      store,
-      `/${id}`,
-      VAULT,
-    );
-    expect(r.status).toBe(200);
-    expect(store.db.prepare("SELECT 1 FROM types WHERE name = 'fleeting'").get()).toBeNull();
+  it("a type whose record can't be stored isn't kept", async () => {
+    await expect(store.tagNote("no-such-record", ["ghost"], { newTypes: ["ghost"], skillAuthority: "caller-may" })).rejects.toThrow();
+    expect(store.db.prepare("SELECT 1 FROM types WHERE name = 'ghost'").get()).toBeNull();
   });
 
   it("a refused batch makes no type and announces nothing", async () => {

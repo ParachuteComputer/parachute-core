@@ -10,7 +10,6 @@
 import { chunkForInClause } from "./sql-in.js";
 import type { Database } from "bun:sqlite";
 import { nearestName, stripTagHash } from "./tag-hierarchy.js";
-import { transaction } from "./txn.js";
 import {
   OLD_PLAIN_PLATFORM_NAMES,
   isBuiltinType,
@@ -208,21 +207,20 @@ export function validateTypes(
  * `types` (`newTypes`): then its row is made here, as its first record is stored. So the record is typed before
  * anything hears of it (live events, triggers), and a create or batch that is refused or rolled back leaves no type.
  * Another write that only tags with the name makes no type. One name, one space: a plain tag of that name made since
- * this write was validated moves over with its records.
+ * this write was validated moves over with its records. Runs inside the caller's transaction (notes.ts tagNote).
  */
 export function becomesType(db: Database, name: string, newTypes: readonly string[]): boolean {
   if (db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) return true;
   if (!newTypes.includes(name)) return false;
-  transaction(db, () => {
-    const now = new Date().toISOString();
-    db.prepare(
-      "INSERT INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
-    ).run(name, now, now);
-    if (!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name)) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    "INSERT INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+  ).run(name, now, now);
+  if (db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name)) {
     db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(name);
     db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
     db.prepare("DELETE FROM tags WHERE name = ?").run(name);
-  });
+  }
   return true;
 }
 
@@ -345,10 +343,7 @@ export function prepareTypes(
   const translated = validateTypes(db, added, { member: opts.member, warnings: opts.warnings });
   // Rewrite any translated parachute-* names in item.types before merging
   const rewritten = rewriteItemTypes(item, mode, opts.warnings);
-  const merged = mergeTypesIntoTags(rewritten, mode);
-  // A name the same update also takes off never stays on the record, so it makes no type.
-  const removed = mode === "update" ? (merged.tags as { remove: string[] }).remove : [];
-  return { item: merged, types: translated.filter((t) => !removed.includes(t)) };
+  return { item: mergeTypesIntoTags(rewritten, mode), types: translated };
 }
 
 function rewriteItemTypes(

@@ -3143,16 +3143,19 @@ export function tagNote(db: Database, noteId: string, tags: string[], newTypes: 
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
 
-  for (const raw of tags) {
-    const tag = stripTagHash(raw);
-    if (tag === "") continue;
-    if (becomesType(db, tag, newTypes)) {
-      insertRecordType.run(noteId, tag);
-    } else {
-      insertTag.run(tag);
-      insertNoteTag.run(noteId, tag);
+  // One transaction: the name's kind is read under the write lock, and a type is kept only with its record.
+  transaction(db, () => {
+    for (const raw of tags) {
+      const tag = stripTagHash(raw);
+      if (tag === "") continue;
+      if (becomesType(db, tag, newTypes)) {
+        insertRecordType.run(noteId, tag);
+      } else {
+        insertTag.run(tag);
+        insertNoteTag.run(noteId, tag);
+      }
     }
-  }
+  });
 }
 
 /** Remove memberships from `note_tags` and (for note-door compat) `record_types`. */

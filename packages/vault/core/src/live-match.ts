@@ -250,7 +250,7 @@ export async function buildLiveMatcher(store: Store, opts: QueryOpts): Promise<L
   // Schema 34 (T-643): mirror `opts.types` and `opts.excludeTypes` against `note.types`
   // (expanded via `expandTypeQuerySets` / `expandTypePrefixNames`, matching `queryNotes`).
   // The sets hold the names there are now; a `root/...` type made later is matched by its prefix, as a query run
-  // then would find it.
+  // then would find it. A type given the root as its declared parent later is not (frozen, as tag expansion is).
   const typeRoots = (names: string[] | undefined) => (names ?? []).map(stripTagHash).filter(Boolean).map((n) => `${n}/`);
   let types: TypeNames | null = null;
   if (opts.types && opts.types.length > 0) {
