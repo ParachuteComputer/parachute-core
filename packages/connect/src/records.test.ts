@@ -61,6 +61,37 @@ describe("records", () => {
     expect(door.calls.filter((c) => c === `GET /vault/v/api/records/${made.id}`)).toHaveLength(1);
   });
 
+  test("an edit queued offline, then a delete of the same record: if the delete is refused, the edit hasn't overwritten the vault's newer copy (Astra P2)", async () => {
+    const { session, door } = await signedIn();
+    const charts = session.records(T);
+    const r = await charts.create({ fields: { place: "Lisbon" } });
+    door.failNext(1);
+    await charts.update(r.id, { fields: { place: "Porto" } }); // queued: offline
+    door.failNext(1);
+    await charts.remove(r.id); // queued behind it
+    door.edit(r.id, { fields: { place: "Faro" } }); // someone else, meanwhile
+    door.hooks.intercept = (m) => (m === "DELETE" ? Response.json({ error: "forbidden", error_type: "forbidden" }, { status: 403 }) : undefined);
+    await session.flush();
+    expect(door.records.get(r.id)?.metadata.place).toBe("Faro");
+    expect((await charts.list()).map((x) => x.fields.place)).toEqual(["Faro"]);
+  });
+
+  test("two edits queued offline, then a delete that is refused: both edits land, the second against the first's answer (Astra P2)", async () => {
+    const asked: unknown[] = [];
+    const { session, door } = await signedIn({ onConflict: (c) => void asked.push(c) });
+    const charts = session.records(T);
+    const r = await charts.create({ fields: { n: 0 } });
+    door.failNext(1);
+    await charts.update(r.id, { fields: { n: 1 } });
+    door.failNext(1);
+    await charts.update(r.id, { fields: { n: 2 } });
+    door.failNext(1);
+    await charts.remove(r.id);
+    door.hooks.intercept = (m) => (m === "DELETE" ? Response.json({ error: "forbidden", error_type: "forbidden" }, { status: 403 }) : undefined);
+    await session.flush();
+    expect([door.records.get(r.id)?.metadata.n, asked]).toEqual([2, []]);
+  });
+
   test("an id taken by a record this sign-in can't read is not treated as its own", async () => {
     const { session, door } = await signedIn();
     door.put({ id: "01HZZZZZZZZZZZZZZZZZZZZZZZ", types: ["journal"] });

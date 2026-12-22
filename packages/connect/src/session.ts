@@ -717,7 +717,10 @@ export class Collection {
       const db = await this.s.cache();
       let local: ParachuteRecord | null = rec;
       for (const [key, i] of (await db.all<OutboxItem>("outbox")).sort(([a], [b]) => (a < b ? -1 : 1))) {
-        if (i.id === rec.id && key !== sent) local = i.op === "remove" ? null : { ...applyPatch(local ?? rec, i.data as Patch), pending: true };
+        if (i.id !== rec.id || key === sent) continue;
+        // A delete is queued: hidden, but the delete keeps this copy, the base of any change queued before it.
+        if (i.op === "remove") (local = null), await db.put("outbox", key, { ...i, data: { ...i.data, server: rec } });
+        else local = { ...applyPatch(local ?? rec, i.data as Patch), pending: true };
       }
       await (local ? this.store(rec, local) : db.del("records", rec.id));
       this.s.changed();
@@ -818,7 +821,13 @@ export class Collection {
     for (let tries = 0; ; tries++) {
       const patch = item.data as Patch;
       let { saw, rejected = null } = item;
-      const base = item.base ?? (await db.get<Entry>("records", item.id))?.server ?? normalize((await this.mustGet(item.id)).body);
+      // Deleted here since (a delete is queued behind it): the delete keeps the vault's last copy, so this still goes
+      // against what it was made on, never against whatever the vault holds now.
+      const base =
+        item.base ??
+        (await db.get<Entry>("records", item.id))?.server ??
+        ((await db.all<OutboxItem>("outbox")).find(([, i]) => i.id === item.id && i.op === "remove")?.[1].data as Entry | undefined)?.server;
+      if (!base) throw new ConnectError("not_found", `No record ${item.id}`, 404);
       // Read again first: a tag made a type, or renamed, doesn't move `updatedAt`, and removing a type's name from `tags`
       // takes the type off. If anything else changed since `base`, the PATCH meets a 409 as always. Between this read
       // and the PATCH the same can still happen to a tag being removed, and nothing here can tell: only the vault can
