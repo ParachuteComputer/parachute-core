@@ -109,17 +109,18 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
 
 - **`inspect(session, declaration)`** sends `GET` only: the type with the fields its parents give it, how many records
   there are, and the shapes in fifty of them. Each type is `fits`, `notes` (some fields work differently), `missing` or
-  `cannot-write` (a read-only sign-in, or a type a limited key can't see). Each field is one of:
+  `cannot-write` (a read-only sign-in, or a type this key can't see). Each field is one of:
 
   | | |
   |---|---|
   | `same` | as you expect |
   | `undeclared` | the type doesn't list it. It works anyway |
-  | `differs` | another type, one value and not many, or a closed list of values; or not listed, and most records hold another shape. Read forgivingly |
+  | `differs` | another type, or one value and not many, or a closed list of values. Also: not listed, and most records hold one value where you expect a list, or the reverse. Read forgivingly |
   | `refuses` | the vault would reject what you write. Don't write that field |
   | `needed` | a new record must have it, and you don't know it. Ask for it |
 
-- **`plan(report, declaration, { describeFields })`** sends nothing. It defines a type that is missing (unless the use is
+- **`plan(report, declaration, { describeFields })`** takes `inspect`'s report on the same declaration, and sends nothing. It
+  defines a type that is missing (unless the use is
   `optional`), and adds new fields to types your app brings. For a type that is the person's own it adds fields only with
   `describeFields`: offer that where someone asked for it, not at sign-in, since undeclared fields work.
 - **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
@@ -127,8 +128,9 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. A vault wants one
   meaning per field name: if another type uses one of the names for something else, nothing of that step is added.
 
-`ensure` doesn't ask when there is nothing to add, or when `report.canChangeTypes` is `false`. If the vault refuses, it
-throws a `ConnectError` with the reason; if it wanted admin, the report comes back with `canChangeTypes: false`.
+`ensure` doesn't ask when there is nothing to add, or when `report.canChangeTypes` is `false`. If the vault refuses
+after the yes, or can't be reached, it throws: `code` is one of `apply`'s reasons and `message` its words. A vault
+that uses the name as a plain tag, not a type, is refused by `inspect` the same way: making it a type is the owner's.
 
 **A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
 `description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,

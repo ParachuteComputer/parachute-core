@@ -73,6 +73,10 @@ describe("a finding for each field", () => {
     ["one value, not many", texts, { type: "string" }, "differs", "text"],
     ["many, not one", text, { type: "string", cardinality: "many" }, "differs"],
     ["a list of anything takes a list of text, and is another shape", texts, { type: "array", strict: true }, "differs", "list of anything, strict"],
+    ["text takes a date", { type: "date" }, { type: "string", strict: true }, "differs"],
+    ["a date doesn't take text", text, { type: "date", strict: true }, "refuses"],
+    ["many without a type, strict, against one value", text, { cardinality: "many", strict: true }, "refuses", "list of anything, strict"],
+    ["one or many said, and no type", texts, { type: "json", cardinality: "many" }, "differs"],
     ["a closed list of values", text, { type: "string", enum: ["a", "b"] }, "differs", "text, one of: a, b"],
     ["a number field takes whole numbers", { type: "integer" }, { type: "number", strict: true }, "differs"],
     ["a link to something else", { type: "reference", target_types: ["person"] }, { type: "reference", target_types: ["place"] }, "differs"],
@@ -108,7 +112,7 @@ describe("a finding for each field", () => {
       }),
     );
     const [t] = (await inspect(f.session, uses({}))).types;
-    expect(t).toMatchObject({ state: "notes", fields: [{ field: "source", kind: "needed", vault: "text, required, strict" }] });
+    expect(t).toMatchObject({ state: "notes", fields: [{ field: "source", kind: "needed", vault: "text, strict" }] });
     expect(t!.fields).toHaveLength(1);
   });
 
@@ -123,8 +127,8 @@ describe("a finding for each field", () => {
     const f = vault({ ...person({}), records: people({ phones: "1", email: "a" }, { phones: "2", email: ["b"] }, { phones: ["3"], email: null }, { email: "c" }) });
     const r = await inspect(f.session, d);
     expect(r.types[0]!.fields).toMatchObject([
-      { field: "phones", kind: "differs", vault: "not described; another shape in 2" },
-      { field: "email", kind: "undeclared", vault: "not described; another shape in 1" },
+      { field: "phones", kind: "differs", vault: "not described; 2 differ" },
+      { field: "email", kind: "undeclared", vault: "not described; 1 differ" },
     ]);
     expect(plan(r, d, { describeFields: true }).steps).toEqual([{ kind: "add-fields", type: "person", fields: { email: text } }]);
   });
@@ -174,6 +178,13 @@ describe("a state for each type", () => {
     expect(await can({ level: "unknown", types: "unknown" })).toBeNull();
   });
 
+  test("a key that doesn't say its types: 404 may be a type it can't see, so it can't tell", async () => {
+    const d = uses({ a: text });
+    const r = await inspect(vault({ reach: { types: "unknown" } }).session, d);
+    expect(r.types[0]).toMatchObject({ state: "cannot-write", records: null, untyped: null });
+    expect(plan(r, d).steps).toEqual([]);
+  });
+
   test("a vault that answers something else is an error, not a missing type", async () => {
     const f = vault(person({}));
     f.hooks.before = () => ({ status: 503, body: {} });
@@ -190,9 +201,9 @@ describe("refused before any call", () => {
   const table: [what: string, d: Declaration, says: string][] = [
     ...["strict", "required", "unique", "indexed", "default", "enum"].map((k): [string, Declaration, string] => [`uses: ${k}`, uses(f(k, true)), `may not set ${k}`]),
     ["a value of false is still a key it may not say", uses(f("strict", false)), "may not set strict"],
-    ["in a part of a group", uses({ g: { type: "object", fields: f("strict", true) } }), "person.g.x: an app may not set strict"],
+    ["in a part of a group", uses({ g: { type: "object", fields: f("strict", true) } }), "person.g.x: may not set strict"],
     ["in a type the app brings", { uses: [], types: [chart(f("strict", true))] }, "may not set strict"],
-    ["a name with a domain in uses", uses({}, { type: "dev.example.natal/chart" }), "belongs in types"],
+    ["a name with a domain in uses", uses({}, { type: "dev.example.natal/chart" }), "has a domain"],
     ["a name without one in types", { uses: [], types: [chart({}, { id: "chart" })] }, "has no domain"],
     ["a dot after the slash is no domain", { uses: [], types: [chart({}, { id: "chart/v1.2" })] }, "has no domain"],
     ["a use without its access row", { ...uses({}), access: [{ type: "parachute/applet" }] }, "access and uses differ"],
@@ -204,7 +215,6 @@ describe("refused before any call", () => {
       const refusal = { code: "bad_declaration", message: expect.stringContaining(says) };
       await expect(inspect(v.session, d)).rejects.toMatchObject(refusal);
       await expect(ensure(v.session, d, yes)).rejects.toMatchObject(refusal);
-      expect(() => plan({ types: [], canChangeTypes: null }, d)).toThrow(says);
       expect(v.calls).toEqual([]);
     });
   }
@@ -288,7 +298,7 @@ describe("apply", () => {
     ["anyone else refused", {}, { status: 403, body: { message: "Defining a skill needs admin." } }, "needs-admin", "Defining a skill needs admin."],
     ["another type has the name", {}, { status: 422, body: { message: "1 violation", violations: [{ message: "email is a number in task" }] } }, "refused", "email is a number in task"],
     ["a server error", {}, { status: 500, body: { error: "boom" } }, "refused", "boom"],
-    ["busy", {}, { status: 503, body: {} }, "offline", "person: offline"],
+    ["busy", {}, { status: 503, body: {} }, "offline", "Look again."],
   ];
   for (const [what, reach, reply, why, says] of refusals) {
     test(`refused, in words: ${what}`, async () => {
@@ -305,8 +315,9 @@ describe("apply", () => {
   test("an answer that was lost is settled by looking, not by sending again", async () => {
     const v = vault(person({}));
     const p = await planned(v);
+    // As the platform says it when a reply is cut off halfway: no code of ours.
     v.hooks.after = (m) => {
-      if (m === "PUT") throw new ConnectError("offline", "gone");
+      if (m === "PUT") throw new TypeError("network error");
     };
     expect(await apply(v.session, p)).toMatchObject({ done: [{ type: "person" }], refused: [] });
     expect(v.writes()).toHaveLength(1);
@@ -326,17 +337,15 @@ describe("apply", () => {
     expect(v.writes()).toEqual([]);
   });
 
-  test("the end of access is thrown, not called offline; so is a bug", async () => {
+  test("the end of access is thrown, not called offline; so is a vault that refuses to be read", async () => {
     const v = vault(person({}));
     const p = await planned(v);
     v.hooks.before = () => {
       throw new ConnectError("ended", "over");
     };
     await expect(apply(v.session, p)).rejects.toMatchObject({ code: "ended" });
-    v.hooks.before = () => {
-      throw new TypeError("oops");
-    };
-    await expect(apply(v.session, p)).rejects.toThrow("oops");
+    v.hooks.before = () => ({ status: 500, body: {} });
+    await expect(apply(v.session, p)).rejects.toMatchObject({ code: "refused", status: 500 });
   });
 
   test("a write someone else overwrote at the same moment is reported as changed", async () => {
@@ -373,16 +382,20 @@ describe("ensure", () => {
     expect(r).toMatchObject({ canChangeTypes: false, types: [{ state: "missing" }] });
   });
 
-  test("found out by trying: the report says it can't", async () => {
+  test("refused after the yes: thrown, with the reason", async () => {
     const v = vault();
-    v.hooks.before = (m) => (m === "PUT" ? { status: 403, body: { message: "no" } } : undefined);
-    expect(await ensure(v.session, uses({ email: text }), yes)).toMatchObject({ canChangeTypes: false, types: [{ state: "missing" }] });
+    for (const [status, code] of [[403, "needs-admin"], [422, "refused"]] as const) {
+      v.hooks.before = (m) => (m === "PUT" ? { status, body: { message: "a reserved name" } } : undefined);
+      await expect(ensure(v.session, uses({ email: text }), yes)).rejects.toMatchObject({ code, message: "a reserved name" });
+    }
   });
 
-  test("refused for another reason: thrown, with the vault's words", async () => {
-    const v = vault();
-    v.hooks.before = (m) => (m === "PUT" ? { status: 422, body: { message: "a reserved name" } } : undefined);
-    await expect(ensure(v.session, uses({ email: text }), yes)).rejects.toMatchObject({ code: "refused", message: "a reserved name" });
+  test("one type in two folders: each use has its own findings, and both sets of fields are added", async () => {
+    const v = vault({ ...person({}), records: [...people({}), { type: "person", path: "Clients/1" }, { type: "person", path: "Clients/2" }] });
+    const d: Declaration = { uses: [use({ email: text }), use({ phones: texts }, { folder: "Clients/" })], types: [] };
+    const r = await ensure(v.session, d, yes, { describeFields: true });
+    expect(r.types).toMatchObject([{ records: 1, fields: [{ field: "email", kind: "same" }] }, { records: 2, fields: [{ field: "phones", kind: "same" }] }]);
+    expect(v.types.person!.fields).toEqual({ email: text, phones: texts });
   });
 
   test("another app defined the type while the person was reading: the agreed fields it lacks are added, its own kept", async () => {
@@ -398,15 +411,15 @@ describe("ensure", () => {
     expect(r.types[0]!.state).toBe("fits");
   });
 
-  test("what the person agreed to isn't widened: a type deleted meanwhile isn't made again, nor a field that went missing added", async () => {
+  test("what the person agreed to isn't widened: a type deleted meanwhile isn't made again; a field that went missing isn't added", async () => {
     const d = uses({ email: text, phones: texts });
     const deleted = vault(person({ email: text }));
     await ensure(deleted.session, d, async () => delete deleted.types.person, { describeFields: true });
     expect(deleted.writes()).toEqual([]);
     const stripped = vault(person({ email: text }));
     const r = await ensure(stripped.session, d, async () => !!(stripped.types.person!.fields = {}), { describeFields: true });
-    expect(stripped.writes()).toEqual([]);
-    expect(r.types[0]!.fields.map((f) => f.kind)).toEqual(["undeclared", "undeclared"]);
+    expect(stripped.writes().map((w) => w.body)).toEqual([{ fields: { phones: texts } }]);
+    expect(r.types[0]!.fields.map((f) => f.kind)).toEqual(["undeclared", "same"]);
   });
 
   test("a vault that keeps changing isn't chased for ever", async () => {

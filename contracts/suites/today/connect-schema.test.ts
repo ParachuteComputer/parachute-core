@@ -185,6 +185,26 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((await typeNow()).fields).not.toHaveProperty(F("extra"));
   });
 
+  test("the name is a plain tag here, not a type: refused in the vault's words, with nobody asked", async () => {
+    const tag = `label-${RUN}`;
+    expect((await operator().post("/records", { path: `${tag}/1`, tags: [tag] })).status).toBe(201);
+    const a = await app(await pass({ level: "write" }));
+    const refusal = { code: "refused", message: expect.stringContaining("plain tag") };
+    await expect(ensure(a.session, declares({}, tag), () => Promise.reject(new Error("asked")))).rejects.toMatchObject(refusal);
+    expect(a.writes()).toEqual([]);
+  });
+
+  test("a type the app brings: defined under its domain, then given the fields a newer version adds", async () => {
+    const id = `dev.example.${RUN}/chart`;
+    const brings = (fields: Record<string, FieldSpec>): Declaration => ({ uses: [], types: [{ parachute_type: 1, id, version: "1.0.0", label: "Chart", description: "One chart.", fields }] });
+    const first: Record<string, FieldSpec> = { [F("subject")]: { type: "reference", target_types: [PERSON] }, [F("place")]: { type: "object", fields: { city: { type: "string" } } } };
+    const a = await app(await pass({ level: "write" }));
+    expect((await ensure(a.session, brings(first), async () => true)).types[0]).toMatchObject({ state: "fits", records: 0, fields: [{ kind: "same" }, { kind: "same" }] });
+    expect(await typeNow(id)).toMatchObject({ description: "One chart.", fields: first });
+    await ensure(a.session, brings({ ...first, [F("house")]: { type: "integer" } }), async () => true);
+    expect(a.writes().map((w) => w.body)).toEqual([{ description: "One chart.", fields: first }, { fields: { [F("house")]: { type: "integer" } } }]);
+  });
+
   // Both have looked, both were told yes, and then both write: nobody has seen the other's fields.
   test("two apps ensure different fields at the same moment: both sets are there after", async () => {
     const [one, two] = [await app(await pass({ level: "write" })), await app(await pass({ level: "write" }))];
