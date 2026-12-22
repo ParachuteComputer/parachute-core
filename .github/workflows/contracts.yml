@@ -1,6 +1,6 @@
 # The contract suites (contracts/README.md), and the moved code's own checks.
 #   packages   the workspace (packages/): frozen install, every dependency in range, typecheck, and the vault's
-#              and hub's own test suites, as their repos ran them
+#              and hub's own test suites, as their repos ran them; @openparachute/connect's size budget, typecheck and tests
 #   today      today's contracts against the pinned hub and vault (the reference for today's behaviour)
 #   candidate  every suite against the core candidate this job builds from packages/ (build:core): the v0.8
 #              bundle, packed and unpacked again, launched the way a user launches it, in a private network + PID
@@ -86,6 +86,10 @@ jobs:
         run: bun test ./scripts
       - name: what an app ships for each @openparachute/connect entry stays in budget, and the core holds no other entry's text
         run: bun run --cwd packages/connect size --check
+      - name: "@openparachute/connect: typecheck and its own tests"
+        run: |
+          bun run --cwd packages/connect typecheck
+          bun run --cwd packages/connect test
       - name: the vault's own tests
         working-directory: packages/vault
         run: |

@@ -2,6 +2,7 @@
 // stopped by name. The same calls at every 0.9.1 door. Runs only there.
 import { describe, expect, test } from "bun:test";
 import { accountToken, door, fp, lacks, mcp, nostrAuth, refusal, rest, runId, safeFetch, shape, vaultUrl } from "./_door.ts";
+import { nostrKey, signEvent, xonly } from "../compat/_lib.ts";
 
 const is09 = door().release === "0.9.1"; // owner keys and named app keys arrived with 0.9.1
 const d = door();
@@ -41,6 +42,55 @@ describe.skipIf(!is09)("the owner's key", () => {
     const r = await safeFetch(`${d.issuer}/account/pubkeys`, { headers: await bearer() });
     fp("keys/pubkeys.list", { status: r.status, shape: r.status === 200 ? shape(await r.json()) : null });
     expect(r.status).toBe(200);
+  });
+});
+
+// Box only: a cloud-style door links a key with the account credential instead (deliberate.json,
+// sign-in-keys-on-the-account-door). Records no fingerprint.
+const session = d.kind === "box" && d.signIn.how === "cookie" ? d.signIn : null;
+describe.skipIf(!is09 || !session)("linking another key on a box", () => {
+  test("the browser session alone can't link a second key; a key already linked can approve it", async () => {
+    const post = async (path: string, body: Record<string, unknown> = {}) => {
+      const r = await safeFetch(`${d.issuer}/api/account/pubkeys${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: d.issuer, cookie: session!.cookie },
+        body: JSON.stringify({ __csrf: session!.csrf, ...body }),
+      });
+      return { status: r.status, body: await r.json() };
+    };
+    const linked = async () => {
+      const r = await safeFetch(`${d.issuer}/api/account/pubkeys`, { headers: { cookie: session!.cookie } });
+      expect(r.status).toBe(200);
+      return (await r.json()).pubkeys.map((k: any) => k.pubkey) as string[];
+    };
+    expect(d.ownerKey, "a 0.9 door file carries a made-up owner key").toBeString();
+    const owner = { secret: d.ownerKey!, pubkey: xonly(d.ownerKey!) };
+    const second = nostrKey();
+    expect(await linked()).toContain(owner.pubkey); // so the next one isn't the account's first
+
+    const asked = await post("/challenge");
+    expect(asked.status).toBe(200);
+    const created_at = Math.floor(Date.now() / 1000);
+    const event = signEvent(second, { ...asked.body.event_template, created_at });
+    try {
+      const alone = await post("/verify", { event });
+      expect(alone).toMatchObject({ status: 401, body: { error: "password_required" } });
+      expect(await linked()).not.toContain(second.pubkey);
+
+      // An approval counts only from a key already linked: the new key can't approve itself.
+      const template = asked.body.approval_template;
+      const approval = { ...template, content: template.content.replace("{new_key}", second.pubkey), created_at };
+      const bySelf = await post("/verify", { event, approval: signEvent(second, approval) });
+      expect(bySelf).toMatchObject({ status: 401, body: { error: "approval_invalid" } });
+      expect(await linked()).not.toContain(second.pubkey);
+
+      const byOwner = await post("/verify", { event, approval: signEvent(owner, approval) });
+      expect(byOwner).toMatchObject({ status: 200, body: { linked: true, pubkey: second.pubkey } });
+      expect(await linked()).toContain(second.pubkey);
+    } finally {
+      await post("/unlink", { pubkey: second.pubkey });
+    }
+    expect(await linked()).not.toContain(second.pubkey);
   });
 });
 
