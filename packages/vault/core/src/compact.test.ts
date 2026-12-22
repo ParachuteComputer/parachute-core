@@ -246,3 +246,14 @@ test("P10(i)/P21(f) explicit IDs and guard precedence cannot widen or stall a pa
   try { expect(h.compactVault(empty, h.resolveHistoryPolicy(), { budgetMs: 0, maxNotes: 0 }).stopped_by).toBe("disabled"); }
   finally { empty.close(); }
 });
+
+test("one record budget covers trimming to a type's cap and compaction together", async () => {
+  await store.upsertTagRecord("run", { kind: "type" });
+  const capped = await store.createNote("start", { types: ["run"], skillAuthority: "owner" });
+  for (let i = 0; i < 6; i++) await store.updateNote(capped.id, { content: `edit ${i}` });
+  await seed(12, 20000, "big");
+  await store.upsertTagRecord("run", { kind: "type", max_versions: 2 });
+  const r = store.compactHistory({ maxNotes: 1, budgetMs: null });
+  expect(r).toMatchObject({ remaining_over_limit: 0, notes_scanned: 0, notes_compacted: 0, stopped_by: "max_notes" });
+  expect(r.remaining_candidates).toBeGreaterThan(0);
+});

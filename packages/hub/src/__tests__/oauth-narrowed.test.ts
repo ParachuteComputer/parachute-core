@@ -258,6 +258,18 @@ describe("Allow, for an app held to types", () => {
     expect(grants.has(kept)).toBe(true);
   });
 
+  test("a code redeemed in its minute, still signing when the minute passed, keeps its grant and its row", async () => {
+    const id = app();
+    await allow(asks(id, { types: "task" }), WORK);
+    const left = [...grants.keys()][0] as string;
+    // As redeemAuthCode leaves it just before the minute ends; the key is written only when the token is signed.
+    const at = new Date(Date.now() - 1000).toISOString();
+    db.prepare("UPDATE auth_codes SET used_at = ?, expires_at = ?").run(at, at);
+    await allow(asks(app("Other"), { types: "task" }), WORK);
+    expect(grants.has(left)).toBe(true);
+    expect(db.prepare("SELECT count(*) AS n FROM auth_codes WHERE client_id = ?").get(id)).toEqual({ n: 1 });
+  });
+
   test("a member can hold an app to types on a vault they have, and not past their role", async () => {
     const bob = (await createUser(db, "bob", "pw", { allowMulti: true })).id;
     setUserVaults(db, bob, ["work"]);

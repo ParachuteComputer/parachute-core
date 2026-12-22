@@ -391,3 +391,23 @@ describe("resolveTypesInTags (T-685)", () => {
     db.close();
   });
 });
+
+describe("a new type and a plain tag of the same name, made since the write was checked", () => {
+  // The door checks a write's `types` before the write takes the lock (tag-kind.ts prepareCallTypes); `newTypes` is
+  // what that check let through. A plain tag of the name made in between is refused, not taken over.
+  test("is refused, and the tag keeps its description, its maker and its records", async () => {
+    const { db, store } = fresh();
+    const theirs = await store.createNote("theirs", { tags: ["x"] });
+    await store.upsertTagRecord("x", { description: "their label" });
+    const row = () => db.prepare("SELECT name, description, created_at FROM tags WHERE name = 'x'").get();
+    const before = row();
+    const mine = await store.createNote("mine");
+    await expect(store.tagNote(mine.id, ["x"], { newTypes: ["x"], skillAuthority: "owner" })).rejects.toMatchObject({ error_type: "tag_kind", field: "types" });
+    await expect(store.createNote("new", { tags: ["x"], newTypes: ["x"], skillAuthority: "owner" })).rejects.toMatchObject({ error_type: "tag_kind" });
+    expect(row()).toEqual(before);
+    expect(db.prepare("SELECT 1 FROM types WHERE name = 'x'").get()).toBeNull();
+    expect((await store.getNote(theirs.id))!.tags).toContain("x");
+    expect((await store.getNote(mine.id))!.tags ?? []).not.toContain("x");
+    db.close();
+  });
+});
