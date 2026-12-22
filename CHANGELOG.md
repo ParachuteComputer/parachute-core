@@ -9,7 +9,7 @@ the wire-level detail.
 ## Unreleased: search says more about each hit (no model change, no schema change)
 
 - **A search row says when another record replaces it.** If a record links to a hit with `supersedes`, the hit carries
-  `superseded_by: [{id, path}]`, newest first, over HTTP and MCP, in every search mode. The order of results is the
+  `superseded_by: [{id, path}]`, the 5 newest, newest first, over HTTP and MCP, in every search mode. The order of results is the
   same as before: "what is true now" and "how was it before" both need the older record. A key that sees only some
   tags is told only of replacements it can see.
 - **Meaning search knows a record's name.** The name (not the folder) is embedded with the body, so a code or title that

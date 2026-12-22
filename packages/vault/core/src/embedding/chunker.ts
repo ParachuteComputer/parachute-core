@@ -80,7 +80,7 @@ export function chunkNoteContent(content: string, opts: ChunkOpts = {}): Chunk[]
 }
 
 /** The most of a record's name that goes into each chunk: a name is a few words, and the model reads ~512 tokens. */
-const MAX_NAME_CHARS = 200;
+const MAX_NAME_CHARS = 120;
 
 /**
  * What gets embedded for a record: each non-blank chunk of its body under the record's name (the last segment of its
@@ -93,7 +93,8 @@ const MAX_NAME_CHARS = 200;
  */
 export function chunkNoteForEmbedding(note: { path?: string | null; content: string }): Chunk[] {
   const name = [...(note.path?.split("/").at(-1)?.trim() ?? "")].slice(0, MAX_NAME_CHARS).join("");
-  return chunkNoteContent(note.content)
+  // The name takes its room from the section, so the two together still fit what the model reads.
+  return chunkNoteContent(note.content, { targetChars: DEFAULT_TARGET_CHARS - (name ? name.length + 2 : 0) })
     .filter((c) => c.text.trim().length > 0)
     .map((c) => (name ? { ix: c.ix, text: `${name}\n\n${c.text}` } : c));
 }

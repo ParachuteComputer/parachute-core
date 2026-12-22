@@ -1391,7 +1391,7 @@ Query params:
     (0.9.1 or older) is compared by its body alone until it is saved again.
   - **`superseded_by` field.** A search result (`search=` in every mode, and
     `semantic=true`) that another record links to with the relationship
-    `supersedes` says so: `superseded_by: [{id, path}]`, newest first. Absent
+    `supersedes` says so: `superseded_by: [{id, path}]`, the 5 newest, newest first. Absent
     when nothing replaces it. The order is not changed. A tag-scoped pass is
     told only of replacements it can see.
   - **Content-title boost (title axis, ratified 2026-07-17).** A SEPARATE

@@ -189,6 +189,7 @@ export class EmbeddingWorker {
         const note = await store.getNote(row.id);
         if (!note) continue; // deleted between the scan and now
         await this.embedNote(store, note);
+        if (provider.failing?.() !== undefined) return { processed, vaults: vaults.length }; // it went down: the next sweep asks again
         processed++;
       }
     }

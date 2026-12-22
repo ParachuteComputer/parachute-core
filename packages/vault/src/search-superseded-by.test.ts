@@ -82,6 +82,14 @@ describe("superseded_by on search rows", () => {
     expect((await rest("search=kiln", ["work"]))[0]!).not.toHaveProperty("superseded_by");
   });
 
+  test("a record replaced many times names the 5 newest, newest first", async () => {
+    for (let i = 0; i < 7; i++) {
+      const n = await store.createNote(`version ${i}`, { path: `V/${i}`, created_at: `2027-01-0${i + 1}T00:00:00.000Z` });
+      await store.createLink(n.id, old.id, "supersedes");
+    }
+    expect((await rest("search=kiln"))[0]!.superseded_by!.map((r) => r.path)).toEqual(["V/6", "V/5", "V/4", "V/3", "V/2"]);
+  });
+
   test("a plain list (no search) is unchanged", async () => {
     for (const got of [await rest("tag=work"), await mcp({ tag: "work" })]) expect(JSON.stringify(got)).not.toContain("superseded_by");
   });

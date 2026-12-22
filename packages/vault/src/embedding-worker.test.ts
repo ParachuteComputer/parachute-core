@@ -4,6 +4,7 @@ import { SqliteStore } from "../core/src/store.ts";
 import { HookRegistry } from "../core/src/hooks.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
 import { getNoteVectorRows, upsertNoteVector } from "../core/src/embedding/vectors.ts";
+import { DEFAULT_TARGET_CHARS } from "../core/src/embedding/chunker.ts";
 import { contentHash } from "../core/src/embedding/staleness.ts";
 import type { EmbeddingProvider, EmbedInput, EmbedResult, ProviderAvailability } from "../core/src/embedding/provider.ts";
 
@@ -186,8 +187,12 @@ describe("a record's name is embedded with its body", () => {
     await worker.embedNote(store, await store.createNote(long, { path: "Projects/2025/Kiln plan" }));
     expect(provider.calls[0]!.length).toBe(3);
     expect(provider.calls[0]!.every((t, i) => t.startsWith(`Kiln plan\n\n## Part ${i}`))).toBe(true);
+    // The name takes its room from the section: together they stay within what a section may be.
+    const paras = Array.from({ length: 40 }, () => "x".repeat(98)).join("\n\n");
+    await worker.embedNote(store, await store.createNote(paras, { path: "N".repeat(90) }));
+    expect(Math.max(...provider.calls[1]!.map((t) => t.length))).toBeLessThanOrEqual(DEFAULT_TARGET_CHARS);
     await worker.embedNote(store, await store.createNote("just a thought"));
-    expect(provider.calls[1]).toEqual(["just a thought"]);
+    expect(provider.calls[2]).toEqual(["just a thought"]);
   });
 
   it("a rename embeds again; moving to another folder doesn't; a blank record stays out", async () => {
@@ -350,6 +355,15 @@ describe("a provider that is failing (an outside server that is down)", () => {
     expect((await w.sweepOnce()).processed).toBe(2);
     expect(p.failing()).toBeUndefined();
     expect(getNoteVectorRows(db, a.id).length).toBe(1);
+
+    await store.createNote("three", { path: "c" });
+    await store.createNote("four", { path: "d" });
+    p.down = true; // it goes down between sweeps: one record finds out, the rest wait
+    p.calls = [];
+    expect((await w.sweepOnce()).processed).toBe(0);
+    expect(p.calls.length).toBe(1);
+    p.down = false;
+    expect((await w.sweepOnce()).processed).toBe(2);
 
     p.calls = [];
     await w.sweepOnce(); // working and nothing waiting: no probe

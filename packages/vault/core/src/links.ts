@@ -435,12 +435,15 @@ export function getLinkCounts(
   return counts;
 }
 
+/** The most replacements a search row names; one record can be replaced over and over. */
+const MAX_SUPERSEDED_BY = 5;
+
 /** The relationship a record uses to say it replaces another: A `supersedes` B. */
 export const SUPERSEDES_RELATIONSHIP = "supersedes";
 
 /**
- * Mark each search row that another record replaces: `superseded_by: [{id, path}]`, newest first, absent when nothing
- * does. A mark only: the order stays as ranked, since "how was it before" wants the older record. `visible` (a scoped
+ * Mark each search row that another record replaces: `superseded_by: [{id, path}]`, the 5 newest, newest first, absent when
+ * nothing does. A mark only: the order stays as ranked, since "how was it before" wants the older record. `visible` (a scoped
  * caller): a replacement it can't see is not named. One query per page of rows.
  */
 export function markSuperseded(db: Database, rows: { id: string; superseded_by?: SupersededBy[] }[], visible?: (noteId: string) => boolean): void {
@@ -453,7 +456,8 @@ export function markSuperseded(db: Database, rows: { id: string; superseded_by?:
     ).all(...chunk, SUPERSEDES_RELATIONSHIP) as { old: string; id: string; path: string | null }[];
     for (const { old, id, path } of found) {
       if (visible && !visible(id)) continue;
-      (byId.get(old)!.superseded_by ??= []).push({ id, ...(path ? { path } : {}) });
+      const named = (byId.get(old)!.superseded_by ??= []);
+      if (named.length < MAX_SUPERSEDED_BY) named.push({ id, ...(path ? { path } : {}) });
     }
   }
 }

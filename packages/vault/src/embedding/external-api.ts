@@ -97,11 +97,12 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
   /** Embed one word now, so a server that is down or refuses us is known before any record or question needs it. */
   async warm(): Promise<ProviderAvailability> {
     try {
-      await this.embed({ texts: ["hello"] });
+      await this.request({ texts: ["hello"] });
+      this.last = { ok: true };
       return { ok: true };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      this.last = { ok: false, reason }; // even a 400: a server that refuses one word can't embed
+      this.last = { ok: false, reason };
       return { ok: false, reason };
     }
   }
@@ -123,9 +124,9 @@ export class ExternalApiEmbeddingProvider implements EmbeddingProvider {
       this.last = { ok: true };
       return result;
     } catch (err) {
-      // 400, 413 and 422 are about this text (too long, say), not about the server.
-      const aboutTheText = err instanceof EmbeddingError && [400, 413, 422].includes(err.httpStatus ?? 0);
-      if (!aboutTheText) this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      // An error the server answered with may be about this text only (too long, say): one word tells which.
+      if (err instanceof EmbeddingError && err.httpStatus !== undefined) await this.warm();
+      else this.last = { ok: false, reason: err instanceof Error ? err.message : String(err) };
       throw err;
     }
   }

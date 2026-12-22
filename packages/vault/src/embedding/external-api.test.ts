@@ -188,17 +188,22 @@ describe("ExternalApiEmbeddingProvider: ready only once an embed has worked", ()
     expect(await state(provider)).toBe("ready");
   });
 
-  test("one text the server won't take (400, 413, 422) doesn't make a working server failing", async () => {
-    const { provider, set } = server(good);
-    await provider.warm();
-    for (const status of [400, 413, 422]) {
-      set(() => jsonResponse({ error: "input too long" }, status));
-      await provider.embed({ texts: ["a very long text"] }).catch(() => {});
-      expect(await state(provider)).toBe("ready");
+  test("one text the server won't take doesn't make a working server failing, whatever it answers for it", async () => {
+    let refuseAll = false;
+    for (const status of [400, 413, 422, 429, 500]) {
+      const provider = new ExternalApiEmbeddingProvider({
+        url: "http://x/v1",
+        model: "m",
+        fetchImpl: (async (_: unknown, init: RequestInit) => (refuseAll || String(init.body).includes("very long") ? jsonResponse({ error: "no" }, status) : good())) as unknown as typeof fetch,
+      });
+      refuseAll = false;
+      await provider.warm();
+      await expect(provider.embed({ texts: ["a very long text"] })).rejects.toThrow(String(status));
+      expect({ status, state: await state(provider) }).toEqual({ status, state: "ready" });
+      refuseAll = true; // now it refuses one short word too: it can't embed at all
+      await provider.embed({ texts: ["short"] }).catch(() => {});
+      expect({ status, state: await state(provider) }).toEqual({ status, state: "failing" });
     }
-    // The probe is one short word, so a server that refuses that can't embed at all.
-    expect((await provider.warm()).ok).toBe(false);
-    expect(await state(provider)).toBe("failing");
   });
 
   test("an answer with an empty vector is not a working embed", async () => {
