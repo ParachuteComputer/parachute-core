@@ -12,6 +12,11 @@ the wire-level detail.
   `superseded_by: [{id, path}]`, newest first, over HTTP and MCP, in every search mode. The order of results is the
   same as before: "what is true now" and "how was it before" both need the older record. A key that sees only some
   tags is told only of replacements it can see.
+- **Meaning search knows a record's name.** The name (not the folder) is embedded with the body, so a code or title that
+  is only in the name, such as an invoice number, can be found by meaning. Nothing to do on upgrade: vectors already
+  made keep answering as they did, and each record gets its name in the next time it is saved. There is no bulk
+  re-embed, so upgrading costs no model time. Going back to 0.9.1 is safe too: it embeds a record from its body again
+  when that record is next saved.
 - **A hit found by meaning says how close it is.** `similarity` (cosine, -1 to 1) is on the hits of a meaning search and
   of a hybrid one, over HTTP and MCP. Hybrid's `score` is made from ranks, so it said nothing about how good the best
   hit was. There is no "no strong match" warning yet: where to draw that line depends on the embedding model.

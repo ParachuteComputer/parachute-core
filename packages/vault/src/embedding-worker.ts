@@ -9,7 +9,7 @@
  *   - **Event path (hot):** a note create/update dispatches the
  *     `HookRegistry`'s "created"/"updated" event. `registerEmbeddingHook`
  *     calls `worker.kick(vault, note)`, which chunks the note
- *     (`chunkNoteContent`), diffs against existing `note_vectors` rows
+ *     (`chunkNoteForEmbedding`: its name with each section), diffs against existing `note_vectors` rows
  *     (`planStaleness`), prunes anything obsolete (the note shrank, or the
  *     model changed), and embeds ONLY the stale chunks. A no-op edit
  *     (identical content, same model) makes ZERO provider calls — the
@@ -35,7 +35,7 @@ import type { Store, Note } from "../core/src/types.ts";
 import type { HookRegistry, NoteHookPayload } from "../core/src/hooks.ts";
 import { isNoEmbedNote } from "../core/src/notifications.ts";
 import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
-import { chunkNoteContent } from "../core/src/embedding/chunker.ts";
+import { chunkNoteForEmbedding } from "../core/src/embedding/chunker.ts";
 import { planStaleness, contentHash } from "../core/src/embedding/staleness.ts";
 import { getNoteVectorRows, deleteObsoleteVectorRows, upsertNoteVector, getNotesPendingEmbedding } from "../core/src/embedding/vectors.ts";
 import { normalize } from "../core/src/embedding/vector-codec.ts";
@@ -94,7 +94,7 @@ export class EmbeddingWorker {
    * the drain contract's off switch (see `EmbeddingWorkerOpts.provider`).
    *
    * Empty-content chunks (a blank note, or a note whose content is only
-   * whitespace) are filtered out of the staleness plan before it reaches
+   * whitespace) are left out by `chunkNoteForEmbedding` before the plan reaches
    * the provider — an empty chunk is never meaningfully embeddable, and
    * without this filter a blank note would re-enter `getNotesPendingEmbedding`
    * every sweep forever (nothing to write makes it "pending" again next
@@ -104,7 +104,7 @@ export class EmbeddingWorker {
     if (!this.provider) return; // off switch — see EmbeddingWorkerOpts.provider
     if (typeof note.content !== "string") return;
     const db = store.db;
-    const chunks = chunkNoteContent(note.content).filter((c) => c.text.trim().length > 0);
+    const chunks = chunkNoteForEmbedding({ path: note.path, content: note.content });
     const existing = getNoteVectorRows(db, note.id);
     const plan = planStaleness(existing, chunks, this.provider.model);
 

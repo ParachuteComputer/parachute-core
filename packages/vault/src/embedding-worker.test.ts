@@ -3,7 +3,8 @@ import { Database } from "bun:sqlite";
 import { SqliteStore } from "../core/src/store.ts";
 import { HookRegistry } from "../core/src/hooks.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
-import { getNoteVectorRows } from "../core/src/embedding/vectors.ts";
+import { getNoteVectorRows, upsertNoteVector } from "../core/src/embedding/vectors.ts";
+import { contentHash } from "../core/src/embedding/staleness.ts";
 import type { EmbeddingProvider, EmbedInput, EmbedResult, ProviderAvailability } from "../core/src/embedding/provider.ts";
 
 const MODEL = "test-model";
@@ -80,7 +81,7 @@ describe("EmbeddingWorker.embedNote", () => {
     note = await store.updateNote(note.id, { content: "changed content" });
     await worker.embedNote(store, note);
     expect(provider.calls.length).toBe(2);
-    expect(provider.calls[1]).toEqual(["changed content"]);
+    expect(provider.calls[1]).toEqual(["n\n\nchanged content"]);
   });
 
   it("leaves the chunk stale (no throw) when the provider is unavailable", async () => {
@@ -156,6 +157,67 @@ describe("EmbeddingWorker.embedNote", () => {
     const emptied = await store.updateNote(note.id, { content: "" });
     await worker.embedNote(store, emptied);
     expect(getNoteVectorRows(db, note.id)).toEqual([]);
+  });
+});
+
+describe("a record's name is embedded with its body", () => {
+  /** A made-up model that knows one word: a text holding the invoice number points one way, any other text the other. */
+  class NumberProvider extends FakeProvider {
+    override async embed(input: EmbedInput): Promise<EmbedResult> {
+      this.calls.push([...input.texts]);
+      return { vectors: input.texts.map((t) => new Float32Array(t.includes("INV-2025-0417") ? [1, 0, 0, 0] : [0, 1, 0, 0])), model: this.model, dims: 4 };
+    }
+  }
+  const askFor = async (p: FakeProvider) => (await new SqliteStore(db, { embeddingProvider: p }).semanticSearch("INV-2025-0417")).notes;
+  const workerOn = (p: FakeProvider) => new EmbeddingWorker({ provider: p, vaultList: () => ["default"], getStore: () => store, logger: silentLogger });
+
+  it("a code that is only in the name is found by meaning search", async () => {
+    const p = new NumberProvider();
+    await store.createNote("Something else entirely.", { path: "Billing/Reminder" });
+    const invoice = await store.createNote("Two boxes of stoneware clay, paid by card.", { path: "Billing/INV-2025-0417" });
+    await workerOn(p).sweepOnce();
+    const [first] = await askFor(p);
+    expect(first!.id).toBe(invoice.id);
+    expect(first!.similarity).toBeCloseTo(1, 5);
+  });
+
+  it("every section of a long record gets the name (the last path segment); a record with no name is embedded as before", async () => {
+    const long = Array.from({ length: 3 }, (_, i) => `## Part ${i}\n\n${"words ".repeat(250)}`).join("\n\n");
+    await worker.embedNote(store, await store.createNote(long, { path: "Projects/2025/Kiln plan" }));
+    expect(provider.calls[0]!.length).toBe(3);
+    expect(provider.calls[0]!.every((t, i) => t.startsWith(`Kiln plan\n\n## Part ${i}`))).toBe(true);
+    await worker.embedNote(store, await store.createNote("just a thought"));
+    expect(provider.calls[1]).toEqual(["just a thought"]);
+  });
+
+  it("a rename embeds again; moving to another folder doesn't; a blank record stays out", async () => {
+    const note = await store.createNote("body", { path: "A/First" });
+    await worker.embedNote(store, note);
+    await worker.embedNote(store, await store.updateNote(note.id, { path: "B/First" }));
+    expect(provider.calls.length).toBe(1);
+    await worker.embedNote(store, await store.updateNote(note.id, { path: "B/Second" }));
+    expect(provider.calls[1]).toEqual(["Second\n\nbody"]);
+    await worker.embedNote(store, await store.createNote("  ", { path: "Only a name" }));
+    expect(provider.calls.length).toBe(2);
+  });
+
+  it("upgrade: a vector made from the body alone keeps answering, the sweep leaves it, and the next save replaces it", async () => {
+    const p = new NumberProvider();
+    const w = workerOn(p);
+    const body = "Two boxes of stoneware clay, paid by card.";
+    const note = await store.createNote(body, { path: "Billing/INV-2025-0417" });
+    upsertNoteVector(db, note.id, { ix: 0, text: body }, new Float32Array([0, 1, 0, 0]), MODEL, contentHash(body)); // as 0.9.1 wrote it
+    expect((await w.sweepOnce()).processed).toBe(0);
+    expect((await askFor(p)).map((n) => n.id)).toEqual([note.id]);
+
+    const failing = new FakeProvider();
+    failing.failNext = true;
+    const edited = await store.updateNote(note.id, { metadata: { paid: true } });
+    await workerOn(failing).embedNote(store, edited); // a failed embed keeps the old vector
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
+    await w.embedNote(store, edited);
+    expect((await askFor(p))[0]!.similarity).toBeCloseTo(1, 5);
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
   });
 });
 

@@ -79,6 +79,25 @@ export function chunkNoteContent(content: string, opts: ChunkOpts = {}): Chunk[]
   return merged.map((text, ix) => ({ ix, text }));
 }
 
+/** The most of a record's name that goes into each chunk: a name is a few words, and the model reads ~512 tokens. */
+const MAX_NAME_CHARS = 200;
+
+/**
+ * What gets embedded for a record: each non-blank chunk of its body under the record's name (the last segment of its
+ * path), so a code or title that is only in the name can be found by meaning too. The folder is left out: moving a
+ * record doesn't change what is embedded. A record with no name is embedded as its body alone, and one with a blank
+ * body not at all.
+ *
+ * The freshness hash (`staleness.ts`) is over this text, so a rename embeds the record again, and a vector made
+ * before names were embedded is replaced the next time its record is saved. Until then it still answers.
+ */
+export function chunkNoteForEmbedding(note: { path?: string | null; content: string }): Chunk[] {
+  const name = [...(note.path?.split("/").at(-1)?.trim() ?? "")].slice(0, MAX_NAME_CHARS).join("");
+  return chunkNoteContent(note.content)
+    .filter((c) => c.text.trim().length > 0)
+    .map((c) => (name ? { ix: c.ix, text: `${name}\n\n${c.text}` } : c));
+}
+
 /**
  * Split on markdown ATX headings (`#` through `######`), keeping each
  * heading attached to the section that follows it (so a chunk boundary

@@ -6,6 +6,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (what is embedded; no schema change)
+- Each embedded section starts with the record's name (the last segment of `path`, at most 200 characters), then a blank line.
+  `content_hash` is over that text. Existing vectors are neither dropped nor swept: they answer until their record is next
+  saved (any field), which embeds it again; an embed that fails keeps the old one. A rename embeds again, a move to
+  another folder doesn't. A record with no path, and one with a blank body, are as before.
+  New in core for other hosts' drains: `chunkNoteForEmbedding` (`embedding/chunker.ts`).
+
 ### Added (search rows; no schema change)
 - `similarity` (cosine of the best section, -1 to 1) on hits found by meaning: `semantic`, and `search_mode: "hybrid"` (also
   when auto picks it), REST and MCP. Absent on a hit only the keyword arm found. `score` is unchanged.
