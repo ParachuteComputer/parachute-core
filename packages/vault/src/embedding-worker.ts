@@ -195,7 +195,7 @@ export class EmbeddingWorker {
         // A failed embed is either this record's text or the server: one word tells. If the server is down, the rest
         // wait for the next sweep; if not, they don't wait for this record.
         const embedded = await this.embedNote(store, note);
-        if (!embedded && provider.warm && !(await provider.warm()).ok) return { processed, vaults: vaults.length };
+        if (!embedded && !this.stopped && provider.warm && !(await provider.warm()).ok) return { processed, vaults: vaults.length };
         processed++;
       }
     }
