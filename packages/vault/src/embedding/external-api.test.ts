@@ -199,8 +199,9 @@ describe("ExternalApiEmbeddingProvider: ready only once an embed has worked", ()
       });
       refuseAll = false;
       await provider.warm();
-      await expect(provider.embed({ texts: ["a very long text"] })).rejects.toThrow(String(status));
-      expect({ status, state: await state(provider) }).toEqual({ status, state: "ready" }); // not even for a moment
+      // Read at the moment it fails, before the one-word check can answer: not failing even then.
+      const then = await provider.embed({ texts: ["a very long text"] }).then(() => "worked", () => provider.failing() ?? "not failing");
+      expect({ status, then }).toEqual({ status, then: "not failing" });
       await provider.warm(); // the one-word check the failure started
       expect({ status, state: await state(provider) }).toEqual({ status, state: "ready" });
       refuseAll = true; // now it refuses one short word too: it can't embed at all
