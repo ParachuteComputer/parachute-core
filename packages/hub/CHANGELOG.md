@@ -11,9 +11,9 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 ### Fixed (the account page says what a linked Nostr key can do)
 - The Nostr keys card on the admin app's Account page said a linked key "does not log you in" and "grants nothing".
   That stopped being true when hubs began accepting signed requests. A linked key signs in as its user: signed requests
-  need no password or two-factor code, and the owner's key gets full admin access (`POST /account/token`). The card,
+  need no password or two-factor code, and a hub admin's key gets full admin access (`POST /account/token`). The card,
   the link steps, the success notice and the unlink prompt now say so, and warn against linking a key you don't hold.
-  Text and code comments only; what a key can do is unchanged. **If you linked someone else's key or an agent's because
+  The "Linked …" notice also clears when you unlink. What a key can do is unchanged. **If you linked someone else's key or an agent's because
   of the old text, unlink it.**
 
 ### Changed (shared-vault invites: "Read & write" no longer hides admin)

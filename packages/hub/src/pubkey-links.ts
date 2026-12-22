@@ -29,7 +29,7 @@
  * request signed by `pubkey` authenticates as `user_id`, with no password or
  * TOTP. For the hub admin that includes the full-admin account token
  * (`account-token.ts`). The browser key door (`nostr-login.ts`) reads the same
- * table. A key adds nothing to a password sign-in; there it only labels writes.
+ * table. A key adds nothing to a password sign-in; there it only labels tokens.
  * Unlink stops future sign-ins with that key; it does not end sessions or
  * tokens already issued, or erase `attribution_proofs`.
  *

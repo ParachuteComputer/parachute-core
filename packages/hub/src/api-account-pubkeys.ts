@@ -71,7 +71,8 @@
  *     `POST /account/token` (`account-token.ts`): `account:self:admin`,
  *     `parachute:host:admin` and `parachute:host:auth`, again with no TOTP;
  *   - open a browser session at `/api/auth/nostr/*` (`nostr-login.ts`), which
- *     does ask for the second factor when the user has one (by default).
+ *     does ask for the second factor when the user has one (by default);
+ *   - sign applet approvals that count as that user's (`api-approval-keys.ts`).
  *
  * The key adds no scope of its own: `sub` is still the principal the hub
  * authorizes on, and the key resolves to it. It also labels that user's writes

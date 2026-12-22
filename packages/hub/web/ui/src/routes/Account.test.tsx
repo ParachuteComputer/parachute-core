@@ -624,6 +624,14 @@ describe("Account — Nostr key link stepper", () => {
     // Flow reset to idle.
     expect(screen.getByTestId("account-pubkey-link")).toBeInTheDocument();
     expect(screen.queryByTestId("account-pubkey-steps")).toBeNull();
+
+    // Unlinking takes the "can now sign in" notice away with the key.
+    vi.mocked(api.unlinkAccountPubkey).mockResolvedValue(true);
+    vi.mocked(api.listAccountPubkeys).mockResolvedValue([]);
+    fireEvent.click(screen.getByTestId(`account-pubkey-unlink-${"aa".repeat(32)}`));
+    fireEvent.click(screen.getByTestId(`account-pubkey-unlink-confirm-${"aa".repeat(32)}`));
+    expect(await screen.findByTestId("account-pubkeys-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("account-pubkeys-notice")).toBeNull();
   });
 
   it("omits the password field when the account already holds a key", async () => {

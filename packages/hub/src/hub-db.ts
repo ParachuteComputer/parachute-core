@@ -643,8 +643,8 @@ const MIGRATIONS: readonly Migration[] = [
       --   resolution, but does NOT rewrite registry rows: an audit record
       --   states what was true when the token was minted. The two reads
       --   answer different questions — "which key does this account hold
-      --   now?" (user_pubkeys) vs "which key was this credential minted
-      --   under?" (tokens.subject_pubkey).
+      --   now?" (user_pubkeys) vs "which key was this account's primary when
+      --   the token was minted?" (tokens.subject_pubkey).
       --
       --   This column is NOT authorization: no scope check reads it, only
       --   \`sub\`. The link itself IS a way in: a key in \`user_pubkeys\`

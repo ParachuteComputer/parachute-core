@@ -158,6 +158,9 @@ Usage:
                                        Bind a Nostr pubkey to an existing hub
                                        user (operator-attested; no SPA ceremony).
                                        pubkey is 64-char lowercase hex or npub1…
+                                       The key can then sign in as that user,
+                                       with no password or 2FA code (full admin
+                                       if the user is a hub admin)
   parachute auth 2fa [status]          Show hub-login 2FA (TOTP) status
   parachute auth 2fa enroll [--username <name>]
                                        Enroll TOTP for hub login (prints the

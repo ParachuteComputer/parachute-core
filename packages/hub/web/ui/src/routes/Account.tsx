@@ -30,7 +30,7 @@
  *     `parachute:host:*`.
  *   - Nostr keys — list / link / unlink, driven by a three-step guided
  *     ceremony (see `PubkeysSection`). A linked key signs in as this user
- *     (for the owner: full admin), so the copy says so. First-link is
+ *     (for a hub admin: full admin), so the copy says so. First-link is
  *     password-gated.
  *
  * ## Why the list fetches are hoisted
@@ -1200,6 +1200,8 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
     setBusy(true);
     try {
       await unlinkAccountPubkey(csrf, pubkey);
+      // A "can now sign in as you" notice is false once the key is gone.
+      setNotice(null);
       setUnlink(null);
       reload();
     } catch (e) {
@@ -1244,8 +1246,8 @@ function PubkeysSection({ csrf, pubkeys }: { csrf: string; pubkeys: AccountPubke
     <>
       <p className="muted">
         A linked Nostr key can sign in as you. Apps that sign requests with it don't need your
-        password or a two-factor code, and what they do is recorded as yours. If you own this hub,
-        the key has full admin access to it.
+        password or a two-factor code, and what they do is recorded as yours. If you're an admin of
+        this hub, the key has full admin access to it.
       </p>
       <p>
         <strong>Only link a key you hold yourself.</strong> Don't link someone else's key, or an
