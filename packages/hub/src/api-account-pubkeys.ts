@@ -63,9 +63,19 @@
  *
  * ## What a linked key grants
  *
- * Nothing. No scope, no claim, no authentication path. A linked key is an
- * attribution label; `sub` remains the only principal the hub authorizes on.
- * See `pubkey-links.ts` and migrations v17/v18.
+ * Sign-in as the account it is linked to. Whoever holds the key can:
+ *
+ *   - sign requests with NIP-98 (`nostr-http-auth.ts`) at `/mcp` and the admin
+ *     API, authorized as that user, with no password, session or TOTP;
+ *   - if the user is the hub admin, mint the account token at
+ *     `POST /account/token` (`account-token.ts`): `account:self:admin`,
+ *     `parachute:host:admin` and `parachute:host:auth`, again with no TOTP;
+ *   - open a browser session at `/api/auth/nostr/*` (`nostr-login.ts`), which
+ *     does ask for the second factor when the user has one (by default).
+ *
+ * The key adds no scope of its own: `sub` is still the principal the hub
+ * authorizes on, and the key resolves to it. It also labels that user's writes
+ * (attribution). See `pubkey-links.ts` and migrations v17/v18.
  */
 import type { Database } from "bun:sqlite";
 import {
@@ -663,10 +673,11 @@ function checkBinding(
  *
  * **Unlink does not rewrite history.** `tokens.subject_pubkey` rows already
  * written keep naming the key, because an audit row records what was true at
- * mint time. And unlink does NOT revoke tokens: in phase 1 a linked key
- * carries no authority, so there is nothing minted under it to revoke. A later
- * phase that DOES grant authority from a key must revisit that — flagged here
- * rather than buried.
+ * mint time. And unlink does NOT revoke what the key already obtained: it stops
+ * new sign-ins, but a browser session opened with the key lasts until it
+ * expires or is signed out, an account token minted with it lives out its 10
+ * minutes (`account-token.ts`), and any longer-lived token issued through
+ * either stays valid until it expires or is revoked.
  */
 function handleUnlink(
   userId: string,

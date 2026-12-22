@@ -24,11 +24,14 @@
  *
  * ## What a linked key does and does not grant
  *
- * On the **cookie + password** path a linked key still grants nothing — it is
- * an attribution label (phase 1). On the **NIP-98 HTTP auth** path
- * (`nostr-http-auth.ts`, hub#833 (c)) the same table is the principal map:
- * a request signed by `pubkey` authenticates as `user_id`. Unlink drops
- * future NIP-98 logins for that key; it does not erase `attribution_proofs`.
+ * A linked key signs in as its user. On the **NIP-98 HTTP auth** path
+ * (`nostr-http-auth.ts`, hub#833 (c)) this table is the principal map: a
+ * request signed by `pubkey` authenticates as `user_id`, with no password or
+ * TOTP. For the hub admin that includes the full-admin account token
+ * (`account-token.ts`). The browser key door (`nostr-login.ts`) reads the same
+ * table. A key adds nothing to a password sign-in; there it only labels writes.
+ * Unlink stops future sign-ins with that key; it does not end sessions or
+ * tokens already issued, or erase `attribution_proofs`.
  *
  * ## Replay protection
  *
@@ -626,10 +629,11 @@ export function unlinkPubkey(db: Database, userId: string, pubkey: string): bool
  * happens to be a hub user id. A non-user subject simply finds no row and the
  * snapshot stays NULL — the "don't fabricate attribution" posture.
  *
- * Note the honest scope of the claim this produces: nobody authenticates the
- * request WITH a Nostr key in phase 1. The snapshot records "the principal
- * that minted this token had proved possession of this key" — the proof is
- * the stored NIP-01 event, not the mint request.
+ * Note the honest scope of the claim this produces: the snapshot does not say
+ * the mint request was signed with this key (the user may have signed in with a
+ * password, or with another linked key). It records "this key was linked to the
+ * principal when the token was minted" — the proof is the stored NIP-01 event,
+ * where there is one, not the mint request.
  */
 export function attributionPubkey(
   db: Database,
