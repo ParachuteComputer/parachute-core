@@ -104,7 +104,7 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
-import { restoreLinkScope, scopeView } from "./wikilinks.js";
+import { isExternalUri, restoreLinkScope, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
 
 // ---------------------------------------------------------------------------
@@ -795,6 +795,11 @@ export function directLinksFromMap(map: unknown, onSkip?: (relationship: string,
       const o = v as Record<string, unknown>;
       const metadata = o.metadata && typeof o.metadata === "object" && !Array.isArray(o.metadata) ? (o.metadata as Record<string, unknown>) : undefined;
       if (typeof o.href === "string") {
+        // The doors' rule for an href (isExternalUri): a file:, javascript:, data: or vbscript: URI is never a link out.
+        if (!isExternalUri(o.href.trim())) {
+          onSkip?.(relationship, `${JSON.stringify(o.href)} is not a link out (a URI with a scheme, not javascript:, data:, vbscript: or file:)`);
+          continue;
+        }
         out.push({ relationship, href: o.href, ...(typeof o.label === "string" ? { label: o.label } : {}), ...(metadata ? { metadata } : {}) });
       } else if (typeof o.link === "string") {
         out.push({

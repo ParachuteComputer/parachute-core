@@ -319,7 +319,7 @@ update-note { "id": "Seeds/my-idea", "state_transition": { "field": "state", "fr
 
 ### Wikilink auto-linking
 
-`[[wikilinks]]` in note content automatically create links in the graph. Supports aliases (`[[Name|display]]`), anchors (`[[Note#Section]]`), and embeds (`![[Image]]`). Unresolved links auto-resolve when the target note is created later.
+`[[wikilinks]]` in note content automatically create links in the graph. Supports aliases (`[[Name|display]]`), anchors (`[[Note#Section]]`), and embeds (`![[Image]]`). Unresolved links auto-resolve when the target note is created later. `[label](https://…)` and `<https://…>` record links out of the vault (see [Data model](#data-model)).
 
 ### Obsidian import/export
 
@@ -845,11 +845,21 @@ Flags: `--token <bearer>` (alternative to `PARACHUTE_VAULT_TOKEN`); `--base-url 
 notes       (id, content, path, metadata, created_at, updated_at)
 tags        (name)
 note_tags   (note_id, tag_name)
-links       (source_id, target_id, relationship, metadata, created_at)
+links       (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at)
 attachments (id, note_id, path, mime_type, metadata, created_at)
 ```
 
 Metadata is a JSON column. Vaults start blank — no predefined tags or schema.
+
+Since schema 35 every link a record writes is one `links` row, keyed by `(source_id, via, relationship, text_key)`, whatever became of it:
+
+| | |
+|---|---|
+| `via` | `body` (the text: `[[...]]`, `[label](uri)`, `<uri>`), `field` (a reference field, or a `scheme://` URI in an undeclared field) or `direct` (`links.add`) |
+| `written` | the link as written: the `[[words]]`, or the URI |
+| `state` | `bound` (to `target_id`), `missing`, `ambiguous`, `orphaned` (its target was deleted; `was_id` says which) or `external` |
+| `external` | a link out of the vault. `written` is the URI, kept as written; reads return it as `href` (and `label`). Add one with `links.add [{href, label}]`; find who links to it with `query-notes {href}` or `GET /api/records?href=<uri>` (exact match) |
+| never a link | `javascript:`, `data:`, `vbscript:` and `file:` URIs, in any case: not parsed from text or fields, and refused by `links.add` |
 
 ## Auth
 

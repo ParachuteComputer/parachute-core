@@ -106,14 +106,22 @@ export interface ParsedExternalLink {
   embed: boolean;
 }
 
-/** A URI with a scheme. `javascript:`, `data:` and `vbscript:` are never links. */
+/**
+ * A URI with a scheme. `javascript:`, `data:`, `vbscript:` and `file:` are never links: a note's text is untrusted,
+ * and a click must not run script or open a file on the reader's machine (T-1527).
+ */
 const URI_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):\S+$/;
-const NEVER_LINK_SCHEMES = new Set(["javascript", "data", "vbscript"]);
+const NEVER_LINK_SCHEMES = new Set(["javascript", "data", "vbscript", "file"]);
 
-/** True when `s` is a URI an external link can point at (`scheme:rest`, no spaces, not a script or data URI). */
+/** True when `s` is a URI an external link can point at (`scheme:rest`, no spaces, not a script, data or file URI). */
 export function isExternalUri(s: string): boolean {
   const m = s.match(URI_SCHEME);
   return !!m && !NEVER_LINK_SCHEMES.has(m[1]!.toLowerCase());
+}
+
+/** True when `s` has a URI's shape (`scheme:rest`, no spaces), whatever the scheme: what `links.remove {href}` needs. */
+export function isUriShaped(s: string): boolean {
+  return URI_SCHEME.test(s);
 }
 
 /** True when a field value is a bare `scheme://…` URI (the form an undeclared field's value links out by). */

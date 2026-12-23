@@ -370,7 +370,7 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
               type: "object",
               properties: {
                 target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…). Kept as written." },
+                href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…), not javascript:, data:, vbscript: or file:. Kept as written." },
                 label: { type: "string", description: "With `href`: the link's text." },
                 relationship: { type: "string", description: "What the link means, as a kebab-case verb phrase read from this note to the target (Maya `mentors` Jonas; a note `part-of` a project). The names the vault already uses fit best. A `[[wikilink]]` in the content is already a link (relationship \"wikilink\"): a mention needs no entry here." },
                 metadata: { type: "object", description: "Facts about the link itself (since, role), kept on the link. Adding a link that exists merges these into its facts; null deletes a key." },
@@ -483,7 +483,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                   type: "object",
                   properties: {
                     target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                    href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…). Kept as written." },
+                    href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…), not javascript:, data:, vbscript: or file:. Kept as written." },
                     label: { type: "string", description: "With `href`: the link's text." },
                     relationship: { type: "string", description: "A kebab-case verb phrase read from this note to the target (`mentors`, `part-of`); names already in use fit best. A relationship that is a field of this note (a reference field, or a field holding links) is refused (`link_is_field`) with the update that writes it in the field." },
                     metadata: { type: "object", description: "Facts about the link itself (since, role). Re-adding an existing link merges these; null deletes a key." },

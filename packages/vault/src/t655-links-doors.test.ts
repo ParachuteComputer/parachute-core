@@ -98,6 +98,35 @@ describe("T-655: links out of the vault", () => {
     const r = await refusal(w.call("update-note", { force: true, id: a.id, links: { add: [{ href: "not a uri", relationship: "cites" }] } }));
     expect(r.field).toBe("links.add.0.href");
   });
+
+  test("a file: href is refused like a script URI, in any case (T-1527)", async () => {
+    const store = seedVault("href-file");
+    const a = await store.createNote("a", { path: "A", skillAuthority: "owner" });
+    const w = await tools("href-file", "write");
+    for (const href of ["file:///etc/passwd", "FILE:///foo"]) {
+      const r = await refusal(w.call("update-note", { force: true, id: a.id, links: { add: [{ href, relationship: "cites" }] } }));
+      expect(r.field).toBe("links.add.0.href");
+    }
+    expect(rows(store, a.id)).toEqual([]);
+  });
+
+  test("a file: link out recorded before it was refused can still be removed, on both doors (T-1527)", async () => {
+    const store = seedVault("href-file-old");
+    const a = await store.createNote("a", { path: "A", skillAuthority: "owner" });
+    const seed = () => store.db.prepare(`INSERT INTO links (source_id, via, relationship, written, text_key, state, metadata, created_at)
+      VALUES (?, 'direct', 'cites', 'file:///etc/passwd', 'file:///etc/passwd', 'external', '{}', '2026-12-01T00:00:00.000Z')`).run(a.id);
+    const remove = { links: { remove: [{ href: "file:///etc/passwd", relationship: "cites" }] } };
+    seed();
+    const w = await tools("href-file-old", "write");
+    const bad = await refusal(w.call("update-note", { force: true, id: a.id, links: { remove: [{ href: "example.org/no-scheme", relationship: "cites" }] } }));
+    expect(bad.field).toBe("links.remove.0.href");
+    await w.call("update-note", { force: true, id: a.id, ...remove });
+    expect(rows(store, a.id)).toEqual([]);
+    seed();
+    const r = await handleNotes(new Request(`http://x/api/notes/${a.id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ force: true, ...remove }) }), store, `/${a.id}`);
+    expect(r.status).toBe(200);
+    expect(rows(store, a.id)).toEqual([]);
+  });
 });
 
 describe("T-655 D1: a narrow key's links stay in its view", () => {
