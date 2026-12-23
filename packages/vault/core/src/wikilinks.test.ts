@@ -15,6 +15,9 @@ import {
   resolveOrQueueLink,
   requeueInboundWikilinksForDelete,
   getUnresolvedLinksForNote,
+  isExternalUri,
+  isFieldUri,
+  parseExternalLinks,
 } from "./wikilinks.js";
 import { findPath } from "./links.js";
 
@@ -24,6 +27,40 @@ let db: Database;
 beforeEach(() => {
   db = new Database(":memory:");
   store = new SqliteStore(db);
+});
+
+// ---------------------------------------------------------------------------
+// External links: schemes that are never links (T-1527)
+// ---------------------------------------------------------------------------
+
+describe("external links refuse script, data and file URIs", () => {
+  const never = ["file:///etc/passwd", "FILE:///foo", "File://host/share/x.txt", "file:C:/Windows/win.ini",
+    "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,<b>x</b>", "vbscript:msgbox(1)"];
+  const ok = ["https://example.com/spec", "http://example.com", "mailto:ada@example.com", "mid:abc123@example.com",
+    "tel:+15555550100", "obsidian://open?vault=x", "filesystem:https://example.com/x", "files://example/x"];
+
+  it("isExternalUri: never for javascript/data/vbscript/file in any case; yes for other schemes", () => {
+    for (const u of never) expect([u, isExternalUri(u)]).toEqual([u, false]);
+    for (const u of ok) expect([u, isExternalUri(u)]).toEqual([u, true]);
+  });
+
+  it("isFieldUri: a file:// field value never links out", () => {
+    expect(isFieldUri("file:///etc/passwd")).toBe(false);
+    expect(isFieldUri(" FILE:///foo ")).toBe(false);
+    expect(isFieldUri("https://example.com/x")).toBe(true);
+  });
+
+  it("parseExternalLinks drops file: links in every form and keeps the rest; [[wikilinks]] are untouched", () => {
+    const text = [
+      "[passwd](file:///etc/passwd) ![img](FILE:///foo.png) <file:///home/x>",
+      "[spec](https://example.com/spec) <mailto:ada@example.com> [mail](mid:abc123@example.com)",
+      "See [[People/Ada]] and [[file:///etc/passwd]].",
+    ].join("\n");
+    expect(parseExternalLinks(text).map((l) => l.uri)).toEqual([
+      "https://example.com/spec", "mid:abc123@example.com", "mailto:ada@example.com",
+    ]);
+    expect(parseWikilinks(text).map((l) => l.target)).toEqual(["People/Ada", "file:///etc/passwd"]);
+  });
 });
 
 // ---------------------------------------------------------------------------

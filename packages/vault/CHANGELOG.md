@@ -6,6 +6,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Security (links out of the vault; no schema change)
+- A `file:` URI is never a link, like `javascript:`, `data:` and `vbscript:`, in any case (`FILE:///x` too): not as
+  `[label](file:…)`, `<file:…>`, a `scheme://` field value, `links.add {href}` (refused on `links.add.N.href`) or a link
+  out in an imported export (left out with a warning). `links.remove {href}` still takes one away on both doors. A note's
+  text is untrusted, and a click must not open a file on the reader's machine. `file:` links already recorded aren't
+  swept: one in a body goes when that text next changes, one in a field when the field does, a `links.add` one by
+  `links.remove`.
+
 ### Changed (what is embedded; no schema change)
 - Each embedded section starts with the record's name (the last segment of `path`, at most 120 characters), then a blank line, within the same size.
   `content_hash` is over that text. Existing vectors are neither dropped nor swept: they answer until their record is next

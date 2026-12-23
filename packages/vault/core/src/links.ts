@@ -23,7 +23,7 @@ export function linkEntryProblem(link: { relationship?: unknown; metadata?: unkn
   // T-655 Phase 2: a link out of the vault is `href` (a URI with a scheme), with an optional `label`.
   if (link.href !== undefined && link.href !== null) {
     if (typeof link.href !== "string" || !isExternalUri(link.href.trim())) {
-      return { field: "href", message: "`href` must be a URI with a scheme (https://…, mailto:…, doi:…).", hint: '"href": "https://example.org/paper"' };
+      return { field: "href", message: "`href` must be a URI with a scheme (https://…, mailto:…, doi:…), not javascript:, data:, vbscript: or file:.", hint: '"href": "https://example.org/paper"' };
     }
   }
   if (link.label !== undefined && link.label !== null && typeof link.label !== "string") {

@@ -46,6 +46,7 @@ import {
   getContentWikilinkWarnings,
   ambiguousLinkWarning,
   unresolvedLinkWarning,
+  isUriShaped,
 } from "./wikilinks.js";
 import * as tagSchemaOps from "./tag-schemas.js";
 import type { TagFieldSchema } from "./tag-schemas.js";
@@ -239,10 +240,13 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
       throw shapeError(`${field}.${i}.relationship`, `\`${field}[${i}].relationship\` ${what}`, RELATIONSHIP_HINT, index);
     }
     // T-655 B1, B5: an added link may not be a `wikilink` (that name is the body's), and its metadata is an object.
-    // Removing a wikilink stays allowed: it takes the [[...]] out of the body too.
-    if (needsRelationship || link.href !== undefined) {
-      const problem = needsRelationship ? linkOps.linkEntryProblem(link) : linkOps.linkEntryProblem({ href: link.href });
+    // Removing a wikilink stays allowed: it takes the [[...]] out of the body too. A remove names an href by what is
+    // stored, so it isn't held to the add's scheme rule: a file: link recorded before T-1527 can still be removed.
+    if (needsRelationship) {
+      const problem = linkOps.linkEntryProblem(link);
       if (problem) throw shapeError(`${field}.${i}.${problem.field}`, `\`${field}[${i}]\`: ${problem.message}`, problem.hint, index);
+    } else if (link.href !== undefined && link.href !== null && (typeof link.href !== "string" || !isUriShaped(link.href.trim()))) {
+      throw shapeError(`${field}.${i}.href`, `\`${field}[${i}].href\` must be a URI with a scheme (https://…, mailto:…, doi:…).`, '"href": "https://example.org/paper"', index);
     }
   });
 }

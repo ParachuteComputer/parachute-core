@@ -90,6 +90,27 @@ describe("Format 4 import", () => {
     expect(rows(db, doc.id).find((r) => r.relationship === "cites" && r.via === "direct" && r.state !== "external")).toMatchObject({ state: "bound", target_id: later.id });
   });
 
+  it("a file: link out in an export is skipped, not recorded (T-1527)", async () => {
+    const { store, db, doc } = await source();
+    // An older vault could hold one: written before file: was refused.
+    db.prepare(`INSERT INTO links (source_id, via, relationship, written, text_key, state, metadata, created_at)
+      VALUES (?, 'direct', 'cites', 'file:///etc/passwd', 'file:///etc/passwd', 'external', '{}', '2026-12-01T00:00:00.000Z')`).run(doc.id);
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const copy = new SqliteStore(new Database(":memory:"));
+    const warn = console.warn;
+    const warned: string[] = [];
+    console.warn = (...a: unknown[]) => void warned.push(a.join(" "));
+    try {
+      await importPortableVault(copy, { inDir: dir });
+    } finally {
+      console.warn = warn;
+    }
+    expect(warned.filter((w) => w.includes("file:"))).toHaveLength(1);
+    const written = rows(copy.db, byPath(copy.db, "Projects/Doc").id).map((r) => r.written);
+    expect(written).toContain("https://example.org/data");
+    expect(written).not.toContain("file:///etc/passwd");
+  });
+
   it("back into the vault it came from (a restore): scope comes back too", async () => {
     const { store, db, doc } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
