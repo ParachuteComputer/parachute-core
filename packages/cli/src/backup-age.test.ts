@@ -212,9 +212,9 @@ describe("encrypted", () => {
     expect(runBackup(h.home, { now: day(3), env: { PARACHUTE_BACKUP_ENCRYPT_TO: key(`next-${seq}`).to } })).toMatchObject({ files_copied: 1 });
     expect(kept().length).toBe(3);
     prune(h.dir, day(3), { daily: 1, weekly: 0, monthly: 0, yearly: 0 });
-    const [sealed] = Object.values<{ files: Record<string, { file: string }>; unknown: string[] }>(JSON.parse(readFileSync(join(h.home, SEALED_INDEX), "utf8")).folders);
+    const [sealed] = Object.values<{ files: Record<string, { file: string; size: number; sha256: string }> }>(JSON.parse(readFileSync(join(h.home, SEALED_INDEX), "utf8")).folders);
     const index = sealed!.files;
-    expect(sweepFiles(h.home, h.dir, env, sealed as Parameters<typeof sweepFiles>[3])).toEqual({ removed: 2 });
+    expect(sweepFiles(h.home, h.dir, env, index)).toEqual({ removed: 2 });
     expect(kept()).toEqual([Object.values(index)[0]!.file]);
   });
 
@@ -278,6 +278,10 @@ describe("encrypted", () => {
     const env = { PARACHUTE_BACKUP_ENCRYPT_TO: mine.to };
     const copied = [h.dir, usb, h.dir, usb].map((dir, i) => runBackup(h.home, { now: day(i), env: { ...env, ...(dir === usb ? { PARACHUTE_BACKUP_DIR: usb } : {}) } }).files_copied);
     expect(copied).toEqual([1, 1, 0, 0]);
+    // the two disks swapped at one mount point: still each its own
+    renameSync(h.dir, `${usb}-x`);
+    renameSync(usb, h.dir);
+    expect(runBackup(h.home, { now: day(5), env })).toMatchObject({ files_copied: 0, files_reused: 1 });
   });
 
   withAge("room is checked for all it holds at once: the copy, its tar and the archive on one disk", () => {

@@ -148,7 +148,8 @@ encrypted. If the key is mistyped or set under a misspelt name, or `age` isn't t
 - **Backups from before stay as they were.** `backup now` and `backup status` say how many unencrypted snapshots are
   left. Retention removes them in time (the yearly one last). To be rid of them now, delete their folders under
   `snapshots/` and run `parachute backup now`, which removes the files only they used. One stays, unencrypted: an
-  attachment the vault still names whose file is gone from the home, since the backup may hold its last copy.
+  attachment the vault still names whose file is gone from the home, since the backup may hold its last copy. For
+  the same reason encrypted copies that can't be matched to an attachment stay while one is missing.
 - **Schedule, retention, `post_hook`, `backup verify`** work as before. `verify` on the box checks that the encrypted
   files are as they were written; it can't look inside.
 - **A new key** applies from the next backup, which encrypts the attachments again. Older snapshots still need the old one.

@@ -159,10 +159,11 @@ export function lastHeldTo(db: Database, userId: string, clientId: string, vault
     .all(userId, ...ids) as { types: string | null; scopes: string }[];
   const seen = new Set<string>();
   for (const r of rows) {
-    const of = vaultOf(list(r.scopes));
-    if (of === null || (vault !== null && of !== vault) || seen.has(of)) continue; // only the last in each vault counts
-    seen.add(of);
-    if (r.types) return JSON.parse(r.types) as string[];
+    const vaults = list(r.scopes).flatMap((s) => /^vault:([^:]+):/.exec(s)?.[1] ?? []);
+    // only the last in each vault counts
+    const last = vaults.some((v) => (vault === null || v === vault) && !seen.has(v));
+    for (const v of vaults) seen.add(v);
+    if (last && r.types) return JSON.parse(r.types) as string[];
   }
   return null;
 }
