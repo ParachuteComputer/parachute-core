@@ -81,7 +81,7 @@ import {
   collectScanWarnings,
   collectUnknownTagWarnings,
   computeSearchDidYouMean,
-  embeddingsPendingWarning,
+  meaningWarnings,
   emptySearchWarning,
   ignoredParamWarning,
   offsetPagingRefusal,
@@ -803,12 +803,7 @@ async function handleNotesInner(
             visible: buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
           });
           // `scan` (0.9.2): a metadata operator or date_filter on a field that isn't indexed.
-          const semanticWarnings: QueryWarning[] = [...(parsed.limitWarnings ?? []), ...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter })];
-          if (semanticResult.pendingCount > 0) {
-            semanticWarnings.push(
-              embeddingsPendingWarning(semanticResult.pendingCount, semanticResult.totalCandidates),
-            );
-          }
+          const semanticWarnings: QueryWarning[] = [...(parsed.limitWarnings ?? []), ...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter }), ...meaningWarnings(db, semanticResult, parsed.queryOpts ?? {})];
           let filtered = filterNotesByVisibility(db, semanticResult.notes, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
           // Apply the same scoped presence filters as the structured list.
           filtered = narrowByVisibleAmbiguity(
@@ -1007,8 +1002,8 @@ async function handleNotesInner(
               rawResults = h.notes;
               if (h.meaning === "unavailable") {
                 searchWarnings.push({ code: "semantic_unavailable", message: `hybrid search ranked by keyword only: ${h.meaningReason ?? "no embedding provider"}` });
-              } else if (h.pendingCount > 0) {
-                searchWarnings.push(embeddingsPendingWarning(h.pendingCount, h.totalCandidates));
+              } else {
+                searchWarnings.push(...meaningWarnings(db, h, searchOpts));
               }
             } else {
               rawResults = await store.searchNotes(search, searchOpts);

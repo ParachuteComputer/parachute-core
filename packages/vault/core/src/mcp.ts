@@ -24,7 +24,7 @@ import {
   assertNoAggregateScan,
   searchDidYouMeanWarning,
   searchAnyWordWarning,
-  embeddingsPendingWarning,
+  meaningWarnings,
   type QueryWarning,
 } from "./query-warnings.js";
 import { SEARCH_MODES, buildLiteralSearchQuery, isValidSearchMode, type SearchMode } from "./search-query.js";
@@ -1399,6 +1399,16 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
           expand = params.expand as TagExpandMode;
         }
+        // Schema 34 (§5.2): a call that names no type, tag, path or neighbour leaves hidden types out. One rule for
+        // every branch below: the list, search, meaning search and the rollup.
+        const typeFilter = (tags: string[] | undefined): Pick<QueryOpts, "types" | "excludeTypes" | "excludeHiddenTypes"> => {
+          const types = Array.isArray(params._types) ? (params._types as string[]) : undefined;
+          return {
+            types,
+            excludeTypes: Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined,
+            excludeHiddenTypes: params.include_hidden !== true && !types?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope,
+          };
+        };
 
         // --- Aggregation / rollup mode (top new-feature ask from a UX round) ---
         // Mutually exclusive with `search`/`cursor`/`semantic` (it composes with `near`) — a rollup returns
@@ -1444,20 +1454,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: aggRaw.field as string | undefined,
           };
           const aggTags = normalizeTags(params.tag);
-          const aggTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
-          const aggExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
-          const aggIncludeHidden = params.include_hidden === true;
           const aggExcludeTagsRaw = params.exclude_tags ?? params.excludeTags ?? params.exclude_tag;
           const aggExcludeTags = normalizeTags(aggExcludeTagsRaw);
-          const isUnnamedAgg = !aggIncludeHidden && !aggTypes?.length && !aggTags?.length && !params.path && !params.path_prefix && !nearScope;
           const aggFilterOpts: QueryOpts = {
             // near (+ optional `then`) → id set, pushed into SQL before every
             // other filter; the rollup spans the whole set (no LIMIT).
             ids: nearScope ? [...nearScope] : undefined,
             tags: aggTags,
-            types: aggTypes,
-            excludeTypes: aggExcludeTypes,
-            excludeHiddenTypes: isUnnamedAgg,
+            ...typeFilter(aggTags),
             tagMatch: (params.tag_match as "all" | "any") ?? (aggTags && aggTags.length > 1 ? "any" : undefined),
             expand,
             excludeTags: aggExcludeTags,
@@ -1607,6 +1611,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const excludeTags = normalizeTags(excludeTagsRaw);
           const semanticOpts: QueryOpts & { visible?: (note: Note) => boolean } = {
             tags,
+            ...typeFilter(tags),
             tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
             expand,
             excludeTags,
@@ -1643,12 +1648,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // silent fallback to keyword search.
           const semanticResult = await store.semanticSearch(params.near_text, semanticOpts);
           results = semanticResult.notes;
-          queryWarnings.push(...collectScanWarnings(db, semanticOpts));
-          if (semanticResult.pendingCount > 0) {
-            queryWarnings.push(
-              embeddingsPendingWarning(semanticResult.pendingCount, semanticResult.totalCandidates),
-            );
-          }
+          queryWarnings.push(...collectScanWarnings(db, semanticOpts), ...meaningWarnings(db, semanticResult, semanticOpts));
         } else if (params.search) {
           // `offset` under full-text search (vault contracts-brief V1.2):
           // `searchNotes` has no offset parameter at all — FTS5 ranks by
@@ -1697,15 +1697,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // expand/mode/sort reached searchNotes, so exclude_tags and
             // date_from were silently dropped (a well-formed result set
             // answering a different question).
-            const reqTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
-            const reqExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
-            const reqIncludeHidden = params.include_hidden === true;
-            const isUnnamedSearch = !reqIncludeHidden && !reqTypes?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope;
             const searchOpts = {
               tags,
-              types: reqTypes,
-              excludeTypes: reqExcludeTypes,
-              excludeHiddenTypes: isUnnamedSearch,
+              ...typeFilter(tags),
               tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
               expand,
               excludeTags,
@@ -1759,8 +1753,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   code: "semantic_unavailable",
                   message: `hybrid search ranked by keyword only: ${h.meaningReason ?? "no embedding provider"}`,
                 });
-              } else if (h.pendingCount > 0) {
-                queryWarnings.push(embeddingsPendingWarning(h.pendingCount, h.totalCandidates));
+              } else {
+                queryWarnings.push(...meaningWarnings(db, h, searchOpts));
               }
             } else {
               // T-461 (0.9.3 default, "auto"): a search that reads as a question in plain words (4+ words, 2+ content
@@ -1787,7 +1781,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   message:
                     'This search reads as a question, so it is ranked by keyword and meaning together (search_mode "hybrid"; see matched_by). Pass search_mode: "literal" for notes holding every word.',
                 });
-                if (auto.pendingCount > 0) queryWarnings.push(embeddingsPendingWarning(auto.pendingCount, auto.totalCandidates));
+                queryWarnings.push(...meaningWarnings(db, auto, searchOpts));
               } else {
                 results = await store.searchNotes(params.search as string, searchOpts);
                 // T-476 gptsim: a plain search of 2+ words that no record holds all of is answered with the records
@@ -1839,17 +1833,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             );
           }
           const tags = normalizeTags(params.tag);
-          const reqTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
-          const reqExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
-          const reqIncludeHidden = params.include_hidden === true;
           const excludeTagsRaw = params.exclude_tags ?? params.excludeTags ?? params.exclude_tag;
           const excludeTags = normalizeTags(excludeTagsRaw);
-          const isUnnamedQuery = !reqIncludeHidden && !reqTypes?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope;
           const queryOpts = {
             tags,
-            types: reqTypes,
-            excludeTypes: reqExcludeTypes,
-            excludeHiddenTypes: isUnnamedQuery,
+            ...typeFilter(tags),
             tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
             expand,
             excludeTags,
@@ -1901,7 +1889,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             collectUnknownTagWarnings(db, [...(queryOpts.tags ?? []), ...(queryOpts.types ?? [])], queryOpts.expand, store.getTagHierarchy()),
             collectScanWarnings(db, queryOpts),
           );
-          if (isUnnamedQuery) {
+          if (queryOpts.excludeHiddenTypes) {
             const hiddenCount = noteOps.countHiddenExcluded(db, queryOpts);
             if (hiddenCount > 0) (params as Record<string, unknown>)._hiddenExcluded = hiddenCount;
           }

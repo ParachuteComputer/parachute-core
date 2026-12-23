@@ -376,6 +376,11 @@ export interface SemanticSearchResult {
   pendingCount: number;
   /** Total candidate notes considered, after structured filters, before ranking/limit. */
   totalCandidates: number;
+  /**
+   * How many notes the filters matched that are of a type the person hides, so they have no vectors and none is on its
+   * way (embedding/vectors.ts). Not among `totalCandidates`. Like every count here, over what the caller can see.
+   */
+  hiddenWithoutVectors: number;
 }
 
 /**
@@ -668,7 +673,7 @@ export interface Store {
   hybridSearch?(
     text: string,
     opts?: QueryOpts & { visible?: (note: Note) => boolean },
-  ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number }>;
+  ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number; hiddenWithoutVectors: number }>;
 
   // Tags
   /**

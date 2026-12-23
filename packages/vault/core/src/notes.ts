@@ -1,7 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { Note, NoteIndex, QueryOpts, QueryNotesPage, Store, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
 import { decodeVector, dot } from "./embedding/vector-codec.js";
-import { embeddableClause } from "./embedding/vectors.js";
+import { embeddableClause, hiddenFromMeaningClause, nonBlankContentClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
 import { bodyRevision } from "./line-edit.js";
 import { computeDisplayTitle, skipLeadingFrontmatter } from "./display-title.js";
@@ -41,7 +41,7 @@ import {
 import { generateUlid, ULID_REGEX } from "./ulid.js";
 import { captureVersion, historyPolicyFor, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
-import { becomesType, tagKinds, typeNamesAmong } from "./tag-kind.js";
+import { becomesType, PERSON_HIDDEN_TYPES_SQL, personHiddenTypeNames, tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
 import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
 import { loadSchemaConfig, type SchemaField } from "./schema-defaults.js";
@@ -2934,24 +2934,28 @@ export function semanticSearchNotes(
   // chunk filter), so counting one as a "pending" candidate would produce a
   // phantom embeddings_pending warning that never drains. See
   // `nonBlankContentClause`'s doc comment.
-  // Nor a record whose type is never embedded (T-668: a notification), or it would stay pending forever.
-  const allConditions = [...conditions, embeddableClause("n.id", "n.content")];
-  const whereClause = `WHERE ${allConditions.join(" AND ")}`;
-
-  const idRows = db.prepare(`SELECT n.id FROM notes n ${whereClause}`).all(...params) as {
-    id: string;
-  }[];
-  let candidateIds = idRows.map((r) => r.id);
+  // Nor a record whose type is never embedded (T-668: a notification; a type the person hides), or it would stay
+  // pending forever.
+  const matching = (extra: string) =>
+    (db.prepare(`SELECT n.id FROM notes n WHERE ${[...conditions, extra].join(" AND ")}`).all(...params) as { id: string }[]).map((r) => r.id);
   // A caller who sees only some notes (`visible`, a tag-scoped session): the candidates are narrowed to those it can
   // see BEFORE ranking and the limit, so its page is full, nothing it can't see takes a place on it, and the
   // pending/total counts are over what it can see.
-  if (opts.visible && candidateIds.length > 0) {
-    const tagsById = getNoteTagsForNotes(db, candidateIds);
+  const seen = (ids: string[]): string[] => {
     const visible = opts.visible;
-    candidateIds = candidateIds.filter((id) => visible({ id, tags: tagsById.get(id) ?? [] } as Note));
-  }
+    if (!visible || ids.length === 0) return ids;
+    const tagsById = getNoteTagsForNotes(db, ids);
+    return ids.filter((id) => visible({ id, tags: tagsById.get(id) ?? [] } as Note));
+  };
+  const candidateIds = seen(matching(embeddableClause("n.id", "n.content")));
+  // Hidden records a call asked for (by type, tag, path or `include_hidden`): counted, so the answer can say why they
+  // aren't in it. A plain question leaves them out, and then there is nothing to say.
+  const hiddenWithoutVectors =
+    opts.excludeHiddenTypes === true || personHiddenTypeNames(db).size === 0
+      ? 0
+      : seen(matching(`${nonBlankContentClause("n.content")} AND ${hiddenFromMeaningClause("n.id")}`)).length;
   if (candidateIds.length === 0) {
-    return { notes: [], pendingCount: 0, totalCandidates: 0 };
+    return { notes: [], pendingCount: 0, totalCandidates: 0, hiddenWithoutVectors };
   }
 
   // Read the candidates' vector rows for the ACTIVE model in batches of ids, staying under the DO 100-bound-param cap
@@ -3007,6 +3011,7 @@ export function semanticSearchNotes(
     notes,
     pendingCount: candidateIds.length - embedded,
     totalCandidates: candidateIds.length,
+    hiddenWithoutVectors,
   };
 }
 
@@ -4470,11 +4475,14 @@ function pathBucketExpr(pathCol: string): string {
  * `opts.excludeTags` (vault#766 private tags) removes every note carrying ANY
  * of those exact tag names from all four counts — deny wins over
  * `tagFilter`. The server layer resolves the caller's denied tag names; core
- * just subtracts. Only honored alongside `tagFilter`.
+ * just subtracts.
+ *
+ * `opts.withoutHidden` leaves out records of the types the person hides, whatever else they carry (the brief's
+ * examples, {@link getBriefMap}).
  */
 export function getVaultMap(
   db: Database,
-  opts?: { tagFilter?: string[]; excludeTags?: string[] },
+  opts?: { tagFilter?: string[]; excludeTags?: string[]; withoutHidden?: boolean },
 ): VaultMap {
   const hasFilter = opts !== undefined && opts.tagFilter !== undefined;
   const tagFilter = opts?.tagFilter ?? [];
@@ -4484,38 +4492,23 @@ export function getVaultMap(
     return { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 };
   }
 
-  if (hasFilter) {
-    // One CTE of visible note ids: reachable through the allowlist, minus any
-    // note carrying an excluded (denied) tag. Every count reads from it.
-    const inPh = tagFilter.map(() => "?").join(",");
-    const exPh = excludeTags.map(() => "?").join(",");
-    const visibleCte =
-      `WITH visible AS (
-         SELECT DISTINCT note_id AS id FROM record_names WHERE name IN (${inPh})` +
-      (excludeTags.length > 0
-        ? ` AND note_id NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))`
-        : "") +
-      `)`;
-    const args = [...tagFilter, ...excludeTags];
-
-    const totalRow = db
-      .prepare(`${visibleCte} SELECT COUNT(*) as c FROM visible`)
-      .get(...args) as { c: number };
-
+  if (hasFilter || excludeTags.length > 0 || opts?.withoutHidden) {
+    // One CTE of the note ids that count. Every count reads from it. A scoped caller is told only the names in its own filter.
+    const { cte, args } = visibleNotesCte(opts ?? {});
+    const totalRow = db.prepare(`${cte} SELECT COUNT(*) as c FROM visible`).get(...args) as { c: number };
     const tagRows = db
       .prepare(
-        `${visibleCte}
+        `${cte}
          SELECT nt.name AS name, COUNT(*) AS count
          FROM record_names nt JOIN visible v ON v.id = nt.note_id
-         WHERE nt.name IN (${inPh})
+         ${hasFilter ? `WHERE nt.name IN (${tagFilter.map(() => "?").join(",")})` : ""}
          GROUP BY nt.name
          ORDER BY count DESC, name ASC`,
       )
       .all(...args, ...tagFilter) as { name: string; count: number }[];
-
     const bucketRows = db
       .prepare(
-        `${visibleCte}
+        `${cte}
          SELECT ${pathBucketExpr("n.path")} AS name, COUNT(*) AS count
          FROM notes n JOIN visible v ON v.id = n.id
          WHERE n.path IS NOT NULL
@@ -4523,53 +4516,10 @@ export function getVaultMap(
          ORDER BY count DESC, name ASC`,
       )
       .all(...args) as { name: string; count: number }[];
-
     const unfiledRow = db
-      .prepare(
-        `${visibleCte}
-         SELECT COUNT(*) as c FROM notes n JOIN visible v ON v.id = n.id WHERE n.path IS NULL`,
-      )
+      .prepare(`${cte} SELECT COUNT(*) as c FROM notes n JOIN visible v ON v.id = n.id WHERE n.path IS NULL`)
       .get(...args) as { c: number };
 
-    return {
-      total_notes: totalRow.c,
-      tags: withKinds(db, tagRows),
-      path_buckets: bucketRows,
-      unfiled_notes: unfiledRow.c,
-    };
-  }
-
-  if (excludeTags.length > 0) {
-    const exPh = excludeTags.map(() => "?").join(",");
-    const visibleCte = `WITH visible AS (SELECT id FROM notes WHERE id NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh})))`;
-    const totalRow = db
-      .prepare(`${visibleCte} SELECT COUNT(*) as c FROM visible`)
-      .get(...excludeTags) as { c: number };
-    const tagRows = db
-      .prepare(
-        `${visibleCte}
-         SELECT nt.name AS name, COUNT(*) AS count
-         FROM record_names nt JOIN visible v ON v.id = nt.note_id
-         GROUP BY nt.name
-         ORDER BY count DESC, name ASC`,
-      )
-      .all(...excludeTags) as { name: string; count: number }[];
-    const bucketRows = db
-      .prepare(
-        `${visibleCte}
-         SELECT ${pathBucketExpr("n.path")} AS name, COUNT(*) AS count
-         FROM notes n JOIN visible v ON v.id = n.id
-         WHERE n.path IS NOT NULL
-         GROUP BY name
-         ORDER BY count DESC, name ASC`,
-      )
-      .all(...excludeTags) as { name: string; count: number }[];
-    const unfiledRow = db
-      .prepare(
-        `${visibleCte}
-         SELECT COUNT(*) as c FROM notes n JOIN visible v ON v.id = n.id WHERE n.path IS NULL`,
-      )
-      .get(...excludeTags) as { c: number };
     return {
       total_notes: totalRow.c,
       tags: withKinds(db, tagRows),
@@ -4609,6 +4559,42 @@ export function getVaultMap(
     path_buckets: bucketRows,
     unfiled_notes: unfiledRow.c,
   };
+}
+
+/** `WITH visible AS (…)`: the ids {@link getVaultMap}'s options leave, each once, and the values it binds. */
+function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; withoutHidden?: boolean }): { cte: string; args: string[] } {
+  const named = (names: string[]) => `SELECT note_id FROM record_names WHERE name IN (${names.map(() => "?").join(",")})`;
+  const excluded = opts.excludeTags ?? [];
+  const where = [
+    ...(opts.tagFilter ? [`id IN (${named(opts.tagFilter)})`] : []),
+    ...(excluded.length > 0 ? [`id NOT IN (${named(excluded)})`] : []),
+    ...(opts.withoutHidden ? [`id NOT IN (SELECT note_id FROM record_types WHERE type_name IN (${PERSON_HIDDEN_TYPES_SQL}))`] : []),
+  ];
+  return {
+    cte: `WITH visible AS (SELECT id FROM notes${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""})`,
+    args: [...(opts.tagFilter ?? []), ...excluded],
+  };
+}
+
+/**
+ * What the connect-time brief shows of the map: `hidden`, the types the person hides with how many of their records
+ * this caller may see, most first; and `map`, the map without those records, so the brief never holds one up as the
+ * way things are kept here. Null when nothing is hidden: the plain map is the brief's then. A type outside a scoped
+ * caller's names is never listed, though a record of one that it sees by another name is still no example.
+ */
+export function getBriefMap(db: Database, opts: { tagFilter?: string[]; excludeTags?: string[] } = {}): { hidden: VaultMapEntry[]; map: VaultMap } | null {
+  const all = [...personHiddenTypeNames(db)];
+  if (all.length === 0) return null;
+  const names = all.filter((n) => opts.tagFilter === undefined || opts.tagFilter.includes(n));
+  const { cte, args } = visibleNotesCte(opts);
+  const hidden = names.length === 0 ? [] : (db
+    .prepare(
+      `${cte} SELECT rt.type_name AS name, COUNT(*) AS count, 'type' AS kind FROM record_types rt JOIN visible v ON v.id = rt.note_id
+       WHERE rt.type_name IN (SELECT value FROM json_each(?)) GROUP BY rt.type_name ORDER BY count DESC, name ASC`,
+    )
+    .all(...args, JSON.stringify(names)) as VaultMapEntry[]);
+  if (hidden.length === 0 && opts.tagFilter === undefined) return null;
+  return { hidden, map: getVaultMap(db, { ...opts, withoutHidden: true }) };
 }
 
 /** Each counted name with its kind (T-476 structsims): a reader of the map can tell a type from a plain tag. */

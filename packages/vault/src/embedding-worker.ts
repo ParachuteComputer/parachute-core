@@ -22,6 +22,12 @@
  *     `migrateToV27` doc comment) and catches anything a dropped hook
  *     dispatch or a mid-backfill restart left behind.
  *
+ * Records of a type the person hides are never embedded: the event path
+ * returns before the provider, and each sweep first drops vectors such
+ * records still have (core/src/embedding/vectors.ts). A type shown again
+ * needs no signal: its records have no vectors, so the next sweep embeds
+ * them.
+ *
  * Concurrency: the event path rides `HookRegistry`'s own
  * `HOOK_CONCURRENCY` cap for free (the handler IS the capped unit of
  * work). The sweep processes its candidate list SEQUENTIALLY — simple,
@@ -37,7 +43,7 @@ import { isNoEmbedNote } from "../core/src/notifications.ts";
 import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
 import { chunkNoteForEmbedding } from "../core/src/embedding/chunker.ts";
 import { planStaleness, contentHash } from "../core/src/embedding/staleness.ts";
-import { getNoteVectorRows, deleteObsoleteVectorRows, upsertNoteVector, getNotesPendingEmbedding } from "../core/src/embedding/vectors.ts";
+import { getNoteVectorRows, deleteObsoleteVectorRows, dropHiddenTypeVectors, mayHaveVectors, upsertNoteVector, getNotesPendingEmbedding } from "../core/src/embedding/vectors.ts";
 import { normalize } from "../core/src/embedding/vector-codec.ts";
 
 /** Mirrors transcription-worker's safety-net cadence. */
@@ -106,6 +112,9 @@ export class EmbeddingWorker {
     if (!this.provider) return true; // off switch — see EmbeddingWorkerOpts.provider
     if (typeof note.content !== "string") return true;
     const db = store.db;
+    // A type the person hides gets no vectors: no call, so an import of thousands doesn't hold the queue (HookRegistry's
+    // cap) that live updates and the mirror share. The sweep drops any it had.
+    if (!mayHaveVectors(db, note.id)) return true;
     const chunks = chunkNoteForEmbedding({ path: note.path, content: note.content });
     const existing = getNoteVectorRows(db, note.id);
     const plan = planStaleness(existing, chunks, this.provider.model);
@@ -125,6 +134,7 @@ export class EmbeddingWorker {
     try {
       const { vectors } = await this.provider.embed({ texts: plan.stale.map((c) => c.text) });
       if (this.stopped) return true; // stopped while the provider worked: its store may be closed now
+      if (!mayHaveVectors(db, note.id)) return true; // deleted, or its type hidden, meanwhile
       for (let i = 0; i < plan.stale.length; i++) {
         const chunk = plan.stale[i]!;
         const vector = vectors[i];
@@ -187,6 +197,7 @@ export class EmbeddingWorker {
     for (const vaultName of vaults) {
       if (this.stopped) break;
       const store = this.getStore(vaultName);
+      dropHiddenTypeVectors(store.db);
       const pending = getNotesPendingEmbedding(store.db, provider.model);
       for (const row of pending) {
         if (this.stopped) break;
