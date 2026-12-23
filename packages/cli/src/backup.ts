@@ -1058,9 +1058,9 @@ type SealedIndex = { folders?: Record<string, { encrypted_to: string; files: Ind
 
 /**
  * The index of the encrypted copies in `dir`: of the entries (this folder's first) the one most of whose files are
- * there, so a folder that moved, or a disk swapped for another, finds its own. Made for another key than `to`, its
- * entries lose their time, so each file is encrypted again; one whose file is gone from the home keeps its old copy
- * (sweepFiles).
+ * there, so a folder that moved finds its own. Disks taking turns at one path share its entry: each swap encrypts the
+ * files again. Made for another key than `to`, its entries lose their time, so each file is encrypted again; one whose
+ * file is gone from the home keeps its old copy (sweepFiles).
  */
 function readSealed(home: string, dir: string, to?: string): Index {
   const folders = (readJson(join(home, SEALED_INDEX)) as SealedIndex | undefined)?.folders ?? {};
