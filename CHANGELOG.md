@@ -6,6 +6,27 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: backups can be encrypted with one setting (no schema change)
+
+- **`backup.encrypt_to: <age public key>`** (env `PARACHUTE_BACKUP_ENCRYPT_TO`) encrypts every backup from then on:
+  databases, settings and attachments, with attachment names. The box holds only the public key, so it can't read them
+  back; keep the private key elsewhere. Not set, backups are as before.
+- A bad key, a misspelt setting or a missing `age` program fails the backup and `backup status` says why. It is never
+  written unencrypted instead.
+- `parachute backup decrypt <snapshot> --identity <key file> --to <folder>` opens one where the key is; `parachute
+  restore` takes the result. `verify`, retention and `post_hook` work on encrypted backups; snapshots from before stay
+  unencrypted, and `backup now` and `backup status` count them (docs/BACKUPS.md, "Encrypted backups").
+- **Going back to 0.9.1:** it writes plain backups again and ignores the setting. It keeps encrypted snapshots by date and refuses to restore them.
+
+## Unreleased: hold Claude or ChatGPT to some types when you sign it in (no schema change)
+
+- **The consent page offers "Only some types"** for an app that asks for a vault and names no types, as Claude and
+  ChatGPT do. Tick it and Approve: the page lists the vault's types, you tick the ones the app may reach, and Approve
+  again. From then on it reads and changes only those, over MCP and REST, for a year or until you end it in the list of who
+  reaches the vault. Left unticked, the app gets the whole vault, as before.
+- **An app you already allowed skips the page.** Revoke its consent first (Permissions on the hub's admin pages, or
+  `parachute auth revoke-grant <client_id>`), then connect it again. Holding it to types ends what it had before.
+
 ## Unreleased: search says more about each hit (no model change, no schema change)
 
 - **A search row says when another record replaces it.** If a record links to a hit with `supersedes`, the hit carries

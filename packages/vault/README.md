@@ -151,7 +151,7 @@ For Claude Desktop — or any install where the server is on a different machine
 1. Claude Desktop → Settings → Integrations → Add MCP server.
 2. Enter the URL: `https://vault.yourdomain.com/vault/{name}/mcp` (replace `{name}` with your vault name — e.g. `default`). **Do not paste a bearer token** — leave the auth field empty.
 3. The MCP client discovers vault's protected-resource metadata at `/vault/{name}/.well-known/oauth-protected-resource`, which names the **hub** as the authorization server. It then drives the OAuth flow against the hub: DCR, browser-opened consent page, code exchange.
-4. Sign in to the hub with your hub credentials, pick a scope (`full` or `read`), click Authorize.
+4. Sign in to the hub with your hub credentials, pick what it may do, click Approve. To keep it to some of your note types, tick **Only some types** first; the page then lists the vault's types to pick from. (An app you allowed before skips this page: `parachute auth revoke-grant <client_id>` first.)
 5. Browser redirects back. The connection is live. The client now holds a hub-signed JWT scoped to this vault.
 
 If you'd rather skip the browser flow — e.g. you're scripting the setup — Claude Desktop also accepts a bearer token via the integration's auth header field. Mint a hub JWT with `parachute auth mint-token --scope vault:<name>:<verb>` (or the admin SPA Tokens page), or reuse the one from `vault init` if you still have it. This is the "manual bearer" fallback; the OAuth browser flow is the recommended path.
@@ -525,7 +525,7 @@ parachute backup schedule off # or on, or a time such as 04:30
 `parachute-vault backup [status] [--schedule]` still answers, and runs the same home backup. The old tarball backup,
 its `backup:` destinations in `config.yaml`, and the macOS launchd agent are gone; `parachute serve` removes the agent
 at its first start. Where the backups go, what's kept, and how to copy them off the machine (`backup.post_hook` with
-restic, rclone or rsync): [docs/BACKUPS.md](../../docs/BACKUPS.md).
+restic, rclone or rsync), or encrypt them (`backup.encrypt_to`, an age public key): [docs/BACKUPS.md](../../docs/BACKUPS.md).
 
 #### Pull a backup with cron (0.9.3)
 

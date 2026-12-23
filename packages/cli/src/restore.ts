@@ -2,6 +2,9 @@
 //
 //   parachute backup verify [<snapshot>] [--json]     every file against the manifest's sha256, PRAGMA integrity_check on
 //                                                     every database, every attachment in files/ re-hashed; exit 1 on any fault
+//   parachute backup decrypt <snapshot> --identity <key file> --to <folder>
+//                                                     an encrypted snapshot (backup-age.ts), opened where its private key
+//                                                     is, into a plain backup folder that verify and restore read
 //   parachute restore [--json]                         the snapshots there are: when, how big, which vaults, how many files
 //   parachute restore <snapshot> [--yes] [--forget-revocations] [--json]
 //                                                     the whole home, put back beside the live one and swapped in
@@ -53,6 +56,7 @@ import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat } from "@openparachute/vault/core/src/portable-md.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
 import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
 import { exportChanged, holders } from "./takeover.ts";
@@ -135,8 +139,10 @@ export interface Snapshot {
   /** The backup folder whose files/ holds its attachments (a version 2 snapshot under <dir>/snapshots/). */
   dir?: string;
   manifest: Manifest | OldManifest;
-  /** Version 2: the attachments are in files/. Older: databases only. */
+  /** Version 2 and later: the attachments are in files/. Older: databases only. */
   v2: boolean;
+  /** Version 3: encrypted. It can be checked, and restored once `backup decrypt` has opened it. */
+  sealed?: true;
 }
 
 export class RestoreError extends Exit {}
@@ -162,9 +168,15 @@ export function findSnapshot(home: string, env: NodeJS.ProcessEnv, arg?: string)
   }
   const manifest = readJson(join(path, "manifest.json"));
   if (!manifest || typeof manifest.files !== "object" || manifest.files === null) throw new RestoreError(EXIT.failed, `${join(path, "manifest.json")} can't be read`);
-  const v2 = manifest.version === 2;
+  const sealed = manifest.version === SEALED_VERSION;
+  const v2 = manifest.version === 2 || sealed;
   const dir = v2 && basename(dirname(path)) === "snapshots" ? dirname(dirname(path)) : undefined;
-  return { name, path, manifest, v2, ...(dir ? { dir } : {}) };
+  return { name, path, manifest, v2, ...(sealed ? { sealed } : {}), ...(dir ? { dir } : {}) };
+}
+
+/** A restore reads a plain snapshot; an encrypted one is opened first, where its key is. */
+function mustBeOpen(snap: Snapshot): void {
+  if (snap.sealed) throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} is encrypted. Where its private key is, run \`parachute backup decrypt ${snap.path} --identity <key file> --to <new folder>\`, then restore <new folder>/snapshots/${snap.name}. Nothing was changed.`);
 }
 
 // ── backup verify ────────────────────────────────────────────────────────────────────────────────────────────
@@ -224,7 +236,7 @@ export function manifestPathProblems(manifest: Manifest | OldManifest): Problem[
     const v = /^(?:vault\/data|vaults|vault\/vaults)\/([^/]+)\//.exec(rel)?.[1];
     if (v !== undefined && !plainName(v)) out.push({ path: rel, problem: `the vault name ${JSON.stringify(v)} is a path, not a name: refused` });
   }
-  if ((manifest as Manifest).version === 2) {
+  if ([2, SEALED_VERSION].includes((manifest as Manifest).version)) {
     for (const [vault, entry] of Object.entries((manifest as Manifest).vaults ?? {})) {
       if (!plainName(vault)) out.push({ path: `vaults.${vault}`, problem: `the vault name ${JSON.stringify(vault)} is a path, not a name: refused` });
       for (const [path, a] of Object.entries(entry?.attachments ?? {})) {
@@ -245,7 +257,7 @@ export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: s
   for (const [rel, hash] of Object.entries(snap.manifest.files)) {
     if (only && !rel.startsWith(only.prefix)) continue;
     out.files++;
-    const at = confineAssetPath(join(snap.path, "home"), rel);
+    const at = confineAssetPath(snap.sealed ? snap.path : join(snap.path, "home"), rel);
     if (!at) continue; // named above
     if (!existsSync(at)) {
       problem(rel, "missing");
@@ -306,7 +318,8 @@ export function verifyCommand(args: string[], home: string, env: NodeJS.ProcessE
   if (json) out(JSON.stringify(v, null, 1));
   else {
     const what = `${v.files} files (${v.databases} databases) and ${v.attachments} attachment files`;
-    if (v.ok) out(`${snap.name}: ok: ${what} match the manifest; every database passes PRAGMA integrity_check`);
+    if (v.ok && snap.sealed) out(`${snap.name}: ok: encrypted; its archive and ${v.attachments} attachment file${v.attachments === 1 ? "" : "s"} are as they were written. What is inside is checked by \`parachute backup decrypt\`, with its key`);
+    else if (v.ok) out(`${snap.name}: ok: ${what} match the manifest; every database passes PRAGMA integrity_check`);
     else {
       err(`${snap.name}: ${v.problems.length} problem${v.problems.length === 1 ? "" : "s"} in ${what}:`);
       for (const p of v.problems) err(`  ${p.path}: ${p.problem}`);
@@ -314,6 +327,77 @@ export function verifyCommand(args: string[], home: string, env: NodeJS.ProcessE
     if (!v.attachments_backed_up) out("  this snapshot is from before manifest version 2: it holds the databases only, no attachment files");
   }
   return v.ok ? EXIT.ok : EXIT.failed;
+}
+
+// ── backup decrypt ───────────────────────────────────────────────────────────────────────────────────────────
+
+const DECRYPT_USAGE = "usage: parachute backup decrypt <snapshot> --identity <key file> --to <folder>";
+
+/**
+ * Open an encrypted snapshot into `to`, a new folder laid out as a plain backup folder: snapshots/<name>/ and the
+ * attachments it names under files/. Checked on the way in (each encrypted file's sha256) and out (as `backup verify`).
+ * A failure leaves nothing decrypted behind. Returns the opened snapshot's folder.
+ */
+export function decryptSnapshot(snap: Snapshot, identity: string, to: string, env: NodeJS.ProcessEnv = process.env): { path: string; checked: Verified } {
+  if (!snap.sealed) throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} is not encrypted; restore it as it is`);
+  const age = findAge(env);
+  if (!age) throw new RestoreError(EXIT.failed, "the `age` program isn't on this machine's PATH; install it (https://age-encryption.org) and run this again");
+  if (!existsSync(identity)) throw new RestoreError(EXIT.failed, `no key file at ${identity}`);
+  if (existsSync(to)) throw new RestoreError(EXIT.failed, `${to} is there already; name a new folder. If it is what an interrupted decrypt left, it is not encrypted: delete it`);
+  const whole = verifySnapshot(snap);
+  if (!whole.ok) throw new RestoreError(EXIT.failed, `the encrypted snapshot is damaged (${whole.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}); nothing was decrypted`);
+  const key = readIdentity(age, identity, env);
+  const open = (src: string, dest: string) => runTool([age, "-d", "-i", "-", "-o", dest, "--", src], `age could not decrypt ${basename(src)}`, env, key);
+  mkdir(to);
+  try {
+    const path = join(to, "snapshots", snap.name);
+    mkdir(path);
+    const tar = join(to, "snapshot.tar");
+    open(join(snap.path, SEALED_ARCHIVE), tar);
+    runTool(["tar", "-xof", tar, "-C", path], "tar could not unpack the snapshot", env);
+    rmSync(tar);
+    const manifest = readJson(join(path, "manifest.json")) as Manifest | undefined;
+    if (manifest?.version !== 2) throw new RestoreError(EXIT.failed, "the archive holds no manifest this version can read");
+    const bad = manifestPathProblems(manifest);
+    if (bad.length) throw new RestoreError(EXIT.failed, `${bad[0]!.path}: ${bad[0]!.problem}`);
+    for (const [vault, entry] of Object.entries(manifest.vaults)) {
+      for (const [rel, a] of Object.entries(entry.attachments)) {
+        const file = `${vault}/${rel}`;
+        const dest = under(join(to, "files"), file);
+        mkdir(dirname(dest));
+        open(under(join(snap.dir!, "files"), a.file), dest);
+        chmodSync(dest, FILE_MODE);
+        a.file = file;
+      }
+    }
+    writeFileSync(join(path, "manifest.json"), `${JSON.stringify(manifest, null, 1)}\n`, { mode: FILE_MODE });
+    const checked = verifySnapshot({ name: snap.name, path, dir: to, manifest, v2: true });
+    if (!checked.ok) throw new RestoreError(EXIT.failed, `what came out doesn't match its manifest (${checked.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")})`);
+    return { path, checked };
+  } catch (err) {
+    rmSync(to, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+/** `parachute backup decrypt …`. Exit 0 done, 1 failed (nothing decrypted is left), 2 usage. */
+export function decryptCommand(args: string[], home: string, env: NodeJS.ProcessEnv, out: (s: string) => void, err: (s: string) => void): number {
+  const identity = flag(args, "--identity");
+  const to = flag(args, "--to");
+  const rest = args.filter((a, i) => !/^--(identity|to)(=|$)/.test(a) && !["--identity", "--to"].includes(args[i - 1] ?? ""));
+  if (!identity.value || !to.value || rest.length !== 1 || rest[0]!.startsWith("-")) {
+    err(`parachute backup decrypt: name the snapshot, its private key's file and a new folder\n${DECRYPT_USAGE}`);
+    return EXIT.usage;
+  }
+  try {
+    const { path, checked } = decryptSnapshot(findSnapshot(home, env, rest[0]), resolve(identity.value), resolve(to.value), env);
+    out(`Decrypted ${rest[0]}: ${checked.files} files (${checked.databases} databases) and ${checked.attachments} attachment files, all as backed up.`);
+    out(`Restore it with \`parachute restore ${path}\`. ${resolve(to.value)} is not encrypted: delete it when you are done.`);
+    return EXIT.ok;
+  } catch (e) {
+    err(`parachute backup decrypt: ${e instanceof Error ? e.message : String(e)}`);
+    return e instanceof Exit ? e.code : EXIT.failed;
+  }
 }
 
 // ── restore: list ────────────────────────────────────────────────────────────────────────────────────────────
@@ -328,6 +412,8 @@ export interface Listed {
   attachments_absent: number;
   manifest_version: number;
   complete: boolean;
+  /** Encrypted: `parachute backup decrypt` opens it, with its key. */
+  encrypted?: true;
   /** Vaults the home had when this ran that it holds no copy of: their vault.db was missing or damaged (T-700). */
   lacks?: Lacking[];
 }
@@ -375,9 +461,10 @@ export function listRestorable(home: string, env: NodeJS.ProcessEnv): { dir: str
         else absent++;
       }
     }
-    const vaults = Object.keys(m?.files ?? {}).flatMap((rel) => /^vault\/data\/([^/]+)\/vault\.db$/.exec(rel)?.[1] ?? []).sort();
+    const sealed = m?.version === SEALED_VERSION;
+    const vaults = sealed ? Object.keys(m.vaults ?? {}).sort() : Object.keys(m?.files ?? {}).flatMap((rel) => /^vault\/data\/([^/]+)\/vault\.db$/.exec(rel)?.[1] ?? []).sort();
     const lacks = lacking(m);
-    snapshots.push({ name, at: m?.at ?? null, bytes, vaults, attachments, attachments_absent: absent, manifest_version: m?.version ?? 1, complete: !!m && !m.unreadable?.length, ...(lacks.length ? { lacks } : {}) });
+    snapshots.push({ name, at: m?.at ?? null, bytes, vaults, attachments, attachments_absent: absent, manifest_version: m?.version ?? 1, complete: !!m && !m.unreadable?.length, ...(sealed ? { encrypted: true as const } : {}), ...(lacks.length ? { lacks } : {}) });
   }
   return { dir, snapshots };
 }
@@ -491,6 +578,7 @@ export interface HomeRestored {
 export function restoreHome(home: string, snap: Snapshot, opts: { env: NodeJS.ProcessEnv; forget?: boolean; say?: (s: string) => void }): HomeRestored {
   const say = opts.say ?? (() => {});
   const env = opts.env;
+  mustBeOpen(snap);
   // A home that is a symlink (to a data disk) is restored where its data is: the link keeps pointing at it.
   home = real(resolve(home));
   const live = existsSync(home);
@@ -1149,7 +1237,7 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
         for (const s of l.snapshots) {
           const files = s.manifest_version < 2 ? "databases only" : `${s.attachments} attachment file${s.attachments === 1 ? "" : "s"}${s.attachments_absent ? ` (${s.attachments_absent} missing from files/)` : ""}`;
           const lacks = s.lacks?.length ? `; lacks ${s.lacks.map((l) => `${l.vault} (${l.why})`).join(", ")}` : "";
-          out(`  ${s.name}  ${mb(s.bytes).padStart(7)}  vaults: ${s.vaults.join(", ") || "none"}; ${files}; manifest v${s.manifest_version}${s.complete ? "" : "; incomplete"}${lacks}`);
+          out(`  ${s.name}  ${mb(s.bytes).padStart(7)}  vaults: ${s.vaults.join(", ") || "none"}; ${files}; manifest v${s.manifest_version}${s.encrypted ? "; encrypted" : ""}${s.complete ? "" : "; incomplete"}${lacks}`);
         }
       }
       return EXIT.ok;
@@ -1164,6 +1252,7 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
       return EXIT.ok;
     }
     const snap = findSnapshot(home, env, target);
+    mustBeOpen(snap);
     if (vault.value || as.value) {
       if (!vault.value) throw new RestoreError(EXIT.usage, "--as goes with --vault <name> for a snapshot: which of its vaults to restore");
       const r = restoreVault(home, snap, vault.value, as.value, env, say);

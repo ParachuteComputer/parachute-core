@@ -227,7 +227,7 @@ export function frontHelp(): string {
     "  config get|set|unset          the settings file, parachute.yaml (port, origin, vault descriptions)",
     "",
     "Safety",
-    "  backup [now|status|list|verify|schedule]   the whole home, nightly (docs/BACKUPS.md)",
+    "  backup [now|status|list|verify|decrypt|schedule]   the whole home, nightly (docs/BACKUPS.md)",
     "  restore [<snapshot>] [--vault <name> --as <new>]   put a snapshot or an export back",
     "  doctor [--fix]                check, and repair what is safe to repair",
     "",

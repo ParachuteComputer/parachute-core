@@ -98,6 +98,21 @@ describe("parachute backup", () => {
     expect(existsSync(join(h, "backups"))).toBe(false);
   }, 120_000);
 
+  test("encryption asked for that can't be done (a mistyped key, a misspelt setting) fails, and no backup is written in the clear", async () => {
+    const { h, dir } = await home("backup-encrypt");
+    const held = () => (existsSync(join(dir, "snapshots")) ? readdirSync(join(dir, "snapshots")) : []);
+    const r = await cli(h, ["backup", "now"], { env: { PARACHUTE_BACKUP_ENCRYPT_TO: "age1lvyvwawkr0mcnnnncaghunadrqkmuf9e6507x9y920xxpp866cnql7dp2q" } });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("backup.encrypt_to");
+    expect(held()).toEqual([]);
+    writeFileSync(join(h, "parachute.yaml"), "backup:\n  encrypt-to: age1lvyvwawkr0mcnnnncaghunadrqkmuf9e6507x9y920xxpp866cnql7dp2z\n");
+    expect((await cli(h, ["backup", "now"])).code).toBe(1);
+    expect(held()).toEqual([]);
+    expect(JSON.parse((await cli(h, ["backup", "status", "--json"])).stdout).status).toBe("failed");
+    rmSync(join(h, "parachute.yaml"));
+    expect((await cli(h, ["backup", "now"])).code).toBe(0); // not asked for, a plain one as before
+  }, 120_000);
+
   test("serve backs a never-backed-up home up at its start, in a child; an admin's /health reports it, the open one doesn't", async () => {
     const { h, name, dir } = await home("backup-serve");
     const port = await freePort();

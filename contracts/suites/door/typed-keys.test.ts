@@ -16,7 +16,7 @@ import { describe, expect, test } from "bun:test";
 import { declareType, ids, must, records, statements } from "../door-v1/_grants.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { accountToken, door, enc, lacks, mcp, rest, runId, safeFetch, token, vaultUrl, type Reply } from "./_door.ts";
-import { connect, discover, REDIRECT, register } from "./_connect.ts";
+import { asDrawn, connect, discover, REDIRECT, register } from "./_connect.ts";
 
 const owner = records("write");
 
@@ -612,6 +612,98 @@ describe.skipIf(lacks("oauth-approval"))("an app that asks for some types at con
       expect(`${back.origin}${back.pathname}`, what).toBe(REDIRECT);
       expect(back.searchParams.get("error"), what).toMatch(/^invalid_(request|scope)$/);
     }
+  });
+});
+
+// The other half of §7.3's "the consent screen offers types": Claude and ChatGPT ask for the vault and never name a type,
+// so the person does. "Only some types" on the page brings it back with the vault's types to pick from, and Allow files
+// the same door grant as above. Left alone, the app gets the whole vault, as before.
+describe.skipIf(door().kind !== "box" || lacks("oauth-approval"))("an app that names no types, as Claude and ChatGPT don't, held to some by the person", () => {
+  /** What a browser posts for this page, with `change` made to it, and where that leads. */
+  const press = async (html: string, authorize: string, change: (f: URLSearchParams) => void) => {
+    const d = door();
+    if (d.signIn.how !== "cookie") throw new Error("no session");
+    const body = new URLSearchParams(asDrawn(html));
+    change(body);
+    const r = await safeFetch(authorize, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded", origin: d.issuer, cookie: `${d.signIn.cookie}; parachute_hub_csrf=${body.get("__csrf")}` }, body });
+    return { status: r.status, html: await r.text(), location: r.headers.get("location") ?? "" };
+  };
+  /** Connect as Claude does (no `types`); the person ticks "Only some types", then `pick`. */
+  const connectHeld = async (pick: string[], level?: "read") => {
+    const d = door();
+    const { as } = await discover();
+    const appName = `Claude ${runId("a")}`;
+    const clientId = await register(as.registration_endpoint, appName);
+    const verifier = randomBytes(32).toString("base64url");
+    const params = { client_id: clientId, redirect_uri: REDIRECT, response_type: "code", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", scope: `vault:${d.vault}:read vault:${d.vault}:write`, resource: `${vaultUrl()}/mcp` };
+    if (d.signIn.how !== "cookie") throw new Error("no session");
+    const page = await safeFetch(`${as.authorization_endpoint}?${new URLSearchParams(params)}`, { redirect: "manual", headers: { cookie: d.signIn.cookie } });
+    const first = await page.text();
+    expect(first).toContain('name="only_types"');
+    const second = await press(first, as.authorization_endpoint, (f) => {
+      f.set("only_types", "1");
+      if (level === "read") (f.delete("granted_scope"), f.append("granted_scope", `vault:${d.vault}:read`));
+    });
+    expect(second.location, "nothing is granted before the types are picked").toBe("");
+    const done = await press(second.html, as.authorization_endpoint, (f) => pick.forEach((t) => f.append("granted_type", t)));
+    const code = new URL(done.location).searchParams.get("code")!;
+    const got = await form(as.token_endpoint, { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
+    expect(got.status).toBe(200);
+    return { appName, clientId, picker: second.html, tokenEndpoint: as.token_endpoint as string, ...((await got.json()) as { access_token: string; refresh_token: string; scope: string }) };
+  };
+
+  test("it reads and writes the picked type over MCP and REST, and the rest isn't there to read, change, make or list; ending it stops it", async () => {
+    const w = await theWorld();
+    const app = await connectHeld([w.R]);
+    for (const t of [w.R, w.J]) expect(app.picker).toMatch(new RegExp(`<input[^>]*name="granted_type"[^>]*value="${t}" />`)); // offered, unticked
+    const check = async (bearer: string) => {
+      const c = await mcp("read", { bearer });
+      try {
+        expect(JSON.stringify(await c.call("query-records", { id: w.r1 }))).toContain(w.r1);
+        const said = async (tool: string, args: Record<string, unknown>) => JSON.stringify(await c.call<any>(tool, args).catch((e: Error) => ({ error: e.message })));
+        for (const args of [{ id: w.j1 }, { search: w.word }, { type: w.J }]) expect(await said("query-records", args), JSON.stringify(args)).not.toContain(w.word === (args as any).search ? w.j1 : `a private`);
+        expect(await said("list-types", {})).not.toContain(w.J);
+        expect(await said("create-record", { types: [w.R], body: "from Claude" })).toContain('"id"');
+        const at = `${runId("typed")}/${runId("claude")}`;
+        await said("create-record", { types: [w.J], path: at, body: "not mine to write" });
+        expect((await owner.get(at)).status).toBe(404);
+        await said("update-record", { id: w.j1, body: "overwritten", force: true });
+        await said("delete-record", { id: w.j1 });
+        expect((await owner.get(w.j1)).body.body ?? (await owner.get(w.j1)).body.content).toContain(w.word);
+      } finally {
+        await c.close();
+      }
+      const ai = records({ bearer });
+      expect((await ai.get(w.r1)).status).toBe(200);
+      expect((await ai.get(w.j1)).status).toBe(404);
+      expect((await ai.make({ types: [w.J], body: "not mine to write" })).status).toBeGreaterThanOrEqual(400);
+    };
+    await check(app.access_token);
+    const next = await form(app.tokenEndpoint, { grant_type: "refresh_token", refresh_token: app.refresh_token, client_id: app.clientId });
+    expect(next.status).toBe(200);
+    const rotated: any = await next.json();
+    await check(rotated.access_token);
+
+    const [row] = (await list()).body.grants.filter((x: any) => x.app === app.appName);
+    expect(row).toMatchObject({ state: "in_force", types: { [w.R]: ALL } });
+    expect((await end(row.id)).status).toBe(200);
+    expect((await about(rotated.access_token)).status).toBe(401);
+    expect((await form(app.tokenEndpoint, { grant_type: "refresh_token", refresh_token: rotated.refresh_token, client_id: app.clientId })).status).toBe(400);
+  });
+
+  test("left at read, its tool list has no tool that writes, and it can't", async () => {
+    const w = await theWorld();
+    const app = await connectHeld([w.R], "read");
+    expect(app.scope).toBe(`vault:${door().vault}:read`);
+    const c = await mcp("read", { bearer: app.access_token });
+    try {
+      const names = (await c.tools()).map((t) => t.name);
+      expect(names).toContain("query-records");
+      for (const t of ["create-record", "update-record", "delete-record"]) expect(names).not.toContain(t);
+    } finally {
+      await c.close();
+    }
+    expect((await records({ bearer: app.access_token }).make({ types: [w.R], body: "read only" })).status).toBe(403);
   });
 });
 

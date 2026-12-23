@@ -1701,6 +1701,8 @@ function checkBackup(): CheckResult[] {
     ? lost.map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
     : b.status === "same-disk"
       ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
+      : /encrypt_to/i.test(b.detail) && !b.detail.startsWith("the backup at")
+        ? "correct the setting it names, then `parachute backup now` (docs/BACKUPS.md, Encrypted backups)"
       : b.status === "off"
         ? "parachute backup schedule on"
         : b.status === "ok"

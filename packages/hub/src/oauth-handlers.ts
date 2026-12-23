@@ -101,11 +101,18 @@ import {
   fileAppGrant,
   grantEnd,
   grantOfRow,
+  lastHeldTo,
+  MAX_TYPES,
   narrowApp,
   narrowedUntil,
   storedPermissions,
   takeAbandoned,
+  typedLevels,
+  typedScopesProblem,
   typesAskProblem,
+  typesListProblem,
+  vaultOf,
+  vaultTypes,
 } from "./oauth-narrowed.ts";
 import {
   type AuthorizeFormParams,
@@ -958,6 +965,7 @@ function parseAuthorizeFormParams(url: URL): AuthorizeFormParams | { error: stri
     // a per-vault MCP resource, drives the narrow-consent + named-scope path.
     resource: url.searchParams.get("resource"),
     types: oneTypesParam(url.searchParams.getAll("types")),
+    onlyTypes: url.searchParams.get("only_types") === "1",
   };
 }
 
@@ -1312,14 +1320,20 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
   return authorizePage(db, req, deps);
 }
 
-/** The consent page drawn again after an Allow that couldn't go through: why, and what the person had chosen. */
+/**
+ * The consent page drawn again in answer to an Allow: one that couldn't go through (`error`), or one that asked to pick
+ * types (`pickIn`, the vault whose types the page lists). And what the person had chosen.
+ */
 interface CardAgain {
-  error: CardError;
+  error?: CardError;
+  pickIn?: { vault: string; unnamable: number };
   pick: string;
   newVault: string;
   scopes: readonly string[] | null;
   extras: readonly string[];
   types: readonly string[];
+  /** The person ticked "Only some types". */
+  onlyTypes: boolean;
 }
 
 function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: CardAgain): Response {
@@ -1461,9 +1475,10 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
   // An app that asks to be held to types (oauth-narrowed.ts): an ask that can't be held is refused here, before the
   // client is approved, and one that can is always shown to the person (the skips below).
   const typesAsked = parsed.types != null;
-  const mustShow = typesAsked || again !== undefined;
+  const mustShow = typesAsked || parsed.onlyTypes === true || again !== undefined;
   if (typesAsked) {
-    const problem = appTypesProblem(client, parsed.types ?? "", parsed.scope.split(" ").filter((s) => s.length > 0), deps);
+    // the list a person picks from (`again`) may be longer than an app may ask for
+    const problem = appTypesProblem(client, parsed.types ?? "", parsed.scope.split(" ").filter((s) => s.length > 0), deps, again ? typesListProblem : typesAskProblem);
     if (problem) return oauthErrorRedirect(parsed.redirectUri, "invalid_request", problem, parsed.state);
   }
 
@@ -1797,6 +1812,16 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
     return issueAuthCodeRedirect(db, parsed, requestedScopes, session.userId, deps);
   }
 
+  const extras = grantableExtraScopes(db, session.userId, {
+    userIsAdmin,
+    requested: parsed.scope.split(" ").filter((s) => s.length > 0),
+    vaultName: assignedVaults.length === 1 ? assignedVaults[0] : undefined,
+  });
+  // "Only some types", for an app that asks for one vault and names none. With no scope asked at all, the vault access
+  // the person may add themselves counts.
+  const levels = typedLevels(requestedScopes.length > 0 ? requestedScopes : extras);
+  const offerTypes = !typesAsked && !isParachutesOwn(client, deps) && typedScopesProblem(levels) === null;
+
   return htmlResponse(
     renderConsent({
       ...consentProps(
@@ -1807,13 +1832,7 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
         assignedVaults,
         userIsAdmin,
         // held to types, an app takes nothing beside them
-        typesAsked
-          ? []
-          : grantableExtraScopes(db, session.userId, {
-              userIsAdmin,
-              requested: parsed.scope.split(" ").filter((s) => s.length > 0),
-              vaultName: assignedVaults.length === 1 ? assignedVaults[0] : undefined,
-            }),
+        typesAsked ? [] : extras,
         requestedScopes.some(isAccountVaultsConnectionScope)
           ? [...perVaultOffer(db, session.userId, userIsAdmin, assignedVaults, vaultNames)].map(([vault, max]) => ({ vault, max }))
           : undefined,
@@ -1823,10 +1842,11 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
         userIsAdmin && deps.createVault ? ownVaultOffer(db, session.userId, client, vaultNames, again) : undefined,
         again?.pick,
       ),
-      ...(typesAsked ? { types: { names: askedTypes(parsed.types), until: grantEnd(deps.now?.() ?? new Date()) } } : {}),
-      ...(again ? { cardError: again.error, ticked: { scopes: again.scopes, extras: again.extras, types: again.types } } : {}),
+      ...(typesAsked ? { types: { names: askedTypes(parsed.types), until: grantEnd(deps.now?.() ?? new Date()), ...(again?.pickIn ? { pickIn: again.pickIn } : {}) } } : {}),
+      ...(offerTypes ? { onlyTypes: { on: again ? again.onlyTypes : parsed.onlyTypes || lastHeldTo(db, session.userId, client.clientId, vaultOf(levels)) !== null } } : {}),
+      ...(again ? { ...(again.error ? { cardError: again.error } : {}), ticked: { scopes: again.scopes, extras: again.extras, types: again.types } } : {}),
     }),
-    again ? 400 : 200,
+    again?.error ? 400 : 200,
     extra,
   );
 }
@@ -1852,10 +1872,13 @@ function ownVaultOffer(db: Database, userId: string, client: OAuthClient, vaultN
   return { name: typed ?? suggestVaultName(client.clientName, vaultNames), ...(made ? { chosen: made } : {}) };
 }
 
-/** Why this app can't be held to types; null when it can. Parachute's own apps are the person's whole vault, always. */
-function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly string[], deps: OAuthDeps): string | null {
-  if (parachuteAppHome(client.clientName, client.redirectUris, resolveBoundOrigins(deps)) || (client.sameHub && isFirstPartyBrowserClient(client.clientId, client.clientName))) return "types: Parachute's own apps aren't held to types";
-  return typesAskProblem(raw, scopes);
+/** Parachute's own apps are the person's whole vault, always. */
+const isParachutesOwn = (client: OAuthClient, deps: OAuthDeps): boolean =>
+  parachuteAppHome(client.clientName, client.redirectUris, resolveBoundOrigins(deps)) !== null || (client.sameHub && isFirstPartyBrowserClient(client.clientId, client.clientName));
+
+/** Why this app can't be held to types; null when it can. */
+function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly string[], deps: OAuthDeps, check = typesAskProblem): string | null {
+  return isParachutesOwn(client, deps) ? "types: Parachute's own apps aren't held to types" : check(raw, scopes);
 }
 
 /** One making of a vault at a time per name, in this process: a second Allow waits and finds the first one's vault. */
@@ -2705,10 +2728,11 @@ async function handleConsentSubmit(
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   const session = sessionId ? findSession(db, sessionId) : null;
   if (!session) {
-    // Session expired between login and consent submit. Send back to login.
+    // Session expired between login and consent submit. Send back to login. The types a person was picking from aren't the
+    // app's ask: after the sign-in they start at the first page again, "Only some types" ticked.
     return htmlResponse(
       renderLogin({
-        params,
+        params: form.get("types_of") !== null ? { ...params, types: null, onlyTypes: true } : params,
         csrfToken,
         errorMessage: "Your session expired — please sign in again.",
       }),
@@ -2772,18 +2796,27 @@ async function handleConsentSubmit(
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
-  const cardAgain = (error: CardError): Response => {
+  // `pick`: no error; the person asked to pick types, and the page lists that vault's.
+  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
     const gone = noLongerApproved();
     if (gone) return gone;
+    if (typeof error !== "string") {
+      const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" ") };
+      return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(ask), req.url).href, { headers: req.headers }), deps, {
+        pickIn: error.pickIn, pick: "", newVault: "", scopes: error.scopes, extras: [], types: error.held, onlyTypes: true,
+      });
+    }
     const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);
     return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), req.url).href, { headers: req.headers }), deps, {
       error,
+      ...(form.get("types_of") !== null ? { pickIn: { vault: String(form.get("types_of")), unnamable: Number(form.get("types_unnamable")) || 0 } } : {}),
       pick: String(form.get("vault_pick") ?? ""),
       newVault: String(form.get("new_vault") ?? "").slice(0, 64),
       scopes: String(form.get("granted_scope_present") ?? "") === "1" ? boxes : null,
       extras: form.getAll("extra_scope").map(String),
       types: form.getAll("granted_type").map(String),
+      onlyTypes: form.get("only_types") === "1",
     });
   };
   let scopes = params.scope.split(" ").filter((s) => s.length > 0);
@@ -2871,13 +2904,25 @@ async function handleConsentSubmit(
   // An app that asked for types gets those the person left ticked, of the ones it asked for, and nothing beside them.
   let types: string[] | null = null;
   if (params.types != null) {
-    const problem = appTypesProblem(client, params.types, scopes, deps);
+    const problem = appTypesProblem(client, params.types, scopes, deps, typesListProblem);
     if (problem) return htmlError("Access not allowed", `${problem}.`, 400);
     const asked = askedTypes(params.types);
     const ticked = [...new Set(form.getAll("granted_type").map(String))];
     if (ticked.some((t) => !asked.includes(t))) return htmlError("Access not allowed", "This app didn't ask for one of these types.", 400);
     if (ticked.length === 0) return cardAgain("types_none");
+    if (ticked.length > MAX_TYPES) return cardAgain("types_many");
     types = ticked;
+  }
+  // The person holds an app that asked for no types to some of them: the page comes back with the vault's to pick from,
+  // as if the app had asked for them all, and nothing is granted yet. Checked before a vault could be made below.
+  const pickTypes = types === null && form.get("only_types") === "1";
+  if (pickTypes) {
+    if (isParachutesOwn(client, deps)) return htmlError("Access not allowed", "Parachute's own apps aren't held to types.", 400);
+    scopes = typedLevels(scopes);
+    if (typedScopesProblem(scopes)) return cardAgain("types_level");
+    const pick = form.get("vault_pick");
+    if (unnamedVaultVerbs(scopes).length > 0 && pick === VAULT_PICK_ACCOUNT) return cardAgain("types_pick_vault");
+    if (unnamedVaultVerbs(scopes).length > 0 && pick === VAULT_PICK_NEW) return cardAgain("types_new_vault");
   }
   // Multi-user Phase 2 PR 2: non-admin users are pinned to a list of one
   // or more vaults via `user_vaults`. The consent screen renders the
@@ -3142,6 +3187,16 @@ async function handleConsentSubmit(
     scopes = applied.scopes;
   }
 
+  if (pickTypes) {
+    // only what the person may grant there, so nobody reads the type names of a vault they don't reach
+    const levels = [...new Set(capScopesToUserAuthority(db, session.userId, scopes, { userIsAdmin }))];
+    const vault = vaultOf(levels);
+    if (!vault) return oauthErrorRedirect(params.redirectUri, "invalid_scope", "You can grant only the access you hold on this vault.", params.state);
+    const has = await vaultTypes(db, deps, vault);
+    if (!has) return cardAgain("types_unknown");
+    if (has.names.length === 0) return cardAgain(has.unnamable ? "types_unnamable" : "types_empty");
+    return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) ?? [] });
+  }
   if (types) {
     const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types });
     return "error" in allowed ? cardAgain(allowed.error) : allowed;
@@ -3357,6 +3412,7 @@ function paramsFromForm(form: Awaited<ReturnType<Request["formData"]>>): Authori
     state: (form.get("state") as string | null) ?? null,
     resource: (form.get("resource") as string | null) ?? null,
     types: oneTypesParam(form.getAll("types")),
+    onlyTypes: form.get("only_types") === "1",
   };
 }
 
@@ -3375,6 +3431,7 @@ function authorizeParamsToQuery(p: AuthorizeFormParams): Record<string, string> 
   // /oauth/authorize with the original params).
   if (p.resource) q.resource = p.resource;
   if (p.types != null) q.types = p.types;
+  if (p.onlyTypes) q.only_types = "1";
   return q;
 }
 
