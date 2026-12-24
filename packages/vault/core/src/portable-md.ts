@@ -104,7 +104,7 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
-import { hasPlainReading } from "./link-rewrites.js";
+import { currentWords, hasPlainReading } from "./link-rewrites.js";
 import { isExternalUri, restoreLinkScope, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
 
@@ -3869,7 +3869,7 @@ async function importVaultReplay(
     for (const [sourceId, portable] of seenNotes) {
       for (const l of portable.link_scopes ?? []) {
         // Saved under the old reading of `[[X\|label]]` (`X\`) beside a plain `[[X]]`: the plain one says whose link it is.
-        if (l.via === "body" && hasPlainReading(portable.content, l.words)) continue;
+        if (currentWords(store.db, sourceId, l.via, l.words) !== l.words && hasPlainReading(portable.content, l.words)) continue;
         restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
       }
     }

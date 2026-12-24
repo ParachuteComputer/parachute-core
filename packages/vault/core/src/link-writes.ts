@@ -15,6 +15,7 @@
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import { extractH1Title } from "./notes.js";
+import { newReading } from "./link-rewrites.js";
 import { parseWikilinks, readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { blankCode, linkPipe, tableRowTest } from "./markdown-ranges.js";
@@ -122,7 +123,7 @@ function linkNameOf(
     if (has && has.state === "bound" && has.target_id !== id) return false;
     if (has && has.scope !== writerScope && (has.target_id !== id || gone.includes(has))) return false;
     // A row under the old reading of `[[name\|x]]` carries over with its scope (link-rewrites.ts).
-    if (!has && body.some((r) => r.text_key === `${key}\\` && r.scope !== null && r.scope !== writerScope)) return false;
+    if (!has && body.some((r) => newReading(r.text_key) === key && r.scope !== null && r.scope !== writerScope)) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&

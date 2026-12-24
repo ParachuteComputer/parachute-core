@@ -13,7 +13,8 @@ import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, syncWikil
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Where the new words already have a row, one stays: the one
  * already bound to the record they name, or another writer's (the words were theirs first, and must not bind in the
- * moved row's view); otherwise the moved one. A row bound to another record than the one its new
+ * moved row's view); otherwise the moved one. Of two writers' rows moved to the same words, the one that waits stays
+ * (its writer may not see the record), then a key's. A row bound to another record than the one its new
  * words name waits again, for the next sync or heal to bind it in its own writer's view.
  */
 export function moveLinkRows(
@@ -46,7 +47,8 @@ export function moveLinkRows(
     `UPDATE links SET state = 'missing', target_id = NULL, was_id = NULL, bound_at = NULL
       WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   );
-  for (const { to, row } of moving.values()) {
+  const rank = (r: LinkRow) => (r.state === "bound" ? 2 : 0) + (r.scope === null ? 1 : 0);
+  for (const { to, row } of [...moving.values()].sort((a, b) => rank(a.row) - rank(b.row))) {
     const key = linkTextKey(to);
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
     const there = rows.get(key);
@@ -98,10 +100,14 @@ export function resyncRewrittenBody(
 
 /** The words a saved body link goes by now: one saved as `Target\` (below) is `Target`, unless its text still says so. */
 export function currentWords(db: Database, sourceId: string, via: LinkVia, written: string): string {
-  if (via !== "body" || !written.endsWith("\\")) return written;
+  const now = via === "body" ? newReading(written) : null;
+  if (now === null) return written;
   const key = linkTextKey(written);
-  return readRows(db, sourceId, "body").some((r) => r.text_key === key) ? written : written.slice(0, -1);
+  return readRows(db, sourceId, "body").some((r) => r.text_key === key) ? written : now;
 }
+
+/** `Target` for the words (or key) `Target\`, the old reading of `[[Target\|label]]` (`Target \` with a space); else null. */
+export const newReading = (words: string): string | null => (words.endsWith("\\") ? words.slice(0, -1).trimEnd() : null);
 
 /**
  * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words may be that link's, and then
@@ -114,15 +120,18 @@ export function currentWords(db: Database, sourceId: string, via: LinkVia, writt
 export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined): void {
   if (!content.includes("\\|")) return;
   const links = parseWikilinks(content);
-  const rows = new Map(readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP).map((r) => [r.text_key, r]));
+  const rows = readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP);
+  const keys = new Set(rows.map((r) => r.text_key));
+  const escaped = escapedTargets(links);
   const was = before === undefined || before === content ? links : parseWikilinks(before);
   const wasEscaped = before === undefined ? new Map<string, string>() : escapedTargets(was);
   const wasPlain = new Set(was.map((l) => linkTextKey(l.target)));
   const moves: [string, string][] = [];
-  for (const [key, target] of escapedTargets(links)) {
-    const from = `${key}\\`;
-    const row = rows.get(from);
-    if (!row || row.scope === null || rows.has(key)) continue;
+  for (const row of rows) {
+    const from = row.text_key;
+    const key = newReading(from);
+    const target = key === null ? undefined : escaped.get(key);
+    if (key === null || target === undefined || row.scope === null || keys.has(key)) continue;
     if (writer !== null && row.scope !== writer && !(wasEscaped.has(key) && !wasPlain.has(from))) continue;
     moves.push([from, target]);
   }
@@ -131,12 +140,14 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
 
 /** Whether `content` also links to a saved row's words `Target\` as plain `Target`, which then has a row of its own. */
 export function hasPlainReading(content: string, words: string): boolean {
-  if (!words.endsWith("\\")) return false;
-  const key = linkTextKey(words.slice(0, -1));
-  return parseWikilinks(content).some((l) => linkTextKey(l.target) === key && !linkPipe(l.raw)?.escaped);
+  const now = newReading(words);
+  return now !== null && parseWikilinks(content).some((l) => linkTextKey(l.target) === linkTextKey(now) && !readOtherwise(l));
 }
+
+/** Written `[[Target\|label]]`, which used to be read as `Target\`. (`[[Target#part\|label]]` was read as `Target`.) */
+const readOtherwise = (l: ParsedWikilink) => l.anchor === undefined && l.blockRef === undefined && !!linkPipe(l.raw)?.escaped;
 
 /** The words of the links written `[[Target\|label]]`, by key. */
 function escapedTargets(links: ParsedWikilink[]): Map<string, string> {
-  return new Map(links.filter((l) => l.anchor === undefined && l.blockRef === undefined && linkPipe(l.raw)?.escaped).map((l) => [linkTextKey(l.target), l.target]));
+  return new Map(links.filter(readOtherwise).map((l) => [linkTextKey(l.target), l.target]));
 }

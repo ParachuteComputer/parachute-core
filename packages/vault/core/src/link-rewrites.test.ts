@@ -181,6 +181,11 @@ describe("a rename keeps each link's writer", () => {
       await store.updateNote(n.id, edit);
       expect(links(n.id)).toMatchObject([{ text_key: "hidden", state: "bound", target_id: h.id, scope: "key-a" }]);
     }
+    // With a space before the pipe the old reading was `Hidden \\`.
+    const spaced = await store.createNote("[[Hidden \\| x]]", { tags: ["mine"], ...b });
+    db.prepare("UPDATE links SET written = 'Hidden \\', text_key = 'hidden \\' WHERE source_id = ?").run(spaced.id);
+    await store.updateNote(spaced.id, { content: "[[Hidden \\| x]] more", ...own });
+    expect(links(spaced.id)).toMatchObject([{ text_key: "hidden", state: "missing", scope: "key-b" }]);
   });
 
   test("a rename takes over no `Hidden\\` row without a scope: whose words it was for isn't known", async () => {
@@ -249,14 +254,31 @@ describe("a rename keeps each link's writer", () => {
     expect(brief(both.id)).toEqual([{ words: "Now", state: "bound", target: seen.id, scope: "key-wide" }]);
   });
 
+  test("two writers' links that a rename gives the same words: the one that doesn't see the record stays, in either order", async () => {
+    const target = await store.createNote("t", { path: "A/Old", tags: ["theirs"], ...own });
+    for (const [i, text] of ["[[Old]] [[A/Old]]", "[[A/Old]] [[Old]]"].entries()) {
+      const src = await store.createNote("[[Old]]", { path: `S${i}`, tags: ["mine"], ...narrow });
+      await store.updateNote(src.id, { content: text, ...own });
+    }
+    await store.updateNote(target.id, { path: "New", ...own });
+    for (const path of ["S0", "S1"]) {
+      const src = (await store.getNoteByPath(path))!;
+      expect(src.content).toBe("[[New]] [[New]]");
+      expect(brief(src.id)).toEqual([{ words: "New", state: "missing", target: null, scope: "key-a" }]);
+    }
+  });
+
   test("an export of both readings comes back with the plain words' writer, a key or the owner", async () => {
     const seesTheirs = (id: string) => getNoteTags(db, id).includes("theirs");
     setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesTheirs : null));
     const h = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
-    for (const [path, plain, old] of [["Key", narrow, "key-wide"], ["Owner", own, "key-a"]] as const) {
-      const src = await store.createNote("| [[Hidden\\|x]] | [[Hidden]]", { path, tags: ["mine"], ...plain });
+    for (const [path, plain, old] of [["Key", narrow, "key-wide"], ["Owner", own, "key-a"], ["Part", narrow, "key-wide"]] as const) {
+      const src = await store.createNote(`| [[Hidden\\|x]] | ${path === "Part" ? "[[Hidden#h\\|y]]" : "[[Hidden]]"}`, { path, tags: ["mine"], ...plain });
       db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', 'Hidden\\', 'hidden\\', 'missing', ?, '{}', '')").run(src.id, old);
     }
+    // A real `[[Hidden\\]]` beside the owner's `[[Hidden]]` is the key's.
+    const real = await store.createNote("[[Hidden\\]]", { path: "Real", tags: ["mine"], ...narrow });
+    await store.updateNote(real.id, { content: "[[Hidden\\]] [[Hidden]]", ...own });
     const dir = mkdtempSync(join(tmpdir(), "link-rewrites-"));
     try {
       await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
@@ -266,6 +288,8 @@ describe("a rename keeps each link's writer", () => {
     }
     const back = async (path: string) => brief((await store.getNoteByPath(path))!.id);
     expect(await back("Key")).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
+    expect(await back("Part")).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
+    expect(await back("Real")).toContainEqual({ words: "Hidden\\", state: "missing", target: null, scope: "key-a" });
     expect(await back("Owner")).toEqual([{ words: "Hidden", state: "bound", target: h.id, scope: null }]);
   });
 
