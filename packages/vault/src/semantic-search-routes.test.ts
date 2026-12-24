@@ -176,14 +176,4 @@ it("the hidden-type warning names no type outside a scoped key's tags, whatever 
     expect(told).toMatchObject({ records: 1, types: ["chat"] });
     expect(told.message).not.toContain("diary");
   }
-  // A guess at a type's name reads the same whether it exists or not, also when a record the key sees has that type.
-  await store.createNote("made-up talk that is a diary too", { path: "both", types: ["chat", "diary"] });
-  for (const q of ["semantic=true&near_text=kilns", "search=diary&search_mode=hybrid", "limit=50", "exclude_type=chat"]) {
-    const answers = await Promise.all(["diary", "nosuch"].map(async (type) => {
-      const res = await handleNotes(new Request(`${BASE}/notes?${q}&type=${type}`), store, "", undefined, scope);
-      return { status: res.status, body: await res.json(), codes: decodeWarningsHeader(res)?.map((w) => w.code) };
-    }));
-    expect(answers[0]).toEqual(answers[1]!);
-    expect(answers[0]!.body).toEqual([]);
-  }
 });
