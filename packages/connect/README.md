@@ -179,7 +179,7 @@ await ensure(session, declaration, async (plan, found) => {
 
 The other choice can leave out other fields: `left_out` of the plan for that `setup` says which, so read it before the
 person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's: `parent` isn't
-reported, and no parent is ever changed. If the parent comes to refuse, fill in or hold otherwise what you write while the
+reported, and no parent is ever changed. If the parent goes away, or comes to refuse, fill in or hold otherwise what you write, while the
 person is reading, `ask` is called again with what is so now, so let your card be shown twice. If a key or an app reaches `person`, only admin may put a type under it
 (`needs-admin`): offer `standalone`.
 

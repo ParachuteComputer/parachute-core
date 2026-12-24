@@ -207,6 +207,7 @@ describe("a state for each type", () => {
     const r = await inspect(vault({ reach: { types: "unknown" } }).session, d);
     expect(r.types[0]).toMatchObject({ state: "cannot-write", records: null, untyped: null });
     expect(plan(r, d).steps).toEqual([]);
+    expect((await inspect(vault({ reach: { types: "unknown" } }).session, uses({}, { type: "know" }))).types[0]!.state).toBe("cannot-write");
   });
 
   test("a vault that answers something else is an error, not a missing type", async () => {
@@ -453,10 +454,43 @@ describe("a missing type with a suggested parent", () => {
     expect(v.types.contact).toMatchObject({ parent_names: ["person"], fields: { phones: text } });
   });
 
-  test("the parent went away meanwhile: the type isn't made another way than was agreed", async () => {
+  test("the parent went away meanwhile: the type isn't made another way than was agreed, and they are asked about the other way", async () => {
+    for (const again of [false, true]) {
+      const v = vault(person({ email: text }));
+      let asked = 0;
+      expect((await ensure(v.session, d, async () => (asked++ ? again : delete v.types.person))).types[0]!.state).toBe(again ? "fits" : "missing");
+      expect([asked, v.writes().map((w) => w.body)]).toEqual([2, again ? [{ description: "Contacts", fields: { email: text, phones: texts } }] : []]);
+    }
+  });
+
+  test("asked again about one type, the answer may be another setup for the rest too: each is made as said", async () => {
+    const v = vault({ types: { person: { fields: {} }, company: { fields: {} } } });
+    const two: Declaration = { uses: [use({ email: text }, { type: "contact", suggested_parent: "person" }), use({ vat: text }, { type: "client", suggested_parent: "company" })], types: [] };
+    let asked = 0;
+    await ensure(v.session, two, async () => {
+      if (asked++) return { contact: "standalone", client: "standalone" };
+      v.types.person!.fields = strictSource;
+      v.types.company!.fields = { nick: text };
+      return true;
+    });
+    expect([v.types.contact, v.types.client]).toEqual([{ description: "People", fields: { email: text } }, { description: "People", fields: { vat: text } }]);
+  });
+
+  test("a yes given after many changes is still acted on", async () => {
     const v = vault(person({ email: text }));
-    expect((await ensure(v.session, d, async () => delete v.types.person)).types[0]!.state).toBe("missing");
-    expect(v.writes()).toEqual([]);
+    let asked = 0;
+    let looks = 0;
+    // The parent moves before each write, and the fifth time into something the app's writes break.
+    v.hooks.after = (_, path) => {
+      if (path === "/api/types/person/effective" && looks < 9 && ++looks % 2) v.types.person!.fields = { email: text, [`n${looks}`]: text, ...(looks === 9 && strictSource) };
+    };
+    await ensure(v.session, d, async () => (asked++, true));
+    expect([asked, Object.keys(v.types)]).toEqual([2, ["person", "contact"]]);
+  });
+
+  test("a use that can do without the type adds its fields when another use makes it", async () => {
+    const two: Declaration = { uses: [use({ vat: text }, { type: "contact", folder: "Clients/", optional: true }), use({ email: text }, { type: "contact" })], types: [] };
+    expect(plan(await inspect(vault().session, two), two).steps).toMatchObject([{ fields: { vat: text, email: text } }]);
   });
 
   test("everything is the parent's, and the answer to the write is lost before it lands: not called done", async () => {

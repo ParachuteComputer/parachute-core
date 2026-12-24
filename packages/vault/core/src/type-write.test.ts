@@ -190,6 +190,13 @@ describe("an app's own or a shared type (a dot in the first part) is admin's", (
     expect(refused(writeRenameProblem(db, "nodejs", "deno", me, false))).toEqual(no);
     expect(refused(writeMergeProblem(db, ["nodejs/lib"], "nodejs", me, false))).toEqual(no);
   });
+  it("a type written `#name` beside a plain tag `name`: the type is what a rename moves, so its sub-types are checked", () => {
+    const db = app();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('#foo', 'user', 0), ('#foo/x', 'user', 0)").run();
+    db.prepare("INSERT INTO types (name, parents, origin, hidden) VALUES ('dev.example.app/customer', '[\"#foo/x\"]', 'user', 0)").run();
+    db.prepare("INSERT INTO tags (name) VALUES ('foo')").run();
+    expect(refused(writeRenameProblem(db, "#foo", "bar", me, false))).toEqual(no);
+  });
   it("a plain tag with a dot is a label: write renames, merges and deletes it as before", () => {
     const db = app();
     db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('nodejs/snippet', 'user', 0)").run(); // a type beneath stays where it is

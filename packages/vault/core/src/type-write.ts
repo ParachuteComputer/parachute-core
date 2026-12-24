@@ -613,7 +613,7 @@ export function writeRenameProblem(
   // The rename moves `from` and every `from/…` sub-type (notes.ts renameTag: the source as given, its sub-types by
   // case-insensitive prefix), so each one is checked under the name it lands on. A plain tag's rename moves plain tags
   // only, so a type beneath its name stays put.
-  const table = getPlainTag(db, oldName) ?? getPlainTag(db, from) ? "tags" : "types";
+  const table = !isType(db, oldName) && (getPlainTag(db, oldName) ?? getPlainTag(db, from)) ? "tags" : "types";
   const moves: { src: string; dst: string }[] = [];
   for (const base of new Set([oldName, from])) {
     moves.push({ src: base, dst: to });

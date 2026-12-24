@@ -298,7 +298,7 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
       const around = folder ? (held === "all" ? await count(s, at) : null) : 0;
       // A key held to types is told "no such type" of one it can't see, so that isn't said to be missing. Nor is a name
       // under one of its types (`recipe/diary`): the vault hides that one when a parent of it is out of the key's reach.
-      const hidden = !vault && held !== "all" && !held.includes(type);
+      const hidden = !vault && held !== "all" && !(Array.isArray(held) && held.includes(type));
       let total = hidden ? null : 0;
       let records = total;
       let found: FieldFinding[] = [];
@@ -354,10 +354,11 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
   /** What the steps so far say each field is: the vault has none of it yet, and would refuse the later type whole. */
   const told: Record<string, { type: string; as: FieldSpec }> = Object.create(null);
   const steps: Step[] = [];
-  wanted(d).forEach(({ type, fields, description, optional, own }, i) => {
+  const declared = wanted(d);
+  declared.forEach(({ type, fields, description, own }, i) => {
     const t = r.types[i];
     const missing = t?.state === "missing";
-    if (missing ? optional : !own && !o?.describeFields) return;
+    if (missing ? declared.every((w) => w.type !== type || w.optional) : !own && !o?.describeFields) return;
     const up = missing && (o?.setup?.[type] ?? t.parent?.setup) === "inherit" ? t.parent : undefined;
     const undeclared = (of: { fields: FieldFinding[] } | undefined, k: string) => of?.fields.find((f) => f.field === k && f.kind === "undeclared");
     const step: Step = missing ? { kind: "define", type, description, ...(up && { parent_names: [up.type] }), fields } : { kind: "add-fields", type, fields };
@@ -432,7 +433,7 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
  * `setup` for a missing type whose suggested parent is there (`{ contact: "standalone" }`). It isn't asked when
  * there is nothing to add, or when this sign-in is known not to be allowed to (the report says so). If another app
  * changes a type meanwhile, what is still missing of what was agreed is added, and nothing more; `ask` is called again
- * only when the parent agreed to has come to differ from what the app writes, or to refuse or fill in a value. If the vault
+ * only when the parent agreed to is gone, or has come to differ from what the app writes, or to refuse or fill in a value. If the vault
  * refuses or can't be reached, it throws the reason: `code` is the `why` of apply().
  */
 export async function ensure(
@@ -461,19 +462,21 @@ export async function ensure(
     if (no) throw new ConnectError(no.why, no.message);
     // Another app got there first: what is left of the same steps, and nothing the person hasn't agreed to.
     const under = (x: Step) => (x.kind === "define" && x.parent_names?.[0]) || "";
-    // Under a parent that has since become another thing to agree to, there is no yes yet.
-    const news = refused.map((x) => x.step).filter((x) => under(x) && told(report, x.type).some((f) => !told(shown, x.type).includes(f))).map((x) => x.type);
+    // Under a parent that has since become another thing to agree to, or is gone, there is no yes yet.
+    const gone = (type: string) => report.types.some((t) => t.type === type && t.state === "missing" && !t.parent);
+    const news = refused.map((x) => x.step).filter((x) => under(x) && (gone(x.type) || told(report, x.type).some((f) => !told(shown, x.type).includes(f)))).map((x) => x.type);
     // Only the refused types are planned again, so one that wasn't offered can't take a field name from one that was.
     const again = (type: string) => refused.some((x) => x.step.type === type);
     const build = (setup: Record<string, Setup>): Plan => {
       const left = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: { ...Object.fromEntries(refused.filter(({ step }) => !news.includes(step.type)).map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"] as const)), ...setup } });
-      left.steps = left.steps.flatMap((n) => (news.includes(n.type) ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
+      left.steps = left.steps.flatMap((n) => (news.includes(n.type) || (setup[n.type] && refused.some(({ step }) => step.type === n.type && step.kind === "define")) ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
       return left;
     };
     next = build({});
     if (news.length) {
       if (!(await agreed(build))) return report;
       shown = report;
+      tries = 5;
     }
   }
   return report;
