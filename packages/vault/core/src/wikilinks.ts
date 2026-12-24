@@ -24,28 +24,44 @@ export interface ParsedWikilink {
   blockRef?: string;
   /** Whether this is an embed (![[...]]) */
   embed: boolean;
+  /** Whether the pipe is escaped, as in a table cell (`[[Target\|Display]]`) */
+  escaped?: true;
+}
+
+/** Where the run of `\` and spaces that ends at `end` has its first `\`; `end` when it has none. */
+function escapeStart(s: string, end: number): number {
+  let start = end;
+  for (let i = end - 1; i >= 0 && /[\\\s]/.test(s[i]!); i--) if (s[i] === "\\") start = i;
+  return start;
 }
 
 /**
  * Split the inside of a `[[...]]` at its first `|`: what comes before (target and `#part`) and the words shown. A
  * `\` right before that pipe is the pipe's escape, as a table cell needs (`| [[Target\|Words]] |`), and is in
  * neither. That holds outside a table too: a path can't hold a `\` (paths.ts). (An H1 title can: one ending in `\` is
- * linked with words by its path.)
+ * linked with words by its path.) Any run of `\` and spaces there goes, so a target with words never ends in a `\`.
  * The parser, the rename rewriter and `expand_links` all split here, so they agree on the target.
  */
-export function splitWikilinkAlias(inner: string): { before: string; display?: string } {
+export function splitWikilinkAlias(inner: string): { before: string; display?: string; escaped?: true } {
   const pipe = inner.indexOf("|");
   if (pipe === -1) return { before: inner };
-  const end = inner[pipe - 1] === "\\" ? pipe - 1 : pipe;
-  return { before: inner.slice(0, end), display: inner.slice(pipe + 1) };
+  const end = escapeStart(inner, pipe);
+  return { before: inner.slice(0, end), display: inner.slice(pipe + 1), ...(end < pipe ? { escaped: true as const } : {}) };
 }
 
 /**
- * A body link's words as recorded before a table's `\|` was read as a pipe (a row, a delete version, an export):
- * `Target\`. Gives `Target`, or null when `written` doesn't end that way. Callers look for `written` itself first.
+ * The words of `[[Target\|Words]]` as recorded before its `\|` was read as a pipe (a row, a delete version, an export)
+ * were `Target\`. Gives `Target`, or null when `written` doesn't end that way. `[[Target\]]` is recorded `Target\` too,
+ * then and now, so the ending alone doesn't say which it was: callers also look at the text.
  */
 function wordsBeforeEscape(via: LinkVia, written: string): string | null {
-  return via === "body" && written.endsWith("\\") ? written.slice(0, -1).trim() || null : null;
+  return via === "body" && written.endsWith("\\") ? written.slice(0, escapeStart(written, written.length)).trim() || null : null;
+}
+
+/** The targets (as row keys) a text names only with an escaped pipe: the ones an old `Target\` row can be about. */
+function escapedOnlyKeys(links: ParsedWikilink[]): Set<string> {
+  const plain = new Set(links.filter((l) => !l.escaped).map((l) => linkTextKey(l.target)));
+  return new Set(links.filter((l) => l.escaped).map((l) => linkTextKey(l.target)).filter((k) => !plain.has(k)));
 }
 
 /**
@@ -76,7 +92,7 @@ export function parseWikilinks(content: string): ParsedWikilink[] {
     const inner = match[2]!;
 
     // Split on | (or \|) for display text: [[target|display]]
-    const { before: targetPart, display } = splitWikilinkAlias(inner);
+    const { before: targetPart, display, escaped } = splitWikilinkAlias(inner);
 
     // Split on # for anchor: [[target#heading]] or [[target#^block-id]]
     let target: string;
@@ -105,6 +121,7 @@ export function parseWikilinks(content: string): ParsedWikilink[] {
       anchor,
       blockRef,
       embed,
+      ...(escaped ? { escaped } : {}),
     });
   }
 
@@ -518,15 +535,20 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
  * waits again, and one that view can bind is bound.
  */
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
-  const at = (w: string) => readOne(db, { source_id: sourceId, via, relationship, text_key: linkTextKey(w) });
+  // An export from before a table's `\|` was read as a pipe lists `Target\` for `[[Target\|Words]]` (and `[[Target\]]`):
+  // the scope goes to that link too, unless the export gave it one of its own.
   const plain = wordsBeforeEscape(via, words);
-  let row = at(words);
-  if (!row && plain) {
-    // An unescaped `[[Target]]` in the text is a link of its own, whose scope the export lists itself.
-    const text = (db.prepare("SELECT content FROM notes WHERE id = ?").get(sourceId) as { content: string | null } | null)?.content ?? "";
-    if (parseWikilinks(text).some((w) => linkTextKey(w.target) === linkTextKey(plain) && !w.raw.includes("\\|"))) return;
-    row = at(plain);
+  if (plain && escapedOnlyKeys(parseWikilinks(contentOf(db, sourceId))).has(linkTextKey(plain))) {
+    if (readOne(db, { source_id: sourceId, via, relationship, text_key: linkTextKey(plain) })?.scope === null) {
+      setRowScope(db, sourceId, via, relationship, plain, scope);
+    }
   }
+  setRowScope(db, sourceId, via, relationship, words, scope);
+}
+
+/** Give the row of exactly these words `scope`, and resolve it again in that view. */
+function setRowScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+  const row = readOne(db, { source_id: sourceId, via, relationship, text_key: linkTextKey(words) });
   if (!row || row.state === "external") return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);
@@ -541,6 +563,10 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
     return;
   }
   setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
+}
+
+function contentOf(db: Database, id: string): string {
+  return (db.prepare("SELECT content FROM notes WHERE id = ?").get(id) as { content: string | null } | null)?.content ?? "";
 }
 
 /** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
@@ -690,9 +716,43 @@ interface DesiredLink {
   external: boolean;
   /** Metadata the text or value itself says (display, anchor, label, embed): refreshed on every sync. */
   derived?: Record<string, unknown>;
+  /** Written only as `[[Target\|Words]]`, so a row from before may hold it as `Target\` ({@link rowBeforeEscape}). */
+  escapedOnly?: boolean;
 }
 
 const DERIVED_BODY_KEYS = ["display", "anchor", "block_ref", "embed", "label"];
+
+function withoutDerived(meta: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(meta).filter(([k]) => !DERIVED_BODY_KEYS.includes(k)));
+}
+
+/**
+ * `[[Target\|Words]]` has no row under `Target` yet, but `existing` may hold it as `Target\`, from before its `\|` was
+ * read as a pipe. Whose link it is, so that it stays in its writer's view (D2), and the row it continues, if any. It is
+ * always resolved afresh: its words changed, so what the old row was bound to says nothing.
+ *
+ * A row with words and no part was `[[Target\|Words]]` for sure, as no other target ends in a `\` and has words. One
+ * without may have been `[[Target\]]`, so it never lends a narrow writer more than its own view, only less.
+ */
+function rowBeforeEscape(db: Database, existing: LinkRow[], textKey: string, written: string, writer?: LinkWriter): { writer?: LinkWriter; row?: LinkRow } {
+  const old = existing.filter((r) => {
+    const plain = r.state === "external" ? null : wordsBeforeEscape(r.via, r.written);
+    return plain !== null && linkTextKey(plain) === textKey;
+  });
+  const sure = old.filter((r) => {
+    const meta = parseMeta(r.metadata);
+    return "display" in meta && !("anchor" in meta) && !("block_ref" in meta);
+  });
+  const open = sure.find((r) => !r.scope);
+  if (open) return { row: open };
+  const row = sure[0] ?? old.find((r) => r.scope);
+  if (!row) return { writer };
+  const view = rowView(db, row, writer);
+  const its: LinkWriter = { visible: view === null ? () => false : view, scope: row.scope };
+  if (sure[0] || !writer?.visible || writer.scope === row.scope) return { writer: its, row };
+  // Not sure, and two narrow keys: the one that can't bind it.
+  return decide(db, "body", written, its.visible).state === "bound" ? { writer } : { writer: its, row };
+}
 
 /**
  * D2: bring one record's rows under (`via`, `relationship`) to `desired`, by row key. A row whose words are still
@@ -714,19 +774,6 @@ function syncRows(
   const byKey = new Map(existing.map((r) => [`${r.relationship}\u0000${r.text_key}`, r]));
   let added = 0;
   let removed = 0;
-  // A row recorded as `Target\` whose words now read as `Target` is that link: it keeps its scope and metadata (D2).
-  for (const row of existing) {
-    const plain = row.state === "external" ? null : wordsBeforeEscape(via, row.written);
-    if (!plain) continue;
-    const [was, now] = [row.text_key, linkTextKey(plain)].map((k) => `${row.relationship}\u0000${k}`) as [string, string];
-    if (desired.has(was) || !desired.has(now) || byKey.has(now)) continue;
-    db.prepare("UPDATE links SET written = ?, text_key = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
-      .run(plain, linkTextKey(plain), row.source_id, row.via, row.relationship, row.text_key);
-    row.written = plain;
-    row.text_key = linkTextKey(plain);
-    byKey.delete(was);
-    byKey.set(now, row);
-  }
   for (const row of existing) {
     if (!owns(row)) continue;
     if (!desired.has(`${row.relationship}\u0000${row.text_key}`)) {
@@ -741,9 +788,7 @@ function syncRows(
     if (have) {
       if (want.derived) {
         const meta = parseMeta(have.metadata);
-        const next = { ...meta };
-        for (const k of DERIVED_BODY_KEYS) delete next[k];
-        Object.assign(next, want.derived);
+        const next = { ...withoutDerived(meta), ...want.derived };
         if (JSON.stringify(next) !== JSON.stringify(meta)) setMetadata(db, have, next);
       }
       const changed = redecide(db, have, writer);
@@ -762,12 +807,15 @@ function syncRows(
       out.set(key, readOne(db, { source_id: sourceId, via, relationship: want.relationship, text_key: textKey }));
       continue;
     }
-    const d = decide(db, via, want.written, writer?.visible);
+    const from = want.escapedOnly ? rowBeforeEscape(db, existing, textKey, want.written, writer) : { writer };
+    const d = decide(db, via, want.written, from.writer?.visible);
     if (d.state === "bound" && via === "body" && d.target === sourceId) { out.set(key, null); continue; }
     insertRow(db, {
       source_id: sourceId, via, relationship: want.relationship, written: want.written, text_key: textKey,
-      state: d.state, target_id: d.state === "bound" ? d.target : null, scope: writer?.scope ?? null,
-      bound_at: d.state === "bound" ? created : null, metadata: JSON.stringify(want.derived ?? {}), created_at: created,
+      state: d.state, target_id: d.state === "bound" ? d.target : null, scope: from.writer?.scope ?? null,
+      bound_at: d.state === "bound" ? created : null,
+      metadata: JSON.stringify({ ...withoutDerived(parseMeta(from.row?.metadata)), ...want.derived }),
+      created_at: from.row?.created_at ?? created,
     });
     if (d.state === "bound") added++;
     out.set(key, readOne(db, { source_id: sourceId, via, relationship: want.relationship, text_key: textKey }));
@@ -808,13 +856,15 @@ export function syncWikilinks(
   scope?: string | null,
 ): { added: number; removed: number; unresolved: string[]; ambiguous: AmbiguousWikilinkTarget[] } {
   const desired = new Map<string, DesiredLink & { relationship: string }>();
-  for (const [key, wl] of dedupeWikilinkTargets(parseWikilinks(content))) {
+  const links = parseWikilinks(content);
+  const escapedOnly = escapedOnlyKeys(links);
+  for (const [key, wl] of dedupeWikilinkTargets(links)) {
     const derived: Record<string, unknown> = {};
     if (wl.display) derived.display = wl.display;
     if (wl.anchor) derived.anchor = wl.anchor;
     if (wl.blockRef) derived.block_ref = wl.blockRef;
     if (wl.embed) derived.embed = true;
-    desired.set(`${WIKILINK_REL}\u0000${key}`, { relationship: WIKILINK_REL, written: wl.target, external: false, derived });
+    desired.set(`${WIKILINK_REL}\u0000${key}`, { relationship: WIKILINK_REL, written: wl.target, external: false, derived, escapedOnly: escapedOnly.has(key) });
   }
   for (const ext of parseExternalLinks(content)) {
     const derived: Record<string, unknown> = {};
@@ -1590,28 +1640,37 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
+  const isSaved = (key: string) =>
+    saved.some((o) => o?.via === "body" && o.relationship === WIKILINK_REL && typeof o.written === "string" && linkTextKey(o.written) === key);
+  let escapedOnly: Set<string> | undefined;
   for (const entry of saved) {
     if (!entry || typeof entry.written !== "string" || !LINK_VIA_SET.has(entry.via) || typeof entry.relationship !== "string") continue;
-    const external = entry.external === true;
-    const at = (key: string) => readOne(db, { source_id: sourceId, via: entry.via, relationship: entry.relationship, text_key: key });
     let s = entry;
-    let key = linkTextKey(s.written, external);
-    let have = at(key);
-    const plain = have || external ? null : wordsBeforeEscape(s.via, s.written);
+    const external = s.external === true;
+    const key = linkTextKey(s.written, external);
+    const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });
+    const plain = external ? null : wordsBeforeEscape(s.via, s.written);
     if (plain) {
-      s = { ...s, written: plain };
-      key = linkTextKey(plain);
-      // `[[Target]]` was saved too: the one link there is now is that one, in its own writer's view.
-      if (saved.some((o) => o?.via === "body" && o.relationship === s.relationship && typeof o.written === "string" && linkTextKey(o.written) === key)) continue;
-      have = at(key);
-      if (!have) continue; // the sync read the text and made no link of it (a link to the record itself)
+      s = { ...s, metadata: withoutDerived(s.metadata ?? {}) }; // the sync read those off the text
+      // Saved before a table's `\|` was read as a pipe, when `Target` has no entry: this one was `[[Target\|Words]]` (and
+      // `[[Target\]]`, if the text has it), so that link gets its metadata and scope.
+      const plainKey = linkTextKey(plain);
+      escapedOnly ??= escapedOnlyKeys(parseWikilinks(contentOf(db, sourceId)));
+      const twin = escapedOnly.has(plainKey) && !isSaved(plainKey)
+        ? readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: plainKey })
+        : null;
+      if (twin) {
+        setMetadata(db, twin, { ...s.metadata, ...parseMeta(twin.metadata) });
+        if (s.scope && !twin.scope) setRowScope(db, sourceId, "body", s.relationship, plain, s.scope);
+      }
+      if (!have) continue; // no `[[Target\]]` in the text
     }
     if (have) {
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
       setMetadata(db, have, merged);
       // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
       if (s.scope && !have.scope && have.state !== "external" && s.via !== "direct") {
-        restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
+        setRowScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
       }
       continue;
     }

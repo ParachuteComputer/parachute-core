@@ -9,6 +9,7 @@ import { SqliteStore } from "./store.js";
 import { expandContent } from "./expand.js";
 import { planLinkEdits } from "./link-writes.js";
 import { getLinks } from "./links.js";
+import * as noteOps from "./notes.js";
 import {
   getContentWikilinkWarnings, getUnresolvedLinksForNote, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets,
   setLinkScopeResolver, snapshotLinks, syncWikilinks,
@@ -147,6 +148,104 @@ describe("links saved before the backslash was dropped", () => {
     const both = await create("Both", "[[Garden/Tools]] " + table("[[Garden/Tools\\|Spade]]"));
     restoreLinkScope(db, both.id, "body", "wikilink", "Garden/Tools\\", "narrow");
     expect(db.prepare("SELECT state, scope FROM links WHERE source_id = ?").all(both.id)).toEqual([{ state: "bound", scope: null }]);
+  });
+});
+
+describe("whose link an old row was (Codex rounds 1 and 2)", () => {
+  // `narrow` sees everything but Secret; `other` sees everything.
+  let secret: { id: string };
+  const narrow = (id: string) => id !== secret.id;
+  const escaped = "[[Secret\\|Label]]";
+  beforeEach(async () => {
+    secret = await create("Secret", "hidden");
+    setLinkScopeResolver(db, (scope) => (scope === "narrow" ? narrow : scope === "other" ? () => true : null));
+  });
+  /** A note whose one body row is `Secret\`, as the earlier version recorded `text`. */
+  const old = async (path: string, text: string, scope: string | null, metadata: object) => {
+    const n = await create(path, "x");
+    noteOps.updateNote(db, n.id, { content: text });
+    db.prepare(`INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at)
+      VALUES (?, 'body', 'wikilink', 'Secret\\', 'secret\\', 'missing', ?, ?, '2026-01-01')`).run(n.id, scope, JSON.stringify(metadata));
+    return n;
+  };
+  const rowsOf = (id: string) =>
+    db.prepare("SELECT written, state, target_id, scope FROM links WHERE source_id = ? ORDER BY written").all(id);
+  const row = (written: string, target: { id: string } | null, scope: string | null) =>
+    ({ written, state: target ? "bound" : "missing", target_id: target?.id ?? null, scope });
+
+  test.each(["[[Secret]]", escaped, "[[Secret\\\\|Label]]"])("a narrow writer turning [[Secret\\]] into %s links as itself", async (text) => {
+    const n = await old("N", "[[Secret\\]]", null, {});
+    syncWikilinks(db, n.id, text, narrow, "narrow");
+    expect(rowsOf(n.id)).toEqual([row("Secret", null, "narrow")]);
+  });
+
+  test.each(["[[Secret\\\\|Label]]", "[[Secret\\ |Label]]"])("%s never records a target ending in a backslash", async (text) => {
+    expect(parseWikilinks(text)[0]).toMatchObject({ target: "Secret", display: "Label" });
+  });
+
+  test("the owner's own old table link stays the owner's when a narrow writer saves the note", async () => {
+    const n = await old("N", escaped, null, { display: "Label" });
+    syncWikilinks(db, n.id, `${escaped} more`, narrow, "narrow");
+    expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+  });
+
+  test("one old row for [[Secret\\]] and [[Secret\\|Label]]: both keep the narrow view on a save, a restore and an import", async () => {
+    const text = `[[Secret\\]] ${escaped}`;
+    const want = [row("Secret", null, "narrow"), row("Secret\\", null, "narrow")];
+    const n = await old("N", text, "narrow", {});
+    const saved = snapshotLinks(db, n.id);
+    syncWikilinks(db, n.id, text);
+    expect(rowsOf(n.id)).toEqual(want);
+
+    db.prepare("DELETE FROM links").run();
+    syncWikilinks(db, n.id, text);
+    restoreSavedLinks(db, n.id, saved);
+    expect(rowsOf(n.id)).toEqual(want);
+
+    db.prepare("DELETE FROM links").run();
+    syncWikilinks(db, n.id, text);
+    restoreLinkScope(db, n.id, "body", "wikilink", "Secret\\", "narrow");
+    expect(rowsOf(n.id)).toEqual(want);
+  });
+
+  test("a new-version delete and restore keeps the two links' own scopes", async () => {
+    const text = `[[Secret\\]] ${escaped}`;
+    const n = await create("N", text);
+    db.prepare("UPDATE links SET scope = 'narrow' WHERE written = ?").run("Secret\\");
+    const before = rowsOf(n.id);
+    const saved = snapshotLinks(db, n.id);
+    db.prepare("DELETE FROM links").run();
+    syncWikilinks(db, n.id, text);
+    restoreSavedLinks(db, n.id, saved);
+    expect(rowsOf(n.id)).toEqual(before);
+    expect(before).toEqual([row("Secret", secret, null), row("Secret\\", null, "narrow")]);
+  });
+
+  test("a second narrow key's save binds only what both keys see", async () => {
+    const text = `[[Secret\\]] ${escaped}`;
+    const a = await old("A", text, "narrow", {});
+    syncWikilinks(db, a.id, text, () => true, "other");
+    expect(rowsOf(a.id)[0]).toEqual(row("Secret", null, "narrow"));
+    const b = await old("B", text, "other", {});
+    syncWikilinks(db, b.id, text, narrow, "narrow");
+    expect(rowsOf(b.id)[0]).toEqual(row("Secret", null, "narrow"));
+  });
+
+  test("the owner writing a plain [[Secret]] makes the owner's link", async () => {
+    for (const [i, text] of ["[[Secret]]", `[[Secret]] ${escaped}`].entries()) {
+      const n = await old(`N${i}`, escaped, "narrow", { display: "Label" });
+      syncWikilinks(db, n.id, text);
+      expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+    }
+  });
+
+  test("an old link bound through a title ending in a backslash points at what its words name now", async () => {
+    const titled = await create("Drive", "# Secret\\\n");
+    const n = await old("N", escaped, null, { display: "Label" });
+    db.prepare("UPDATE links SET state = 'bound', bound_at = created_at, target_id = ? WHERE source_id = ?").run(titled.id, n.id);
+    syncWikilinks(db, n.id, escaped);
+    expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+    expect(getLinks(db, titled.id, { direction: "inbound" })).toEqual([]);
   });
 });
 
