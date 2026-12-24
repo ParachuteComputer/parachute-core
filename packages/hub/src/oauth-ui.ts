@@ -222,7 +222,7 @@ export interface ConsentViewProps {
   onlyTypes?: { on: boolean };
   /** Allow couldn't go through and granted nothing: why, above the form. */
   cardError?: CardError;
-  /** The vault the grant failed in, when it was made for this app: said beside the error, so an empty vault isn't a surprise. */
+  /** The vault that was picked, when it was made for this app: said beside the error, so an empty vault isn't a surprise. */
   madeVault?: string;
   /** The boxes the person had left ticked (`scopes` null: the page drew none). */
   ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[] };

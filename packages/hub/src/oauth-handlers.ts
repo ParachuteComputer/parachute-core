@@ -1334,7 +1334,7 @@ interface CardAgain {
   types: readonly string[];
   /** The person ticked "Only some types". */
   onlyTypes: boolean;
-  /** The vault the grant failed in, when an Allow of this app made it. */
+  /** The vault that was picked, when an Allow of this app made it. */
   madeVault?: string;
 }
 
@@ -2798,9 +2798,13 @@ async function handleConsentSubmit(
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
-  // `made`: the vault it failed in, when an Allow of this app made it; the page says so and starts on it.
+  // When the vault picked is one an Allow of this app made, just now or on an earlier try, the page says so and starts
+  // on it: nobody should find it unexplained.
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
-  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }, made?: string): Response => {
+  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
+    const pick = String(form.get("vault_pick") ?? "");
+    const picked = pick === VAULT_PICK_NEW ? String(form.get("new_vault") ?? "").trim() : pick;
+    const made = vaultsMadeFor(db, session.userId, client.clientId).find((v) => v.name === picked)?.name;
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
     const gone = noLongerApproved(made);
     if (gone) return gone;
@@ -2814,7 +2818,7 @@ async function handleConsentSubmit(
     return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(paramsFromForm(form)), req.url).href, { headers: req.headers }), deps, {
       error,
       ...(form.get("types_of") !== null ? { pickIn: { vault: String(form.get("types_of")), unnamable: Number(form.get("types_unnamable")) || 0 } } : {}),
-      pick: made ?? String(form.get("vault_pick") ?? ""),
+      pick: made ?? pick,
       ...(made ? { madeVault: made } : {}),
       newVault: String(form.get("new_vault") ?? "").slice(0, 64),
       scopes: String(form.get("granted_scope_present") ?? "") === "1" ? boxes : null,
@@ -3203,10 +3207,7 @@ async function handleConsentSubmit(
   }
   if (types) {
     const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types });
-    if (!("error" in allowed)) return allowed;
-    // the vault may be one this app's Allow made, just now or on an earlier try: nobody should find it unexplained
-    const vault = unnamedVerbs.length > 0 ? vaultOf(scopes) : null;
-    return cardAgain(allowed.error, vaultsMadeFor(db, session.userId, client.clientId).find((v) => v.name === vault)?.name);
+    return "error" in allowed ? cardAgain(allowed.error) : allowed;
   }
   return issueAuthCodeRedirect(db, params, scopes, session.userId, deps, askedHere);
 }

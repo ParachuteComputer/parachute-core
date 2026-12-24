@@ -510,6 +510,7 @@ describe("a vault of the app's own, made at Allow", () => {
     // and again when the next try, on that vault, fails too; not of a vault that was there before
     const onIt: [string, string][] = [["vault_pick", "fresh"], ["granted_type", "task"]];
     expect(await saysAgain(await allow(asks(id, { types: "task" }), onIt), "grant_failed")).toContain(says);
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"]]), "types_none")).toContain(says);
     expect(await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed")).not.toContain("was made for this app");
     putStatus = 201;
     expect((await redeem(id, await allow(asks(id, { types: "task" }), onIt))).status).toBe(200);
