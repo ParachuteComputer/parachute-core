@@ -18,7 +18,7 @@ async function make(path: string, content: string): Promise<string> {
 async function targets(id: string): Promise<string[]> {
   const r = await api.get(`/notes/${id}?include_links=true`);
   expect(r.status).toBe(200);
-  return linkEdges(id, r.body.links).filter((e) => e.sourceId === id).map((e) => e.targetId);
+  return linkEdges(id, r.body.links).flatMap((e) => (e.sourceId === id && e.targetId ? [e.targetId] : []));
 }
 
 describe("a link in a table cell", () => {
