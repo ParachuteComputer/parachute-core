@@ -664,7 +664,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           },
           hidden: {
             type: "boolean",
-            description: "Hide this user type from connect briefs, default list-types, and unnamed queries",
+            description: "Hide this user type from connect briefs (one line names it), default list-types, and unnamed queries. Its records get no vectors, so search by meaning can't find them until it is shown again",
           },
           max_versions: {
             type: ["integer", "null"],

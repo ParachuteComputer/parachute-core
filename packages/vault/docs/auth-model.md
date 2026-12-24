@@ -99,7 +99,9 @@ tokens list` / `revoke` exist only to clean those rows up.)
   `create-note`, `update-note`, `delete-note`. `admin` (additive) =
   `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`,
   `manage-token`, `update-vault` (description), `delete-note` with
-  `erase_history: true` (T-412). Source of truth:
+  `erase_history: true` (T-412). Over REST the same holds for
+  `POST /records/delete`: write, and admin with `erase_history: true` in
+  the body. `POST /vault/tidy` is admin. Source of truth:
   `requiredVerb` on each tool in `core/src/mcp.ts`.
 
 Inheritance: `vault:admin ⊇ vault:write ⊇ vault:read`. The
