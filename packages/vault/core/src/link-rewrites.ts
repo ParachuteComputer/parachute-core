@@ -68,7 +68,8 @@ export function moveLinkRows(
 
 /**
  * Bring a record's body rows to `after`, the body the vault just wrote over `before`. `reword` gives a link's words as
- * the rewrite left them. Words no moved row explains are `writer`'s.
+ * the rewrite left them. Words the rewrite brought in are `writer`'s. Words that were there with no row (they named the
+ * record itself) stay without one until the record is saved: whose they are isn't known.
  */
 export function resyncRewrittenBody(
   db: Database,
@@ -80,13 +81,18 @@ export function resyncRewrittenBody(
 ): void {
   carryEscapedPipeRows(db, sourceId, before);
   const moves: [string, string][] = [];
+  const old = new Set<string>();
   for (const { target } of parseWikilinks(before)) {
     // As the parser reads the new words: a path holding `#` or brackets isn't read whole.
     const to = parseWikilinks(`[[${reword(target)}]]`)[0]?.target;
     if (to !== undefined && to !== target) moves.push([target, to]);
+    old.add(linkTextKey(to ?? target));
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target));
+  for (const r of readRows(db, sourceId, "body")) old.delete(r.text_key);
   syncWikilinks(db, sourceId, after, writer?.visible, writer?.scope);
+  const del = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
+  for (const key of old) del.run(sourceId, WIKILINK_RELATIONSHIP, key);
 }
 
 /** The words a saved body link goes by now: one saved as `Target\` (below) is `Target`, unless its text still says so. */

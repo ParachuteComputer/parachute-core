@@ -138,9 +138,24 @@ describe("a rename keeps each link's writer", () => {
     restoreSavedLinks(db, restored.id, [saved]);
     const imported = await store.createNote(text, { path: "Imported", ...own });
     restoreLinkScope(db, imported.id, "body", "wikilink", "Hidden\\", "key-a");
+    const both = await store.createNote(`${text} [[Hidden]] [x](https://Ex.com/A\\)`, { path: "Both", ...own });
+    const ext = { ...saved, written: "https://Ex.com/A\\", scope: null, external: true as const };
+    restoreSavedLinks(db, both.id, [{ ...saved, written: "Hidden", scope: null }, saved, ext]);
+    expect(links(both.id).map((r) => [r.written, r.state, r.scope])).toEqual([["Hidden", "bound", null], ["https://Ex.com/A\\", "external", null]].sort((a, b) => (String(a[0]).toLowerCase() < String(b[0]).toLowerCase() ? -1 : 1)));
     for (const { id } of [restored, imported]) {
       expect(brief(id)).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
     }
+  });
+
+  test("words that named the record itself have no row, and a rewrite doesn't make one for someone else", async () => {
+    await store.createNote("tagged", { path: "T", tags: ["work"], ...own });
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("# Foo\n[[Foo]] [[Old]] #work", { path: "S", tags: ["mine"], ...narrow });
+    await store.createNote("h", { path: "Foo", tags: ["theirs"], ...own });
+    await store.renameTag("work", "job");
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect(await body(src.id)).toBe("# Foo\n[[Foo]] [[New]] #job");
+    expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: "key-a" }]);
   });
 
   test("the owner's own [[New]], bound by title to another record, follows the renamed one", async () => {
@@ -251,6 +266,8 @@ describe("links.point", () => {
     ["plain text", "see [[foo bar]] here", false],
     ["text with a pipe and no table", "this | that, [[foo bar]]", false],
     ["a heading over a rule", "[[foo bar]]\n---\ntext", false],
+    ["a paragraph over dashes with more cells", "see [[foo bar]] here\n---|---\nmore", false],
+    ["a quote over a table line outside it", "> [[foo bar]] a\n|---|", false],
     ["a list right after a table", "| a |\n|---|\n| x |\n- [[foo bar]]", false],
     ["a quote right after a table", "| a |\n|---|\n| x |\n> [[foo bar]]", false],
     ["text after a table in a code fence", "```\n| a |\n|---|\n```\n[[foo bar]]", false],
@@ -303,6 +320,7 @@ describe("links.remove leaves code alone", () => {
     await store.createNote("t", { path: "Target", ...own });
     for (const [text, after] of [
       ["\\`[[Target]]\\`", "\\`Target\\`"],
+      ["> ~~~\n> a\n\n[[Target]]\n\n> ~~~\n> b\n> ~~~", "> ~~~\n> a\n\nTarget\n\n> ~~~\n> b\n> ~~~"],
       ["one ` alone\n[[Target]] and ` again", "one ` alone\nTarget and ` again"],
       ["``` never closed\n[[Target]]", "``` never closed\nTarget"],
       ["`` a ` [[Target]] ` b", "`` a ` [[Target]] ` b"],
