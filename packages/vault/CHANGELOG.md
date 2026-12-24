@@ -14,11 +14,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   A row an older version kept for `[[X\]]` and `[[X\|label]]` together gives both links its scope on the next save,
   restore or import. Where the saving key sees fewer of the records the words name, the second link gets that key's
   scope. Where each key sees one the other doesn't, or on a rename when the row's key sees the record, it has no row.
+  Two keys' old links that come to the same words follow the same rule; where neither view is safe the row waits for good
+  under the scope `unknown`, and doctor counts it in `frozen_links`.
 - A restore by a scoped key gives each link back to the key that wrote it, unless the restoring key sees fewer of the
   records its words name. Before, every link took the restoring key's scope.
-- Rows already widened aren't swept. A repaired `reference` value's row now
-  has the new path as its words at once, so `links.remove` by that path takes the value too, and a (forced) write of
-  the old path back is a new value, which names nothing.
+- Rows already widened aren't swept. A repaired `reference` value's row now has the new path as its words at once, so
+  `links.remove` by that path takes the value too, and a (forced) write of the old path back is a new value, which
+  names nothing.
 
 ### Fixed (links the vault rewrites; no schema change)
 - `renameTag` resyncs the link rows of every body it rewrites; `[[_tags/old\|label]]` in a table is rewritten too.

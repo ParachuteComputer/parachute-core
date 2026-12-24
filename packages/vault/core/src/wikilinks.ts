@@ -489,11 +489,14 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
   return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
 }
 
+/** The scope of a link that may be either of two keys', where neither's view is safe: no key's, so it never heals. */
+export const UNKNOWN_SCOPE = "unknown";
+
 /** The records that `words` name, as the key named `scope` (null: the owner) sees them. */
 export function namedFor(db: Database, via: LinkVia, words: string, scope: string | null): string[] {
   const detail = resolveFor(db, via, words);
   const ids = detail.resolved ? [detail.note_id!] : detail.candidates.map((c) => c.note_id);
-  return scope === null ? ids : ids.filter(scopeView(db, scope));
+  return scope === null || ids.length === 0 ? ids : ids.filter(scopeView(db, scope));
 }
 
 /**
@@ -503,30 +506,26 @@ export function namedFor(db: Database, via: LinkVia, words: string, scope: strin
  */
 export function narrowerScope(db: Database, via: LinkVia, words: string, a: string, b: string): string | null {
   if (a === b) return a;
-  const seenA = namedFor(db, via, words, a);
-  const seenB = namedFor(db, via, words, b);
-  if (seenA.every((id) => seenB.includes(id))) return a;
-  return seenB.every((id) => seenA.includes(id)) ? b : null;
+  const seen = namedFor(db, via, words, a);
+  if (seen.length === 0) return a;
+  const other = new Set(namedFor(db, via, words, b));
+  if (seen.every((id) => other.has(id))) return a;
+  return seen.filter((id) => other.has(id)).length === other.size ? b : null;
 }
 
 /**
  * `restoreLinkScope` for each of a record's saved links in turn. Two that now have the same words share a row: the
  * narrower key keeps it, the first when they see the same (`narrowerScope`), and neither when each sees a record the
- * other doesn't: then there is no row. `given`: the rows' keys so far, null for no row.
+ * other doesn't (`UNKNOWN_SCOPE`). `given`: the rows' keys so far.
  */
-export function giveScope(db: Database, given: Map<string, string | null>, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+export function giveScope(db: Database, given: Map<string, string>, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const now = currentWords(db, sourceId, via, words);
   const row = `${via}\u0000${relationship}\u0000${linkTextKey(now)}`;
   const has = given.get(row);
-  if (has === null) return;
-  const keeps = has === undefined ? scope : narrowerScope(db, via, now, has, scope);
+  const keeps = has === undefined ? scope : narrowerScope(db, via, now, has, scope) ?? UNKNOWN_SCOPE;
   if (keeps === has) return;
   given.set(row, keeps);
-  if (keeps === null) {
-    db.prepare("DELETE FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?").run(sourceId, via, relationship, linkTextKey(now));
-    return;
-  }
-  restoreLinkScope(db, sourceId, via, relationship, now, scope);
+  restoreLinkScope(db, sourceId, via, relationship, now, keeps);
 }
 
 /**
@@ -1593,7 +1592,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
-  const given = new Map<string, string | null>();
+  const given = new Map<string, string>();
   const plainOf = new Map<string, SavedLink>(); // the saved body links, by their words
   for (const o of saved) {
     if (o?.via !== "body" || o.external || typeof o.written !== "string") continue;
@@ -1616,7 +1615,6 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     const external = s.external === true;
     const key = linkTextKey(s.written, external);
     const rowKey = `${s.via}\u0000${s.relationship}\u0000${key}`;
-    if (!external && given.get(rowKey) === null) continue;
     const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });
     if (have) {
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };

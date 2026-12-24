@@ -7,15 +7,15 @@
 import type { Database } from "bun:sqlite";
 import { linkPipe } from "./markdown-ranges.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia } from "./link-schema.js";
-import { giveScope, parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, narrowerScope, namedFor, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
+import { giveScope, parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, narrowerScope, namedFor, UNKNOWN_SCOPE, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
 
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Where the new words already have a row, one stays: the one
  * already bound to the record they name, or another writer's (the words were theirs first, and must not bind in the
  * moved row's view); otherwise the moved one. Of two writers' rows moved to the same words, the one whose writer
- * sees fewer of the records they name stays, then the one that waits, then a key's; none does when each of two keys sees
- * one the other doesn't, and those words are returned. A row bound to another record than the one its new
+ * sees fewer of the records they name stays, then the one that waits, then a key's; when each of two keys sees one the
+ * other doesn't, the row is neither's (`UNKNOWN_SCOPE`). A row bound to another record than the one its new
  * words name waits again, for the next sync or heal to bind it in its own writer's view.
  */
 export function moveLinkRows(
@@ -25,8 +25,7 @@ export function moveLinkRows(
   relationship: string,
   moves: Iterable<readonly [from: string, to: string]>,
   kept: Iterable<string> = [],
-): Set<string> {
-  const none = new Set<string>();
+): void {
   const rows = new Map(readRows(db, sourceId, via, relationship).map((r) => [r.text_key, r]));
   const stay = new Set([...kept].map((w) => linkTextKey(w)));
   const moving = new Map<string, { to: string; row: LinkRow }>();
@@ -49,6 +48,7 @@ export function moveLinkRows(
     `UPDATE links SET state = 'missing', target_id = NULL, was_id = NULL, bound_at = NULL
       WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   );
+  const unknown = db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?");
   const brought = new Set<string>();
   const ranked = [...moving.values()].map(({ to, row }) => ({
     to, row, rank: namedFor(db, via, to, row.scope).length * 4 + (row.state === "bound" ? 2 : 0) + (row.scope === null ? 1 : 0),
@@ -56,11 +56,11 @@ export function moveLinkRows(
   for (const { to, row } of ranked.sort((a, b) => a.rank - b.rank)) {
     const key = linkTextKey(to);
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
-    if (none.has(key)) continue;
     const there = rows.get(key);
     if (there && brought.has(key) && there.scope !== null && row.scope !== null && narrowerScope(db, via, to, there.scope, row.scope) === null) {
-      del.run(sourceId, via, relationship, key);
-      none.add(key);
+      wait.run(sourceId, via, relationship, key);
+      unknown.run(UNKNOWN_SCOPE, sourceId, via, relationship, key);
+      rows.set(key, { ...there, scope: UNKNOWN_SCOPE, state: "missing", target_id: null, was_id: null, bound_at: null });
       continue;
     }
     if (there) {
@@ -77,9 +77,8 @@ export function moveLinkRows(
     if (names && was && names !== was) Object.assign(moved, { state: "missing", target_id: null, was_id: null, bound_at: null });
     insert.run(sourceId, via, relationship, to, key, moved.state, moved.target_id, moved.was_id, moved.scope, moved.bound_at, moved.metadata, moved.created_at);
     rows.set(key, moved);
-    brought.add(key);
+    if (!there) brought.add(key);
   }
-  return none;
 }
 
 /**
@@ -132,7 +131,7 @@ export const newReading = (words: string): string | null => (words.endsWith("\\"
  * with no scope never carries over, and none does where `Target` has a row.
  * `writer` is undefined for a rewrite, or a key with no name: only `before` counts.
  * Returned: the words (as keys) of links that may be either of two keys', where each sees a record the other doesn't.
- * Neither view is safe, so the link gets no row.
+ * Neither view is safe, so the link gets no row while the text has both.
  */
 export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined, reword = (words: string) => words): Set<string> {
   if (!content.includes("\\|")) return new Set();
@@ -160,7 +159,7 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
     if (writer !== null && row.scope !== writer && !(wasEscaped.has(key) && !(wasPlain.has(from) && widens(row.scope, target)))) continue;
     moves.push([from, target]);
   }
-  if (moves.length > 0) for (const key of moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target))) none.add(key);
+  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target));
   return none;
 }
 
@@ -186,7 +185,7 @@ export function restoreLinkScopes(
   const plain = new Set(links.filter((l) => !readOtherwise(l)).map((l) => linkTextKey(l.target)));
   const read = new Set(links.map((l) => linkTextKey(l.target)));
   const escaped = escapedTargets(links);
-  const given = new Map<string, string | null>();
+  const given = new Map<string, string>();
   for (const { via, relationship, words, scope } of all) {
     const now = via === "body" ? newReading(words) : null;
     if (now === null || read.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope);

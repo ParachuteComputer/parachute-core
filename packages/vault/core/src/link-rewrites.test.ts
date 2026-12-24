@@ -399,13 +399,22 @@ describe("a rename keeps each link's writer", () => {
     const restored = await store.createNote(text, { tags: ["shared"], ...b });
     expect(hidden(restored.id)).toMatchObject({ target_id: theirs.id, scope: "key-b" });
     restoreSavedLinks(db, restored.id, saved, { visible: seesTheirs, scope: "key-b" });
-    expect(hidden(restored.id)).toBeUndefined();
+    expect(hidden(restored.id)).toMatchObject({ state: "missing", target_id: null, scope: "unknown" });
     // A plain [[Hidden]] is known to be key-a's.
     const plain = await store.createNote("[[Hidden]]", { tags: ["shared"], ...a });
     const back = await store.createNote("[[Hidden]]", { tags: ["shared"], ...b });
     restoreSavedLinks(db, back.id, snapshotLinks(db, plain.id), { visible: seesTheirs, scope: "key-b" });
     expect(hidden(back.id)).toMatchObject({ target_id: mine.id, scope: "key-a" });
-    // Two keys' rows that come to the same words, by a rename, an import or a restore, in either order.
+    // Two keys' rows that come to the same words, by a rename, a save, an import or a restore, in either order: one row
+    // that waits for good, whoever saves next.
+    const frozen = [{ words: "Hidden", state: "missing", target: null, scope: "unknown" }];
+    const stays = async (id: string) => {
+      expect(brief(id)).toEqual(frozen);
+      for (const as of [b, a, own]) {
+        await store.updateNote(id, { append: " more", ...as });
+        expect(brief(id)).toEqual(frozen);
+      }
+    };
     const row = (id: string, words: string, scope: string) => db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', ?, lower(?), 'missing', ?, '{}', '')").run(id, words, words, scope);
     for (const [one, two] of [["key-a", "key-b"], ["key-b", "key-a"]] as const) {
       const moved = await store.createNote("[[One]] [[Two]]", { ...own });
@@ -413,7 +422,13 @@ describe("a rename keeps each link's writer", () => {
       row(moved.id, "One", one);
       row(moved.id, "Two", two);
       moveLinkRows(db, moved.id, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
-      expect(links(moved.id)).toEqual([]);
+      expect(brief(moved.id)).toEqual(frozen);
+      // A row that was there under the new words stays its writer's.
+      const had = await store.createNote("[[One]] [[Two]] [[Hidden]]", { ...own });
+      db.prepare("DELETE FROM links WHERE source_id = ?").run(had.id);
+      for (const [words, scope] of [["One", one], ["Two", two], ["Hidden", one]] as const) row(had.id, words, scope);
+      moveLinkRows(db, had.id, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
+      expect(brief(had.id)).toMatchObject([{ words: "Hidden", scope: one }]);
       const body = "[[Hidden \\|x]] [[Hidden\\|y]]";
       const spelled = await store.createNote(body, { ...own });
       db.prepare("DELETE FROM links WHERE source_id = ?").run(spelled.id);
@@ -421,13 +436,13 @@ describe("a rename keeps each link's writer", () => {
       row(spelled.id, "Hidden\\", two);
       const both = snapshotLinks(db, spelled.id);
       await store.updateNote(spelled.id, { append: " more", ...own });
-      expect(links(spelled.id)).toEqual([]);
+      await stays(spelled.id);
       const imported = await store.createNote(body, { ...own });
       restoreLinkScopes(db, imported.id, body, both.map((l) => ({ via: "body", relationship: l.relationship, words: l.written, scope: l.scope! })));
-      expect(links(imported.id)).toEqual([]);
+      await stays(imported.id);
       const again = await store.createNote(body, { ...own });
       restoreSavedLinks(db, again.id, both);
-      expect(links(again.id)).toEqual([]);
+      await stays(again.id);
     }
   });
 
