@@ -220,7 +220,7 @@ const its = <T>(of: Record<string, T> | null | undefined, k: string): T | undefi
 function compare(fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): FieldFinding[] {
   const out: FieldFinding[] = [];
   for (const field in { ...fields, ...vault }) {
-    const a = fields[field];
+    const a = its(fields, field);
     const v = its(vault, field)!;
     let kind: FieldFinding["kind"] = "needed";
     let odd = 0;

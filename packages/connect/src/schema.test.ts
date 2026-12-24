@@ -416,6 +416,8 @@ describe("a field name another type has for something else", () => {
     const c = uses(JSON.parse('{"constructor":{"type":"string"},"toString":{"type":"string"}}'), { type: "building" });
     const p = plan(await inspect(v.session, c), c);
     expect([Object.keys(p.steps[0]!.fields), p.left_out]).toEqual([["constructor", "toString"], []]);
+    // One the vault has and the app never named isn't the app's.
+    expect((await inspect(vault(person({ valueOf: text })).session, uses({}))).types[0]).toMatchObject({ state: "fits", fields: [] });
   });
 
   test("a type that is there gets the others; what it already lists isn't looked for", async () => {
