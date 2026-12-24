@@ -4,7 +4,7 @@
 //   - A subtype that declares a parent's field again without its rules overrides it, and each record says so
 //     (`schema_conflict`).
 //   - `unique` holds across a type and its subtypes; `default` fills a subtype's record.
-//   - Duplicates across subtypes that were there before stay editable: only a write that makes one is refused.
+//   - Duplicates across subtypes that were there before the rule stay editable: only a write that makes one is refused.
 //   - An applet that opens a type opens its subtypes' records.
 //   - On a record carrying a type and its subtype the subtype's field decides, on create and on edit, whatever the
 //     types' names or order.
@@ -110,15 +110,16 @@ describe("compat/type-inheritance: unique holds across a type and its subtypes",
     expect((await make([person], { [email]: "b@example.com" })).status).toBe(409);
   });
 
-  test("duplicates from before the types were related stay editable; a new one is refused", async () => {
-    const [person, friend] = [runId("person"), runId("friend")];
+  test("duplicates from before the rule stay editable; a new one is refused", async () => {
+    const [person, friend, colleague] = [runId("person"), runId("friend"), runId("colleague")];
     const email = field("email");
-    await type(person, { fields: { [email]: { type: "string", unique: true } } });
-    await type(friend, { description: "Someone I see" });
-    const a = await make([person], { [email]: "a@example.com" });
-    const b = await make([friend], { [email]: "a@example.com" });
-    expect([a.status, b.status]).toEqual([201, 201]);
+    await type(person, { fields: { [email]: { type: "string" } } });
     await type(friend, { parent_names: [person] });
+    await type(colleague, { parent_names: [person] });
+    const a = await make([friend], { [email]: "a@example.com" });
+    const b = await make([colleague], { [email]: "a@example.com" });
+    expect([a.status, b.status]).toEqual([201, 201]);
+    await type(person, { fields: { [email]: { type: "string", unique: true } } });
     for (const r of [a, b]) {
       const e = await api.patch(`/records/${r.body.id}`, { append: "\nmore", force: true });
       expect(e.status, JSON.stringify(e.body)).toBe(200);

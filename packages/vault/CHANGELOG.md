@@ -6,6 +6,24 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (type inheritance; no schema change)
+- A type with no fields of its own no longer declares its parent's fields again, as bare kinds, off its first record. That
+  dropped the parent's `enum`, `strict` and `required`: the second record could hold anything. A type this already
+  happened to keeps those fields, and its records carry a `schema_conflict`; remove the field from the subtype
+  (`manage-types` `fields: {"<field>": null}`, admin) to have the parent's rules back.
+- `schema_conflict` also when the declaration that wins leaves out the other's `strict`, `required`, `unique` or
+  `cardinality`; the message names them. Only `type`, `enum` and `target_types` were compared. Advisory, as before.
+  Between two unrelated types on one record the other's rules are now checked in that case too, warnings only.
+- **`unique` holds across a type and its subtypes**, `409 unique_conflict` where such a write used to land. Records that
+  already share a value stay editable; a create, a changed value or a type given is refused. A subtype that declares the
+  field again without `unique` is left out.
+- **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
+  aren't filled. `_default`'s fields give neither.
+- On a record carrying a type and its subtype, the subtype's declaration decides on create and on edit. It was whichever
+  came first: the caller's order on create, the alphabet on edit.
+- A write's `open_in` names an applet whose `opens` has a parent of the record's type. `linksFor` (`app-links.ts`) takes
+  the hierarchy as a fourth argument; without it a type claims only itself.
+
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,
   not by the sweep, and `embeddings_pending` doesn't count them. Hiding a type deletes its records' `note_vectors`; each

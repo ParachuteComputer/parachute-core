@@ -3,7 +3,8 @@
  * applet-record.ts's advice reads them, so the two never disagree about whether the app honours an applet's `opens`.
  * Pure; imports nothing of the vault's.
  */
-/** One entry of an applet's `opens`: notes with the type, under the folder. */
+/** One entry of an applet's `opens`: notes with the type or a subtype of it, under the folder. The app's own check
+ *  (`claimOf`) knows a subtype only by name (`recipe/soup`) until it asks the vault for the hierarchy. */
 export interface Opens {
   type: string;
   path: string;

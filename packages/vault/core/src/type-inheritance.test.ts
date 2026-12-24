@@ -1,0 +1,107 @@
+/**
+ * The dense corners of type inheritance (schema-defaults.ts, store.ts's unique rule). What a person or an AI sees over
+ * REST and MCP is pinned in contracts/suites/compat/type-inheritance.test.ts.
+ */
+import { beforeEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { SqliteStore } from "./store.js";
+import { generateMcpTools } from "./mcp.js";
+import { fieldsFromRecords } from "./type-declare.js";
+import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
+
+let store: SqliteStore;
+beforeEach(() => { store = new SqliteStore(new Database(":memory:")); });
+
+const str = (more: Record<string, unknown> = {}) => ({ type: "string", ...more }) as any;
+const decider = (tags: string[], field: string) => resolveNoteSchemas(loadSchemaConfig(store.db), { tags }).mergedFields.get(field)?.sourceTag;
+const make = (tags: string[], metadata: Record<string, unknown>) => store.createNote("x", { tags, metadata, skillAuthority: "caller-may" });
+
+describe("whose field decides", () => {
+  it("a subtype comes before every ancestor on the record, at any depth; unrelated types keep the order given", async () => {
+    await store.upsertTagRecord("a", { fields: { f: str(), g: str() } });
+    await store.upsertTagRecord("m", { parent_names: ["a"] });
+    await store.upsertTagRecord("z", { parent_names: ["m"], fields: { f: str({ enum: ["x"] }) } });
+    await store.upsertTagRecord("other", { fields: { g: str({ enum: ["y"] }) } });
+    expect(decider(["a", "m", "z"], "f")).toBe("z");
+    expect(decider(["a", "z"], "f")).toBe("z");
+    expect(decider(["other", "a"], "g")).toBe("other");
+    expect(decider(["a", "other"], "g")).toBe("a");
+  });
+
+  it("types that name each other as parents (rows written before cycles were refused) still resolve", async () => {
+    await store.upsertTagRecord("a", { fields: { f: str() } });
+    await store.upsertTagRecord("b", { parent_names: ["a"], fields: { f: str({ enum: ["x"] }) } });
+    store.db.prepare("UPDATE types SET parents = ? WHERE name = ?").run(JSON.stringify(["b"]), "a");
+    expect(["a", "b"]).toContain(decider(["a", "b"], "f")!);
+  });
+
+  // KNOWN GAP: two unrelated types that declare one field differently. A create follows the order the caller gave and
+  // an edit the alphabet, since a record doesn't keep its types' order. Settling it changes which writes are refused
+  // (core.test.ts pins the create's order), so it waits for a decision; remove `.failing` with the fix.
+  it.failing("unrelated types: the type that decides a create also decides the next edit", async () => {
+    await store.upsertTagRecord("ta", { fields: { st: str({ enum: ["open"] }) } });
+    await store.upsertTagRecord("tb", { fields: { st: str({ enum: ["todo"], strict: true }) } });
+    const tool = (name: string) => generateMcpTools(store).find((t) => t.name === name)!;
+    await expect(tool("create-note").execute({ content: "x", tags: ["tb", "ta"], metadata: { st: "open" } })).rejects.toThrow(/schema_validation/);
+    const n = await tool("create-note").execute({ content: "x", tags: ["tb", "ta"], metadata: { st: "todo" } }) as any;
+    await expect(tool("update-note").execute({ id: n.id, metadata: { st: "open" }, force: true })).rejects.toThrow(/schema_validation/);
+  });
+});
+
+describe("a new subtype's fields from its records", () => {
+  it("leaves out what any ancestor declares, `_default` included", async () => {
+    await store.upsertTagRecord("_default", { fields: { lang: str({ enum: ["en"], strict: true }) } });
+    await store.upsertTagRecord("person", { fields: { relation: str({ enum: ["friend"], strict: true }) } });
+    await store.upsertTagRecord("contact", { parent_names: ["person"] });
+    await store.upsertTagRecord("pal", { parent_names: ["contact"] });
+    await make(["pal"], { relation: "friend", lang: "en", nick: "Bo" });
+    expect(fieldsFromRecords(store.db, "pal")).toEqual({ nick: { type: "string" } });
+  });
+});
+
+describe("unique across subtypes", () => {
+  beforeEach(async () => {
+    await store.upsertTagRecord("person", { fields: { email: str({ unique: true }) } });
+    await store.upsertTagRecord("contact", { parent_names: ["person"] });
+  });
+
+  it("reaches grandchildren, not a subtype that declares the field without it, nor what lies beneath that one", async () => {
+    await store.upsertTagRecord("pal", { parent_names: ["contact"] });
+    await store.upsertTagRecord("author", { parent_names: ["person"], fields: { email: str() } });
+    await store.upsertTagRecord("poet", { parent_names: ["author"] });
+    await make(["pal"], { email: "a@x" });
+    await expect(make(["contact"], { email: "a@x" })).rejects.toMatchObject({ error_type: "unique_conflict" });
+    await make(["poet"], { email: "a@x" });
+    await make(["author"], { email: "a@x" });
+    // the poets' shared value takes nothing from the others either
+    await make(["poet"], { email: "b@x" });
+    await make(["contact"], { email: "b@x" });
+  });
+
+  it("gaining the type is a new claim on the value; the refusal doesn't name a parent the record doesn't carry", async () => {
+    await make(["person"], { email: "a@x" });
+    const plain = await make([], { email: "a@x" });
+    const refused = await store.tagNote(plain.id, ["contact"], { skillAuthority: "caller-may" }).catch((e) => e);
+    expect(refused).toMatchObject({ error_type: "unique_conflict" });
+    expect(refused.message).not.toContain("person");
+  });
+});
+
+describe("defaults", () => {
+  it("nearest ancestor first; none from `_default`, which every record would take", async () => {
+    await store.upsertTagRecord("_default", { fields: { lang: str({ default: "en" }) } });
+    await store.upsertTagRecord("person", { fields: { status: str({ default: "active" }), kind: str({ default: "human" }) } });
+    await store.upsertTagRecord("contact", { parent_names: ["person"], fields: { status: str({ default: "near" }) } });
+    await store.upsertTagRecord("pal", { parent_names: ["contact"] });
+    const create = generateMcpTools(store).find((t) => t.name === "create-note")!;
+    const n = await create.execute({ content: "x", tags: ["pal"] }) as any;
+    expect(n.metadata).toEqual({ status: "near", kind: "human" });
+  });
+
+  it("a built-in type's own default (a view's layout) isn't written into its record", async () => {
+    const create = generateMcpTools(store, { maySkills: true }).find((t) => t.name === "create-note")!;
+    const n = await create.execute({ content: "{}", path: "Views/Board", types: ["parachute/view"], metadata: { contract: 1, name: "Board", query: {} } }) as any;
+    expect(n.types ?? n.tags).toEqual(["parachute/view"]);
+    expect(n.metadata).not.toHaveProperty("layout");
+  });
+});

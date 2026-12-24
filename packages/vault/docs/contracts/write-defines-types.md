@@ -36,7 +36,8 @@ types that single connection created):
 2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, a `default`,
    or `indexed` where no other type already indexes that field) is allowed only on a type nobody defined yet or the
    caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
-   names as a parent. A parent passes its fields down, so naming a parent (or a parent's parent) with a `required`,
+   names as a parent. A parent passes its fields down, their rules, `unique` and `default` included
+   (tag-data-model.md, "Schema inheritance"), so naming a parent (or a parent's parent) with a `required`,
    `strict` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
    `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
    another type names as its parent. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an
@@ -102,7 +103,9 @@ When a write names `types` (`create-record`, `update-record`, the old tools with
 each kind read off the values: text, number, date (`YYYY-MM-DD` or an ISO time) or yes/no. Nothing else is guessed:
 no `enum` (a status list is the AI's or the person's to declare), no required, strict or index, no lists or objects.
 A field whose records disagree (`5` and `"4 stars"`) is left undeclared; where another type already declares the
-field, its kind (and index) is followed if the values fit it, else the field is left out. The `_` names, the skill
+field, its kind (and index) is followed if the values fit it, else the field is left out. A field the type inherits
+(from a parent at any depth, or `_default`) is already declared and is left out too: a bare kind on the subtype would
+override the parent's `enum`, `strict` and `required`. The `_` names, the skill
 type and the names the app keeps are never declared this way. The MCP reply says what was declared, on each record
 carrying the type: a `fields_declared` warning `{type, fields: {name: kind}, message}`. A write never fails for this:
 a declaration the vault refuses is skipped.

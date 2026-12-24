@@ -12,7 +12,7 @@ import { normalizePath } from "./paths.js";
 import { ULID_REGEX } from "./ulid.js";
 import { countNoteVersions } from "./history.js";
 import { QueryError } from "./query-operators.js";
-import { TAG_EXPAND_MODES, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
+import { TAG_EXPAND_MODES, getTagDescendants, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
 import {
   collectUnknownTagWarnings,
   emptySearchWarning,
@@ -996,7 +996,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           ? []
           : openingApplets(noteOps.queryNotes(db, { tags: [APPLET_TAG], expand: "exact", limit: MAX_APPLETS_READ }).filter((a) => !ambiguityVisible || ambiguityVisible(a.id)));
       }
-      return linksFor(app, seen, applets ?? []);
+      return linksFor(app, seen, applets ?? [], (type) => getTagDescendants(store.getTagHierarchy(), type));
     };
   };
   const linkScope = linkVisible ? (opts?.linkScope ?? opts?.writeContext?.via ?? "narrow") : null;
@@ -4410,13 +4410,24 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
  * explicitly. Don't add a defaults path that could inject a violating value
  * without re-gating.
  */
-/** The defaults `applySchemaDefaults` would offer for these tags (first tag declaring a field wins). */
+/**
+ * The defaults `applySchemaDefaults` would offer for these tags. The declaration that decides a field (schema-defaults.ts,
+ * a parent's included) gives its default first; a field it has none for takes the first the tags themselves declare.
+ * A parent's default whose field a subtype declares again isn't offered: the subtype's own list may not take it.
+ * `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults (builtin-types.ts)
+ * are for their readers: they are never written into a record.
+ */
 export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
-  const schemas = tagSchemaOps.getTagSchemaMap(db);
+  const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
+  for (const [field, { spec, sourceTag }] of resolveNoteSchemas(schemas, { tags }).mergedFields) {
+    if (sourceTag === "_default" || isBuiltinTypeName(sourceTag)) continue;
+    const value = defaultForField(spec);
+    if (value !== undefined) defaults[field] = value;
+  }
   for (const tag of tags) {
-    const fields = schemas[tag]?.fields;
-    if (!fields) continue;
+    const fields = schemas.tagToFields.get(tag);
+    if (!fields || isBuiltinTypeName(tag)) continue;
     for (const [field, fieldSchema] of Object.entries(fields)) {
       if (field in defaults) continue;
       const value = defaultForField(fieldSchema);
@@ -4433,20 +4444,7 @@ export async function applySchemaDefaults(
   tags: string[],
   skillAuthority: SkillAuthority,
 ): Promise<string[]> {
-  const schemas = tagSchemaOps.getTagSchemaMap(db);
-  if (Object.keys(schemas).length === 0) return [];
-
-  const defaults: Record<string, unknown> = {};
-  for (const tag of tags) {
-    const schema = schemas[tag];
-    if (!schema?.fields) continue;
-    for (const [field, fieldSchema] of Object.entries(schema.fields)) {
-      if (field in defaults) continue; // first tag that declares a REAL default wins
-      const value = defaultForField(fieldSchema);
-      if (value === undefined) continue; // no `default` declared — leave the slot open for a later tag
-      defaults[field] = value;
-    }
-  }
+  const defaults = schemaDefaultsFor(db, tags);
   if (Object.keys(defaults).length === 0) return [];
 
   const mutated: string[] = [];

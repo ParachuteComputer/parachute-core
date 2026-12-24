@@ -12,7 +12,8 @@
  * change a kind (type-write.ts `KIND_FIX` says how to correct one). A field whose records disagree (5 and "4 stars")
  * is left undeclared, as is one another type declares with a kind these values don't fit; where another type
  * declares the field and the values fit, its kind (and index) is followed, since one field name is one kind of value
- * across the vault.
+ * across the vault. A field the type inherits is already declared, with its parent's rules: it is never declared again
+ * here, since a bare kind on the subtype would override the parent's enum, strict and required.
  *
  * Callers: every write that names `types`, after the write: core mcp.ts (create-note/update-note
  * and so create-record/update-record), the box's REST notes and records, Cloud's REST notes. Not for a tag-scoped
@@ -23,6 +24,7 @@ import { getTypeRecord, listTagSchemas, type TagFieldSchema } from "./tag-schema
 import { hasSkillType } from "./skills.js";
 import { isBuiltinType } from "./builtin-types.js";
 import { reservedType } from "./app-links.js";
+import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
 
 /** How many of the type's records are read (newest first). A new type has one or a few. */
 const SAMPLE = 50;
@@ -107,8 +109,10 @@ export function fieldsFromRecords(db: Database, name: string, writer?: { by: str
     if (s.tag === name) continue;
     for (const [f, spec] of Object.entries(s.fields ?? {})) if (!others.has(f)) others.set(f, spec);
   }
+  const inherited = resolveNoteSchemas(loadSchemaConfig(db), { tags: [name] }).mergedFields;
   const out: Record<string, TagFieldSchema> = {};
   for (const [field, s] of seen) {
+    if (inherited.has(field)) continue; // `name` declares none of its own (declaresFromRecords), so an ancestor does
     if (s.other || s.kinds.size === 0) continue;
     // A date and plain text in one field is text; any other mix is left for the AI or the person.
     const kinds = s.kinds.size === 2 && s.kinds.has("date") && s.kinds.has("string") ? new Set<Kind>(["string"]) : s.kinds;

@@ -66,6 +66,8 @@ import {
   loadSchemaConfig,
   validateNote as runValidateNote,
   resolveNoteSchemas,
+  walkAncestors,
+  uniqueAcross,
   normalizeDateFields,
   type ResolvedSchemas,
   type ValidationStatus,
@@ -852,7 +854,7 @@ export class BunSqliteStore implements Store {
     }
 
     // Shape Rule 2 (§6.2 & §2.5): Unique scalar fields (`slug`, `subject`, or user-declared `unique: true`)
-    const uniqueFieldsToCheck: { typeName: string; field: string }[] = [];
+    const uniqueFieldsToCheck: { typeName: string; field: string; across?: Set<string> }[] = [];
     if (nextBuiltin) {
       for (const [fname, fspec] of Object.entries(nextBuiltin.fields)) {
         if (fspec.unique) uniqueFieldsToCheck.push({ typeName: nextBuiltin.type, field: fname });
@@ -860,25 +862,33 @@ export class BunSqliteStore implements Store {
     }
     const schemaCfg = this.getSchemaConfig();
     // A user type may arrive in `tags` (the note door folds them); only declared types have fields here, so walking
-    // both lists checks every type the record will carry.
-    for (const t of new Set([...params.nextTypes, ...params.nextPlainTags])) {
+    // both lists checks every type the record will carry, and every type those are subtypes of.
+    const carried = new Set([...params.nextTypes, ...params.nextPlainTags]);
+    const walked = new Set<string>();
+    for (const t of carried) walkAncestors(t, schemaCfg, walked, []);
+    for (const t of walked) {
       if (isBuiltinType(t)) continue;
-      const fields = schemaCfg.tagToFields.get(t);
-      if (!fields) continue;
-      for (const [fname, fspec] of Object.entries(fields)) {
-        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: t, field: fname });
+      for (const [fname, fspec] of Object.entries(schemaCfg.tagToFields.get(t) ?? {})) {
+        if (!fspec.unique) continue;
+        const across = uniqueAcross(schemaCfg, this.getTagHierarchy().childrenOf, t, fname);
+        if ([...carried].some((c) => across.has(c))) uniqueFieldsToCheck.push({ typeName: t, field: fname, across });
       }
     }
-    for (const { typeName, field } of uniqueFieldsToCheck) {
+    for (const { typeName, field, across = new Set([typeName]) } of uniqueFieldsToCheck) {
       const val = finalMeta[field];
       if (val === undefined || val === null || val === "") continue;
+      // A record that already held this value under the rule isn't making a duplicate now: one from before the rule
+      // reached its type (subtypes once weren't compared) must not lock the record. Records of the very type
+      // that declares the rule are always compared, as before.
+      const held = existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t));
+      const among = held ? (carried.has(typeName) ? [typeName] : []) : [...across];
+      if (among.length === 0) continue;
       const rows = this.db
         .prepare(
-          `SELECT n.id, n.path, n.extension, n.metadata
-             FROM notes n JOIN record_types rt ON rt.note_id = n.id
-            WHERE rt.type_name = ? AND n.id != ?`,
+          `SELECT n.id, n.path, n.extension, n.metadata FROM notes n
+            WHERE n.id IN (SELECT note_id FROM record_types WHERE type_name IN (SELECT value FROM json_each(?))) AND n.id != ?`,
         )
-        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
+        .all(JSON.stringify(among), params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
       const finalExt = params.nextExtension !== undefined ? params.nextExtension : (params.existing?.extension ?? "md");
       for (const row of rows) {
         if (typeName === "parachute/applet") {
@@ -895,8 +905,9 @@ export class BunSqliteStore implements Store {
           const other = noteOps.getNote(this.db, row.id);
           if (!other || !st.isVisible(other)) continue;
         }
+        // An inherited rule's type isn't named: a scoped key may write the subtype and not know its parent.
         throw new BuiltinRecordError(
-          `Another ${typeName} record already uses ${field}="${String(val)}".`,
+          `Another ${carried.has(typeName) ? `${typeName} ` : ""}record already uses ${field}="${String(val)}".`,
           { error_type: "unique_conflict", status: 409, field },
         );
       }
