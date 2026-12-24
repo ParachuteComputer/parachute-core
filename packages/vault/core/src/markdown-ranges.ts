@@ -1,104 +1,233 @@
 /**
  * Which parts of a Markdown body are code (where `[[words]]` is sample text, not a link) and which are table rows
  * (where a bare `|` ends the cell). Close to CommonMark/GFM, with two deliberate differences, both so a link's row
- * doesn't come and go while someone types: a fence with no close and no end of its quote isn't code yet, and a span of one or two
- * backticks ends on its own line.
+ * doesn't come and go while someone types: a fence that is still open at the end of the body isn't code yet, and a
+ * span of one or two backticks ends on its own line.
  */
 
-/** What may stand before a fence on its line: indent, quote marks, list markers. */
-const FENCE_OPEN = /((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}(?!`)(?![^\n]*`)|~{3,})/y;
-const FENCE_CLOSE = /([ \t>]*)(`{3,}|~{3,})[ \t\r]*(?=\n|$)/y;
-const QUOTE = /[ \t>]*/y;
+/** A block that holds others: a quote, or a list item whose content starts `width` columns in. */
+type Box = { width: number | "quote" };
+/** Deeper nesting than this reads as text (it bounds the work per line). */
+const MAX_DEPTH = 100;
 
-/** How many quote marks a line's prefix holds, and how far it indents after the last one. */
-const place = (prefix: string) => ({
-  depth: prefix.split(">").length - 1,
-  indent: prefix.slice(prefix.lastIndexOf(">") + 1).replace(/\t/g, "    ").length,
-});
+const FENCE = /(`{3,})(?!`)(?![^\n]*`)|(~{3,})/y;
+const HEADING = /#{1,6}(?=[ \t\r\n]|$)/y;
+const RULE = /(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})\r?(?=\n|$)/y;
+/** The line under a heading written over two lines. */
+const UNDERLINE = /(?:=+|-+)[ \t]*\r?(?=\n|$)/y;
+const ITEM = /(?:[-*+]|(\d{1,9})[.)])(?=[ \t\r\n]|$)/y;
+/** Nothing but blank lines, or quote marks waiting for their text, up to the end. */
+const REST_BLANK = /[ \t>\r\n]*$/y;
 
-/** The code spans and fenced blocks of `content`, in order, as `[start, end)` offsets. */
-export function codeRanges(content: string): [number, number][] {
-  const ranges: [number, number][] = [];
-  if (!content.includes("`") && !content.includes("~~~")) return ranges;
-  const n = content.length;
-  const lineEnd = (i: number) => {
-    const e = content.indexOf("\n", i);
-    return e === -1 ? n : e;
-  };
-  // Opening fences that found no close: a later one that is as long and no deeper won't either (no second scan).
-  const unclosed: { mark: string; depth: number; indent: number }[] = [];
-  // Lengths of 3 or more backticks with no later run of that length.
-  const unmatched = new Set<number>();
+const matchAt = (re: RegExp, s: string, at: number) => {
+  re.lastIndex = at;
+  return re.exec(s);
+};
+const lineEnd = (s: string, at: number) => {
+  const e = s.indexOf("\n", at);
+  return e === -1 ? s.length : e;
+};
 
-  const fenceEnd = (at: number): number | null => {
-    FENCE_OPEN.lastIndex = at;
-    const open = FENCE_OPEN.exec(content);
-    if (!open) return null;
-    const mark = open[2]!;
-    const { depth, indent } = place(open[1]!);
-    if (unclosed.some((u) => mark.startsWith(u.mark) && u.depth === depth && indent <= u.indent)) return null;
-    for (let line = lineEnd(at) + 1; line <= n; line = lineEnd(line) + 1) {
-      if (depth > 0 && line < n) {
-        QUOTE.lastIndex = line;
-        if (place(QUOTE.exec(content)![0]).depth < depth) return line - 1; // the quote ended, and the fence with it
-      }
-      FENCE_CLOSE.lastIndex = line;
-      const close = FENCE_CLOSE.exec(content);
-      if (!close || !close[2]!.startsWith(mark)) continue;
-      // A fence shown inside this one (quoted, or indented as code) doesn't close it.
-      const at = place(close[1]!);
-      if (at.depth === depth && at.indent <= indent + 3) return lineEnd(line);
+/** A place in a line: the next character that isn't a space, its column, and the column the open boxes end at. */
+interface Place { pos: number; col: number; base: number }
+
+function skipSpace(s: string, { pos, col, base }: Place): Place {
+  for (; s[pos] === " " || s[pos] === "\t"; pos++) col += s[pos] === "\t" ? 4 - (col % 4) : 1;
+  return { pos, col, base };
+}
+const isBlank = (s: string, { pos }: Place) => pos >= s.length || s[pos] === "\n" || (s[pos] === "\r" && s[pos + 1] === "\n");
+
+/** Past a `>`, and the one space that may follow it. */
+function pastQuote(s: string, { pos, col }: Place): Place {
+  const spaced = s[pos + 1] === " " || s[pos + 1] === "\t";
+  return skipSpace(s, { pos: pos + 1, col: col + 1, base: col + (spaced ? 2 : 1) });
+}
+
+/** How many of `boxes` the line at `at` goes on with, and where its own text starts. */
+function enter(s: string, at: number, boxes: Box[]): Place & { matched: number } {
+  let p = skipSpace(s, { pos: at, col: 0, base: 0 });
+  let matched = 0;
+  for (const { width } of boxes) {
+    if (width === "quote") {
+      if (s[p.pos] !== ">" || p.col - p.base > 3) break;
+      p = pastQuote(s, p);
+    } else if (!isBlank(s, p)) {
+      if (p.col - p.base < width) break;
+      p = { ...p, base: p.base + width };
     }
-    unclosed.push({ mark, depth, indent });
+    matched++;
+  }
+  return { ...p, matched };
+}
+
+/** The fenced and indented code blocks of `s`, in order. An indented block is a range per line. */
+function codeBlocks(s: string): [number, number][] {
+  const ranges: [number, number][] = [];
+  if (!/```|~~~| {4}|\t/.test(s)) return ranges;
+  // After a fence that found no close: the longest closing fence seen for its box and character. A later, longer one
+  // won't find its close either (no second scan).
+  const longest = { "`": new Map<Box | undefined, number>(), "~": new Map<Box | undefined, number>() };
+  let boxes: Box[] = [];
+  let inText = false; // the last line is a paragraph's, so an indented line goes on with it
+  let bare: Box | undefined; // the item the last line opened with nothing beside its marker
+
+  /** The end of the fence `mark` opened on the line ending at `eol`; null when it is still open at the end. */
+  const fenceEnd = (mark: string, eol: number): number | null => {
+    const box = boxes.at(-1);
+    const known = longest[mark[0] as "`" | "~"];
+    if (mark.length > (known.get(box) ?? Infinity)) return null;
+    let seen = 0;
+    for (let line = eol + 1; line < s.length; line = lineEnd(s, line) + 1) {
+      const p = enter(s, line, boxes);
+      if (p.matched < boxes.length) {
+        if (matchAt(REST_BLANK, s, line)) break; // the next line is being typed
+        return line - 1; // the box ended, and the fence with it
+      }
+      if (p.col - p.base > 3 || s[p.pos] !== mark[0]) continue;
+      let end = p.pos;
+      while (s[end] === mark[0]) end++;
+      if (!isBlank(s, skipSpace(s, { pos: end, col: 0, base: 0 }))) continue;
+      if (end - p.pos >= mark.length) return lineEnd(s, line);
+      seen = Math.max(seen, end - p.pos);
+    }
+    known.set(box, seen);
     return null;
   };
-  const runAt = (i: number) => {
-    let e = i;
-    while (content[e] === "`") e++;
-    return e - i;
-  };
 
-  let i = 0;
-  let lineStart = true;
-  let eol = -1; // the end of the line `i` is on, when `eol >= i`
-  while (i < n) {
-    if (lineStart) {
-      lineStart = false;
-      const end = fenceEnd(i);
-      if (end !== null) {
-        ranges.push([i, end]);
-        i = end;
+  for (let line = 0, eol = 0; line < s.length; line = eol + 1) {
+    eol = lineEnd(s, line);
+    const { matched, ...start } = enter(s, line, boxes);
+    let p: Place = start;
+    const all = matched === boxes.length;
+    let open = boxes.slice(0, matched);
+    // A paragraph goes on over a line that leaves its boxes, unless the line starts a block.
+    let goesOn = inText;
+    const wasBare = bare;
+    bare = undefined;
+    let noRule = ""; // characters that make no rule up to the next quote mark (each tried once)
+    for (;;) {
+      if (isBlank(s, p)) {
+        // An item with nothing beside its marker ends at a blank line.
+        if (all && open.length === matched && wasBare && open.at(-1) === wasBare) open = open.slice(0, -1);
+        bare = open.length > matched && open.at(-1)!.width !== "quote" ? open.at(-1) : undefined;
+        boxes = open;
+        inText = false;
+        break;
+      }
+      if (p.col - p.base > 3) {
+        if (goesOn) break;
+        boxes = open;
+        inText = false;
+        ranges.push([line, eol]);
+        break;
+      }
+      if (s[p.pos] === ">" && open.length < MAX_DEPTH) {
+        open = [...open, { width: "quote" }];
+        p = pastQuote(s, p);
+        noRule = "";
+        goesOn = false;
         continue;
       }
-    }
-    const ch = content[i];
-    if (ch === "\n") {
-      lineStart = true;
-      i++;
-    } else if (ch === "\\" && content[i + 1] !== "\n") {
-      i += 2; // an escaped backtick opens nothing
-    } else if (ch === "`") {
-      const run = runAt(i);
-      if (eol < i) eol = lineEnd(i);
-      const stop = run >= 3 ? n : eol;
-      let close = unmatched.has(run) ? -1 : content.indexOf("`", i + run);
-      while (close !== -1 && close < stop) {
-        const len = runAt(close);
-        if (len === run) break;
-        close = content.indexOf("`", close + len);
+      const fence = matchAt(FENCE, s, p.pos);
+      if (fence) {
+        boxes = open;
+        const end = fenceEnd(fence[0], eol);
+        inText = end === null;
+        if (end !== null) ranges.push([line, (eol = end)]);
+        break;
       }
-      if (close !== -1 && close < stop) {
-        ranges.push([i, close + run]);
-        i = close + run;
-      } else {
-        if (run >= 3) unmatched.add(run);
-        i += run;
+      const rule = !noRule.includes(s[p.pos]!) && matchAt(RULE, s, p.pos);
+      if (!rule) noRule += s[p.pos];
+      if (rule || matchAt(HEADING, s, p.pos) || (goesOn && all && matchAt(UNDERLINE, s, p.pos))) {
+        boxes = open;
+        inText = false;
+        break;
       }
-    } else {
-      i++;
+      const item = open.length < MAX_DEPTH ? matchAt(ITEM, s, p.pos) : null;
+      if (item) {
+        const len = item[0].length;
+        let next = skipSpace(s, { pos: p.pos + len, col: p.col + len, base: p.col + len + 1 });
+        const empty = isBlank(s, next);
+        // In the middle of a paragraph only a list that starts at 1, with something in it, is one.
+        if (!(goesOn && all && (empty || (item[1] !== undefined && Number(item[1]) !== 1)))) {
+          if (!empty && next.col - next.base < 4) next = { ...next, base: next.col };
+          open = [...open, { width: next.base - p.base }];
+          p = next;
+          goesOn = false;
+          continue;
+        }
+      }
+      if (!goesOn) boxes = open;
+      inText = true;
+      break;
     }
   }
   return ranges;
+}
+
+/** The code spans of `s` from `from` to `to` (a stretch between code blocks), added to `ranges`. */
+function codeSpans(s: string, from: number, to: number, ranges: [number, number][]): void {
+  const runAt = (i: number) => {
+    let e = i;
+    while (s[e] === "`") e++;
+    return e - i;
+  };
+  // Lengths of 3 or more backticks with no later run of that length.
+  const unmatched = new Set<number>();
+  let eol = -1; // the end of the line `i` is on, when `eol >= i`
+  for (let i = from; i < to; ) {
+    if (s[i] === "\\" && s[i + 1] !== "\n") {
+      i += 2; // an escaped backtick opens nothing
+      continue;
+    }
+    if (s[i] !== "`") {
+      i++;
+      continue;
+    }
+    const run = runAt(i);
+    if (eol < i) eol = lineEnd(s, i);
+    const stop = run >= 3 ? to : Math.min(eol, to);
+    let close = unmatched.has(run) ? -1 : s.indexOf("`", i + run);
+    while (close !== -1 && close < stop) {
+      const len = runAt(close);
+      if (len === run) break;
+      close = s.indexOf("`", close + len);
+    }
+    if (close !== -1 && close < stop) {
+      ranges.push([i, close + run]);
+      i = close + run;
+    } else {
+      if (run >= 3) unmatched.add(run);
+      i += run;
+    }
+  }
+}
+
+/** The code spans and code blocks of `content`, in order, as `[start, end)` offsets. */
+export function codeRanges(content: string): [number, number][] {
+  const ranges: [number, number][] = [];
+  const ticks = content.includes("`");
+  let last = 0;
+  for (const block of codeBlocks(content)) {
+    if (ticks) codeSpans(content, last, block[0], ranges);
+    ranges.push(block);
+    last = block[1];
+  }
+  if (ticks) codeSpans(content, last, content.length, ranges);
+  return ranges;
+}
+
+/**
+ * Where the words before a link's `|` end, and where its label starts; null with no `|`. An odd run of backslashes
+ * before the pipe escapes it (`[[Target\|label]]`, in a table cell), and the last of them isn't the words'.
+ */
+export function linkPipe(inner: string): { end: number; label: number; escaped: boolean } | null {
+  const pipe = inner.indexOf("|");
+  if (pipe === -1) return null;
+  let slashes = 0;
+  while (inner[pipe - 1 - slashes] === "\\") slashes++;
+  const escaped = slashes % 2 === 1;
+  return { end: escaped ? pipe - 1 : pipe, label: pipe + 1, escaped };
 }
 
 /** `content` with its code blanked to spaces: offsets hold, and nothing in code matches as a link. */
@@ -126,11 +255,10 @@ const OTHER_BLOCK = /^\s*(?:#{1,6}\s|[-*+]\s|\d{1,9}[.)]\s)/;
 export function tableRowTest(content: string): (offset: number) => boolean {
   let read = "";
   let last = 0;
+  const blocks = new Set(codeBlocks(content).map(([start]) => start));
   for (const [start, end] of codeRanges(content)) {
-    // A block reads as a blank line (one whose quote ended at once is a single line); a span is something in its cell.
-    FENCE_OPEN.lastIndex = start;
-    const block = content.slice(start, end).includes("\n") || ((start === 0 || content[start - 1] === "\n") && FENCE_OPEN.test(content));
-    read += content.slice(last, start) + (block ? " " : "x").repeat(end - start);
+    // A block reads as a blank line; a span is something in its cell.
+    read += content.slice(last, start) + (blocks.has(start) ? " " : "x").repeat(end - start);
     last = end;
   }
   const lines = (read + content.slice(last)).split("\n");

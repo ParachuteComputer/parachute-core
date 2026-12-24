@@ -130,6 +130,30 @@ describe("a rename keeps each link's writer", () => {
     }
   });
 
+  test("only a link written with the escaped pipe takes over a `Hidden\\` row, and never the owner's own [[Hidden\\]]", async () => {
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const missing = { state: "missing", target_id: null, scope: "key-a" };
+    const hidden = (id: string) => links(id).find((r) => r.text_key === "hidden");
+    // The narrow key writes [[Hidden]] for the first time, beside an escaped pipe that isn't Hidden's.
+    const a = await store.createNote("[[Hidden\\]]", { path: "A", tags: ["mine"], ...own });
+    await store.updateNote(a.id, { content: "[[Hidden\\]] [[Hidden]] | [[Other\\|label]] |", ...narrow });
+    expect(hidden(a.id)).toMatchObject(missing);
+    // The same, in place of the owner's words.
+    const b = await store.createNote("[[Hidden\\]]", { path: "B", tags: ["mine"], ...own });
+    await store.updateNote(b.id, { content: "[[Hidden]] | [[Other\\|label]] |", ...narrow });
+    expect(hidden(b.id)).toMatchObject(missing);
+    // The escaped pipe is Hidden's, but the owner's row is for the words [[Hidden\]], which had no label.
+    for (const content of ["[[Hidden\\]] | [[Hidden\\|x]] |", "| [[Hidden\\|x]] |"]) {
+      const c = await store.createNote("[[Hidden\\]]", { tags: ["mine"], ...own });
+      await store.updateNote(c.id, { content, ...narrow });
+      expect(hidden(c.id)).toMatchObject(missing);
+    }
+    // Two backslashes are one of the words' own, before a plain pipe.
+    const d = await store.createNote("[[Hidden\\\\|x]]", { path: "D", tags: ["mine"], ...own });
+    await store.updateNote(d.id, { content: "| [[Hidden\\|x]] |", ...narrow });
+    expect(hidden(d.id)).toMatchObject(missing);
+  });
+
   test("a delete or an export from before the pipe was read keeps the key's scope when it comes back", async () => {
     await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
     const text = "| [[Hidden\\|x]] |";
@@ -283,6 +307,16 @@ describe("links.point", () => {
     expect(await body(src.id)).toBe(text.replace("[[foo bar]]", `[[Things/Target${inTable ? "\\" : ""}|foo bar]]`));
   });
 
+  test.each(["x]] [[Hidden", "a|b", "C# notes", "a[1]", "tick`s"])("a record whose path %p can't be written in a link isn't pointed at", async (path) => {
+    await store.createNote("t", { path, ...own });
+    for (const text of ["see [[foo bar]]", "| [[foo bar]] | baz |"]) {
+      const src = await store.createNote(text, { ...own });
+      const plan = await edit(src.id, { point: [{ words: "foo bar", target: path }] });
+      expect(await body(src.id)).toBe(text);
+      expect(plan.unpointed).toEqual([{ words: "foo bar", target: path, reason: "target_not_writable" }]);
+    }
+  });
+
   test("a sample in code is left alone, and words only there are not found", async () => {
     const src = await store.createNote("`[[foo bar]]` [[foo bar]]", { path: "S", ...own });
     await edit(src.id, point);
@@ -311,6 +345,17 @@ describe("links.remove leaves code alone", () => {
     ["a tilde fence", "~~~\n[[Target|x]]\n~~~"],
     ["a fence showing a quoted fence", "```\n> ```\n[[Target]]\n> ```\n```"],
     ["a fence showing an indented one", "```\n    ```\n[[Target]]\n```"],
+    ["a fence with a close shown indented in it", "   ```\n      ```\n[[Target]]\n   ```"],
+    ["an indented block", "text\n\n    [[Target]]\n\n\t[[Target]]"],
+    ["an indented block after a heading", "# H\n    [[Target]]"],
+    ["an indented block in a list", "- a\n\n      [[Target]]"],
+    ["an indented block in a quote", ">     [[Target]]"],
+    ["an indented block after a list", "- a\n\nb\n\n    [[Target]]"],
+    ["an indented block after one in a quote", "1. a\n>     # h\n    [[Target]]"],
+    ["an indented block after a rule in a quote in a list", "- > ---\n      [[Target]]"],
+    ["an indented block after a heading over two lines", "h\n-\n    [[Target]]"],
+    ["an indented block after an empty item", "- \n\n    [[Target]]"],
+    ["a fence in a list whose item ends", "- ```\n  [[Target]]\n\nb"],
     ["a fence in a list", "- a\n  ```\n  [[Target]]\n  ```"],
     ["a fence in a quote", "> ~~~\n> ![[Target]]\n> ~~~"],
   ])("%s", async (_name, code) => {
@@ -328,6 +373,15 @@ describe("links.remove leaves code alone", () => {
       ["\\`[[Target]]\\`", "\\`Target\\`"],
       ["> ~~~\n> a\n\n[[Target]]\n\n> ~~~\n> b\n> ~~~", "> ~~~\n> a\n\nTarget\n\n> ~~~\n> b\n> ~~~"],
       ["> ```\n> [[Target]]\n", "> ```\n> Target\n"],
+      // Indented, and still text: a paragraph going on, or the content of a list item.
+      ["a\n    [[Target]]", "a\n    Target"],
+      ["> a\n    [[Target]]", "> a\n    Target"],
+      ["- a\n\n    [[Target]]", "- a\n\n    Target"],
+      ["1. a\n2. b\n\n   - c\n\n      [[Target]]", "1. a\n2. b\n\n   - c\n\n      Target"],
+      ["- a\n\t- b\n\n\t\t[[Target]]", "- a\n\t- b\n\n\t\tTarget"],
+      ["- a\n    - [[Target]]", "- a\n    - Target"],
+      ["- \n  a\n\n    [[Target]]", "- \n  a\n\n    Target"],
+      ["> ```\n> [[Target]]\n\n", "> ```\n> Target\n\n"],
       ["one ` alone\n[[Target]] and ` again", "one ` alone\nTarget and ` again"],
       ["``` never closed\n[[Target]]", "``` never closed\nTarget"],
       ["`` a ` [[Target]] ` b", "`` a ` [[Target]] ` b"],
@@ -353,6 +407,8 @@ test("long bodies are read in linear time: unclosed fences, many spans on one li
   const t0 = performance.now();
   parseWikilinks("```a\n~~~~\n".repeat(20_000) + "` `` ``` [[X]]");
   parseWikilinks("`a` ".repeat(200_000));
+  parseWikilinks("- ".repeat(100_000) + "x\n" + "> ".repeat(100_000) + "\n    a".repeat(50_000));
+  parseWikilinks("> ```\n\n".repeat(50_000));
   planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "[[w]] | b\n".repeat(50_000));
   expect(performance.now() - t0).toBeLessThan(6_000);
 });

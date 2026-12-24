@@ -14,7 +14,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
-import { readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
+import { parseWikilinks, readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { blankCode, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
@@ -40,8 +40,11 @@ export interface LinkEditPlan {
   editMetadata: (metadata: Record<string, unknown> | null | undefined) => Record<string, unknown> | undefined;
   /** Rows to delete once the record's own update has landed (direct rows; body and field rows go with their text). */
   rows: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">[];
-  /** Words `links.point` couldn't place: not in the body as `[[words]]`, or the target isn't one record the writer sees. */
-  unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" }[];
+  /**
+   * Words `links.point` couldn't place: not in the body as `[[words]]`, the target isn't one record the writer sees, or
+   * its path can't be written in a link.
+   */
+  unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" | "target_not_writable" }[];
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -64,6 +67,16 @@ function replaceLinks(content: string, re: RegExp, to: (part: (group: number) =>
     last = m.index + m[0].length;
   }
   return out + content.slice(last);
+}
+
+/**
+ * Whether `[[path|words]]` reads back as one link to `path`. A path is any text its writer chose: one holding `]]`,
+ * `|`, `#` or a backtick would end the link, the cell or the name early, and could write another link.
+ */
+function isWritable(path: string): boolean {
+  const raw = `[[${path}|x]]`;
+  const read = parseWikilinks(raw);
+  return !path.includes("`") && read.length === 1 && read[0]!.raw === raw && read[0]!.target === path && read[0]!.display === "x";
 }
 
 /** A field value's words, as the field sync keyed them: the brackets and display of `[[x|y]]` are not the words. */
@@ -117,6 +130,10 @@ export function planLinkEdits(
     const path = targetId ? (db.prepare("SELECT path FROM notes WHERE id = ?").get(targetId) as { path: string | null } | null)?.path : null;
     if (!targetId) {
       unpointed.push({ words, target: p.target, reason: "target_not_found" });
+      continue;
+    }
+    if (!isWritable(path ?? targetId)) {
+      unpointed.push({ words, target: p.target, reason: "target_not_writable" });
       continue;
     }
     // Only plain `[[words]]` (or `[[words#part]]`) is pointed; a link that already says where it goes keeps it.
@@ -244,6 +261,8 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     code: "link_not_pointed",
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
+      : u.reason === "target_not_writable"
+      ? `links.point: the path of "${u.target}" has characters a [[link]] can't hold (such as [ ] | # or a backtick), so [[${u.words}]] was left as it was. Rename that record first.`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;

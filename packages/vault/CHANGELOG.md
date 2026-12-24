@@ -18,9 +18,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `renameTag` resyncs the link rows of every body it rewrites; `[[_tags/old\|label]]` in a table is rewritten too.
 - `links.point` writes `[[path\|words]]` in a table row. The parser, the rename rewrite and `expand_links` read `\|` as
   the pipe, so the target has no trailing backslash. Links already written that way bind when their record is next saved.
+- `links.point` at a record whose path a link can't hold (`]]`, `|`, `#`, a backtick) leaves the words as they were and
+  answers with the `link_not_pointed` warning. Before, the path was written as it was and could write another link.
 - `links.remove` and `links.point` skip code. One scanner (`core/src/markdown-ranges.ts`) now says what is code for them,
   the link parser and `expand_links`: also `~~~` fences and spans of several backticks; an escaped backtick opens
-  nothing. A link row whose `[[words]]` turn out to be in code goes when that body is next saved.
+  nothing. Fences and indented blocks (four spaces) follow CommonMark, in quotes and list items too: a fence closes only
+  at a fence in the same quote or item, indented at most three spaces. A link row whose `[[words]]` turn out to be in code goes when that body is next saved.
 
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,

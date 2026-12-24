@@ -4,9 +4,10 @@
 //    renamed (D1: the row keeps its writer's scope);
 //  - `[[_tags/old]]` still points at its record after the tag is renamed;
 //  - `links.point` in a table row escapes the pipe, so the row keeps its cells, and the link holds;
+//  - `links.point` at a record whose path would end the link early (`]]`) writes nothing;
 //  - `links.remove` and `links.point` leave sample links in code as they are.
 // Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope",
-// "tag-rename-leaves-link-rows", "point-breaks-table" and "remove-edits-code" put the bugs back.
+// "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link" and "remove-edits-code" put the bugs back.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, rest, runId, services } from "../lib.ts";
 import { note } from "./_lib.ts";
@@ -71,10 +72,22 @@ describe("links whose words the vault rewrites", () => {
     expect(await targets(only)).toEqual([target]);
   });
 
+  test("links.point at a record whose path holds `]]` writes no second link: the text stays, with a warning", async () => {
+    const other = await note(`${R}/i/other`, "o", []);
+    const path = `${R}/i/x]] [[${R}/i/other`;
+    const target = await note(path, "t", []);
+    const src = await note(`${R}/i/src`, "[[foo bar]]", []);
+    const r = await op.patch(`/notes/${enc(src)}`, { force: true, links: { point: [{ words: "foo bar", target }] } });
+    expect(r.status).toBe(200);
+    expect(JSON.stringify(r.body.warnings)).toContain("link_not_pointed");
+    expect(await content(src)).toBe("[[foo bar]]");
+    expect(await targets(src)).not.toContain(other);
+  });
+
   test("links.remove takes the real link and leaves samples in code", async () => {
     const T = `${R}/r/target`;
     await note(T, "t", []);
-    const code = `\`[[${T}]]\` \`\`a \` [[${T}]]\`\`\n\n\`\`\`\n[[${T}]]\n\`\`\`\n\n~~~\n[[${T}|x]]\n~~~\n`;
+    const code = `\`[[${T}]]\` \`\`a \` [[${T}]]\`\`\n\n\`\`\`\n[[${T}]]\n\`\`\`\n\n~~~\n[[${T}|x]]\n~~~\n\n    [[${T}]]\n`;
     const src = await note(`${R}/r/src`, `[[${T}|real]] ${code}`, []);
     await patch(src, { links: { remove: [{ target: T }] } });
     expect(await content(src)).toBe(`real ${code}`);

@@ -5,7 +5,7 @@ import { chunkForInClause } from "./sql-in.js";
 import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
-import { blankCode } from "./markdown-ranges.js";
+import { blankCode, linkPipe } from "./markdown-ranges.js";
 import { carryEscapedPipeRows, currentWords } from "./link-rewrites.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
@@ -55,15 +55,9 @@ export function parseWikilinks(content: string): ParsedWikilink[] {
     const inner = match[2]!;
 
     // Split on | for display text: [[target|display]]
-    const pipeIdx = inner.indexOf("|");
-    let targetPart: string;
-    let display: string | undefined;
-    if (pipeIdx !== -1) {
-      targetPart = inner.slice(0, inner[pipeIdx - 1] === "\\" ? pipeIdx - 1 : pipeIdx); // `\|`: a table cell's pipe
-      display = inner.slice(pipeIdx + 1);
-    } else {
-      targetPart = inner;
-    }
+    const pipe = linkPipe(inner);
+    const targetPart = pipe ? inner.slice(0, pipe.end) : inner;
+    const display = pipe ? inner.slice(pipe.label) : undefined;
 
     // Split on # for anchor: [[target#heading]] or [[target#^block-id]]
     let target: string;
@@ -196,9 +190,9 @@ export function rewriteWikilinkTargets(
     // `parseWikilinks` splits, for every ordering of the two.
     let boundary = inner.length;
     const hashIdx = inner.indexOf("#");
-    const pipeIdx = inner.indexOf("|");
+    const pipe = linkPipe(inner);
     if (hashIdx !== -1) boundary = Math.min(boundary, hashIdx);
-    if (pipeIdx !== -1) boundary = Math.min(boundary, inner[pipeIdx - 1] === "\\" ? pipeIdx - 1 : pipeIdx);
+    if (pipe) boundary = Math.min(boundary, pipe.end);
     const targetPart = inner.slice(0, boundary);
     const target = targetPart.trim();
     if (!target) continue;
@@ -786,7 +780,7 @@ export function syncWikilinks(
     if (ext.embed) derived.embed = true;
     desired.set(`${WIKILINK_REL}\u0000${linkTextKey(ext.uri, true)}`, { relationship: WIKILINK_REL, written: ext.uri, external: true, derived });
   }
-  carryEscapedPipeRows(db, noteId, content);
+  carryEscapedPipeRows(db, noteId, content, !!visible);
   const writer = { visible, scope: visible ? scope ?? null : null };
   const { added, removed, rows } = syncRows(db, noteId, "body", desired, writer, () => true);
   const unresolved: string[] = [];
