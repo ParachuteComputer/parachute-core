@@ -20,6 +20,10 @@
  * a type's history cap (`max_versions`, which deletes old versions; so a record's types can't be changed to lower the
  * cap it follows either: store.ts `assertTypeChangeKeepsHistory`), vault delete, and `erase_history`.
  *
+ * So does an app's or a shared type, any name with a dot in its first part (`dev.example.app/thing`, type-names.ts):
+ * making, changing, renaming, merging or deleting one, and putting a type under one (Aaron, 2026-12-24). The same for
+ * a type a grant in force names is the tag-change guard's (tag-change-guard.ts), which knows who holds what.
+ *
  * One rule for both doors: MCP `manage-types` (mcp-surface.ts) and REST `/api/types/*`, the record door's
  * (src/routing.ts, src/routes.ts). REST's `/api/tags/*` stays admin (Prism's compat suite pins it).
  *
@@ -31,6 +35,7 @@ import { getPlainTag, getTagRecord, getTypeRecord, listTagSchemas, VALID_FIELD_T
 import { DEFAULT_TAG_NAME, getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { hasSkillType, isSkillTypeName, skillTypeNames } from "./skills.js";
 import { reservedType } from "./app-links.js";
+import { hasDottedRoot } from "./type-names.js";
 import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-types.js";
 import { chunkForInClause } from "./sql-in.js";
 import { historyCapOf } from "./history.js";
@@ -313,6 +318,11 @@ function reservedName(name: string): boolean {
   return isBuiltinType(stripTagHash(name)) || isReservedParachuteName(name) || reservedType(n) || n === "guide" || n.startsWith("guide/");
 }
 
+const APPS_OWN = "an app's or a shared type (its name starts with a domain)";
+const isType = (db: Database, name: string): boolean => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(name);
+/** A type whose first part has a dot. A plain tag with such a name (`node.js`) is a label like any other. */
+const dottedType = (db: Database, name: string): boolean => hasDottedRoot(name) && isType(db, name);
+
 /**
  * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict
  * or has a default, or a history cap (it deletes their old versions, and only admin sets one). Walks `parent_names` as
@@ -394,7 +404,9 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   // below, which would otherwise let write define one, binding fields and all. A defined one takes a plain new field
   // (below), as the contract says.
   if (reservedName(name) && typeIsUndefined(db, name)) return needs(`Defining "${name}", a type the vault keeps for itself,`);
+  if (hasDottedRoot(name)) return needs(`Making or changing "${name}", ${APPS_OWN},`);
   if (Array.isArray(change.parent_names)) {
+    const under = new Set(getTypeRecord(db, name)?.parent_names ?? []);
     for (const rawParent of change.parent_names) {
       if (typeof rawParent !== "string") return malformed("parent_names must be an array of tag name strings.");
       const p = stripTagHash(rawParent);
@@ -402,6 +414,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
       if (p === DEFAULT_TAG_NAME || p.startsWith("_")) return needs(`Setting "${p}" as a parent`);
       if (hasSkillType([p]) || isSkillTypeName(db, p)) return needs(`Setting "${p}", a skill type, as a parent`);
       if (reservedName(p)) return needs(`Setting "${p}", a name the vault keeps for itself, as a parent`);
+      if (hasDottedRoot(p) && !under.has(p)) return needs(`Setting "${p}", ${APPS_OWN}, as a parent`);
     }
   }
   // Fields write may never declare: `published` (a default of true would publish the person's later records) and `_`
@@ -558,6 +571,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   return bindingProblem(Object.fromEntries(Object.entries(incoming).filter(([f]) => !Object.hasOwn(existing, f))));
 }
 
+/** Why a write-only caller may not promote the plain tag `rawName` to a type, or null when it may (Schema 34 §2.2). */
+export function writePromoteProblem(rawName: unknown, scoped: boolean): TypeRefusal | null {
+  if (scoped) return { message: "Promoting a tag to a type is vault-wide: a tag-scoped key can't.", needsAdmin: true };
+  if (typeof rawName !== "string" || !hasDottedRoot(rawName)) return null;
+  return { message: `Making "${stripTagHash(rawName)}", ${APPS_OWN}, needs admin. ${WRITE_MAY}`, needsAdmin: true };
+}
+
 /**
  * Why a write-only caller may not rename `oldName` → `newName`, or null when it may (T-581).
  * Note: scope/private/published fence checks run in the door's tag-change guard (never bypassed by `force` for write).
@@ -595,6 +615,7 @@ export function writeRenameProblem(
     for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
   }
   for (const { src, dst } of moves) {
+    if (isType(db, src) && (hasDottedRoot(src) || hasDottedRoot(dst))) return needs(`Renaming "${src}" to "${dst}" (${APPS_OWN})`);
     if (!namedAsParent(db, dst)) continue;
     const binds = bindingUp(db, [src]);
     if (binds) {
@@ -635,6 +656,10 @@ export function writeMergeProblem(
     if (hasSkillType([n]) || isSkillTypeName(db, n)) return needs(`Merging a skill type ("${n}")`);
     if (reservedName(n)) return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
+  // As mergeTags does it: with a type on either side, the target is one from then on.
+  const named = sources.filter((s): s is string => typeof s === "string").flatMap((s) => [s, stripTagHash(s)]);
+  const apps = named.find((n) => dottedType(db, n)) ?? (hasDottedRoot(target) && [target, stripTagHash(target), ...named].some((n) => isType(db, n)) ? target : undefined);
+  if (apps !== undefined) return needs(`Merging "${stripTagHash(apps)}", ${APPS_OWN},`);
   // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
   const binds = bindingUp(db, [target, stripTagHash(target)]);
   if (binds) {
@@ -696,6 +721,7 @@ export function writeDeleteProblem(
   if (hasSkillType([name]) || isSkillTypeName(db, name)) return needs(`Deleting "${name}", a skill type,`);
   if (reservedName(name) || (rawTag !== name && reservedName(rawTag))) return needs(`Deleting "${name}", a type the vault keeps for itself,`);
   const namesToCheck = rawTag === name ? [name] : [name, rawTag];
+  if (namesToCheck.some((n) => dottedType(db, n))) return needs(`Deleting "${name}", ${APPS_OWN},`);
   const placeholders = namesToCheck.map(() => "?").join(", ");
   const recordCount = (
     db.prepare(`SELECT COUNT(DISTINCT note_id) as c FROM record_names WHERE name IN (${placeholders})`).get(...namesToCheck) as { c: number }
@@ -735,6 +761,7 @@ export function writeMigrateProblem(
   const skills = skillTypeNames(db);
   if (hasSkillType([name]) || skills.has(name.toLowerCase())) return needs(`Migrating fields on "${name}", a skill type,`);
   if (reservedName(name)) return needs(`Migrating fields on "${name}", a type the vault keeps for itself,`);
+  if (dottedType(db, name)) return needs(`Migrating fields on "${name}", ${APPS_OWN},`);
   const descendants = Array.from(getTagDescendants(loadTagHierarchy(db), name));
   if (descendants.some((d) => skills.has(d.toLowerCase()))) return needs(`Migrating fields on "${name}", which has a skill subtype,`);
   // Never let write mutate a record carrying a skill tag via migrate (skills are owner instructions), nor one the app

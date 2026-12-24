@@ -54,6 +54,18 @@ describe("core/src/rest/scope.ts host callback", () => {
     }
   });
 
+  test("a root names every tag and type under it by `/`", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (const name of ["dev.example.app/thing", "dev.example.apple/thing", "dev.example.app/secret"]) await store.upsertTagRecord(name, { kind: "type" });
+    const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
+    for (const allowed of [
+      await expandTokenTagScope(store, ["dev.example.app"], host),
+      expandTokenTagScopeNow(store, ["dev.example.app"], host),
+    ]) {
+      expect([...allowed!].sort()).toEqual(["dev.example.app", "dev.example.app/secret", "dev.example.app/thing"]);
+    }
+  });
+
   test("state: invalid fails closed for both async and sync expansion", async () => {
     const store = new SqliteStore(new Database(":memory:"));
     const host: PrivateTagsHost = {

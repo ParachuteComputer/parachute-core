@@ -1,8 +1,9 @@
 /**
  * The app's own rules for an applet's `opens` (T-476), in one place: app-links.ts builds `open_in` from them and
  * applet-record.ts's advice reads them, so the two never disagree about whether the app honours an applet's `opens`.
- * Pure; imports nothing of the vault's.
+ * Pure; of the vault's it imports only how a type is named.
  */
+import { isNamespacedType } from "./type-names.js";
 /** One entry of an applet's `opens`: notes with the type, under the folder. */
 export interface Opens {
   type: string;
@@ -15,6 +16,8 @@ export interface Opens {
 // the vault's own check, applet-record.ts, passes it; the app may still refuse it for a rule that check leaves to
 // the app). A link to such an applet opens it, or its card, without the record: never somewhere else.
 const TYPE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
+/** A personal type, or an app's own or a shared one (`dev.example.app/thing`, at most 128 characters). */
+const openable = (type: string) => (type.length <= 64 && TYPE.test(type)) || isNamespacedType(type);
 const RESERVED_TYPES = ["applet", "view", "capture", "component", "publish"];
 const RESERVED_FOLDERS = [".parachute/", "applets/"];
 export const reservedType = (type: string) => {
@@ -54,7 +57,7 @@ export function opensOf(applet: { metadata?: Record<string, unknown> | null }): 
   for (const e of raw) {
     if (!plainObject(e) || Object.keys(e).some((k) => !["type", "path", "screen"].includes(k))) return [];
     const { type, path, screen } = e;
-    if (typeof type !== "string" || type.length > 64 || !TYPE.test(type) || reservedType(type)) return [];
+    if (typeof type !== "string" || !openable(type) || reservedType(type)) return [];
     if (!folder(path) || RESERVED_FOLDERS.some((f) => path.toLowerCase().startsWith(f))) return [];
     if (!reads.some((r) => path.startsWith(r))) return [];
     if (screen !== undefined && (typeof screen !== "string" || !screens.includes(screen))) return [];

@@ -221,6 +221,19 @@ describe("near_names", () => {
   });
 });
 
+describe("dotted_type_name", () => {
+  it("lists each type with a dot before its first slash, says which are well formed, and leaves plain tags alone", async () => {
+    for (const name of ["dev.example.app/thing", "v1.2", "recipe/v1.2", "recipe"]) await store.upsertTagRecord(name, { kind: "type" });
+    await store.createNote("a", { tags: ["node.js"] });
+    const found = await of("dotted_type_name");
+    expect(found.map((f) => [f.subject, f.severity, f.detail.includes("this isn't one")]).sort()).toEqual([
+      ["dev.example.app/thing", "warning", false],
+      ["v1.2", "warning", true],
+    ]);
+    expect((await of("dotted_type_name", { allowedTags: new Set(["v1.2"]) })).map((f) => f.subject)).toEqual(["v1.2"]);
+  });
+});
+
 describe("doctor remedies use current MCP/record vocabulary (T-592)", () => {
   it("orphaned_indexed_field_declarer points to manage-types prune, mixed_type_indexed_field uses record/fields, history avoids vault.yaml", async () => {
     const { declareField } = await import("./indexed-fields.js");

@@ -13,6 +13,7 @@ import {
   writeMergeProblem,
   writeDeleteProblem,
   writeMigrateProblem,
+  writePromoteProblem,
   stampTypeCreator,
   typeCreator,
 } from "./type-write.js";
@@ -129,6 +130,53 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
     expect(writeMigrateProblem(db, "book", { field: "published", transform: { kind: "to_boolean" } }, me, false)?.needsAdmin).toBe(true);
     expect(writeMigrateProblem(db, "book", { field: "rating", transform: { kind: "remap", map: { a: null } } }, me, false)?.needsAdmin).toBe(true);
     expect(writeMigrateProblem(db, "parachute/skill", { field: "priority", transform: { kind: "to_int" } }, me, false)?.needsAdmin).toBe(true);
+  });
+});
+
+describe("an app's own or a shared type (a dot in the first part) is admin's", () => {
+  const app = () => {
+    const db = vault();
+    for (const t of ["dev.example.app/thing", "v1.2"]) db.prepare("INSERT INTO types (name, origin, hidden, created_by, created_via) VALUES (?, 'user', 0, 'u1', 'mcp')").run(t);
+    db.prepare("INSERT INTO types (name, parents, origin, hidden) VALUES ('kept', '[\"dev.example.app/thing\"]', 'user', 0)").run();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('work/x', 'user', 0)").run();
+    for (const t of ["node.js", "nodejs"]) db.prepare("INSERT INTO tags (name) VALUES (?)").run(t);
+    return db;
+  };
+  const refused = (r: { needsAdmin: boolean; message: string } | null) => [r?.needsAdmin, /starts with a domain/.test(r?.message ?? "")];
+  const no = [true, true];
+  const typed = (name: string, change = {}) => writeTypeProblem(app(), name, change, me, false);
+
+  it("make one, change one (its own too), or name one as a new parent", () => {
+    for (const name of ["dev.example.app/new", "#dev.example.app/new", "dev.example.app/thing", "v1.2", "node.js"]) {
+      expect([name, ...refused(typed(name, { kind: "type", description: "x" }))]).toEqual([name, ...no]);
+    }
+    expect(refused(typed("book", { parent_names: ["dev.example.app/thing"] }))).toEqual(no);
+    expect(refused(typed("book", { parent_names: ["dev.example.app/nobody-made-it"] }))).toEqual(no);
+    expect(typed("work/v1.2", { description: "x" })).toBeNull();
+  });
+  it("a type the owner put under one still takes write's changes, with that parent sent again or taken off", () => {
+    expect(typed("kept", { description: "x", parent_names: ["dev.example.app/thing"] })).toBeNull();
+    expect(typed("kept", { parent_names: [] })).toBeNull();
+  });
+  it("rename onto one, away from one, or with one beneath; merge from or into one; delete; migrate; promote", () => {
+    const db = app();
+    for (const [a, b] of [["book", "dev.example.app/book"], ["dev.example.app/thing", "thing"], ["dev.example.app", "mine"], ["work", "dev.work"], ["v1.2", "version"]] as const) {
+      expect([a, b, ...refused(writeRenameProblem(db, a, b, me, false))]).toEqual([a, b, ...no]);
+    }
+    for (const [from, to] of [[["book"], "dev.example.app/thing"], [["book"], "dev.example.app/new"], [["topic"], "v1.2"], [["idle", "v1.2"], "topic"], [["book"], "node.js"]] as const) {
+      expect([from, to, ...refused(writeMergeProblem(db, from, to, me, false))]).toEqual([from, to, ...no]);
+    }
+    expect(refused(writeDeleteProblem(db, "v1.2", me, false))).toEqual(no);
+    expect(refused(writeMigrateProblem(db, "v1.2", { field: "a", transform: { kind: "to_int" } }, me, false))).toEqual(no);
+    expect(refused(writePromoteProblem("node.js", false))).toEqual(no);
+    expect(writePromoteProblem("topic", false)).toBeNull();
+  });
+  it("a plain tag with a dot is a label: write renames, merges and deletes it as before", () => {
+    const db = app();
+    expect(writeRenameProblem(db, "nodejs", "deno.js", me, false)).toBeNull();
+    expect(writeMergeProblem(db, ["nodejs"], "node.js", me, false)).toBeNull();
+    expect(writeMergeProblem(db, ["node.js"], "book", me, false)).toBeNull();
+    expect(writeDeleteProblem(db, "node.js", me, false)).toBeNull();
   });
 });
 

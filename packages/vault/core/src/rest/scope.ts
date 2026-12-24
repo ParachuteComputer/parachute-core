@@ -147,6 +147,7 @@ export async function expandTokenTagScope(
     aliasedPriv,
     await store.expandTagsWithDescendants(aliasedScoped),
     aliasedPriv.length > 0 ? await store.expandTagsWithDescendants(aliasedPriv) : new Set(),
+    store.getTagHierarchy().allTags,
   );
 }
 
@@ -168,7 +169,7 @@ export function expandTokenTagScopeNow(
     for (const t of tags) for (const x of getTagExpansion(hierarchy, t, "subtypes")) out.add(x);
     return out;
   };
-  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv));
+  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv), hierarchy.allTags);
 }
 
 function deniedScope(): TagScopeSet {
@@ -177,8 +178,11 @@ function deniedScope(): TagScopeSet {
   return denied;
 }
 
-function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>): TagScopeSet {
+function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>, known: ReadonlySet<string>): TagScopeSet {
   const out = new TagScopeSet(expanded);
+  // Records of `recipe/soup` or `dev.example.app/thing` are in scope for `recipe` or `dev.example.app` by their first
+  // part alone (`noteWithinTagScope`), so those names are too: the type list and one type's fields name them.
+  for (const t of known) if (scoped_tags.includes(t.split("/")[0]!)) out.add(t);
   out.scopedRoots = [...scoped_tags];
   if (priv.length > 0) {
     // Exempt = covered by the token itself: in the expanded allowlist, or

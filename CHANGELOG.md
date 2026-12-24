@@ -6,6 +6,21 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: types named by a domain, and an easier setup for apps' types (no schema change)
+
+- **A type may be named `<authority>/<name>`, a domain reversed and then a name** (`dev.example.app/thing`,
+  `computer.parachute/contact`): an app's own type or a shared one. Your own types stay plain (`person`, `task`).
+- **Only an admin key may make or change such a type**, or put a type under one, merge into one or rename onto one. An
+  app or AI with write access could until now. It may still add and change records of these types.
+- **If you have a type with a dot in its first part** (`v1.2`), it is still yours and works as before; changing the type
+  now takes an admin key. `doctor` lists each one.
+- A key held to `dev.example.app` (or `recipe`) now also lists the types named under it and reads their fields, not only
+  their records.
+- An applet may open such a type (`opens`).
+- **`@openparachute/connect/schema`**: `suggested_parent` offers to put a new type under one you have, or on its own; a
+  field whose name another type uses for something else is left out and said, where before the whole type was refused;
+  `unique` and defaults are reported.
+
 ## Unreleased: backups can be encrypted with one setting (no schema change)
 
 - **`backup.encrypt_to: <age public key>`** (env `PARACHUTE_BACKUP_ENCRYPT_TO`) encrypts every backup from then on:

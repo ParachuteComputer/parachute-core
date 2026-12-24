@@ -26,6 +26,7 @@ import {
   writeDeleteProblem,
   writeMergeProblem,
   writeMigrateProblem,
+  writePromoteProblem,
   writeRenameProblem,
   writeTypeProblem,
   type TypeChange,
@@ -157,6 +158,10 @@ export async function handleTags(
       return json({ error: "Forbidden", error_type: "insufficient_scope", message: "A member of a shared vault cannot promote tags to types." }, 403);
     }
     if (tagScope.allowed) return tagScopeForbidden(tagScope.raw ?? []);
+    if (writeCtx.typeWriteOnly) {
+      const problem = writePromoteProblem(pName, false);
+      if (problem) return typeWriteRefusal(problem);
+    }
     try {
       const res = await store.promoteTagToType(pName, { actor: writeCtx.actor, via: writeCtx.via });
       return json(res);
