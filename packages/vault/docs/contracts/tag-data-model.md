@@ -118,7 +118,7 @@ Schema inheritance is real: a tag's effective field map is its own `fields` ∪ 
 
 For a note carrying tags `[A, B, ...]`, the resolver visits, in order:
 
-1. Each note tag, then its `parent_names` (depth-first, declaration order), cycle-protected via a visited Set. A type on the note comes after its own subtypes on the note, whatever order they were given or read back in: on `["person", "contact"]`, with `contact` under `person`, `contact` decides on create and on edit. Two unrelated types keep the order given: the caller's on a create, alphabetical on an edit, so which of the two decides a field they both declare can change between them (known gap, pinned as failing in `core/src/type-inheritance.test.ts`).
+1. Each note tag, then its `parent_names` (depth-first, declaration order), cycle-protected via a visited Set. A type comes after all its subtypes on the note, whatever order they were given or read back in, also when only another type on the note leads to it: on `["person", "contact"]`, with `contact` under `person`, `contact` decides on create and on edit. Two unrelated types keep the order given: the caller's on a create, alphabetical on an edit, so which of the two decides a field they both declare can change between them (known gap, pinned as failing in `core/src/type-inheritance.test.ts`).
 2. The implicit universal parent `_default` (see below), appended last.
 
 The first specification encountered for any field name wins. Operator-controlled precedence is therefore "first-in-`parent_names`-array wins" — a tag's earlier parents outrank its later parents.
@@ -133,7 +133,7 @@ A subtype that declares a parent's field again replaces the whole declaration, r
 
 **`unique` holds across the family.** A value of a field declared `unique` on a type is taken once among the records of that type and all its subtypes, both ways (`409 unique_conflict`). A subtype that declares the field again without `unique` leaves the family, with what lies only beneath it; one that keeps `unique` stays in. Records that already shared a value when the rule reached them stay editable: only a write that brings a record to a taken value (a create, a changed value, a type given) is refused. Records carrying the very type that declares the rule are always compared, as before.
 
-**`default` passes down.** A subtype's record that lacks the field gets the default of the declaration that decides the field. If that one has no default, a type the record itself carries may still give its own. `_default`'s fields give no defaults and no uniqueness to other types' records.
+**`default` passes down.** A subtype's record that lacks the field gets the default of the declaration that decides the field. If that one has no default, a type the record itself carries may still give its own. A default that a strict rule of the record's types refuses is left out, so filling it can't make the record's next edit fail. `_default`'s fields give no defaults and no uniqueness to other types' records.
 
 **A subtype's records don't redeclare what it inherits.** Fields read off a new type's records (write-defines-types.md) leave out every field an ancestor declares.
 

@@ -5,6 +5,7 @@
 //     (`schema_conflict`).
 //   - `unique` holds across a type and its subtypes; `default` fills a subtype's record.
 //   - Duplicates across subtypes that were there before the rule stay editable: only a write that makes one is refused.
+//   - So `unique` binds records as `strict` does: write access can't put it on a type that holds others' records.
 //   - An applet that opens a type opens its subtypes' records.
 //   - On a record carrying a type and its subtype the subtype's field decides, on create and on edit, whatever the
 //     types' names or order.
@@ -125,6 +126,20 @@ describe("compat/type-inheritance: unique holds across a type and its subtypes",
       expect(e.status, JSON.stringify(e.body)).toBe(200);
     }
     expect((await make([friend], { [email]: "a@example.com" })).status).toBe(409);
+  });
+});
+
+describe("compat/type-inheritance: a write key can't bind others' records with unique", () => {
+  test("neither as a new field, nor through a parent that has one; on a type of its own it may", async () => {
+    const w = rest(s.vaultViaHub, await pass({ level: "write" }));
+    const [client, base] = [runId("client"), runId("base")];
+    const mail = field("mail");
+    await type(client, { description: "The owner's" });
+    expect((await make([client], { [mail]: "a@example.com" })).status).toBe(201);
+    const spec = { fields: { [field("code")]: { type: "string", unique: true } } };
+    expect((await w.put(`/types/${enc(client)}`, spec)).status).toBe(403);
+    expect((await w.put(`/types/${enc(base)}`, spec)).status).toBe(200);
+    expect((await w.put(`/types/${enc(client)}`, { parent_names: [base] })).status).toBe(403);
   });
 });
 

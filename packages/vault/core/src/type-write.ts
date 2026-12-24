@@ -314,8 +314,8 @@ function reservedName(name: string): boolean {
 }
 
 /**
- * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict
- * or has a default, or a history cap (it deletes their old versions, and only admin sets one). Walks `parent_names` as
+ * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict,
+ * unique or has a default, or a history cap (it deletes their old versions, and only admin sets one). Walks `parent_names` as
  * schema-defaults.ts does when a record inherits fields. An inherited index refuses and fills nothing, and adds no
  * index room (the parent's column exists), so it isn't counted.
  */
@@ -330,7 +330,7 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
     const t = getTagRecord(db, p);
     for (const [field, spec] of Object.entries((t?.fields ?? {}) as Record<string, unknown>)) {
       const sp = (spec ?? {}) as Record<string, unknown>;
-      if (sp.required === true || sp.strict === true || sp.default !== undefined) return { tag: p, why: `the field "${field}" of "${p}" is required, strict or has a default` };
+      if (sp.required === true || sp.strict === true || sp.unique === true || sp.default !== undefined) return { tag: p, why: `the field "${field}" of "${p}" is required, strict, unique or has a default` };
     }
     if (t?.max_versions !== undefined) return { tag: p, why: `"${p}" keeps only ${t.max_versions} past version${t.max_versions === 1 ? "" : "s"} of each record` };
     for (const gp of (t?.parent_names ?? []) as string[]) queue.push(stripTagHash(gp));
@@ -428,7 +428,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   const creator = typeCreator(db, name);
   const own = creator !== null && writer !== null && writer.by !== null && writer.via !== null &&
     creator.by === writer.by && (creator.via === writer.via || madeBeforeKeysWereNamed(creator.via, writer.via));
-  // A field binds when it can refuse or fill records already there or to come: required, strict, a default, a new
+  // A field binds when it can refuse or fill records already there or to come: required, strict, unique, a default, a new
   // index. Write may bind only a type it made (or one nobody defined) whose records are all its own, and that no other
   // type names as a parent. Else a promoted tag, or a type the person's records carry, would take the person's records.
   // Never on a type the vault keeps for itself: its records are the app's (T-576).
@@ -437,13 +437,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     if (mayBind) return null;
     for (const [field, spec] of Object.entries(fields)) {
       const sp = (spec ?? {}) as Record<string, unknown>;
-      if (sp.required === true || sp.strict === true || sp.default !== undefined || (sp.indexed === true && !indexedElsewhere(db, name, field))) {
-        return needs(`Adding "${field}" to "${name}" as required, strict, indexed or with a default`, ` That would bind records that aren't all yours (or another type's): add the field without them.`);
+      if (sp.required === true || sp.strict === true || sp.unique === true || sp.default !== undefined || (sp.indexed === true && !indexedElsewhere(db, name, field))) {
+        return needs(`Adding "${field}" to "${name}" as required, strict, unique, indexed or with a default`, ` That would bind records that aren't all yours (or another type's): add the field without them.`);
       }
     }
     return null;
   };
-  // A new parent passes its fields down (schema-defaults.ts): a parent whose field is required, strict or has a
+  // A new parent passes its fields down (schema-defaults.ts): a parent whose field is required, strict, unique or has a
   // default binds this type's records as if the field were added here, so the same rule holds (T-581 review: define a
   // fresh `base` with a strict field, then name it as the parent of a type the person's records carry).
   if (Array.isArray(change.parent_names) && !mayBind) {

@@ -12,13 +12,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   happened to keeps those fields, and its records carry a `schema_conflict`; remove the field from the subtype
   (`manage-types` `fields: {"<field>": null}`, admin) to have the parent's rules back.
 - `schema_conflict` also when the declaration that wins leaves out the other's `strict`, `required`, `unique` or
-  `cardinality`; the message names them. Only `type`, `enum` and `target_types` were compared. Advisory, as before.
+  `cardinality`; the message names them. (`unique` only when a subtype drops it: between unrelated types it still holds.) Only `type`, `enum` and `target_types` were compared. Advisory, as before.
   Between two unrelated types on one record the other's rules are now checked in that case too, warnings only.
 - **`unique` holds across a type and its subtypes**, `409 unique_conflict` where such a write used to land. Records that
   already share a value stay editable; a create, a changed value or a type given is refused. A subtype that declares the
-  field again without `unique` is left out.
+  field again without `unique` is left out. So `unique` now counts among the fields that bind: with write and not admin,
+  adding a `unique` field, or a parent that has one, needs a type whose records are all the caller's (`403`, as `strict`).
 - **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
-  aren't filled. `_default`'s fields give neither.
+  aren't filled. `_default`'s fields give neither. A default that a strict rule of the record's other types refuses is
+  no longer written: it made the next edit fail.
 - On a record carrying a type and its subtype, the subtype's declaration decides on create and on edit. It was whichever
   came first: the caller's order on create, the alphabet on edit.
 - A write's `open_in` names an applet whose `opens` has a parent of the record's type. `linksFor` (`app-links.ts`) takes

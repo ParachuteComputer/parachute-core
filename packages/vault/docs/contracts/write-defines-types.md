@@ -33,14 +33,14 @@ types that single connection created):
    update `parent_names` (cycle-checked; never `_default`, `_`-prefixed, or `skill`/skill subtypes), and promote plain
    tags to types (with or without non-binding fields; never reserved vault/app names `capture`, `guide`, `applet`,
    `view`, `component`, `publish`, `parachute…`, `skill`).
-2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, a `default`,
+2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, `unique`, a `default`,
    or `indexed` where no other type already indexes that field) is allowed only on a type nobody defined yet or the
    caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
    names as a parent. A parent passes its fields down, their rules, `unique` and `default` included
    (tag-data-model.md, "Schema inheritance"), so naming a parent (or a parent's parent) with a `required`,
-   `strict` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
+   `strict`, `unique` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
    `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
-   another type names as its parent. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an
+   another type names as its parent. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an
    existing field stays admin. The fields `published` and `_` names are never write's to declare.
 3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by
    0 records of that type (and subtypes) is allowed. Dropping an `enum` value carried by ≥ 1 record stays admin (naming
@@ -60,7 +60,7 @@ types that single connection created):
    `schema_validation`); an admin's migrate still writes through a strict field and logs it. It never reaches a record
    that carries a skill or a type the vault keeps for itself. A type the vault keeps for itself (`applet`, `view`, …)
    takes a new field from write, as before, and nothing else: no delete, no rename away, no parents, no new description, no
-   change to a field it has, no field that binds (`required`, `strict`, a `default`, a new index), and it is never anyone's
+   change to a field it has, no field that binds (`required`, `strict`, `unique`, a `default`, a new index), and it is never anyone's
    parent. One nobody has defined yet (no row, or a bare row: no fields, no maker) is not write's to define at all (T-576):
    its records are the ones the app writes later. `theme` is not one of these names: the app keeps a person's look in its
    own settings, and anything the vault keeps for itself starts with `parachute`, so `theme` is a person's own type.

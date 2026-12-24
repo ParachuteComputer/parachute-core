@@ -28,6 +28,22 @@ describe("whose field decides", () => {
     expect(decider(["a", "other"], "g")).toBe("a");
   });
 
+  it("a subtype also comes before the parent it shares with another type on the record", async () => {
+    await store.upsertTagRecord("person", { fields: { f: str() } });
+    await store.upsertTagRecord("a", { parent_names: ["person"], fields: { f: str({ enum: ["x"] }) } });
+    await store.upsertTagRecord("plain", { parent_names: ["person"] });
+    expect([decider(["a", "plain"], "f"), decider(["plain", "a"], "f")]).toEqual(["a", "a"]);
+  });
+
+  it("no word of a dropped `unique` between types that both hold it", async () => {
+    await store.upsertTagRecord("org", { fields: { email: str() } });
+    await store.upsertTagRecord("person", { fields: { email: str({ unique: true }) } });
+    await store.upsertTagRecord("both", { parent_names: ["org", "person"] });
+    expect(resolveNoteSchemas(loadSchemaConfig(store.db), { tags: ["both"] }).conflicts).toEqual([]);
+    await make(["both"], { email: "a@x" });
+    await expect(make(["both"], { email: "a@x" })).rejects.toMatchObject({ error_type: "unique_conflict" });
+  });
+
   it("types that name each other as parents (rows written before cycles were refused) still resolve", async () => {
     await store.upsertTagRecord("a", { fields: { f: str() } });
     await store.upsertTagRecord("b", { parent_names: ["a"], fields: { f: str({ enum: ["x"] }) } });
@@ -96,6 +112,21 @@ describe("defaults", () => {
     const create = generateMcpTools(store).find((t) => t.name === "create-note")!;
     const n = await create.execute({ content: "x", tags: ["pal"] }) as any;
     expect(n.metadata).toEqual({ status: "near", kind: "human" });
+  });
+
+  it("one a strict rule of the record's types refuses is left out, on create and when a type is added", async () => {
+    await store.upsertTagRecord("person", { fields: { status: str({ enum: ["active"], default: "active" }) } });
+    await store.upsertTagRecord("contact", { parent_names: ["person"] });
+    await store.upsertTagRecord("quiet", { parent_names: ["person"], fields: { status: str({ enum: ["x"], strict: true }) } });
+    await store.upsertTagRecord("atask", { fields: { status: str({ enum: ["x"], strict: true }) } });
+    const tool = (name: string) => generateMcpTools(store).find((t) => t.name === name)!;
+    const both = await tool("create-note").execute({ content: "x", tags: ["person", "quiet"] }) as any;
+    const task = await tool("create-note").execute({ content: "x", tags: ["atask"] }) as any;
+    await tool("update-note").execute({ id: task.id, tags: { add: ["contact"] }, force: true });
+    for (const { id } of [both, task]) {
+      const n = await tool("update-note").execute({ id, append: "more", force: true }) as any;
+      expect(n.metadata ?? {}).not.toHaveProperty("status");
+    }
   });
 
   it("a built-in type's own default (a view's layout) isn't written into its record", async () => {

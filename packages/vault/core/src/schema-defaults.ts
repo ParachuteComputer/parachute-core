@@ -24,7 +24,7 @@
  *   set (including untagged notes). The `tags.parent_names` column is never
  *   auto-mutated — the magic lives at resolve time only.
  * - Conflict resolution: first-in-walk wins. The walk visits each note tag
- *   in order (a type after its subtypes, `subtypesFirst`), then DFS through its `parent_names` array in declaration order,
+ *   in order (a type after its subtypes on the note), then DFS through its `parent_names` array in declaration order,
  *   so "first-in-`parent_names`-array wins" is the operator-controlled
  *   precedence. Conflicts surface as advisory `schema_conflict` warnings; no
  *   write blocking.
@@ -305,25 +305,6 @@ export function walkAncestors(
 }
 
 /**
- * `tags` in the given order, except that a type comes after its subtypes on the same record: a subtype's declaration
- * overrides its parent's whichever is named first, and types are read back in alphabetical order, so the order given
- * must not decide between the two. Unrelated types keep their order. Cycle-safe.
- */
-function subtypesFirst(resolved: ResolvedSchemas, tags: readonly string[], ancestorsOf: (tag: string) => Set<string>): readonly string[] {
-  if (tags.length < 2 || resolved.tagToParents.size === 0) return tags;
-  const out = new Set<string>();
-  const seen = new Set<string>();
-  const visit = (tag: string): void => {
-    if (seen.has(tag)) return;
-    seen.add(tag);
-    for (const other of tags) if (other !== tag && ancestorsOf(other).has(tag)) visit(other);
-    out.add(tag);
-  };
-  tags.forEach(visit);
-  return [...out];
-}
-
-/**
  * The types whose records share one set of values for `field`, declared `unique` on `type`: the type and its subtypes,
  * except one that declares the field again without `unique` (it overrides the rule) and what lies only beneath it.
  */
@@ -387,9 +368,18 @@ export function resolveNoteSchemas(
     return set;
   };
 
-  for (const tag of subtypesFirst(resolved, note.tags ?? [], ancestorsOf)) {
-    walkAncestors(tag, resolved, visited, order);
-  }
+  // What a later type on the note descends from waits for that type's own walk, so a type always comes after its
+  // subtypes on the note: they override it whichever is named first (types are read back in alphabetical order).
+  // Unrelated types keep the order given.
+  const tags = [...new Set(note.tags ?? [])];
+  const related = resolved.tagToParents.size > 0;
+  tags.forEach((tag, i) => {
+    const later = related ? tags.slice(i + 1).flatMap((t) => [...ancestorsOf(t)]) : [];
+    const chain: string[] = [];
+    walkAncestors(tag, resolved, new Set([...visited, ...later]), chain);
+    for (const t of chain) visited.add(t);
+    order.push(...chain);
+  });
   if (resolved.allTags.has("_default")) {
     walkAncestors("_default", resolved, visited, order);
   }
@@ -406,14 +396,14 @@ export function resolveNoteSchemas(
         mergedFields.set(fieldName, { spec, sourceTag: tagName });
         continue;
       }
-      const dropped = droppedRules(existing.spec, spec);
-      if (dropped.length === 0 && fieldSpecsEqual(existing.spec, spec)) continue;
       // A type that redefines a field its ancestor (or `_default`) declares
       // overrides it on purpose (vault#270): the ancestor's rules aren't
       // checked, whichever type on the note it is overridden by. Any other
       // type on the note that declares the field differently is.
       const overridden = [existing.sourceTag, ...(existing.others ?? []).map((o) => o.sourceTag)]
         .some((t) => ancestorsOf(t).has(tagName));
+      const dropped = droppedRules(existing.spec, spec, overridden);
+      if (dropped.length === 0 && fieldSpecsEqual(existing.spec, spec)) continue;
       if (!overridden) (existing.others ??= []).push({ spec, sourceTag: tagName });
       conflicts.push({
         field: fieldName,
@@ -508,9 +498,13 @@ export function normalizeDateFields(
   return copy ?? metadata;
 }
 
-/** The rules `other` puts on a field that `kept`, which decides it, doesn't: what a write no longer gets checked for. */
-function droppedRules(kept: SchemaField, other: SchemaField): string[] {
-  const out = (["strict", "required", "unique"] as const).filter((rule) => other[rule] && !kept[rule]) as string[];
+/**
+ * The rules `other` puts on a field that `kept`, which decides it, doesn't. `unique` only when `other` is overridden: a
+ * type's `unique` holds for its records whatever another of their types says ({@link uniqueAcross}).
+ */
+function droppedRules(kept: SchemaField, other: SchemaField, overridden: boolean): string[] {
+  const rules = overridden ? (["strict", "required", "unique"] as const) : (["strict", "required"] as const);
+  const out: string[] = rules.filter((rule) => other[rule] && !kept[rule]);
   if (other.cardinality && other.cardinality !== kept.cardinality) out.push(`cardinality '${other.cardinality}'`);
   return out;
 }

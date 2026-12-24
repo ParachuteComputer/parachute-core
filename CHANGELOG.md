@@ -13,7 +13,8 @@ the wire-level detail.
   - **A list of allowed values, `strict` and `required` stay.** They used to stop after the first contact that carried
     the field, if `contact` had no fields of its own. Where that already happened, remove the field from `contact`.
   - **`unique` counts them together:** a contact and a person, or two kinds of person, can't share an email. A write that
-    would is refused. Records that already share one stay as they are and can still be edited.
+    would is refused. Records that already share one stay as they are and can still be edited. Adding a
+    `unique` field to a type that holds other people's records, or that other types are under, now needs admin.
   - **A `default` fills a new contact's field.** Existing records aren't touched.
 - **If `contact` declares a field again without the parent's rules, it still wins, but each record now says so** in its
   `schema_conflict` warning.

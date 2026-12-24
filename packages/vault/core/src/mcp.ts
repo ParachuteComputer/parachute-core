@@ -56,6 +56,7 @@ import {
   resolveNoteSchemas,
   SchemaValidationError,
   strictViolations,
+  validateNote,
   type ValidationWarning,
 } from "./schema-defaults.js";
 import {
@@ -4413,11 +4414,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
 /**
  * The defaults `applySchemaDefaults` would offer for these tags. The declaration that decides a field (schema-defaults.ts,
  * a parent's included) gives its default first; a field it has none for takes the first the tags themselves declare.
- * A parent's default whose field a subtype declares again isn't offered: the subtype's own list may not take it.
+ * A parent's default whose field a subtype declares again isn't inherited: the subtype's own list may not take it.
  * `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults (builtin-types.ts)
  * are for their readers: they are never written into a record.
+ *
+ * `recordTags`: all the record's types, of which `tags` may be only those just added. A default that a strict rule of
+ * theirs refuses is left out: written after the strict gate, it would make the record's next edit fail.
  */
-export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
+export function schemaDefaultsFor(db: Database, tags: string[], recordTags?: string[]): Record<string, unknown> {
   const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
   for (const [field, { spec, sourceTag }] of resolveNoteSchemas(schemas, { tags }).mergedFields) {
@@ -4434,6 +4438,10 @@ export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, 
       if (value !== undefined) defaults[field] = value;
     }
   }
+  if (recordTags) {
+    const refused = strictViolations(validateNote(schemas, { tags: recordTags, metadata: defaults })).map((v) => v.field.split(".")[0]!);
+    for (const field of refused) delete defaults[field];
+  }
   return defaults;
 }
 
@@ -4444,13 +4452,13 @@ export async function applySchemaDefaults(
   tags: string[],
   skillAuthority: SkillAuthority,
 ): Promise<string[]> {
-  const defaults = schemaDefaultsFor(db, tags);
-  if (Object.keys(defaults).length === 0) return [];
+  if (Object.keys(schemaDefaultsFor(db, tags)).length === 0) return []; // most writes: no record read
 
   const mutated: string[] = [];
   for (const noteId of noteIds) {
     const note = noteOps.getNote(db, noteId);
     if (!note) continue;
+    const defaults = schemaDefaultsFor(db, tags, note.tags ?? []);
     const existing = (note.metadata as Record<string, unknown>) ?? {};
     const missing: Record<string, unknown> = {};
     for (const [field, value] of Object.entries(defaults)) {
@@ -4574,6 +4582,7 @@ export function enforceStrictWrite(
     const meta = shape.metadata ?? {};
     let published = meta.published;
     if (!("published" in meta) && shape.defaultTags?.length) {
+      // Not narrowed to what the record's types take: a gate errs toward refusing.
       const defaults = schemaDefaultsFor(store.db, shape.defaultTags.map(stripTagHash));
       if ("published" in defaults) published = defaults.published;
     }
