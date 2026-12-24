@@ -222,6 +222,8 @@ export interface ConsentViewProps {
   onlyTypes?: { on: boolean };
   /** Allow couldn't go through and granted nothing: why, above the form. */
   cardError?: CardError;
+  /** The vault this Allow had already made when it failed: said beside the error, so an empty vault isn't a surprise. */
+  madeVault?: string;
   /** The boxes the person had left ticked (`scopes` null: the page drew none). */
   ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[] };
 }
@@ -475,6 +477,7 @@ export function renderConsent(props: ConsentViewProps): string {
     types,
     onlyTypes,
     cardError,
+    madeVault,
     ticked,
   } = props;
   // Substitute unnamed `vault:<verb>` rows with the resolved named form so
@@ -667,7 +670,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${drawnUnticked ? `<input type="hidden" name="drawn_unticked" value="1" />` : ""}
         ${nothingTicked ? `<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted. Tick what this app may do, then Approve, or Deny.</p>` : ""}
         ${types?.pickIn && !cardError ? `<p class="pick-types-note" role="status">Tick what this app may reach in <code>${escapeHtml(types.pickIn.vault)}</code>, then Approve.</p>` : ""}
-        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}</p>` : ""}
+        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The new vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
           <ul class="scope-list">${scopeRows}</ul>

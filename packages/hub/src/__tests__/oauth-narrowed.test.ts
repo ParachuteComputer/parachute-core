@@ -499,9 +499,13 @@ describe("a vault of the app's own, made at Allow", () => {
     const id = app();
     putStatus = 503;
     const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
-    await saysAgain(res, "grant_failed");
+    const html = await saysAgain(res, "grant_failed");
     nothingKept(id);
+    // the page says the vault is there now, and starts on it, so nobody finds an empty vault they can't place
+    expect(html).toContain("The new vault <code>fresh</code> was made for this app");
+    expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")]).toEqual([true, false]);
     putStatus = 201;
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"], ["granted_type", "task"]]))).status).toBe(200);
     expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
     expect(created).toEqual(["fresh"]);
     // another app can't take it by naming it

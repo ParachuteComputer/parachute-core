@@ -38,6 +38,7 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   whole vault. `POST /oauth/revoke` ends the grant at the vault too.
 - The consent page's vault picker offers the hub's owner a new vault for the app. It is made before anything is
   granted; a name in use, a bad name or a failure brings the page back with the reason and grants nothing.
+  If the vault was made and then didn't take the app's types, the page names the new vault and starts on it.
 - Three nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
   `vault_owners.made_for_client`. Older releases ignore them.
 
