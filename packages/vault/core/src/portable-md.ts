@@ -3866,7 +3866,9 @@ async function importVaultReplay(
   // (D1, D3: into the vault the export came from only), so one that waited for a record the key can't see waits again.
   if (!opts.dryRun && sameVault) {
     for (const [sourceId, portable] of seenNotes) {
-      for (const l of portable.link_scopes ?? []) restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
+      // Words saved under the old reading of `[[X\|label]]` (`X\`) first: where `X` was saved too, its key has the row.
+      const old = (l: { words: string }) => (l.words.endsWith("\\") ? 0 : 1);
+      for (const l of [...(portable.link_scopes ?? [])].sort((a, b) => old(a) - old(b))) restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
     }
   }
 

@@ -7,6 +7,10 @@
  */
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exportVaultToDir, importPortableVault } from "./portable-md.ts";
 import { SqliteStore } from "./store.ts";
 import { getNoteTags } from "./notes.ts";
 import { planLinkEdits, applyLinkRemovals, type LinkPointItem, type LinkRemoveItem } from "./link-writes.ts";
@@ -222,6 +226,23 @@ describe("a rename keeps each link's writer", () => {
     expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: "key-a" }]);
   });
 
+  test("an export of both readings, each its own key's, comes back with the plain words' key", async () => {
+    const seesTheirs = (id: string) => getNoteTags(db, id).includes("theirs");
+    setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesTheirs : null));
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const src = await store.createNote("| [[Hidden\\|x]] | [[Hidden]]", { path: "S", tags: ["mine"], ...narrow });
+    db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', 'Hidden\\', 'hidden\\', 'missing', 'key-wide', '{}', '')").run(src.id);
+    const dir = mkdtempSync(join(tmpdir(), "link-rewrites-"));
+    try {
+      await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+      await importPortableVault(store, { inDir: dir, blowAway: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const back = (await store.getNoteByPath("S"))!;
+    expect(brief(back.id)).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
+  });
+
   test("the owner's own [[New]], bound by title to another record, follows the renamed one", async () => {
     await store.createNote("# New", { path: "Y", tags: ["mine"], ...own });
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
@@ -342,7 +363,12 @@ describe("links.point", () => {
     ["plain text", "see [[foo bar]] here", false],
     ["text with a pipe and no table", "this | that, [[foo bar]]", false],
     ["a heading over a rule", "[[foo bar]]\n---\ntext", false],
-    ["a paragraph over dashes with more cells", "see [[foo bar]] here\n---|---\nmore", false],
+    ["a paragraph over dashes with fewer cells", "a | b | [[foo bar]]\n---|---\nmore", false],
+    ["a header still short of a cell, which a bare pipe would fill", "[[foo bar]] | b\n---|---|---\nx | y | z", true],
+    ["a one-column table with no pipe", "[[foo bar]]\n:-:\nx", true],
+    ["a row after one of only `===`", "a | b\n--- | ---\n===\n[[foo bar]] | c", true],
+    ["a row after one of only `--`", "a | b\n--- | ---\n--\n[[foo bar]] | c", true],
+    ["a line that leaves the quote its table is in", "> a | b\n> --- | ---\n[[foo bar]] c", false],
     ["a quote over a table line outside it", "> [[foo bar]] a\n|---|", false],
     ["a list right after a table", "| a |\n|---|\n| x |\n- [[foo bar]]", false],
     ["a quote right after a table", "| a |\n|---|\n| x |\n> [[foo bar]]", false],
@@ -489,6 +515,7 @@ describe("links.remove leaves code alone", () => {
     ["an indented block after a list", "- a\n\nb\n\n    [[Target]]"],
     ["an indented block after one in a quote", "1. a\n>     # h\n    [[Target]]"],
     ["an indented block after a rule in a quote in a list", "- > ---\n      [[Target]]"],
+    ["an indented block after a table", "| a |\n|---|\n| x |\n    [[Target]]"],
     ["an indented block after a heading over two lines", "h\n-\n    [[Target]]"],
     ["an indented block after an empty item", "- \n\n    [[Target]]"],
     ["a fence in a list whose item ends", "- ```\n  [[Target]]\n\nb"],

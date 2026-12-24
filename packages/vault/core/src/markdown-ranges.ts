@@ -60,16 +60,18 @@ function enter(s: string, at: number, boxes: Box[]): Place & { matched: number }
   return { ...p, matched };
 }
 
-/** A line of text (no code, heading, rule or blank): its offsets, where its text starts, and the box that holds it. */
+/** The cells of a table's line. A `|` in a code span ends its cell too. */
+const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/);
+/** A table's second line: `|---|:-:|`, with at least one `|` or `:` (else it underlines a heading). */
+const isDelimiter = (line: string) => /^[-:|][-:| \t\r]*$/.test(line) && /[|:]/.test(line) && cells(line).every((cell) => /^:?-+:?$/.test(cell.trim()));
+
+/** A line of text (no code, heading, rule or blank): its offsets, where its text starts, and what it is to a table. */
 interface TextLine {
   start: number;
   end: number;
   pos: number;
-  box: Box | undefined;
-  /** It opened that box itself. */
-  opens: boolean;
-  /** It goes on with a paragraph of that box from outside it. */
-  lazy: boolean;
+  /** `row` of a table under its header; `delimiter` of a table; `long`: a delimiter with more cells than the line above. */
+  table: "row" | "delimiter" | "long" | null;
 }
 
 /** The fenced and indented code blocks of `s`, in order. An indented block is a range per line. */
@@ -83,6 +85,8 @@ function readBlocks(s: string, onText?: (line: TextLine) => void): [number, numb
   const longest = { "`": new Map<Box | undefined, number>(), "~": new Map<Box | undefined, number>() };
   let boxes: Box[] = [];
   let inText = false; // the last line is a paragraph's, so an indented line goes on with it
+  let above: string | undefined; // the line of text just read
+  let inTable = false; // it is a table's, under the header
   let bare: Box | undefined; // the item the last line opened with nothing beside its marker
 
   /** The end of the fence `mark` opened on the line ending at `eol`; null when it is still open at the end. */
@@ -115,7 +119,22 @@ function readBlocks(s: string, onText?: (line: TextLine) => void): [number, numb
     const all = matched === boxes.length;
     let open = boxes.slice(0, matched);
     // A paragraph goes on over a line that leaves its boxes, unless the line starts a block.
-    let goesOn = inText;
+    let goesOn = inText && !inTable;
+    inTable &&= inText;
+    /** The line is text, all in `boxes`; `inside` when it opened none of them and left none. */
+    const text = (at: number, inside: boolean) => {
+      const own = s.slice(at, eol);
+      let table: TextLine["table"] = null;
+      if (inTable && inside) table = "row";
+      else if (goesOn && inside && above !== undefined && isDelimiter(own)) {
+        const more = cells(own).length - cells(above).length;
+        table = more === 0 ? "delimiter" : more > 0 ? "long" : null;
+      }
+      inTable = table === "row" || table === "delimiter";
+      inText = true;
+      above = own;
+      onText?.({ start: line, end: eol, pos: at, table });
+    };
     const wasBare = bare;
     bare = undefined;
     let noRule = ""; // characters that make no rule up to the next quote mark (each tried once)
@@ -130,7 +149,7 @@ function readBlocks(s: string, onText?: (line: TextLine) => void): [number, numb
       }
       if (p.col - p.base > 3) {
         if (goesOn) {
-          onText?.({ start: line, end: eol, pos: p.pos, box: boxes.at(-1), opens: false, lazy: !all });
+          text(p.pos, false);
           break;
         }
         boxes = open;
@@ -149,9 +168,13 @@ function readBlocks(s: string, onText?: (line: TextLine) => void): [number, numb
       if (fence) {
         boxes = open;
         const end = fenceEnd(fence[0], eol);
-        inText = end === null;
+        inText = false;
         if (end !== null) ranges.push([line, (eol = end)]);
-        else onText?.({ start: line, end: eol, pos: p.pos, box: open.at(-1), opens: open.length > matched, lazy: false });
+        else {
+          goesOn = false;
+          inTable = false;
+          text(p.pos, false);
+        }
         break;
       }
       const rule = !noRule.includes(s[p.pos]!) && matchAt(RULE, s, p.pos);
@@ -176,8 +199,7 @@ function readBlocks(s: string, onText?: (line: TextLine) => void): [number, numb
         }
       }
       if (!goesOn) boxes = open;
-      onText?.({ start: line, end: eol, pos: p.pos, box: boxes.at(-1), opens: open.length > matched, lazy: goesOn && !all });
-      inText = true;
+      text(p.pos, all && open.length === matched);
       break;
     }
   }
@@ -265,30 +287,17 @@ export function blankCode(content: string): string {
   return last === 0 ? content : out + content.slice(last);
 }
 
-/** A table's second line: `|---|:-:|`, with at least one pipe. */
-const isDelimiter = (line: string) =>
-  line.includes("|") && cells(line).every((cell) => /^:?-+:?$/.test(cell.trim()));
-const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/);
-
 /**
  * Whether an offset is in a table row: a line of a GFM table, or any line of text starting with `|` (a row on its way
  * into a table). A table shown in a code block is none. Ask in order of offset: each answer goes on from the last.
  */
 export function tableRowTest(content: string): (offset: number) => boolean {
-  const lines: (TextLine & { text: string; row: boolean })[] = [];
+  const lines: (TextLine & { row: boolean })[] = [];
   readBlocks(content, (l) => {
-    const text = content.slice(l.pos, l.end); // a `|` in a code span ends its cell too
-    lines.push({ ...l, text, row: text.startsWith("|") });
+    // The line above a delimiter is the table's header. One still short of a cell counts: a bare pipe would fill it.
+    if (l.table === "delimiter" || l.table === "long") lines.at(-1)!.row = true;
+    lines.push({ ...l, row: content[l.pos] === "|" || l.table === "row" || l.table === "delimiter" });
   });
-  /** Whether `b` goes on right under `a`, in the same quote or list item. */
-  const under = (a: TextLine, b: TextLine | undefined) => !!b && b.start === a.end + 1 && b.box === a.box && !b.opens && !b.lazy;
-  for (let i = 1; i < lines.length; i++) {
-    // The line above is the header, with as many cells.
-    const head = lines[i - 1]!;
-    if (!under(head, lines[i]) || !isDelimiter(lines[i]!.text) || cells(head.text).length !== cells(lines[i]!.text).length) continue;
-    head.row = lines[i]!.row = true;
-    while (under(lines[i]!, lines[i + 1])) lines[++i]!.row = true;
-  }
   let at = 0;
   return (offset) => {
     while (at < lines.length && lines[at]!.end < offset) at++;
