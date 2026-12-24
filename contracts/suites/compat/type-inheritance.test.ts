@@ -126,6 +126,23 @@ describe("compat/type-inheritance: unique holds across a type and its subtypes",
       expect(e.status, JSON.stringify(e.body)).toBe(200);
     }
     expect((await make([friend], { [email]: "a@example.com" })).status).toBe(409);
+    // and one deleted and restored, the other untouched meanwhile, comes back as it was
+    expect((await api.del(`/records/${b.body.id}`)).status).toBeLessThan(300);
+    expect((await api.post(`/records/${b.body.id}/restore`, { version_ix: 0 })).status).toBe(200);
+    expect((await api.get(`/records/${b.body.id}`)).body.types).toEqual([colleague]);
+  });
+
+  test("a restore makes no new duplicate: a value taken since the delete keeps the record out of the family", async () => {
+    const { friend, colleague, email } = await family();
+    const a = await make([friend], { [email]: "a@example.com" });
+    expect((await api.del(`/records/${a.body.id}`)).status).toBeLessThan(300);
+    expect((await make([colleague], { [email]: "a@example.com" })).status).toBe(201);
+    const restored = await api.post(`/records/${a.body.id}/restore`, { version_ix: 0 });
+    expect(restored.status).toBe(200);
+    expect(restored.body.warnings).toMatchObject([{ code: "types_left_off", types: [friend] }]); // said, not silent
+    const back = await api.get(`/records/${a.body.id}`);
+    expect(back.body.fields[email]).toBe("a@example.com");
+    expect(back.body.types).toEqual([]);
   });
 });
 
@@ -140,6 +157,23 @@ describe("compat/type-inheritance: a write key can't bind others' records with u
     expect((await w.put(`/types/${enc(client)}`, spec)).status).toBe(403);
     expect((await w.put(`/types/${enc(base)}`, spec)).status).toBe(200);
     expect((await w.put(`/types/${enc(client)}`, { parent_names: [base] })).status).toBe(403);
+  });
+
+  test("nor loosen what they inherit, by declaring the field again on their type without the rules", async () => {
+    const w = rest(s.vaultViaHub, await pass({ level: "write" }));
+    const [person, contact, mine] = [runId("person"), runId("contact"), runId("mine")];
+    const [email, note] = [field("email"), field("note")];
+    await type(person, { fields: { [email]: { type: "string", unique: true, strict: true }, [note]: { type: "string" } } });
+    await type(contact, { parent_names: [person] });
+    expect((await make([contact], { [email]: "a@example.com" })).status).toBe(201);
+    const refused = await w.put(`/types/${enc(contact)}`, { fields: { [email]: { type: "string" } } });
+    expect([refused.status, String(refused.body?.message)]).toEqual([403, expect.stringContaining("needs admin")]);
+    expect((await make([contact], { [email]: "a@example.com" })).status).toBe(409);
+    expect((await make([contact], { [email]: 5 })).status).toBe(422);
+    // a field with no rules to lose, and a new one, are still write's to declare
+    expect((await w.put(`/types/${enc(contact)}`, { fields: { [note]: { type: "string", description: "x" }, [field("new")]: { type: "string" } } })).status).toBe(200);
+    // and so is a stricter type's field on a type nobody has records of
+    expect((await w.put(`/types/${enc(mine)}`, { fields: { [email]: { type: "string" } } })).status).toBe(200);
   });
 });
 
@@ -161,6 +195,31 @@ describe("compat/type-inheritance: a default passes down", () => {
       expect((await c.call("create-record", { path: runId("rec"), body: "x", types: [contact] })).fields?.[st]).toBe("active");
     } finally {
       await c.close();
+    }
+  });
+});
+
+describe("compat/type-inheritance: a default never fills what the record's types don't let it", () => {
+  test("none on a field one of them holds unique: the second record isn't refused after it was saved", async () => {
+    // `a-…` sorts, and so decides, before `b-…`
+    const [alpha, person, friend] = [runId("a-alpha"), runId("b-person"), runId("b-friend")];
+    const code = field("code");
+    await type(alpha, { fields: { [code]: { type: "string", default: "none" } } });
+    await type(person, { fields: { [code]: { type: "string", unique: true } } });
+    await type(friend, { parent_names: [person] });
+    for (let i = 0; i < 2; i++) {
+      const r = await make([alpha, friend]);
+      expect([r.status, r.body.fields?.[code]]).toEqual([201, undefined]);
+    }
+  });
+
+  test("a parent's default a subtype dropped stays dropped when the record names both", async () => {
+    const [person, contact] = [runId("person"), runId("contact")];
+    const st = field("status");
+    await type(person, { fields: { [st]: { type: "string", default: "active" } } });
+    await type(contact, { parent_names: [person], fields: { [st]: { type: "string" } } });
+    for (const types of [[contact], [contact, person], [person, contact]]) {
+      expect((await make(types)).body.fields?.[st]).toBeUndefined();
     }
   });
 });
@@ -209,4 +268,16 @@ describe("compat/type-inheritance: a record carrying a type and its subtype", ()
       }
     });
   }
+
+  test("a subtype's strict rule holds beside another subtype of the same parent, whatever the order", async () => {
+    const [p, a, b] = [runId("c-parent"), runId("a-sub"), runId("b-sub")];
+    const st = field("status");
+    await type(p, { fields: { [st]: { type: "string" } } });
+    await type(a, { parent_names: [p] });
+    await type(b, { parent_names: [p], fields: { [st]: { type: "string", enum: ["near"], strict: true } } });
+    for (const types of [[a, b, p], [a, b], [p, b, a]]) {
+      expect((await make(types, { [st]: "nonsense" })).status).toBe(422);
+      expect((await make(types, { [st]: "near" })).status).toBe(201);
+    }
+  });
 });
