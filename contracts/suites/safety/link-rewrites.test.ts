@@ -7,7 +7,7 @@
 //  - `links.point` at a record whose path would end the link early (`]]`) writes nothing;
 //  - `links.remove` and `links.point` leave sample links in code as they are.
 // Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope",
-// "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link", "point-takes-anothers-row" and "remove-edits-code" put the bugs back.
+// "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link", "point-takes-anothers-row", "pipe-row-takes-anothers-view" and "remove-edits-code" put the bugs back.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, rest, runId, services } from "../lib.ts";
 import { note } from "./_lib.ts";
@@ -84,6 +84,20 @@ describe("links whose words the vault rewrites", () => {
     expect((await op.del(`/notes/${enc(target)}`)).status).toBe(200);
     await note(T, "hidden", [`${R}other2`]);
     expect(await targets(src)).toEqual([]);
+  });
+
+  test("a scoped key's [[X\\|label]] in place of another key's [[X\\]] stays in its own view", async () => {
+    const MINE = `${R}mine3`;
+    const THEIRS = `${R}theirs3`;
+    const H = `${R}/k/hidden`;
+    const hidden = await note(H, "h", [THEIRS]);
+    const wide = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE, THEIRS] }));
+    const made = await wide.post("/notes", { path: `${R}/k/src`, content: `[[${H}\\]]`, tags: [MINE] });
+    expect(made.status).toBe(201);
+    const src = made.body.id as string;
+    const narrow = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE] }));
+    expect((await narrow.patch(`/notes/${enc(src)}`, { force: true, content: `[[${H}\\|x]]` })).status).toBe(200);
+    expect(await targets(src)).not.toContain(hidden);
   });
 
   test("links.point at a record whose path holds `]]` writes no second link: the text stays, with a warning", async () => {

@@ -764,6 +764,8 @@ export function syncWikilinks(
    */
   visible?: (noteId: string) => boolean,
   scope?: string | null,
+  /** The body the record's rows were kept for, when this write replaces one. */
+  before?: string,
 ): { added: number; removed: number; unresolved: string[]; ambiguous: AmbiguousWikilinkTarget[] } {
   const desired = new Map<string, DesiredLink & { relationship: string }>();
   for (const [key, wl] of dedupeWikilinkTargets(parseWikilinks(content))) {
@@ -780,7 +782,7 @@ export function syncWikilinks(
     if (ext.embed) derived.embed = true;
     desired.set(`${WIKILINK_REL}\u0000${linkTextKey(ext.uri, true)}`, { relationship: WIKILINK_REL, written: ext.uri, external: true, derived });
   }
-  carryEscapedPipeRows(db, noteId, content);
+  carryEscapedPipeRows(db, noteId, content, before, visible ? scope ?? undefined : null);
   const writer = { visible, scope: visible ? scope ?? null : null };
   const { added, removed, rows } = syncRows(db, noteId, "body", desired, writer, () => true);
   const unresolved: string[] = [];

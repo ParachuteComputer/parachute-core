@@ -154,6 +154,31 @@ describe("a rename keeps each link's writer", () => {
     expect(hidden(d.id)).toMatchObject(missing);
   });
 
+  test("a `Hidden\\` row goes to another key's link only where the text shows it was that link's", async () => {
+    // key-a sees `theirs` too; key-b only `mine`.
+    const seesB = sees;
+    const seesA = (id: string) => ["mine", "theirs"].some((t) => getNoteTags(db, id).includes(t));
+    setLinkScopeResolver(db, (s) => (s === "key-a" ? seesA : s === "key-b" ? seesB : null));
+    const a = { linkVisible: seesA, linkScope: "key-a", ...own };
+    const b = { linkVisible: seesB, linkScope: "key-b", ...own };
+    const h = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const hidden = (id: string) => links(id).find((r) => r.text_key === "hidden");
+    // key-a wrote [[Hidden\]]; key-b puts its own link in its place, or beside it.
+    for (const content of ["[[Hidden\\|x]]", "[[Hidden\\]] [[Hidden\\|x]]"]) {
+      const n = await store.createNote("[[Hidden\\]]", { tags: ["mine"], ...a });
+      await store.updateNote(n.id, { content, ...b });
+      expect(hidden(n.id)).toMatchObject({ state: "missing", target_id: null, scope: "key-b" });
+    }
+    // key-a's own [[Hidden\|x]], kept under the old reading, stays key-a's when key-b edits (or adds) other text, and
+    // when the owner does.
+    for (const edit of [{ content: "[[Hidden\\|x]] more", ...b }, { append: " more", ...b }, { content: "[[Hidden\\|x]] more", ...own }]) {
+      const n = await store.createNote("[[Hidden\\|x]]", { tags: ["mine"], ...a });
+      db.prepare("UPDATE links SET written = 'Hidden\\', text_key = 'hidden\\', state = 'missing', target_id = NULL, bound_at = NULL WHERE source_id = ?").run(n.id);
+      await store.updateNote(n.id, edit);
+      expect(links(n.id)).toMatchObject([{ text_key: "hidden", state: "bound", target_id: h.id, scope: "key-a" }]);
+    }
+  });
+
   test("a rename takes over no `Hidden\\` row without a scope: whose words it was for isn't known", async () => {
     await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
     const old = await store.createNote("o", { path: "Old", tags: ["mine"], ...own });
@@ -302,6 +327,15 @@ describe("links.point", () => {
     ["a row after one that is only code", "a | b\n--- | ---\n`x`\n[[foo bar]] | c", true],
     ["the header of a table in a list", "- | [[foo bar]] | b |\n  |---|---|\n  | x | y |", true],
     ["a row of a table in a list", "- | a | b |\n  |---|---|\n  [[foo bar]] | y", true],
+    ["the header of a table in a quote in a list", "- > [[foo bar]] | b\n  > --- | ---\n  > x | y", true],
+    ["a row of a table in a quote in a list", "- > a | b\n  > --- | ---\n  > [[foo bar]] | y", true],
+    ["the header of a table in a list in a quote", "> 1. [[foo bar]] | b\n>    --- | ---\n>    x | y", true],
+    ["the header of a table in a list in a list", "- - [[foo bar]] | b\n    --- | ---", true],
+    ["a header with a pipe in a code span, which is a cell's end too", "`a|b` | [[foo bar]]\n--- | --- | ---", true],
+    ["a header that goes on with a quoted paragraph from outside the quote", "> a\n[[foo bar]] | b\n> --- | ---", true],
+    ["a list in a quote over dashes outside the list", "> - [[foo bar]] a | b\n> --- | ---", false],
+    ["a quote in a list over dashes outside the quote", "- > [[foo bar]] a | b\n  --- | ---", false],
+    ["the next item after a table in a list", "- a | b\n  --- | ---\n- [[foo bar]] c", false],
     ["a list item over dashes outside it", "- [[foo bar]] a | b\n---|---", false],
     ["a lone row", "| [[foo bar]] | baz |", true],
     ["a table in a quote", "> | a | b |\n> |---|---|\n> | [[foo bar]] | baz |", true],
@@ -527,6 +561,7 @@ test("long bodies are read in linear time: unclosed fences, many spans on one li
   parseWikilinks("- ".repeat(100_000) + "x\n" + "> ".repeat(100_000) + "\n    a".repeat(50_000));
   parseWikilinks("> ```\n\n".repeat(50_000));
   parseWikilinks("\\``".repeat(30_000));
+  planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "- > [[w]] | b\n  > --- | ---\n".repeat(20_000));
   planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "[[w]] | b\n".repeat(50_000));
   expect(performance.now() - t0).toBeLessThan(6_000);
 });

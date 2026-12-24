@@ -1216,8 +1216,10 @@ export class BunSqliteStore implements Store {
         this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
         this.assertAppletAuthorityForNote(id, updates?.skillAuthority, "change an applet", updates?.standing);
       }
+      let before: string | undefined;
       if (willWriteNoteRow(updates)) {
         const prior = readPriorNoteRow(this.db, id);
+        before = prior?.content ?? undefined;
         if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicyFor(id), next: { path: updates.path, extension: updates.extension } });
       }
       const note = noteOps.updateNote(this.db, id, updates);
@@ -1227,7 +1229,7 @@ export class BunSqliteStore implements Store {
       // we don't have the new value pre-write — read it back off the returned
       // note so a `[[Foo]]` introduced via append still creates the link.
       if (updates.content !== undefined || updates.append !== undefined || updates.prepend !== undefined) {
-        syncWikilinks(this.db, id, note.content, linkVisible, linkScope);
+        syncWikilinks(this.db, id, note.content, linkVisible, linkScope, before);
       }
 
       if (updates.path !== undefined && note.path) {

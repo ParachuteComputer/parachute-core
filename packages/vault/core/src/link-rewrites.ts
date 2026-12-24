@@ -7,7 +7,7 @@
 import type { Database } from "bun:sqlite";
 import { linkPipe } from "./markdown-ranges.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia } from "./link-schema.js";
-import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, syncWikilinks, type LinkRow, type LinkWriter } from "./wikilinks.js";
+import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
 
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
@@ -80,7 +80,7 @@ export function resyncRewrittenBody(
   reword: (words: string) => string,
   writer?: LinkWriter,
 ): void {
-  carryEscapedPipeRows(db, sourceId, before);
+  carryEscapedPipeRows(db, sourceId, before, before, undefined);
   const moves: [string, string][] = [];
   const old = new Set<string>();
   for (const { target } of parseWikilinks(before)) {
@@ -104,22 +104,32 @@ export function currentWords(db: Database, sourceId: string, via: LinkVia, writt
 }
 
 /**
- * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words is the link to `Target`
- * now, and still its writer's: its scope carries over. Only a link written that way takes its row over, and only when
- * `Target` has none. A row with no scope is left to go: it could be for the owner's `[[Target\]]`, and must not become
- * the row of a link a narrow key wrote.
+ * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words may be that link's, and then
+ * its scope carries over to `Target`; or it is a `[[Target\]]`'s, whoever wrote that. It carries over when `before`, the
+ * body it was kept for, has the first and not the second; when it is `writer`'s own; or when the writer sees everything
+ * (`writer` null), which can only narrow. Otherwise the link is new words, the writer's: a key must not get a link that
+ * binds in another key's view. A row with no scope never carries over, and none does where `Target` has a row.
+ * `writer` is undefined for a rewrite, or a key with no name: only `before` counts.
  */
-export function carryEscapedPipeRows(db: Database, sourceId: string, content: string): void {
+export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined): void {
   if (!content.includes("\\|")) return;
   const links = parseWikilinks(content);
   const rows = new Map(readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP).map((r) => [r.text_key, r]));
+  const was = before === undefined || before === content ? links : parseWikilinks(before);
+  const wasEscaped = before === undefined ? new Map<string, string>() : escapedTargets(was);
+  const wasPlain = new Set(was.map((l) => linkTextKey(l.target)));
   const moves: [string, string][] = [];
-  for (const { raw, target, anchor, blockRef } of links) {
-    if (anchor !== undefined || blockRef !== undefined || !linkPipe(raw)?.escaped) continue;
-    const from = `${target}\\`;
-    const row = rows.get(linkTextKey(from));
-    if (!row || row.scope === null || rows.has(linkTextKey(target))) continue;
+  for (const [key, target] of escapedTargets(links)) {
+    const from = `${key}\\`;
+    const row = rows.get(from);
+    if (!row || row.scope === null || rows.has(key)) continue;
+    if (writer !== null && row.scope !== writer && !(wasEscaped.has(key) && !wasPlain.has(from))) continue;
     moves.push([from, target]);
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target));
+}
+
+/** The words of the links written `[[Target\|label]]`, by key. */
+function escapedTargets(links: ParsedWikilink[]): Map<string, string> {
+  return new Map(links.filter((l) => l.anchor === undefined && l.blockRef === undefined && linkPipe(l.raw)?.escaped).map((l) => [linkTextKey(l.target), l.target]));
 }

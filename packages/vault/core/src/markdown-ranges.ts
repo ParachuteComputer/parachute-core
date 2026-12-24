@@ -60,10 +60,24 @@ function enter(s: string, at: number, boxes: Box[]): Place & { matched: number }
   return { ...p, matched };
 }
 
+/** A line of text (no code, heading, rule or blank): its offsets, where its text starts, and the box that holds it. */
+interface TextLine {
+  start: number;
+  end: number;
+  pos: number;
+  box: Box | undefined;
+  /** It opened that box itself. */
+  opens: boolean;
+  /** It goes on with a paragraph of that box from outside it. */
+  lazy: boolean;
+}
+
 /** The fenced and indented code blocks of `s`, in order. An indented block is a range per line. */
-function codeBlocks(s: string): [number, number][] {
+const codeBlocks = (s: string) => (/```|~~~| {4}|\t/.test(s) ? readBlocks(s) : []);
+
+/** Read `s` as blocks: its code blocks are returned, and each line of text goes to `onText`. */
+function readBlocks(s: string, onText?: (line: TextLine) => void): [number, number][] {
   const ranges: [number, number][] = [];
-  if (!/```|~~~| {4}|\t/.test(s)) return ranges;
   // After a fence that found no close: the longest closing fence seen for its box and character. A later, longer one
   // won't find its close either (no second scan).
   const longest = { "`": new Map<Box | undefined, number>(), "~": new Map<Box | undefined, number>() };
@@ -115,7 +129,10 @@ function codeBlocks(s: string): [number, number][] {
         break;
       }
       if (p.col - p.base > 3) {
-        if (goesOn) break;
+        if (goesOn) {
+          onText?.({ start: line, end: eol, pos: p.pos, box: boxes.at(-1), opens: false, lazy: !all });
+          break;
+        }
         boxes = open;
         inText = false;
         ranges.push([line, eol]);
@@ -134,6 +151,7 @@ function codeBlocks(s: string): [number, number][] {
         const end = fenceEnd(fence[0], eol);
         inText = end === null;
         if (end !== null) ranges.push([line, (eol = end)]);
+        else onText?.({ start: line, end: eol, pos: p.pos, box: open.at(-1), opens: open.length > matched, lazy: false });
         break;
       }
       const rule = !noRule.includes(s[p.pos]!) && matchAt(RULE, s, p.pos);
@@ -158,6 +176,7 @@ function codeBlocks(s: string): [number, number][] {
         }
       }
       if (!goesOn) boxes = open;
+      onText?.({ start: line, end: eol, pos: p.pos, box: boxes.at(-1), opens: open.length > matched, lazy: goesOn && !all });
       inText = true;
       break;
     }
@@ -250,40 +269,29 @@ export function blankCode(content: string): string {
 const isDelimiter = (line: string) =>
   line.includes("|") && cells(line).every((cell) => /^:?-+:?$/.test(cell.trim()));
 const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/);
-/** A line that starts another block, so it ends a table without a blank line. */
-const OTHER_BLOCK = /^\s*(?:#{1,6}\s|[-*+]\s|\d{1,9}[.)]\s)/;
 
 /**
- * Whether an offset is in a table row: a line of a GFM table, or any line starting with `|` (a row on its way into a
- * table). A table shown in a code block is none. Ask in order of offset: each answer goes on from the last.
+ * Whether an offset is in a table row: a line of a GFM table, or any line of text starting with `|` (a row on its way
+ * into a table). A table shown in a code block is none. Ask in order of offset: each answer goes on from the last.
  */
 export function tableRowTest(content: string): (offset: number) => boolean {
-  let read = "";
-  let last = 0;
-  const blocks = new Set(codeBlocks(content).map(([start]) => start));
-  for (const [start, end] of codeRanges(content)) {
-    // A block reads as a blank line; a span is something in its cell.
-    read += content.slice(last, start) + (blocks.has(start) ? " " : "x").repeat(end - start);
-    last = end;
-  }
-  const lines = (read + content.slice(last)).split("\n");
-  const text = lines.map((l) => l.replace(/^[ \t>]+/, ""));
-  // A table's header may stand beside the marker of the list item that holds it.
-  const cellsOf = text.map((l) => l.replace(/^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+/, ""));
-  const depth = lines.map((l) => /^[ \t>]*/.exec(l)![0].replace(/[ \t]/g, "").length); // of quote marks
-  const rows = cellsOf.map((l) => l.startsWith("|"));
+  const lines: (TextLine & { text: string; row: boolean })[] = [];
+  readBlocks(content, (l) => {
+    const text = content.slice(l.pos, l.end); // a `|` in a code span ends its cell too
+    lines.push({ ...l, text, row: text.startsWith("|") });
+  });
+  /** Whether `b` goes on right under `a`, in the same quote or list item. */
+  const under = (a: TextLine, b: TextLine | undefined) => !!b && b.start === a.end + 1 && b.box === a.box && !b.opens && !b.lazy;
   for (let i = 1; i < lines.length; i++) {
-    // The line above is the header: in the same quote and list item, with as many cells.
-    if (!isDelimiter(text[i]!) || depth[i - 1] !== depth[i] || cells(cellsOf[i - 1]!).length !== cells(text[i]!).length || text[i - 1]!.trim() === "") continue;
-    if (cellsOf[i - 1] !== text[i - 1] && !/^[ \t>]*(?: {2}|\t)/.test(lines[i]!)) continue;
-    rows[i - 1] = true;
-    const quoted = depth[i];
-    for (; i < lines.length && depth[i] === quoted && text[i]!.trim() !== "" && !OTHER_BLOCK.test(text[i]!); i++) rows[i] = true;
+    // The line above is the header, with as many cells.
+    const head = lines[i - 1]!;
+    if (!under(head, lines[i]) || !isDelimiter(lines[i]!.text) || cells(head.text).length !== cells(lines[i]!.text).length) continue;
+    head.row = lines[i]!.row = true;
+    while (under(lines[i]!, lines[i + 1])) lines[++i]!.row = true;
   }
-  let line = 0;
-  let end = lines[0]!.length;
+  let at = 0;
   return (offset) => {
-    while (end < offset && line < lines.length - 1) end += lines[++line]!.length + 1;
-    return rows[line] ?? false;
+    while (at < lines.length && lines[at]!.end < offset) at++;
+    return at < lines.length && lines[at]!.start <= offset && lines[at]!.row;
   };
 }
