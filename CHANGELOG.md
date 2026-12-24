@@ -6,6 +6,17 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: links hold when the vault rewrites them (no schema change)
+
+- **Security: renaming a record no longer widens a limited key's link to it.** A link written by a key held to some
+  types or tags could, after a rename, later point at a record that key can't see. It now stays that key's link. Links
+  already widened by an earlier rename aren't found or put back.
+- **Fixed: pointing a link in a table (`links.point`) broke the table.** It now writes `[[Target\|words]]` there, and a
+  link written that way is read as a link to `Target`.
+- **Fixed: removing or pointing a link changed samples in code.** Code spans and fenced blocks are left as they are,
+  `~~~` blocks and spans of several backticks too, and `[[words]]` in them no longer count as links.
+- **Fixed: after a tag rename, links in the text it rewrote were still known by the old words.**
+
 ## Unreleased: backups can be encrypted with one setting (no schema change)
 
 - **`backup.encrypt_to: <age public key>`** (env `PARACHUTE_BACKUP_ENCRYPT_TO`) encrypts every backup from then on:

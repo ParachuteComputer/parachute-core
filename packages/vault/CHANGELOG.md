@@ -6,6 +6,20 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Security (links the vault rewrites; no schema change)
+- A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
+  (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
+  next saved, became a new row with no scope, which could heal onto a record the writing key can't see. Words a rename
+  itself introduces take the renamer's view. Rows already widened aren't swept.
+
+### Fixed (links the vault rewrites; no schema change)
+- `renameTag` resyncs the link rows of every body it rewrites; `[[_tags/old\|label]]` in a table is rewritten too.
+- `links.point` writes `[[path\|words]]` in a table row. The parser, the rename rewrite and `expand_links` read `\|` as
+  the pipe, so the target has no trailing backslash.
+- `links.remove` and `links.point` skip code. One scanner (`core/src/markdown-ranges.ts`) now says what is code for them,
+  the link parser and `expand_links`: also `~~~` fences and spans of several backticks; an escaped backtick opens
+  nothing. A link row whose `[[words]]` turn out to be in code goes when that body is next saved.
+
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,
   not by the sweep, and `embeddings_pending` doesn't count them. Hiding a type deletes its records' `note_vectors`; each

@@ -1,0 +1,249 @@
+/**
+ * Links stay right when the vault rewrites a record's text for someone: a rename, a tag rename, `links.point` and
+ * `links.remove`.
+ *
+ * The rule a rename must keep (D1, D2): a link a narrow key wrote heals only onto records that key can see. The row's
+ * `scope` says whose link it is, so a rewrite of its words moves the row, and never makes a new, unscoped one.
+ */
+import { beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { SqliteStore } from "./store.ts";
+import { getNoteTags } from "./notes.ts";
+import { planLinkEdits, applyLinkRemovals, type LinkPointItem, type LinkRemoveItem } from "./link-writes.ts";
+import { parseExternalLinks, parseWikilinks, rewriteWikilinkTargets, setLinkScopeResolver, type LinkRow } from "./wikilinks.ts";
+
+const own = { skillAuthority: "owner" as const };
+let db: Database;
+let store: SqliteStore;
+/** The narrow key's view: records tagged `mine`. */
+const sees = (id: string) => getNoteTags(db, id).includes("mine");
+const narrow = { linkVisible: sees, linkScope: "key-a", ...own };
+
+beforeEach(() => {
+  db = new Database(":memory:");
+  store = new SqliteStore(db);
+  setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : null));
+});
+
+const links = (id: string): LinkRow[] => db.prepare("SELECT * FROM links WHERE source_id = ? ORDER BY via, relationship, text_key").all(id) as LinkRow[];
+const brief = (id: string) => links(id).map((r) => ({ words: r.written, state: r.state, target: r.target_id, scope: r.scope }));
+const body = async (id: string) => (await store.getNote(id))!.content;
+
+/** What both doors do with `links.remove` and `links.point`. */
+async function edit(id: string, edits: { remove?: LinkRemoveItem[]; point?: LinkPointItem[] }) {
+  const note = (await store.getNote(id))!;
+  const plan = planLinkEdits(db, note, edits, note.content);
+  if (plan.content !== undefined) await store.updateNote(id, { content: plan.content, ...own });
+  applyLinkRemovals(db, plan.rows);
+  return plan;
+}
+
+describe("a rename keeps each link's writer", () => {
+  test("the target is renamed: the narrow key's row moves to the new words with its scope, metadata and dates", async () => {
+    const target = await store.createNote("t", { path: "People/Old", tags: ["mine"], ...own });
+    const src = await store.createNote("see [[Old]] and [[People/Old|them]]", { path: "Src", tags: ["mine"], ...narrow });
+    db.prepare(`UPDATE links SET metadata = '{"since":2024}', created_at = '2020-01-01T00:00:00.000Z' WHERE source_id = ? AND text_key = 'old'`).run(src.id);
+
+    await store.updateNote(target.id, { path: "People/New", ...own });
+
+    expect(await body(src.id)).toBe("see [[New]] and [[People/New|them]]");
+    expect(brief(src.id)).toEqual([
+      { words: "New", state: "bound", target: target.id, scope: "key-a" },
+      { words: "People/New", state: "bound", target: target.id, scope: "key-a" },
+    ]);
+    expect(links(src.id)[0]).toMatchObject({ created_at: "2020-01-01T00:00:00.000Z", metadata: '{"since":2024}' });
+  });
+
+  test("after a rename the link still never heals onto a record its key can't see", async () => {
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...narrow });
+    await store.updateNote(target.id, { path: "New", ...own });
+    await store.deleteNote(target.id, own);
+    // Someone else's record takes the name.
+    await store.createNote("hidden", { path: "New", tags: ["theirs"], ...own });
+    expect(links(src.id).map((r) => [r.state, r.target_id])).toEqual([["orphaned", null]]);
+  });
+
+  test("the source is renamed, its own [[self]] link with it: its other links keep their scope", async () => {
+    const target = await store.createNote("t", { path: "Target", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Src]] [[Target]] [[Hidden]]", { path: "Src", tags: ["mine"], ...narrow });
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    await store.updateNote(src.id, { path: "Moved", ...own });
+    expect(await body(src.id)).toBe("[[Moved]] [[Target]] [[Hidden]]");
+    expect(brief(src.id)).toEqual([
+      { words: "Hidden", state: "missing", target: null, scope: "key-a" },
+      { words: "Target", state: "bound", target: target.id, scope: "key-a" },
+    ]);
+  });
+
+  test("a rename that only changes the case keeps the row, under the words as written now", async () => {
+    const target = await store.createNote("t", { path: "old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[old]]", { path: "Src", tags: ["mine"], ...narrow });
+    await store.updateNote(target.id, { path: "Old", ...own });
+    expect(brief(src.id)).toEqual([{ words: "Old", state: "bound", target: target.id, scope: "key-a" }]);
+  });
+
+  test("a narrow key's rename whose new path holds a link of its own writes that link in its view", async () => {
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", ...own });
+    await store.updateNote(target.id, { path: "x]] [[Hidden", ...narrow });
+    expect(brief(src.id).filter((r) => r.words === "Hidden")).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
+  });
+
+  test("the owner's link stays the owner's", async () => {
+    const target = await store.createNote("t", { path: "Old", ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", ...own });
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: null }]);
+  });
+
+  test("the text already held the new words: one row, never a narrow key's made wider", async () => {
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    // The narrow key wrote both words.
+    const both = await store.createNote("[[Old]] [[New]]", { path: "Both", tags: ["mine"], ...narrow });
+    // The owner added [[New]] beside the key's [[Old]]: the words are the owner's too.
+    const mixed = await store.createNote("[[Old]]", { path: "Mixed", tags: ["mine"], ...narrow });
+    await store.updateNote(mixed.id, { content: "[[Old]] [[New]]", ...own });
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect(brief(both.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: "key-a" }]);
+    expect(brief(mixed.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: null }]);
+  });
+
+  test("a reference field's repaired value keeps its writer when the field is next saved", async () => {
+    await store.upsertTagRecord("task", { fields: { refs: { type: "reference", many: true } as any } });
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("", { path: "Src", tags: ["mine", "task"], metadata: { refs: ["Old"] }, ...narrow });
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect((await store.getNote(src.id))!.metadata).toEqual({ refs: ["New"] });
+    const field = { words: "New", state: "bound", target: target.id, scope: "key-a" };
+    // The owner adds a value beside it.
+    const other = await store.createNote("o", { path: "Other", ...own });
+    await store.updateNote(src.id, { metadata: { refs: ["New", "Other"] }, ...own });
+    expect(brief(src.id)).toEqual([field, { words: "Other", state: "bound", target: other.id, scope: null }] as any);
+  });
+});
+
+describe("a tag rename keeps the links of the text it rewrites", () => {
+  test("[[_tags/old]] becomes [[_tags/new]] in the text and in the rows, bound as before, each with its writer", async () => {
+    const config = await store.createNote("about work", { path: "_tags/work", tags: ["mine"], ...own });
+    await store.createNote("tagged", { path: "T", tags: ["work"], ...own });
+    const theirs = await store.createNote("[[_tags/work]] #work", { path: "A", tags: ["mine"], ...narrow });
+    const owners = await store.createNote("[[_tags/work|the tag]]", { path: "B", ...own });
+    const r = await store.renameTag("work", "job");
+    expect(r).toMatchObject({ notes_rewritten: 2, paths_renamed: 1 });
+    expect(await body(theirs.id)).toBe("[[_tags/job]] #job");
+    expect(brief(theirs.id)).toEqual([{ words: "_tags/job", state: "bound", target: config.id, scope: "key-a" }]);
+    expect(brief(owners.id)).toEqual([{ words: "_tags/job", state: "bound", target: config.id, scope: null }]);
+  });
+
+  test("a link still written with the old words in another case keeps its row beside the renamed one", async () => {
+    await store.createNote("tagged", { path: "T", tags: ["work"], ...own });
+    const src = await store.createNote("[[_tags/work]] [[_tags/Work]]", { path: "A", tags: ["mine"], ...narrow });
+    await store.renameTag("work", "job");
+    expect(await body(src.id)).toBe("[[_tags/job]] [[_tags/Work]]");
+    expect(links(src.id).map((r) => [r.text_key, r.scope])).toEqual([["_tags/job", "key-a"], ["_tags/work", "key-a"]]);
+  });
+
+  test("a link out whose fragment is the tag follows the text", async () => {
+    await store.createNote("tagged", { path: "T", tags: ["work"], ...own });
+    const src = await store.createNote("[x](https://example.com/?#work)", { path: "A", ...own });
+    await store.renameTag("work", "job");
+    expect(links(src.id).map((r) => r.written)).toEqual(["https://example.com/?#job"]);
+  });
+});
+
+describe("links.point", () => {
+  const point = { point: [{ words: "foo bar", target: "Things/Target" }] };
+  let target: string;
+  beforeEach(async () => { target = (await store.createNote("t", { path: "Things/Target", ...own })).id; });
+
+  test("in a table cell the pipe is escaped, so the row keeps its cells, and the link binds", async () => {
+    const src = await store.createNote("| a | b |\n|---|---|\n| [[foo bar]] | baz |\n\nthen [[foo bar]]", { path: "S", ...own });
+    await edit(src.id, point);
+    expect(await body(src.id)).toBe("| a | b |\n|---|---|\n| [[Things/Target\\|foo bar]] | baz |\n\nthen [[Things/Target|foo bar]]");
+    expect(brief(src.id)).toEqual([{ words: "Things/Target", state: "bound", target, scope: null }]);
+  });
+
+  test.each([
+    ["a table with no outer pipes", "a | b\n--- | ---\n[[foo bar]] | baz", true],
+    ["its header", "[[foo bar]] | b\n:-- | --:\nx | y", true],
+    ["a lone row", "| [[foo bar]] | baz |", true],
+    ["a table in a quote", "> | a | b |\n> |---|---|\n> | [[foo bar]] | baz |", true],
+    ["plain text", "see [[foo bar]] here", false],
+    ["text with a pipe and no table", "this | that, [[foo bar]]", false],
+    ["a heading over a rule", "[[foo bar]]\n---\ntext", false],
+    ["a list right after a table", "| a |\n|---|\n| x |\n- [[foo bar]]", false],
+    ["text after a table in a code fence", "```\n| a |\n|---|\n```\n[[foo bar]]", false],
+  ])("%s", async (_name, text, inTable) => {
+    const src = await store.createNote(text, { path: "S", ...own });
+    await edit(src.id, point);
+    expect(await body(src.id)).toBe(text.replace("[[foo bar]]", `[[Things/Target${inTable ? "\\" : ""}|foo bar]]`));
+  });
+
+  test("a sample in code is left alone, and words only there are not found", async () => {
+    const src = await store.createNote("`[[foo bar]]` [[foo bar]]", { path: "S", ...own });
+    await edit(src.id, point);
+    expect(await body(src.id)).toBe("`[[foo bar]]` [[Things/Target|foo bar]]");
+    const code = await store.createNote("`[[foo bar]]`", { path: "S2", ...own });
+    expect((await edit(code.id, point)).unpointed).toMatchObject([{ reason: "words_not_found" }]);
+  });
+
+  test("a pointed table link survives a rename of its target, and links.remove leaves its label", async () => {
+    const src = await store.createNote("| a |\n|---|\n| [[foo bar]] |", { path: "S", ...own });
+    await edit(src.id, point);
+    await store.updateNote(target, { path: "Things/New", ...own });
+    expect(await body(src.id)).toBe("| a |\n|---|\n| [[Things/New\\|foo bar]] |");
+    await edit(src.id, { remove: [{ target: "Things/New" }] });
+    expect(await body(src.id)).toBe("| a |\n|---|\n| foo bar |");
+    expect(links(src.id)).toEqual([]);
+  });
+});
+
+describe("links.remove leaves code alone", () => {
+  test.each([
+    ["an inline span", "`[[Target]]`"],
+    ["a span of two backticks holding one", "`` a ` [[Target]] ``"],
+    ["a backtick fence", "```md\n[[Target]]\n```"],
+    ["a longer fence holding a shorter one", "````\n```\n[[Target]]\n```\n[[Target]]\n````"],
+    ["a tilde fence", "~~~\n[[Target|x]]\n~~~"],
+    ["a fence in a list", "- a\n  ```\n  [[Target]]\n  ```"],
+    ["a fence in a quote", "> ~~~\n> ![[Target]]\n> ~~~"],
+  ])("%s", async (_name, code) => {
+    await store.createNote("t", { path: "Target", ...own });
+    const src = await store.createNote(`see [[Target]]\n\n${code}\n\nand [[Target#part|this]] end`, { path: "S", ...own });
+    expect(links(src.id).length).toBe(1);
+    await edit(src.id, { remove: [{ target: "Target" }] });
+    expect(await body(src.id)).toBe(`see Target\n\n${code}\n\nand this end`);
+    expect(links(src.id)).toEqual([]);
+  });
+
+  test("backticks that aren't code hide no link", async () => {
+    await store.createNote("t", { path: "Target", ...own });
+    for (const [text, after] of [
+      ["\\`[[Target]]\\`", "\\`Target\\`"],
+      ["one ` alone\n[[Target]] and ` again", "one ` alone\nTarget and ` again"],
+      ["``` never closed\n[[Target]]", "``` never closed\nTarget"],
+      ["`` a ` [[Target]] ` b", "`` a ` [[Target]] ` b"],
+      ["[[Target|`shown`]]", "`shown`"],
+    ] as const) {
+      const src = await store.createNote(text, { ...own });
+      await edit(src.id, { remove: [{ target: "Target" }] });
+      expect(await body(src.id)).toBe(after);
+    }
+  });
+});
+
+test("the link parser, the external-link parser and the rename rewrite skip the same code", () => {
+  const text = "~~~\n[[In]] <https://in.example/>\n~~~\n`` ` [[In]] `` [[Out]] <https://out.example/>";
+  expect(parseWikilinks(text).map((l) => l.target)).toEqual(["Out"]);
+  expect(parseExternalLinks(text).map((l) => l.uri)).toEqual(["https://out.example/"]);
+  expect(rewriteWikilinkTargets(text, () => "New")).toBe(text.replace("[[Out]]", "[[New]]"));
+});
+
+test("a long run of unclosed fences and backticks is read in linear time", () => {
+  const text = "```a\n~~~~\n".repeat(20_000) + "` `` ``` [[X]]";
+  const t0 = performance.now();
+  parseWikilinks(text);
+  expect(performance.now() - t0).toBeLessThan(2_000);
+});

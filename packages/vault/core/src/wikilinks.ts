@@ -5,6 +5,8 @@ import { chunkForInClause } from "./sql-in.js";
 import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
+import { blankCode } from "./markdown-ranges.js";
+import { keepRenamedFieldRows } from "./link-rewrites.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
@@ -57,7 +59,7 @@ export function parseWikilinks(content: string): ParsedWikilink[] {
     let targetPart: string;
     let display: string | undefined;
     if (pipeIdx !== -1) {
-      targetPart = inner.slice(0, pipeIdx);
+      targetPart = inner.slice(0, inner[pipeIdx - 1] === "\\" ? pipeIdx - 1 : pipeIdx); // `\|`: a table cell's pipe
       display = inner.slice(pipeIdx + 1);
     } else {
       targetPart = inner;
@@ -159,13 +161,7 @@ export function parseExternalLinks(content: string): ParsedExternalLink[] {
  * Strip fenced code blocks and inline code from content.
  * Replaces them with spaces to preserve string positions.
  */
-function stripCode(content: string): string {
-  // Replace fenced code blocks (``` ... ```)
-  let result = content.replace(/```[\s\S]*?```/g, (m) => " ".repeat(m.length));
-  // Replace inline code (` ... `)
-  result = result.replace(/`[^`\n]+`/g, (m) => " ".repeat(m.length));
-  return result;
-}
+const stripCode = blankCode;
 
 /**
  * Rewrite the TARGET portion of `[[wikilinks]]` in `content`, in place.
@@ -202,7 +198,7 @@ export function rewriteWikilinkTargets(
     const hashIdx = inner.indexOf("#");
     const pipeIdx = inner.indexOf("|");
     if (hashIdx !== -1) boundary = Math.min(boundary, hashIdx);
-    if (pipeIdx !== -1) boundary = Math.min(boundary, pipeIdx);
+    if (pipeIdx !== -1) boundary = Math.min(boundary, inner[pipeIdx - 1] === "\\" ? pipeIdx - 1 : pipeIdx);
     const targetPart = inner.slice(0, boundary);
     const target = targetPart.trim();
     if (!target) continue;
@@ -843,6 +839,7 @@ export function syncFieldLinks(
     }
   }
   const scoped: LinkWriter | undefined = writer?.visible ? writer : undefined;
+  keepRenamedFieldRows(db, noteId, desired.values());
   syncRows(db, noteId, "field", desired, scoped, (row) =>
     looked.has(row.relationship) && (fields.references.has(row.relationship) || row.state === "external"));
 }

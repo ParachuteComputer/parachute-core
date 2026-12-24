@@ -1,0 +1,83 @@
+// When the vault rewrites the words of a record's links (a rename, a tag rename, `links.point`, `links.remove`), the
+// links stay what they were:
+//  - a link a tag-scoped key wrote still never points at a record that key can't see, after the record it named is
+//    renamed (D1: the row keeps its writer's scope);
+//  - `[[_tags/old]]` still points at its record after the tag is renamed;
+//  - `links.point` in a table row escapes the pipe, so the row keeps its cells, and the link holds;
+//  - `links.remove` and `links.point` leave sample links in code as they are.
+// Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope",
+// "tag-rename-leaves-link-rows", "point-breaks-table" and "remove-edits-code" put the bugs back.
+import { describe, expect, test } from "bun:test";
+import { enc, operator, pass, rest, runId, services } from "../lib.ts";
+import { note } from "./_lib.ts";
+import { linkEdges } from "../_links.ts";
+
+const s = services();
+const op = operator();
+const R = runId("lrw").replace(/-/g, "");
+
+async function targets(id: string): Promise<string[]> {
+  const r = await op.get(`/notes/${enc(id)}?include_links=true`);
+  expect(r.status).toBe(200);
+  return linkEdges(id, r.body.links).flatMap((e) => (e.sourceId === id && e.targetId ? [e.targetId] : []));
+}
+const content = async (id: string): Promise<string> => (await op.get(`/notes/${enc(id)}`)).body.content;
+async function patch(id: string, body: Record<string, unknown>): Promise<void> {
+  const r = await op.patch(`/notes/${enc(id)}`, { force: true, ...body });
+  expect(r.status).toBe(200);
+}
+
+describe("links whose words the vault rewrites", () => {
+  test("a scoped key's link, renamed along with its target, never points at a record the key can't see", async () => {
+    const MINE = `${R}mine`;
+    const target = await note(`${R}/a/old`, "target", [MINE]);
+    const w = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE] }));
+    const made = await w.post("/notes", { path: `${R}/a/src`, content: `see [[${R}/a/old]]`, tags: [MINE] });
+    expect(made.status).toBe(201);
+    const src = made.body.id as string;
+    expect(await targets(src)).toEqual([target]);
+
+    await patch(target, { path: `${R}/a/new` });
+    expect(await content(src)).toBe(`see [[${R}/a/new]]`);
+    expect(await targets(src)).toEqual([target]);
+
+    // The record goes, and one the key can't see takes its path.
+    expect((await op.del(`/notes/${enc(target)}`)).status).toBe(200);
+    await note(`${R}/a/new`, "hidden", [`${R}other`]);
+    expect(await targets(src)).toEqual([]);
+  });
+
+  test("a tag rename's [[_tags/...]] links follow the text", async () => {
+    await note(`${R}/t/tagged`, "x", [`${R}tag`]);
+    const about = await note(`_tags/${R}tag`, "about it", []);
+    const src = await note(`${R}/t/src`, `[[_tags/${R}tag]]`, []);
+    expect(await targets(src)).toEqual([about]);
+    const r = await op.post(`/tags/${enc(`${R}tag`)}/rename`, { new_name: `${R}job` });
+    expect(r.status).toBe(200);
+    expect(await content(src)).toBe(`[[_tags/${R}job]]`);
+    // The link is known by its new words: the old ones name no link here, so removing them takes nothing away.
+    await patch(src, { links: { remove: [{ target: `_tags/${R}tag` }] } });
+    expect(await targets(src)).toEqual([about]);
+  });
+
+  test("links.point in a table row escapes the pipe and the link holds; outside one it doesn't", async () => {
+    const target = await note(`${R}/p/target`, "t", []);
+    const table = (cell: string) => `| a | b |\n|---|---|\n| ${cell} | baz |\n`;
+    const src = await note(`${R}/p/src`, `${table("[[foo bar]]")}\n[[foo bar]]`, []);
+    await patch(src, { links: { point: [{ words: "foo bar", target: `${R}/p/target` }] } });
+    expect(await content(src)).toBe(`${table(`[[${R}/p/target\\|foo bar]]`)}\n[[${R}/p/target|foo bar]]`);
+    const only = await note(`${R}/p/only`, table("[[foo bar]]"), []);
+    await patch(only, { links: { point: [{ words: "foo bar", target: `${R}/p/target` }] } });
+    expect(await targets(only)).toEqual([target]);
+  });
+
+  test("links.remove takes the real link and leaves samples in code", async () => {
+    const T = `${R}/r/target`;
+    await note(T, "t", []);
+    const code = `\`[[${T}]]\` \`\`a \` [[${T}]]\`\`\n\n\`\`\`\n[[${T}]]\n\`\`\`\n\n~~~\n[[${T}|x]]\n~~~\n`;
+    const src = await note(`${R}/r/src`, `[[${T}|real]] ${code}`, []);
+    await patch(src, { links: { remove: [{ target: T }] } });
+    expect(await content(src)).toBe(`real ${code}`);
+    expect(await targets(src)).toEqual([]);
+  });
+});

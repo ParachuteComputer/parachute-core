@@ -5,7 +5,8 @@
  * A link lives in one of three places: the body (`[[words]]`), a field (a reference value or a URI), or the record's
  * own link list (a direct link). `links.remove` works wherever it lives: a body link loses its brackets, a field link
  * loses its value, a direct link its row. `links.point` (D4) says which record a body link's words mean, by writing
- * `[[path|words]]`, so the text a person reads stays as written. `links.add` naming a field is refused (D6): the
+ * `[[path|words]]` (`[[path\|words]]` in a table row, where a bare pipe would end the cell), so the text a person
+ * reads stays as written. Neither touches a sample link in code. `links.add` naming a field is refused (D6): the
  * field is where that link lives, and the refusal gives the call that writes it.
  *
  * Every lookup is in the writer's view (D1): a record a narrow key can't see is no record here, so a remove or point
@@ -15,6 +16,7 @@ import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import { readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
+import { blankCode, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
 import { NOTIFICATION_TYPE } from "./notifications.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
@@ -46,9 +48,22 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
 function unbracket(content: string, words: string): string {
-  const w = escapeRe(words);
-  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*)?\\|([^\\]]+)\\]\\]`, "gi"), "$1");
-  return content.replace(new RegExp(`!?\\[\\[(${w}(?:#[^\\]|]*)?)\\]\\]`, "gi"), "$1");
+  return replaceLinks(content, new RegExp(`!?\\[\\[(${escapeRe(words)}(?:#[^\\]|]*?)?)(?:\\\\?\\|([^\\]]+))?\\]\\]`, "gid"), (part) => part(2) ?? part(1)!);
+}
+
+/**
+ * Replace each match of `re` (flags `gd`) that is a link, not a sample in code: matched against the body with its code
+ * blanked (as the link parser reads it), with `part` giving each group as the body has it.
+ */
+function replaceLinks(content: string, re: RegExp, to: (part: (group: number) => string | undefined, offset: number) => string): string {
+  let out = "";
+  let last = 0;
+  for (const m of blankCode(content).matchAll(re)) {
+    const at = m.indices!;
+    out += content.slice(last, m.index) + to((g) => (at[g] ? content.slice(...at[g]) : undefined), m.index);
+    last = m.index + m[0].length;
+  }
+  return out + content.slice(last);
 }
 
 /** A field value's words, as the field sync keyed them: the brackets and display of `[[x|y]]` are not the words. */
@@ -105,9 +120,11 @@ export function planLinkEdits(
       continue;
     }
     // Only plain `[[words]]` (or `[[words#part]]`) is pointed; a link that already says where it goes keeps it.
-    const re = new RegExp(`(!?)\\[\\[(${escapeRe(words)})(#[^\\]|]*)?\\]\\]`, "gi");
+    const re = new RegExp(`(!?)\\[\\[(${escapeRe(words)})(#[^\\]|]*)?\\]\\]`, "gid");
     const before = body;
-    body = body.replace(re, (_m, bang: string, w: string, part: string | undefined) => `${bang}[[${path ?? targetId}${part ?? ""}|${w}]]`);
+    const inTableRow = tableRowTest(blankCode(body));
+    body = replaceLinks(body, re, (part, at) =>
+      `${part(1)}[[${path ?? targetId}${part(3) ?? ""}${inTableRow(at) ? "\\|" : "|"}${part(2)}]]`);
     if (body === before) unpointed.push({ words, target: p.target, reason: "words_not_found" });
   }
 

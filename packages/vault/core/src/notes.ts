@@ -32,6 +32,7 @@ import { assertNoAggregateScan, MAX_LIST_LIMIT } from "./query-warnings.js";
 import { computeExpandedTagCounts, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { chunkForInClause, IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
 import { getLinkCounts } from "./links.js";
+import { resyncRewrittenBody } from "./link-rewrites.js";
 import {
   buildLiteralSearchQuery,
   extractLiteralBoostTerms,
@@ -3714,6 +3715,7 @@ export function renameTag(
     const policyFor = (id: string) => historyPolicyFor(db, id, policy, (caps ??= loadSchemaConfig(db).historyCaps));
 
     let notesRewritten = 0;
+    const rewrittenBodies: { id: string; before: string; after: string }[] = [];
     {
       const candidates = db
         .prepare(
@@ -3730,6 +3732,7 @@ export function renameTag(
         if (prior) captureVersion(db, prior, { actor: attr?.actor ?? null, via: attr?.via ?? null, op: "tag-rename", policy: policyFor(row.id) });
         updateStmt.run(next, now, nowMs, row.id);
         refreshCompactState(db, row.id);
+        rewrittenBodies.push({ id: row.id, before: row.content, after: next });
         notesRewritten++;
       }
     }
@@ -3752,6 +3755,8 @@ export function renameTag(
         pathsRenamed++;
       }
     }
+    // The links follow the text, once the `_tags/` records they name have their new paths too.
+    for (const b of rewrittenBodies) resyncRewrittenBody(db, b.id, b.before, b.after);
 
     return {
       renamed: renamedMemberships,
@@ -3835,7 +3840,7 @@ function rewriteNoteBody(content: string, renames: { from: string; to: string }[
     out = out.replace(tagRe, `$1#${to}`);
     // `[[_tags/oldname]]` and `[[_tags/oldname#...]]` wikilink targets.
     const wikiRe = new RegExp(
-      `\\[\\[_tags/${escapeRegex(from)}(?=[\\]|#])`,
+      `\\[\\[_tags/${escapeRegex(from)}(?=[\\]|#]|\\\\\\|)`,
       "g",
     );
     out = out.replace(wikiRe, `[[_tags/${to}`);

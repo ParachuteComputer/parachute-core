@@ -2617,9 +2617,10 @@ URI (as written), scoped like every filter.
   with `relationship` and optional `metadata`. A link a tag-scoped key adds remembers that key's view, and heals
   only onto a record that view can see.
 - `links.remove` removes a link wherever it lives: a `[[link]]` in the body, a reference field's value, or the
-  direct link.
+  direct link. A `[[link]]` shown in code (a code span, a ``` or ~~~ block) is sample text and stays.
 - `links.point: [{words, target}]` says which record a `[[words]]` link in the body means; the body is rewritten as
-  `[[path|words]]`. Refused with `422 invalid_link`, `field: "links.point"`, unless each item has both.
+  `[[path|words]]`, or `[[path\|words]]` in a table row, where a bare pipe would end the cell. Code is left alone.
+  Refused with `422 invalid_link`, `field: "links.point"`, unless each item has both.
 - A `links.add` whose relationship is a reference field of the record's type is refused with
   `422 link_is_field`: the link belongs in the field, and the hint is the update that writes it there.
 
