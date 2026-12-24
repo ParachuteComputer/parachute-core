@@ -117,7 +117,8 @@ export const newReading = (words: string): string | null => (words.endsWith("\\"
  * body it was kept for, has the first; when it is `writer`'s own; or when the writer sees everything (`writer` null),
  * which can only narrow. Otherwise the link is new words, the writer's: a key must not get a link that binds in another
  * key's view. Where `before` has both, the row was both's and either may be the writer's: it doesn't carry over if its
- * key sees the record and the writer doesn't. A row with no scope never carries over, and none does where `Target` has a row.
+ * key sees the record and the writer doesn't, or isn't known. A row with no scope never carries over, and none does where
+ * `Target` has a row.
  * `writer` is undefined for a rewrite, or a key with no name: only `before` counts.
  */
 export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined): void {
@@ -130,7 +131,7 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
   const wasEscaped = before === undefined ? new Map<string, string>() : escapedTargets(was);
   const wasPlain = new Set(was.map((l) => linkTextKey(l.target)));
   const widens = (scope: string, target: string) =>
-    !!writer && seesNamed(db, "body", target, scope) && !seesNamed(db, "body", target, writer);
+    seesNamed(db, "body", target, scope) && !(writer && seesNamed(db, "body", target, writer));
   const moves: [string, string][] = [];
   for (const row of rows) {
     const from = row.text_key;
@@ -163,11 +164,12 @@ export function restoreLinkScopes(
   const body = new Set(all.filter((e) => e.via === "body").map((e) => linkTextKey(e.words)));
   const links = [...body].some((key) => newReading(key) !== null) ? parseWikilinks(content) : [];
   const plain = new Set(links.filter((l) => !readOtherwise(l)).map((l) => linkTextKey(l.target)));
+  const read = new Set(links.map((l) => linkTextKey(l.target)));
   const escaped = escapedTargets(links);
   const given = new Map<string, string>();
   for (const { via, relationship, words, scope } of all) {
     const now = via === "body" ? newReading(words) : null;
-    if (now === null || plain.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope);
+    if (now === null || read.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope);
     if (now === null) continue;
     const key = linkTextKey(now);
     // Beside a real `[[Target\]]` the two shared a row. The export doesn't say if they still did: the narrower view.

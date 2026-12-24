@@ -348,18 +348,28 @@ describe("a rename keeps each link's writer", () => {
     expect(hidden(restored.id)).toMatchObject(waits);
 
     const renamed = await legacy("Renamed", narrow);
+    const renamedWides = await legacy("Renamed wides", wide);
     await legacy("Exported", narrow);
+    // Words that end in a backslash of their own, before an escaped pipe, are no old reading.
+    await store.createNote("# Slash\\\\", { path: "Titled", tags: ["theirs"], ...own });
+    const slash = await store.createNote("[[Slash\\\\\\|x]]", { path: "Slashes", tags: ["mine"], ...narrow });
+    expect(brief(slash.id)).toEqual([{ words: "Slash\\\\", state: "missing", target: null, scope: "key-a" }]);
     const dir = mkdtempSync(join(tmpdir(), "link-rewrites-"));
     try {
       await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
       await store.updateNote(old.id, { path: "New", ...own });
       await store.updateNote(renamed, { append: " more", ...wide });
       expect(hidden(renamed)).toMatchObject(waits);
+      // Whose link it was isn't known at the rename: no row in the wide key's view, and the narrow key's save makes its own.
+      expect(hidden(renamedWides)).toBeUndefined();
+      await store.updateNote(renamedWides, { append: " more", ...narrow });
+      expect(hidden(renamedWides)).toMatchObject(waits);
       await importPortableVault(store, { inDir: dir, blowAway: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
     expect(hidden((await store.getNoteByPath("Exported"))!.id)).toMatchObject(waits);
+    expect(brief((await store.getNoteByPath("Slashes"))!.id)).toEqual([{ words: "Slash\\\\", state: "missing", target: null, scope: "key-a" }]);
   });
 
   test("a note's saved scopes go back without reading the note again for each", async () => {
