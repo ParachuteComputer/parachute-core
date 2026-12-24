@@ -118,7 +118,7 @@ Schema inheritance is real: a tag's effective field map is its own `fields` ∪ 
 
 For a note carrying tags `[A, B, ...]`, the resolver visits, in order:
 
-1. Each note tag, then its `parent_names` (depth-first, declaration order), cycle-protected via a visited Set. A type comes after all its subtypes on the note, whatever order they were given or read back in, also when only another type on the note leads to it: on `["person", "contact"]`, with `contact` under `person`, `contact` decides on create and on edit. Two unrelated types keep the order given: the caller's on a create, alphabetical on an edit, so which of the two decides a field they both declare can change between them (known gap, pinned as failing in `core/src/type-inheritance.test.ts`).
+1. Each note tag, then its `parent_names` (depth-first, declaration order), cycle-protected via a visited Set. A type on the note comes after its own subtypes on the note, whatever order they were given or read back in: on `["person", "contact"]`, with `contact` under `person`, `contact` decides on create and on edit. Two types neither of which is under the other keep the order given: the caller's on a create, alphabetical on an edit, so which of the two decides a field they both declare can change between them (known gap, pinned as failing in `core/src/type-inheritance.test.ts`).
 2. The implicit universal parent `_default` (see below), appended last.
 
 The first specification encountered for any field name wins. Operator-controlled precedence is therefore "first-in-`parent_names`-array wins" — a tag's earlier parents outrank its later parents.

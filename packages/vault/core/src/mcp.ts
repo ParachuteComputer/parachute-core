@@ -56,7 +56,6 @@ import {
   resolveNoteSchemas,
   SchemaValidationError,
   strictViolations,
-  validateNote,
   type ValidationWarning,
 } from "./schema-defaults.js";
 import {
@@ -3177,7 +3176,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             const tagsOp = item.tags as { add?: string[]; remove?: string[] } | undefined;
             if (tagsOp?.add?.length) {
               await store.tagNote(note.id, tagsOp.add, { newTypes: newTypesOf.get(params), skillAuthority: callerSkillAuthority, standing: writeStanding });
-              await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority);
+              await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority, tagsOp.remove);
             }
             if (tagsOp?.remove?.length) {
               await store.untagNote(note.id, tagsOp.remove, { skillAuthority: callerSkillAuthority, standing: writeStanding });
@@ -4399,12 +4398,12 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
  * inherits this behavior with zero handler-side work.
  *
  * vault#299: this runs AFTER the create write (so AFTER the strict gate) and
- * intentionally does NOT re-run `enforceStrict`. Defaults are always
- * conforming by construction — `store.upsertTagRecord` validates a field's
+ * intentionally does NOT re-run `enforceStrict`. A default always conforms
+ * to its own declaration — `store.upsertTagRecord` validates a field's
  * `default` against its own `type`/`enum` BEFORE the schema can be persisted
  * (`InvalidFieldDefaultError` / `TagFieldConflictError` reason
- * `invalid_default`), so a default can never violate type/enum at read time
- * here. And a `required` strict field is already caught at the pre-write
+ * `invalid_default`). Another of the record's types may still refuse it, so
+ * one its strict rules refuse is left out. And a `required` strict field is already caught at the pre-write
  * gate, so a note that would need a default to satisfy `required` never
  * reaches this filler (the create was rejected first) — declaring a
  * `default` does NOT satisfy `required`; the caller must still set the field
@@ -4417,11 +4416,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
  * A parent's default whose field a subtype declares again isn't inherited: the subtype's own list may not take it.
  * `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults (builtin-types.ts)
  * are for their readers: they are never written into a record.
- *
- * `recordTags`: all the record's types, of which `tags` may be only those just added. A default that a strict rule of
- * theirs refuses is left out: written after the strict gate, it would make the record's next edit fail.
  */
-export function schemaDefaultsFor(db: Database, tags: string[], recordTags?: string[]): Record<string, unknown> {
+export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
   const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
   for (const [field, { spec, sourceTag }] of resolveNoteSchemas(schemas, { tags }).mergedFields) {
@@ -4438,27 +4434,33 @@ export function schemaDefaultsFor(db: Database, tags: string[], recordTags?: str
       if (value !== undefined) defaults[field] = value;
     }
   }
-  if (recordTags) {
-    const refused = strictViolations(validateNote(schemas, { tags: recordTags, metadata: defaults })).map((v) => v.field.split(".")[0]!);
-    for (const field of refused) delete defaults[field];
-  }
   return defaults;
 }
 
+/** `leaving`: types the same update takes off the record after this, whose rules no longer count. */
 export async function applySchemaDefaults(
   store: Store,
   db: Database,
   noteIds: string[],
   tags: string[],
   skillAuthority: SkillAuthority,
+  leaving: readonly string[] = [],
 ): Promise<string[]> {
-  if (Object.keys(schemaDefaultsFor(db, tags)).length === 0) return []; // most writes: no record read
+  const offered = schemaDefaultsFor(db, tags);
+  if (Object.keys(offered).length === 0) return [];
+  const gone = new Set(leaving.map(stripTagHash));
 
   const mutated: string[] = [];
   for (const noteId of noteIds) {
     const note = noteOps.getNote(db, noteId);
     if (!note) continue;
-    const defaults = schemaDefaultsFor(db, tags, note.tags ?? []);
+    // One that a strict rule of the record's types refuses is left out: it would make the record's next edit fail.
+    const defaults = { ...offered };
+    for (const v of strictViolations(store.validateNoteAgainstSchemas({ tags: (note.tags ?? []).filter((t) => !gone.has(t)), metadata: offered }))) {
+      // `field` is the field's name, or a path into its value (`address.city`).
+      if (v.field in offered) delete defaults[v.field];
+      else for (const f of Object.keys(offered)) if (v.field.startsWith(`${f}.`) || v.field.startsWith(`${f}[`)) delete defaults[f];
+    }
     const existing = (note.metadata as Record<string, unknown>) ?? {};
     const missing: Record<string, unknown> = {};
     for (const [field, value] of Object.entries(defaults)) {
@@ -4582,7 +4584,6 @@ export function enforceStrictWrite(
     const meta = shape.metadata ?? {};
     let published = meta.published;
     if (!("published" in meta) && shape.defaultTags?.length) {
-      // Not narrowed to what the record's types take: a gate errs toward refusing.
       const defaults = schemaDefaultsFor(store.db, shape.defaultTags.map(stripTagHash));
       if ("published" in defaults) published = defaults.published;
     }

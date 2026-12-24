@@ -151,7 +151,7 @@ MCP, their account and `mcp`; over REST, their account and `api`; a named key is
 is `operator`. The stamp is a label, never an access grant on its own.
 
 Since 11-30 the stamp decides less: any write caller may add a plain field and values to any type. It still decides
-who may add a binding field (required, strict, indexed) and replace a type's description. What "a type it made" can
+who may add a binding field (required, strict, unique, a default, indexed) and replace a type's description. What "a type it made" can
 tell apart is what the stamp can. Two plain MCP sign-ins by the same person share `by` and `via`, so each may extend a
 type the other made. A named key, a signed grant (1.0) or an applet has its own
 `via`, and is told apart. A type made over REST carries REST's `via` (`api`), so an MCP write session doesn't extend it.

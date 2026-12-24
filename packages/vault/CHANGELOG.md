@@ -12,7 +12,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   happened to keeps those fields, and its records carry a `schema_conflict`; remove the field from the subtype
   (`manage-types` `fields: {"<field>": null}`, admin) to have the parent's rules back.
 - `schema_conflict` also when the declaration that wins leaves out the other's `strict`, `required`, `unique` or
-  `cardinality`; the message names them. (`unique` only when a subtype drops it: between unrelated types it still holds.) Only `type`, `enum` and `target_types` were compared. Advisory, as before.
+  `cardinality`; the message names them. (`unique` only where it no longer holds for the record.) Only `type`, `enum` and `target_types` were compared. Advisory, as before.
   Between two unrelated types on one record the other's rules are now checked in that case too, warnings only.
 - **`unique` holds across a type and its subtypes**, `409 unique_conflict` where such a write used to land. Records that
   already share a value stay editable; a create, a changed value or a type given is refused. A subtype that declares the

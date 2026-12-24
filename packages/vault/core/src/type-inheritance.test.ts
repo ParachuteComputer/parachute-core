@@ -28,20 +28,28 @@ describe("whose field decides", () => {
     expect(decider(["a", "other"], "g")).toBe("a");
   });
 
-  it("a subtype also comes before the parent it shares with another type on the record", async () => {
-    await store.upsertTagRecord("person", { fields: { f: str() } });
-    await store.upsertTagRecord("a", { parent_names: ["person"], fields: { f: str({ enum: ["x"] }) } });
-    await store.upsertTagRecord("plain", { parent_names: ["person"] });
-    expect([decider(["a", "plain"], "f"), decider(["plain", "a"], "f")]).toEqual(["a", "a"]);
+  it("a second type on the record doesn't change which of a type's parents decides", async () => {
+    await store.upsertTagRecord("p", { fields: { f: str({ enum: ["x"], strict: true }) } });
+    await store.upsertTagRecord("q", { fields: { f: str() } });
+    await store.upsertTagRecord("a", { parent_names: ["p", "q"] });
+    await store.upsertTagRecord("b", { parent_names: ["p"] });
+    for (const tags of [["a"], ["a", "b"], ["b", "a"]]) expect(decider(tags, "f")).toBe("p");
   });
 
-  it("no word of a dropped `unique` between types that both hold it", async () => {
+  it("a dropped `unique` is named exactly where duplicates are let in", async () => {
     await store.upsertTagRecord("org", { fields: { email: str() } });
     await store.upsertTagRecord("person", { fields: { email: str({ unique: true }) } });
     await store.upsertTagRecord("both", { parent_names: ["org", "person"] });
     expect(resolveNoteSchemas(loadSchemaConfig(store.db), { tags: ["both"] }).conflicts).toEqual([]);
     await make(["both"], { email: "a@x" });
     await expect(make(["both"], { email: "a@x" })).rejects.toMatchObject({ error_type: "unique_conflict" });
+
+    // a type between them drops it, in the words of the type that decides
+    await store.upsertTagRecord("mid", { parent_names: ["person"], fields: { email: str() } });
+    await store.upsertTagRecord("loose", { parent_names: ["org", "mid"] });
+    expect(resolveNoteSchemas(loadSchemaConfig(store.db), { tags: ["loose"] }).conflicts).toMatchObject([{ schema: "org", loser_schema: "person" }]);
+    await make(["loose"], { email: "a@x" });
+    await make(["loose"], { email: "a@x" });
   });
 
   it("types that name each other as parents (rows written before cycles were refused) still resolve", async () => {
@@ -127,6 +135,10 @@ describe("defaults", () => {
       const n = await tool("update-note").execute({ id, append: "more", force: true }) as any;
       expect(n.metadata ?? {}).not.toHaveProperty("status");
     }
+    // a type leaving in the same update has no say
+    const swap = await tool("create-note").execute({ content: "x", tags: ["atask"] }) as any;
+    const swapped = await tool("update-note").execute({ id: swap.id, tags: { add: ["contact"], remove: ["atask"] }, force: true }) as any;
+    expect(swapped.metadata.status).toBe("active");
   });
 
   it("a built-in type's own default (a view's layout) isn't written into its record", async () => {

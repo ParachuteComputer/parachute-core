@@ -319,6 +319,36 @@ export function uniqueAcross(resolved: ResolvedSchemas, childrenOf: ReadonlyMap<
   return out;
 }
 
+/** Is a record with these types held to `field`'s `unique` on `type`? {@link uniqueAcross}, asked from the record's side. */
+function uniqueReaches(resolved: ResolvedSchemas, tags: readonly string[], type: string, field: string): boolean {
+  const above = new Set(tags);
+  for (const t of above) {
+    if (t === type) return true;
+    const own = resolved.tagToFields.get(t)?.[field];
+    if (!own || own.unique) for (const p of resolved.tagToParents.get(t) ?? []) above.add(p);
+  }
+  return false;
+}
+
+/**
+ * `tags` in the given order, except that a type comes after its subtypes on the same record: a subtype's declaration
+ * overrides its parent's whichever is named first, and types are read back in alphabetical order, so the order given
+ * must not decide between the two. Unrelated types keep their order. Cycle-safe.
+ */
+function subtypesFirst(resolved: ResolvedSchemas, tags: readonly string[], ancestorsOf: (tag: string) => Set<string>): readonly string[] {
+  if (tags.length < 2 || resolved.tagToParents.size === 0) return tags;
+  const out = new Set<string>();
+  const seen = new Set<string>();
+  const visit = (tag: string): void => {
+    if (seen.has(tag)) return;
+    seen.add(tag);
+    for (const other of tags) if (other !== tag && ancestorsOf(other).has(tag)) visit(other);
+    out.add(tag);
+  };
+  tags.forEach(visit);
+  return [...out];
+}
+
 interface MergedField {
   spec: SchemaField;
   sourceTag: string;
@@ -368,18 +398,9 @@ export function resolveNoteSchemas(
     return set;
   };
 
-  // What a later type on the note descends from waits for that type's own walk, so a type always comes after its
-  // subtypes on the note: they override it whichever is named first (types are read back in alphabetical order).
-  // Unrelated types keep the order given.
-  const tags = [...new Set(note.tags ?? [])];
-  const related = resolved.tagToParents.size > 0;
-  tags.forEach((tag, i) => {
-    const later = related ? tags.slice(i + 1).flatMap((t) => [...ancestorsOf(t)]) : [];
-    const chain: string[] = [];
-    walkAncestors(tag, resolved, new Set([...visited, ...later]), chain);
-    for (const t of chain) visited.add(t);
-    order.push(...chain);
-  });
+  for (const tag of subtypesFirst(resolved, note.tags ?? [], ancestorsOf)) {
+    walkAncestors(tag, resolved, visited, order);
+  }
   if (resolved.allTags.has("_default")) {
     walkAncestors("_default", resolved, visited, order);
   }
@@ -402,7 +423,8 @@ export function resolveNoteSchemas(
       // type on the note that declares the field differently is.
       const overridden = [existing.sourceTag, ...(existing.others ?? []).map((o) => o.sourceTag)]
         .some((t) => ancestorsOf(t).has(tagName));
-      const dropped = droppedRules(existing.spec, spec, overridden);
+      const dropped = droppedRules(existing.spec, spec);
+      if (spec.unique && !existing.spec.unique && !uniqueReaches(resolved, note.tags ?? [], tagName, fieldName)) dropped.push("unique");
       if (dropped.length === 0 && fieldSpecsEqual(existing.spec, spec)) continue;
       if (!overridden) (existing.others ??= []).push({ spec, sourceTag: tagName });
       conflicts.push({
@@ -498,13 +520,9 @@ export function normalizeDateFields(
   return copy ?? metadata;
 }
 
-/**
- * The rules `other` puts on a field that `kept`, which decides it, doesn't. `unique` only when `other` is overridden: a
- * type's `unique` holds for its records whatever another of their types says ({@link uniqueAcross}).
- */
-function droppedRules(kept: SchemaField, other: SchemaField, overridden: boolean): string[] {
-  const rules = overridden ? (["strict", "required", "unique"] as const) : (["strict", "required"] as const);
-  const out: string[] = rules.filter((rule) => other[rule] && !kept[rule]);
+/** The rules checked on a value that `other` puts on a field and `kept`, which decides it, doesn't (`unique` apart). */
+function droppedRules(kept: SchemaField, other: SchemaField): string[] {
+  const out: string[] = (["strict", "required"] as const).filter((rule) => other[rule] && !kept[rule]);
   if (other.cardinality && other.cardinality !== kept.cardinality) out.push(`cardinality '${other.cardinality}'`);
   return out;
 }

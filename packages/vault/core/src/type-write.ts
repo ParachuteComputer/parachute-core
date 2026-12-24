@@ -14,7 +14,7 @@
  *
  * Admin stays for destructive / non-history-recoverable or security actions: deleting a non-empty type/tag (tag
  * removals and schema deletions are outside `note_versions`), dropping/narrowing a field or converting a field's type
- * when existing values would lose data or fail to resolve, adding binding constraints (`required`, `strict`, `default`,
+ * when existing values would lose data or fail to resolve, adding binding constraints (`required`, `strict`, `unique`, `default`,
  * new `indexed`) on types with others' records or subtypes, `force: true` past key tag-scopes / `private_tags` /
  * `published`, `prune`, `relationships`, `kind: "tag"`, `_default` / `_` / `skill` / `published`, keys/grants/sharing,
  * a type's history cap (`max_versions`, which deletes old versions; so a record's types can't be changed to lower the

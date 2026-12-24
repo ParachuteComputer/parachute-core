@@ -3586,7 +3586,7 @@ async function handleNotesInner(
         // Tags
         if (body.tags?.add?.length) {
           await store.tagNote(note.id, body.tags.add, { newTypes: PENDING_TYPES.get(req)?.names, skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
-          await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
+          await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority, body.tags.remove);
         }
         if (body.tags?.remove?.length) {
           await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
