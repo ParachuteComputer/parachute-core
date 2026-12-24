@@ -276,6 +276,56 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((await op.post("/records", { types: [type], path: `${RUN}/Kid/1`, fields: { [mail3]: "a@example.test" } })).status).toBe(201);
   });
 
+  test("the parent takes on a rule between two looks of one inspection: neither type goes under it on what was seen before", async () => {
+    const op = operator();
+    const [up, mail4, must2] = [`base5-${RUN}`, F("mail4"), F("must2")];
+    ok(await op.put(`/types/${enc(up)}`, { fields: { [mail4]: { type: "string" } } }));
+    const a = await app(await pass({ level: "write" }));
+    let first: Promise<unknown> | undefined;
+    const between = {
+      reach: () => a.session.reach(),
+      api: async (method: string, path: string, body?: unknown) => {
+        const get = () => a.session.api(method, path, body);
+        if (!path.includes(enc(up)) || !path.endsWith("/effective")) return get();
+        if (first) return first.then(get);
+        const r = get();
+        first = r.then(() => op.put(`/types/${enc(up)}`, { fields: { [must2]: { type: "string", strict: true, required: true } } })).then(ok);
+        await first;
+        return r;
+      },
+    };
+    const d: Declaration = { uses: ["one", "two"].map((n) => ({ type: `${n}-${RUN}`, suggested_parent: up, label: n, why: "x", fields: { [mail4]: { type: "string" as const } } })), types: [] };
+    const p = plan(await inspect(between, d), d);
+    expect(p.steps).toMatchObject([{ parent_names: [up] }, { parent_names: [up] }]);
+    expect(await apply(between, p)).toMatchObject({ done: [], refused: [{ why: "changed" }, { why: "changed" }] });
+    expect(a.writes()).toEqual([]);
+  });
+
+  test("a parent that never stops changing: the person is asked five times at most, and nothing is made under it", async () => {
+    const op = operator();
+    const [up, type, mail5] = [`base6-${RUN}`, `never-${RUN}`, F("mail5")];
+    const change = async (n: number) => ok(await op.put(`/types/${enc(up)}`, { fields: { [mail5]: { type: "string", default: `v${n}` } } }));
+    await change(0);
+    const a = await app(await pass({ level: "write" }));
+    let asked = 0;
+    const r = await ensure(a.session, { uses: [{ type, suggested_parent: up, label: "x", why: "x", fields: { [mail5]: { type: "string" } } }], types: [] }, async () => {
+      if (++asked > 9) throw new Error("asked for ever");
+      await change(asked);
+      return true;
+    });
+    expect([asked, r.types[0]!.state, a.writes()]).toEqual([5, "missing", []]);
+  });
+
+  test("two folders say one field two ways, and another type has the name too: the type's own first use is what is listed, and the plan says so", async () => {
+    const [firm, type, field] = [`firm-${RUN}`, `both-${RUN}`, F("reach_at")];
+    const at = (t: string, folder: string, f: FieldSpec) => ({ type: t, folder: `${RUN}/${folder}/`, label: folder, why: "x", fields: { [field]: f } });
+    const a = await app(await pass({ level: "write" }));
+    const d: Declaration = { uses: [at(firm, "Firms", { type: "string" }), at(type, "One", { type: "string" }), at(type, "Two", { type: "string", cardinality: "many" })], types: [] };
+    expect(plan(await inspect(a.session, d), d).left_out).toMatchObject([{ type, field, message: expect.stringContaining("Two") }]);
+    await ensure(a.session, d, async () => true);
+    expect((await typeNow(type)).fields).toEqual({ [field]: { type: "string" } });
+  });
+
   test("one type in two folders: one write makes it, with its parent and both uses' fields", async () => {
     const [up, type] = [`base4-${RUN}`, `twice-${RUN}`];
     ok(await operator().put(`/types/${enc(up)}`, { description: "x" }));

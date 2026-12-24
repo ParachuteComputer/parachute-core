@@ -378,7 +378,8 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
       const mine = said.find((x) => x.type === type);
       const other = mine ? !alike(mine.as, as) && mine : said.find((x) => x.as.type !== as.type);
       const clash = (!mine && undeclared(t, k)?.clash) || (other && { type: other.type, vault: words(other.as) });
-      if (clash) left_out.push({ type, field: k, message: `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.` });
+      const message = clash && `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.`;
+      if (message) left_out.some((x) => x.message === message) || left_out.push({ type, field: k, message });
       else if (!mine) said.push({ type, as });
       return !clash && !mine;
     });
@@ -418,7 +419,9 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
       const now = await look(s, type);
       if (!now || clash(now, true) || (define && `${now.parents}` !== `${parent_names ?? []}`)) throw lost;
       // What someone else changed at the same moment is still news to a later step.
-      if (Object.keys(now.fields).every((k) => its(fields, k) || parents.some((p) => its(p!.fields, k)) || JSON.stringify(its(before?.fields, k)) === JSON.stringify(now.fields[k]))) seen[type] = JSON.stringify(now);
+      const had: Record<string, VaultField> = Object.assign({}, ...parents.map((p) => p!.fields), before?.fields);
+      const ours = (k: string, v = its(now.fields, k)) => JSON.stringify(v) === JSON.stringify(its(had, k)) || (!its(had, k) && its(fields, k) && !(v!.strict || v!.required || v!.unique || v!.indexed || v!.default !== undefined));
+      if ((define || `${now.parents}` === `${before!.parents}`) && Object.keys({ ...had, ...now.fields }).every((k) => ours(k))) seen[type] = JSON.stringify(now);
       out.done.push(step);
     } catch (e: any) {
       if (final(e) && !sent) throw e;
@@ -440,7 +443,7 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
  * there is nothing to add, or when this sign-in is known not to be allowed to (the report says so). If another app
  * changes a type meanwhile, what is still missing of what was agreed is added, and nothing more; `ask` is called again
  * only when the parent agreed to is gone, or has come to differ from what the app writes, or to refuse or fill in a
- * value. After five tries it stops, and the report says what is missing. If the vault refuses or can't be reached, it
+ * value. It asks five times at most, and tries five times after each yes; then the report says what is still missing. If the vault refuses or can't be reached, it
  * throws the reason: `code` is the `why` of apply().
  */
 export async function ensure(
@@ -461,6 +464,7 @@ export async function ensure(
   /** What the person was told of the parent of a missing type. */
   const told = (r: Report, type: string) => r.types.flatMap((t) => (t.type === type && t.parent?.fields.filter((f) => !plain(f)).map((f) => JSON.stringify(f))) || []);
   let shown = report;
+  let asks = 5;
   for (let tries = 5; next.steps.length && tries--; ) {
     const { refused } = await apply(s, next);
     // If access has ended, or the vault is away, looking again says so.
@@ -481,10 +485,11 @@ export async function ensure(
       return left;
     };
     next = build({});
-    // Nobody is asked when no try is left to act on the answer.
-    if (news.length && tries) {
-      if (!(await agreed(build))) return report;
+    if (news.length) {
+      // Each yes gets its tries, and a parent that never stops changing isn't asked about for ever.
+      if (!--asks || !(await agreed(build))) return report;
       shown = report;
+      tries = 5;
     }
   }
   return report;

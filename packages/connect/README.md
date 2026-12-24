@@ -181,8 +181,9 @@ The other choice can leave out other fields: `left_out` of the plan for that `se
 person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's:
 `parent` isn't reported, and no parent is ever changed. If the parent goes away, or comes to refuse, fill in or hold
 otherwise what you write, while the person is reading, `ask` is called again with what is so now, so let your card be
-shown more than once. A vault that keeps changing is left after five tries: the report then says `missing`. If a key or
-an app reaches `person`, only admin may put a type under it (`needs-admin`): offer `standalone`.
+shown more than once. It is called five times at most. A vault that keeps changing is left after a few tries, and the
+report then says what is still so: a type `missing`, a field `undeclared`. If a key or an app reaches `person`, only
+admin may put a type under it (`needs-admin`): offer `standalone`.
 
 **Types your app brings** are named `<authority>/<name>`: your domain reversed, then a name in lower case, at most 128
 characters (`natal.unforced.dev` brings `dev.unforced.natal/chart`). Vaults after 0.9.1 let only admin make or change

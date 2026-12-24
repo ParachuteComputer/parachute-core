@@ -514,6 +514,16 @@ describe("a missing type with a suggested parent", () => {
     expect([asked, w.writes().length]).toEqual([5, 1]);
   });
 
+  test("each yes is tried again after a change that is no news, the last one too", async () => {
+    const v = vault(person({ email: text }));
+    let asked = 0;
+    let n = 0;
+    // After the fifth yes someone adds a field that means nothing to the app, twice.
+    v.hooks.before = (_, path) => void (asked === 5 && path === "/api/types/contact" && n < 2 && (v.types.person!.fields![`n${n++}`] = text));
+    await ensure(v.session, d, async () => (asked++ < 4 && (v.types.person!.fields = { email: { ...text, default: `${asked}` } }), true));
+    expect([asked, v.writes().length]).toEqual([5, 1]);
+  });
+
   test("two missing types with one parent that changes as they are looked at: what is offered and what is written go by one look", async () => {
     const both: Declaration = { uses: [use({ email: text }, { type: "contact", suggested_parent: "person" }), use({ nick: text }, { type: "client", suggested_parent: "person" })], types: [] };
     const v = vault(person({ email: text }));
@@ -529,8 +539,18 @@ describe("a missing type with a suggested parent", () => {
     const both: Declaration = { uses: [use({ nick: text }), use({ email: text }, { type: "contact", suggested_parent: "person" })], types: [] };
     const v = vault(person({ email: text }));
     const p = plan(await inspect(v.session, both), both, { describeFields: true });
-    v.hooks.after = (m) => void (m === "PUT" && Object.assign(v.types.person!.fields!, strictSource));
-    expect(await apply(v.session, p)).toMatchObject({ done: [{ type: "person" }], refused: [{ step: { type: "contact" }, why: "changed" }] });
+    const theirs: [string, (t: VaultType) => void][] = [
+      ["a rule", (t) => Object.assign(t.fields!, strictSource)],
+      ["a rule on the field the plan adds", (t) => (t.fields!.nick = { ...text, unique: true })],
+      ["a default on it", (t) => (t.fields!.nick = { ...text, default: "x" })],
+      ["a field gone that was left to the parent", (t) => delete t.fields!.email],
+      ["a parent of its own", (t) => (t.parent_names = ["other"])],
+    ];
+    for (const [what, change] of theirs) {
+      const v = vault(person({ email: text }));
+      v.hooks.after = (m) => void (m === "PUT" && change(v.types.person!));
+      expect([what, await apply(v.session, p)]).toMatchObject([what, { done: [{ type: "person" }], refused: [{ step: { type: "contact" }, why: "changed" }] }]);
+    }
     // Alone, the plan's own change to the parent is no news.
     const w = vault(person({ email: text }));
     expect((await apply(w.session, plan(await inspect(w.session, both), both, { describeFields: true }))).refused).toEqual([]);
@@ -578,7 +598,8 @@ describe("a field name another type has for something else", () => {
     expect(p.left_out).toEqual([{ type: "contact", field: "email", message: "contact lists email as text, and Clients has it as list of text. It works anyway." }]);
     // Every type that has a name counts, not only the first.
     const kinds: Declaration = { uses: [use({ x: text }, { type: "a" }), use({ x: { type: "integer" }, y: text }, { type: "b" }), use({ x: { type: "integer" } }, { type: "b", folder: "B/" })], types: [] };
-    expect(plan(await inspect(v.session, kinds), kinds).steps.map((s) => s.fields)).toEqual([{ x: text }, { y: text }]);
+    const q = plan(await inspect(v.session, kinds), kinds);
+    expect([q.steps.map((s) => s.fields), q.left_out.map((x) => x.field)]).toEqual([[{ x: text }, { y: text }], ["x"]]);
   });
 
   test("two types of one plan: the second leaves out what the first will have for something else", async () => {
