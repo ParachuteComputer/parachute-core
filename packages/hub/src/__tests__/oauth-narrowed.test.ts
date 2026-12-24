@@ -504,7 +504,15 @@ describe("a vault of the app's own, made at Allow", () => {
 
   test("a new vault named like one made for this app before: that one, with what is in it, isn't picked for the person", async () => {
     const id = app();
-    expect((await allow(asks(id, { types: "task" }), NEW("fresh"))).status).toBe(302);
+    const has = await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")));
+    expect(has.status).toBe(200);
+    // right after, while the name still counts as that Allow's: the app has the vault, so it isn't one left behind
+    putStatus = 503;
+    for (const form of [NEW("fresh"), [["vault_pick", "fresh"], ["granted_type", "task"]] as [string, string][]]) {
+      const html = await saysAgain(await allow(asks(id, { types: "task" }), form), "grant_failed");
+      expect(html).not.toContain("was made for this app");
+      expect(box(html, "vault_pick", ":new:")).toBe(form[0]?.[1] === ":new:");
+    }
     db.prepare("UPDATE vault_owners SET created_at = ? WHERE vault_name = 'fresh'").run(new Date(Date.now() - 16 * 60_000).toISOString());
     for (const [form, why] of [[NEW("fresh"), "vault_taken"], [NEW("fresh").slice(0, 2), "types_none"]] as [[string, string][], CardError][]) {
       const html = await saysAgain(await allow(asks(id, { types: "task" }), form), why);
@@ -538,6 +546,9 @@ describe("a vault of the app's own, made at Allow", () => {
     const onIt: [string, string][] = [["vault_pick", "fresh"], ["granted_type", "task"]];
     expect(await saysAgain(await allow(asks(id, { types: "task" }), onIt), "grant_failed")).toContain(says);
     expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"]]), "types_none")).toContain(says);
+    vaults = ["default", "work"]; // removed outside the hub: not said to be there to pick
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"]]), "types_none")).not.toContain("was made for this app");
+    vaults.push("fresh");
     expect(await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed")).not.toContain("was made for this app");
     putStatus = 201;
     expect((await redeem(id, await allow(asks(id, { types: "task" }), onIt))).status).toBe(200);

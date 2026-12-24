@@ -181,7 +181,7 @@ import {
 } from "./users.ts";
 import { validateVaultName } from "./vault-name.ts";
 import { listVaultNames } from "./vault-names.ts";
-import { recordVaultMadeFor, vaultsMadeFor } from "./vault-owners.ts";
+import { everGiven, recordVaultMadeFor, vaultsMadeFor } from "./vault-owners.ts";
 import { isVaultEntry, shortName, vaultInstanceNameFor } from "./well-known.ts";
 import { familyKeyName, keyClaim, nextKeyName } from "./keys.ts";
 
@@ -1336,7 +1336,7 @@ interface CardAgain {
   types: readonly string[];
   /** The person ticked "Only some types". */
   onlyTypes: boolean;
-  /** The vault that was picked, when an Allow of this app made it. */
+  /** The vault an Allow of this app made and left behind, which the page starts on. */
   madeVault?: string;
 }
 
@@ -2794,21 +2794,29 @@ async function handleConsentSubmit(
       params.state,
     );
   }
-  /** The vault this Allow made, once it has. */
+  /** The vault this Allow, asked for a new one, goes on with: made now, or by the same Allow a moment ago. */
   let madeNow: string | undefined;
+  /** `name` when it is a vault made for this app that the app was never given: left behind by an Allow that failed. */
+  const leftBehind = (name: string | undefined): string | undefined =>
+    name &&
+    listVaultNames((deps.loadServicesManifest ?? readServicesManifest)()).includes(name) &&
+    vaultsMadeFor(db, session.userId, client.clientId).some((v) => v.name === name) &&
+    !everGiven(db, name, client.clientId)
+      ? name
+      : undefined;
   const noLongerApproved = (made?: string): Response | null => {
     const now = getClient(db, client.clientId);
     return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps, made) : now.status !== "approved" ? notApproved(made) : null;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
-  // When the vault is one an Allow of this app made, this one or an earlier try whose vault is picked by name, the page
-  // says so and starts on it: nobody should find it unexplained. "A new vault" that wasn't made stays just that, also
-  // when the name typed is one made for this app before: that one has things in it, and the person asked for an empty one.
+  // A vault left behind (`leftBehind`), by this Allow or an earlier try that is picked by name, is said and starts picked:
+  // nobody should find it unexplained. "A new vault" that wasn't made stays just that, also when the name typed is one
+  // this app has already: that one has things in it, and the person asked for an empty one.
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
   const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
     const pick = String(form.get("vault_pick") ?? "");
-    const made = pick === VAULT_PICK_NEW ? madeNow : vaultsMadeFor(db, session.userId, client.clientId).find((v) => v.name === pick)?.name;
+    const made = leftBehind(pick === VAULT_PICK_NEW ? madeNow : pick);
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
     const gone = noLongerApproved(made);
     if (gone) return gone;
@@ -3009,7 +3017,7 @@ async function handleConsentSubmit(
       if (problem) return cardAgain(problem);
       madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile
-      const gone = noLongerApproved(name);
+      const gone = noLongerApproved(leftBehind(name));
       if (gone) return gone;
       scopes = narrowVaultScopes(scopes, name);
     } else if (pickedVault === VAULT_PICK_ACCOUNT) {

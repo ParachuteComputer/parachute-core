@@ -39,6 +39,16 @@ export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: strin
     .all(ownerUserId, clientId);
 }
 
+/** Whether this app was ever given access to this vault by name: a code, a token or a remembered consent, ended or not. */
+export function everGiven(db: Database, vaultName: string, clientId: string): boolean {
+  const names = "client_id = ?1 AND instr(' ' || scopes, ?2) > 0";
+  return (
+    db
+      .query(`SELECT 1 FROM auth_codes WHERE ${names} UNION ALL SELECT 1 FROM tokens WHERE ${names} UNION ALL SELECT 1 FROM grants WHERE ${names} LIMIT 1`)
+      .get(clientId, ` vault:${vaultName}:`) !== null
+  );
+}
+
 /** The owner's user id, or null for an unowned vault. */
 export function getVaultOwner(db: Database, vaultName: string): string | null {
   return (
