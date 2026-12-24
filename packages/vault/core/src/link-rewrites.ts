@@ -7,14 +7,14 @@
 import type { Database } from "bun:sqlite";
 import { linkPipe } from "./markdown-ranges.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia } from "./link-schema.js";
-import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
+import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, seesNamed, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
 
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Where the new words already have a row, one stays: the one
  * already bound to the record they name, or another writer's (the words were theirs first, and must not bind in the
- * moved row's view); otherwise the moved one. Of two writers' rows moved to the same words, the one that waits stays
- * (its writer may not see the record), then a key's. A row bound to another record than the one its new
+ * moved row's view); otherwise the moved one. Of two writers' rows moved to the same words, the one whose writer
+ * can't see the record they name stays, then the one that waits, then a key's. A row bound to another record than the one its new
  * words name waits again, for the next sync or heal to bind it in its own writer's view.
  */
 export function moveLinkRows(
@@ -47,8 +47,9 @@ export function moveLinkRows(
     `UPDATE links SET state = 'missing', target_id = NULL, was_id = NULL, bound_at = NULL
       WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   );
-  const rank = (r: LinkRow) => (r.state === "bound" ? 2 : 0) + (r.scope === null ? 1 : 0);
-  for (const { to, row } of [...moving.values()].sort((a, b) => rank(a.row) - rank(b.row))) {
+  const rank = ({ to, row }: { to: string; row: LinkRow }) =>
+    (seesNamed(db, via, to, row.scope) ? 4 : 0) + (row.state === "bound" ? 2 : 0) + (row.scope === null ? 1 : 0);
+  for (const { to, row } of moving.size < 2 ? moving.values() : [...moving.values()].sort((a, b) => rank(a) - rank(b))) {
     const key = linkTextKey(to);
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
     const there = rows.get(key);

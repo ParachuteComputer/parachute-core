@@ -489,16 +489,24 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
   return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
 }
 
+/** Whether the key named `scope` (null: the owner) sees the record `words` name; true when they name none. */
+export function seesNamed(db: Database, via: LinkVia, words: string, scope: string | null): boolean {
+  const names = scope === null ? null : (via === "body" ? resolveWikilink : resolveLinkTarget)(db, words);
+  return !names || scopeView(db, scope!)(names);
+}
+
 /**
  * Put a body or field link back in the view of the key that wrote it (a restore import: the text was re-read as the
  * importer). The row takes `scope` and is resolved again in that view: a link bound to a record the key can't see
- * waits again, and one that view can bind is bound.
+ * waits again, and one that view can bind is bound. A row another key was already given stays that key's, unless only
+ * that one sees the record.
  */
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const row = db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   ).get(sourceId, via, relationship, linkTextKey(currentWords(db, sourceId, via, words))) as LinkRow | null;
   if (!row || row.state === "external") return;
+  if (row.scope && row.scope !== scope && seesNamed(db, via, row.written, scope)) return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);
   const view = scopeView(db, scope);
@@ -1551,6 +1559,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
+  const given = new Set<string>(); // rows a saved scope went to
   for (const was of saved) {
     if (!was || typeof was.written !== "string" || !LINK_VIA_SET.has(was.via) || typeof was.relationship !== "string") continue;
     const s = { ...was, written: was.external ? was.written : currentWords(db, sourceId, was.via as LinkVia, was.written) };
@@ -1564,7 +1573,9 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
       setMetadata(db, have, merged);
       // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
-      if (s.scope && !have.scope && have.state !== "external" && s.via !== "direct") {
+      const row = `${s.via} ${s.relationship} ${key}`;
+      if (s.scope && (!have.scope || given.has(row)) && have.state !== "external" && s.via !== "direct") {
+        given.add(row);
         restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
       }
       continue;
