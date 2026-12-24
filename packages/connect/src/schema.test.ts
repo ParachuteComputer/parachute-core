@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ConnectError, type Reach } from "./index.ts";
-import { apply, ensure, inspect, plan, type Declaration, type FieldSpec, type SchemaSession, type TypeDocument, type Use } from "./schema.ts";
+import { apply, ensure, inspect, plan, type Declaration, type FieldSpec, type SchemaSession, type Setup, type TypeDocument, type Use } from "./schema.ts";
 
 // ── a vault, as far as types go ─────────────────────────────────────────────────────────────────────────────
 
@@ -10,20 +10,24 @@ interface VaultType {
   fields?: Record<string, any> | null;
   /** What its parents give it. */
   inherited?: Record<string, any>;
+  parent_names?: string[];
+  origin?: string;
 }
 
-/** /effective spells `many` and `target_tags` one way (schema-defaults.ts, parseFieldObject). */
+/** /effective spells `many` and `target_tags` one way, and leaves a default out (schema-defaults.ts, parseFieldObject). */
 const normal = (fields: Record<string, any>) =>
   Object.fromEntries(
-    Object.entries(fields).map(([k, { many, target_tags, ...f }]) => [k, { ...f, ...(many && { many, cardinality: "many" }), ...(target_tags && { target_tags, target_types: target_tags }) }]),
+    Object.entries(fields).map(([k, { many, target_tags, default: _, ...f }]) => [k, { ...f, ...(many && { many, cardinality: "many" }), ...(target_tags && { target_tags, target_types: target_tags }) }]),
   );
 
-/** Speaks GET and PUT /api/types and GET /api/records as rest/tags.ts and rest/notes.ts do: PUT merges fields. */
+/** Speaks GET and PUT /api/types and GET /api/records as rest/tags.ts and rest/notes.ts do: PUT merges fields, and
+ *  refuses them all when another type has one of the names for something else. */
 function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: Partial<Reach> } = {}) {
   const types = structuredClone(o.types ?? {});
   const calls: { method: string; path: string; body?: any }[] = [];
   const hooks: { before?: (method: string, path: string) => { status: number; body: unknown } | void; after?: (method: string, path: string) => void } = {};
   const reach: Reach = { level: "write", types: "all", owner: null, applets: true, ...o.reach };
+  const inEffect = (type: string): Record<string, any> => ({ ...types[type]?.inherited, ...Object.assign({}, ...(types[type]?.parent_names ?? []).map(inEffect)), ...types[type]?.fields });
   const answer = (method: string, path: string, body: any): { status: number; body: unknown } => {
     const url = new URL(path, "http://vault.test");
     const [, name, sub] = /^\/api\/types\/([^/]+)(\/effective)?$/.exec(url.pathname) ?? [];
@@ -32,14 +36,17 @@ function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: 
       const t = types[type];
       if (method === "PUT") {
         if (Array.isArray(reach.types) || reach.owner === false) return { status: 403, body: { error: "Forbidden", message: "needs admin" } };
-        types[type] = { ...t, ...(body.description !== undefined && { description: body.description }), fields: { ...t?.fields, ...body.fields } };
+        const violations = Object.entries(types).flatMap(([other, x]) => (other === type || x.origin === "builtin" ? [] : Object.entries(body.fields ?? {}).flatMap(([k, f]: [string, any]) => (x.fields?.[k] && (x.fields[k].type !== f.type || x.fields[k].indexed) ? [{ message: `${k}: ${other}` }] : []))));
+        if (violations.length) return { status: 422, body: { error_type: "tag_field_conflict", violations } };
+        types[type] = { ...t, ...(body.parent_names && { parent_names: body.parent_names }), ...(body.description !== undefined && { description: body.description }), fields: { ...t?.fields, ...body.fields } };
         return { status: 200, body: {} };
       }
       if (!t || (Array.isArray(reach.types) && !reach.types.includes(type))) return { status: 404, body: { error_type: "tag_not_found" } };
-      if (sub) return { status: 200, body: { effective_fields: normal({ ...t.inherited, ...t.fields }) } };
+      if (sub) return { status: 200, body: { effective_fields: normal(inEffect(type)) } };
       return { status: 200, body: { name: type, description: t.description ?? null, fields: t.fields ?? null, count: o.records?.length } };
     }
     const q = url.searchParams;
+    if (url.pathname === "/api/types") return { status: 200, body: Object.entries(types).map(([name, t]) => ({ name, ...(t.origin && { origin: t.origin }), ...(q.get("include_schema") && { fields: t.fields ?? null }) })) };
     const found = (o.records ?? []).filter((r) => (!q.get("type") || r.type === q.get("type")) && r.path.startsWith(q.get("path_prefix") ?? ""));
     if (q.get("aggregate[op]") === "count") return { status: 200, body: [{ group: null, value: found.length }] };
     return { status: 200, body: found.slice(0, Number(q.get("limit") ?? 50)) };
@@ -220,6 +227,10 @@ describe("refused before any call", () => {
     ["a name with a domain in uses", uses({}, { type: "dev.example.natal/chart" }), "has a domain"],
     ["a name without one in types", { uses: [], types: [chart({}, { id: "chart" })] }, "has no domain"],
     ["a dot after the slash is no domain", { uses: [], types: [chart({}, { id: "chart/v1.2" })] }, "has no domain"],
+    ["a domain that isn't one", { uses: [], types: [chart({}, { id: "Dev.example/chart" })] }, "has no domain"],
+    ["a domain and no name", { uses: [], types: [chart({}, { id: "dev.example" })] }, "has no domain"],
+    ["a type suggested as its own parent", uses({}, { suggested_parent: "person" }), "suggested_parent"],
+    ["a parent the vault lets nothing go under", uses({}, { suggested_parent: "parachute/note" }), "suggested_parent"],
     ["a use without its access row", { ...uses({}), access: [{ type: "parachute/applet" }] }, "access and uses differ"],
     ["an access row on a personal type without its use", { ...uses({}), access: [{ type: "person" }, { type: "journal" }] }, "journal: access and uses differ"],
   ];
@@ -263,13 +274,168 @@ describe("plan", () => {
     expect(await plans(vault(), uses({ email: text }, { optional: true }), { describeFields: true })).toEqual([]);
   });
 
+  test("the app's own type, without admin: no step, and the plan says so; the person's own types still go ahead", async () => {
+    const d: Declaration = { ...uses({ email: text }), types: [chart({ place: text })] };
+    const v = vault();
+    const p = plan(await inspect(v.session, d), d);
+    expect(p.steps.map((s) => s.type)).toEqual(["person"]);
+    expect(p.left_out).toEqual([{ type: "dev.example.natal/chart", message: "Only an admin sign-in can add dev.example.natal/chart. It works anyway." }]);
+    await ensure(v.session, d, yes);
+    expect(Object.keys(v.types)).toEqual(["person"]);
+    // Asked once: with person there, nothing is left that this sign-in may do.
+    await ensure(v.session, d, () => Promise.reject(new Error("asked")));
+    const there = plan(await inspect(vault({ types: { "dev.example.natal/chart": { fields: { place: text } } } }).session, d), d);
+    expect(there.left_out).toEqual([]);
+  });
+
   test("the app's own type: defined when missing, and its new fields offered", async () => {
+    const admin = { reach: { level: "admin" } } as const;
     const d: Declaration = { uses: [], types: [chart({ place: text, time: text }, { description: "One chart." })] };
-    expect(await plans(vault(), d)).toEqual([{ kind: "define", type: "dev.example.natal/chart", description: "One chart.", fields: { place: text, time: text } }]);
-    expect(await plans(vault({ types: { "dev.example.natal/chart": { fields: { place: { type: "json" } } } } }), d)).toEqual([
+    expect(await plans(vault(admin), d)).toEqual([{ kind: "define", type: "dev.example.natal/chart", description: "One chart.", fields: { place: text, time: text } }]);
+    expect(await plans(vault({ ...admin, types: { "dev.example.natal/chart": { fields: { place: { type: "json" } } } } }), d)).toEqual([
       { kind: "add-fields", type: "dev.example.natal/chart", fields: { time: text } },
     ]);
   });
+});
+
+// ── a suggested parent ──────────────────────────────────────────────────────────────────────────────────────
+
+describe("a missing type with a suggested parent", () => {
+  const contact = (fields: Record<string, FieldSpec>, more: Partial<Use> = {}) => uses(fields, { type: "contact", label: "Contacts", suggested_parent: "person", ...more });
+  const d = contact({ email: text, phones: texts });
+  const setups = async (v: ReturnType<typeof vault>, setup?: Record<string, Setup>) => plan(await inspect(v.session, d), d, { setup });
+
+  test("the vault has the parent: what it holds of the app's fields, and going under it is offered first", async () => {
+    const v = vault({ ...person({ email: text }), records: people({}, {}) });
+    const [t] = (await inspect(v.session, d)).types;
+    expect(t).toMatchObject({ state: "missing", fields: [], parent: { type: "person", records: 2, setup: "inherit", fields: [{ field: "email", kind: "same" }, { field: "phones", kind: "undeclared" }] } });
+    expect((await setups(v)).steps).toEqual([{ kind: "define", type: "contact", description: "Contacts", parent_names: ["person"], fields: { phones: texts } }]);
+    expect((await setups(v, { contact: "standalone" })).steps).toEqual([{ kind: "define", type: "contact", description: "Contacts", fields: { email: text, phones: texts } }]);
+  });
+
+  test("a rule of the parent's that would refuse what the app writes: on its own is offered first, and the other can still be chosen", async () => {
+    for (const rule of [{ email: { type: "string", enum: ["a"], strict: true } }, { source: { type: "string", strict: true, required: true } }]) {
+      const v = vault(person(rule));
+      expect((await inspect(v.session, d)).types[0]!.parent!.setup).toBe("standalone");
+      expect((await setups(v)).steps[0]).not.toHaveProperty("parent_names");
+      expect((await setups(v, { contact: "inherit" })).steps[0]).toHaveProperty("parent_names", ["person"]);
+    }
+  });
+
+  test("unique and a default on the parent are said, and don't change the offer", async () => {
+    const v = vault(person({ email: { type: "string", unique: true }, phones: { ...texts, default: ["none"] } }));
+    expect((await inspect(v.session, d)).types[0]!.parent).toMatchObject({ setup: "inherit", fields: [{ field: "email", unique: true, vault: "text, unique" }, { field: "phones", default: ["none"], vault: 'list of text, default ["none"]' }] });
+  });
+
+  test("a parent named by a domain: only admin may put a type under it, so on its own is offered first to others", async () => {
+    const c = contact({ email: text }, { suggested_parent: "computer.parachute/contact" });
+    const types = { "computer.parachute/contact": { fields: { email: text } } };
+    expect((await inspect(vault({ types }).session, c)).types[0]!.parent).toMatchObject({ setup: "standalone" });
+    expect((await inspect(vault({ types, reach: { level: "admin" } }).session, c)).types[0]!.parent).toMatchObject({ setup: "inherit" });
+  });
+
+  test("no such parent, a plain tag of that name, or the type is already there: nothing about a parent", async () => {
+    const none = vault();
+    const tag = vault();
+    tag.hooks.before = (_, path) => (path.startsWith("/api/types/person") ? { status: 422, body: { error: "a plain tag" } } : undefined);
+    const there = vault({ types: { person: { fields: { email: text } }, contact: { fields: {} } } });
+    for (const v of [none, tag, there]) {
+      expect((await inspect(v.session, d)).types[0]).not.toHaveProperty("parent");
+      expect((await setups(v, { contact: "inherit" })).steps).toEqual(v === there ? [] : [{ kind: "define", type: "contact", description: "Contacts", fields: { email: text, phones: texts } }]);
+    }
+  });
+
+  test("ensure: one PUT, with the parent and only what it lacks; the answer may be the choice", async () => {
+    const under = vault(person({ email: text }));
+    expect((await ensure(under.session, d, yes)).types[0]).toMatchObject({ state: "fits", fields: [{ kind: "same" }, { kind: "same" }] });
+    expect(under.writes()).toEqual([{ method: "PUT", path: "/api/types/contact", body: { description: "Contacts", parent_names: ["person"], fields: { phones: texts } } }]);
+    const alone = vault(person({ email: text }));
+    await ensure(alone.session, d, async () => ({ contact: "standalone" }));
+    expect(alone.writes().map((w) => w.body)).toEqual([{ description: "Contacts", fields: { email: text, phones: texts } }]);
+  });
+
+  test("the parent changed while the person was reading: looked at again, and still put where they said", async () => {
+    const v = vault(person({ email: text }));
+    await ensure(v.session, d, async () => !!(v.types.person!.fields = { email: text, source: { type: "string", strict: true, required: true } }));
+    expect(v.writes().map((w) => w.body)).toEqual([{ description: "Contacts", parent_names: ["person"], fields: { phones: texts } }]);
+  });
+
+  test("the parent went away meanwhile: the type isn't made another way than was agreed", async () => {
+    const v = vault(person({ email: text }));
+    expect((await ensure(v.session, d, async () => delete v.types.person)).types[0]!.state).toBe("missing");
+    expect(v.writes()).toEqual([]);
+  });
+
+  test("everything is the parent's, and the answer to the write is lost before it lands: not called done", async () => {
+    const v = vault(person({ email: text, phones: texts }));
+    const p = plan(await inspect(v.session, d), d);
+    v.hooks.before = (m) => {
+      if (m === "PUT") throw new ConnectError("offline", "gone");
+    };
+    expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ why: "offline" }] });
+  });
+});
+
+// ── a name another type uses for something else ─────────────────────────────────────────────────────────────
+
+describe("a field name another type has for something else", () => {
+  const company = { company: { fields: { email: { type: "string", indexed: true }, phones: { type: "array" } } } };
+  const d = uses({ email: text, phones: texts, status: text }, { type: "contact", label: "Contacts" });
+
+  test("a new type is made without it, and the plan says so", async () => {
+    const v = vault({ types: company });
+    const r = await inspect(v.session, d);
+    expect(r.types[0]).toMatchObject({ state: "missing", fields: [{ field: "email", kind: "undeclared", clash: { type: "company", vault: "text, indexed" } }, { field: "phones", clash: { type: "company", vault: "list of anything" } }] });
+    const p = plan(r, d);
+    expect(p.left_out).toEqual([
+      { type: "contact", field: "email", message: "contact won't list email: company has it as text, indexed, and here it is text. It works anyway." },
+      { type: "contact", field: "phones", message: "contact won't list phones: company has it as list of anything, and here it is list of text. It works anyway." },
+    ]);
+    expect(await apply(v.session, p)).toMatchObject({ done: [{ fields: { status: text } }], refused: [] });
+    expect(v.types.contact!.fields).toEqual({ status: text });
+  });
+
+  test("two types of one plan: the second leaves out what the first will have for something else", async () => {
+    const v = vault();
+    const two: Declaration = { uses: [use({ phones: { type: "array" }, name: text }, { type: "contact" }), use({ phones: text, name: text }, { type: "company" })], types: [] };
+    const p = plan(await inspect(v.session, two), two);
+    expect(p.left_out).toEqual([{ type: "company", field: "phones", message: "company won't list phones: contact has it as list of anything, and here it is text. It works anyway." }]);
+    expect((await apply(v.session, p)).refused).toEqual([]);
+    expect(Object.keys(v.types.company!.fields!)).toEqual(["name"]);
+  });
+
+  test("a type that is there gets the others; what it already lists isn't looked for", async () => {
+    const v = vault({ types: { ...company, contact: { fields: { email: { type: "string", indexed: true } } } } });
+    const p = plan(await inspect(v.session, d), d, { describeFields: true });
+    expect(p.steps).toEqual([{ kind: "add-fields", type: "contact", fields: { status: text } }]);
+    expect(p.left_out.map((x) => x.field)).toEqual(["phones"]);
+    expect((await inspect(v.session, d)).types[0]!.state).toBe("fits"); // undescribed fields work
+  });
+
+  test("the parent clashes with a type on its own; under it the field is the parent's, and nothing is left out", async () => {
+    const v = vault(person({ email: { type: "string", indexed: true } }));
+    const c = uses({ email: text, status: text }, { type: "contact", suggested_parent: "person" });
+    const r = await inspect(v.session, c);
+    const [under, alone] = (["inherit", "standalone"] as const).map((x) => plan(r, c, { setup: { contact: x } }));
+    expect([under!.steps[0]!.fields, under!.left_out]).toEqual([{ status: text }, []]);
+    expect([alone!.steps[0]!.fields, alone!.left_out.map((x) => x.field)]).toEqual([{ status: text }, ["email"]]);
+  });
+
+  test("Parachute's own types don't count, and a sign-in that can't change types isn't sent to look", async () => {
+    const v = vault({ types: { "parachute/x": { origin: "builtin", fields: { email: { type: "integer" } } } } });
+    expect((await inspect(v.session, d)).types[0]!.fields).toEqual([]);
+    const m = vault({ types: company, reach: { owner: false } });
+    await inspect(m.session, d);
+    expect(m.calls.filter((c) => c.path.startsWith("/api/types?"))).toEqual([]);
+  });
+});
+
+test("unique and a default are said of a type that is there, and it isn't called fits", async () => {
+  for (const [rule, says] of [[{ unique: true }, "text, unique"], [{ default: "x" }, "text, default x"], [{ default: false }, "text, default false"]] as const) {
+    const [t] = (await inspect(vault(person({ email: { type: "string", ...rule } })).session, uses({ email: text }))).types;
+    expect(t).toMatchObject({ state: "notes", fields: [{ field: "email", kind: "same", vault: says, ...rule }] });
+  }
+  expect((await inspect(vault(person({ theirs: { type: "string", unique: true } })).session, uses({ email: text }))).types[0]!.state).toBe("fits");
 });
 
 // ── adding it ───────────────────────────────────────────────────────────────────────────────────────────────
