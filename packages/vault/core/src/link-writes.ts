@@ -122,7 +122,7 @@ function linkNameOf(
     if (has && has.state === "bound" && has.target_id !== id) return false;
     if (has && has.scope !== writerScope && (has.target_id !== id || gone.includes(has))) return false;
     // A row under the old reading of `[[name\|x]]` carries over with its scope (link-rewrites.ts).
-    if (body.some((r) => r.text_key === `${key}\\` && r.scope !== null && r.scope !== writerScope)) return false;
+    if (!has && body.some((r) => r.text_key === `${key}\\` && r.scope !== null && r.scope !== writerScope)) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
@@ -320,7 +320,7 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
       : u.reason === "target_not_writable"
-      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by (no path, one another record has too, or one with [ ] | # or a backtick), so [[${u.words}]] was left as it was. Give that record another path first.`
+      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by, so [[${u.words}]] was left as it was. Its path is missing, is another record's too or has [ ] | # or a backtick in it; or this body has, or had until this write, someone else's link by that name.`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;
