@@ -513,6 +513,9 @@ describe("a vault of the app's own, made at Allow", () => {
     expect(created).toEqual(["fresh", "fresh"]);
     expect(html).toContain("The vault <code>fresh</code> was made for this app");
     expect(box(html, "vault_pick", "fresh")).toBe(true);
+    // given it through the account door since: it is the app's, not left behind
+    db.prepare("INSERT INTO auth_codes (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, created_at) VALUES ('c', ?, ?, ?, 'account:self:vaults:fresh:write', 'x', 'S256', ?, ?)").run(id, userId, HOME, new Date().toISOString(), new Date().toISOString());
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "grant_failed")).not.toContain("was made for this app");
   });
 
   test("a new vault named like one made for this app before: that one, with what is in it, isn't picked for the person", async () => {
