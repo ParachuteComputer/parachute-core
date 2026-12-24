@@ -524,6 +524,18 @@ describe("a missing type with a suggested parent", () => {
     expect([asked, v.writes().length]).toEqual([5, 1]);
   });
 
+  test("when the asking stops, what needs no new yes is still added", async () => {
+    const both: Declaration = { uses: [use({ email: text }, { type: "contact", suggested_parent: "person" }), use({ vat: text }, { type: "client", suggested_parent: "company" })], types: [] };
+    const v = vault({ types: { person: { fields: { email: text } }, company: { fields: {} } } });
+    let asked = 0;
+    await ensure(v.session, both, async () => {
+      v.types.person!.fields = { email: { ...text, default: `${asked}` } };
+      v.types.company!.fields = { [`n${asked}`]: text };
+      return !!++asked;
+    });
+    expect([asked, v.writes().map((w) => w.body)]).toEqual([5, [{ description: "People", parent_names: ["company"], fields: { vat: text } }]]);
+  });
+
   test("two missing types with one parent that changes as they are looked at: what is offered and what is written go by one look", async () => {
     const both: Declaration = { uses: [use({ email: text }, { type: "contact", suggested_parent: "person" }), use({ nick: text }, { type: "client", suggested_parent: "person" })], types: [] };
     const v = vault(person({ email: text }));
@@ -600,6 +612,10 @@ describe("a field name another type has for something else", () => {
     const kinds: Declaration = { uses: [use({ x: text }, { type: "a" }), use({ x: { type: "integer" }, y: text }, { type: "b" }), use({ x: { type: "integer" } }, { type: "b", folder: "B/" })], types: [] };
     const q = plan(await inspect(v.session, kinds), kinds);
     expect([q.steps.map((s) => s.fields), q.left_out.map((x) => x.field)]).toEqual([[{ x: text }, { y: text }], ["x"]]);
+    // Left out by its first use, it isn't listed by the second: the plan never says both.
+    const turn: Declaration = { uses: [kinds.uses[0]!, kinds.uses[1]!, use({ x: text }, { type: "b", folder: "B/" })], types: [] };
+    const t = plan(await inspect(v.session, turn), turn);
+    expect([t.steps.map((s) => s.fields), t.left_out.map((x) => x.field)]).toEqual([[{ x: text }, { y: text }], ["x"]]);
   });
 
   test("two types of one plan: the second leaves out what the first will have for something else", async () => {

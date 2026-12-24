@@ -376,10 +376,11 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
       const as = fields[k]!;
       const said = (told[k] ??= []);
       const mine = said.find((x) => x.type === type);
+      // The type's first use to name a field has the say, and here that left it out.
+      if (!mine && left_out.some((x) => x.type === type && x.field === k)) return false;
       const other = mine ? !alike(mine.as, as) && mine : said.find((x) => x.as.type !== as.type);
       const clash = (!mine && undeclared(t, k)?.clash) || (other && { type: other.type, vault: words(other.as) });
-      const message = clash && `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.`;
-      if (message) left_out.some((x) => x.message === message) || left_out.push({ type, field: k, message });
+      if (clash) left_out.push({ type, field: k, message: `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.` });
       else if (!mine) said.push({ type, as });
       return !clash && !mine;
     });
@@ -476,20 +477,21 @@ export async function ensure(
     // Under a parent that has since become another thing to agree to, or is gone, there is no yes yet.
     const gone = (type: string) => report.types.some((t) => t.type === type && t.state === "missing" && !t.parent);
     const news = refused.map((x) => x.step).filter((x) => under(x) && (gone(x.type) || told(report, x.type).some((f) => !told(shown, x.type).includes(f)))).map((x) => x.type);
+    // A parent that never stops changing isn't asked about for ever: what is under it is left, and the rest goes on.
+    const asking = news.length > 0 && --asks > 0;
     // Asked again, they are shown each type to make in full, and that is what is written.
     // Only the refused types are planned again, so one that wasn't offered can't take a field name from one that was.
-    const again = (type: string) => refused.some((x) => x.step.type === type);
+    const again = (type: string) => refused.some((x) => x.step.type === type) && (asking || !news.includes(type));
     const build = (setup: Record<string, Setup>): Plan => {
       const left = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: { ...Object.fromEntries(refused.filter(({ step }) => !news.includes(step.type)).map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"] as const)), ...setup } });
-      left.steps = left.steps.flatMap((n) => (news.length && n.kind === "define" && refused.some(({ step }) => step.type === n.type && step.kind === "define") ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
+      left.steps = left.steps.flatMap((n) => (asking && n.kind === "define" && refused.some(({ step }) => step.type === n.type && step.kind === "define") ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
       return left;
     };
     next = build({});
-    if (news.length) {
-      // Each yes gets its tries, and a parent that never stops changing isn't asked about for ever.
-      if (!--asks || !(await agreed(build))) return report;
+    if (asking) {
+      if (!(await agreed(build))) return report;
       shown = report;
-      tries = 5;
+      tries = 5; // each yes gets its own
     }
   }
   return report;
