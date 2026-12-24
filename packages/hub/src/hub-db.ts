@@ -1211,7 +1211,7 @@ export function ensureVaultOwners(db: Database): void {
  *   auth_codes.permissions        the `permissions` claim the code's tokens will carry, as text
  *   auth_codes.grant_types        JSON array of the types, for the app's key
  *   vault_owners.made_for_client  the client_id whose Allow made this vault
- *   vault_owners.made_in_request  the authorize request it was made in (its PKCE challenge)
+ *   vault_owners.made_in_request  the authorize request it was made in (a hash of all the app sent)
  *   vault_owners.given_at         when an app was first given access to it; a vault from before this column counts as
  *                                 given, so it is never taken for one an Allow left behind
  *

@@ -21,6 +21,7 @@
  * handlers stay focused on protocol logic and the templates stay focused
  * on presentation.
  */
+import { createHash } from "node:crypto";
 import { isSameOriginPath } from "./same-origin-path.ts";
 import type { Database } from "bun:sqlite";
 import {
@@ -1891,7 +1892,7 @@ const makingVault = new Map<string, Promise<unknown>>();
 const SAME_ALLOW_MS = 15 * 60_000;
 
 /**
- * Make the vault the person named for this app. Null when it is there for this very `request` (its PKCE challenge): made
+ * Make the vault the person named for this app. Null when it is there for this very `request` (`requestOf`): made
  * now, or by an earlier press of the same page. Any other vault of that name, this app's own too, is not a new one.
  */
 async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string, request: string): Promise<CardError | null> {
@@ -3015,7 +3016,7 @@ async function handleConsentSubmit(
       // page comes back and nothing is.
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
       const name = String(form.get("new_vault") ?? "").trim();
-      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, params.codeChallenge);
+      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, requestOf(form));
       if (problem) return cardAgain(problem);
       madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile
@@ -3437,6 +3438,13 @@ function paramsFromForm(form: Awaited<ReturnType<Request["formData"]>>): Authori
     types: oneTypesParam(form.getAll("types")),
     onlyTypes: form.get("only_types") === "1",
   };
+}
+
+/** The authorize request a consent form was drawn for, as one value: the same for a second press, another for any other ask. */
+function requestOf(form: Awaited<ReturnType<Request["formData"]>>): string {
+  // whether the person ticked "Only some types" is theirs, not the app's ask
+  const asked = authorizeParamsToQuery({ ...paramsFromForm(form), onlyTypes: false });
+  return createHash("sha256").update(JSON.stringify(asked)).digest("hex");
 }
 
 function authorizeParamsToQuery(p: AuthorizeFormParams): Record<string, string> {

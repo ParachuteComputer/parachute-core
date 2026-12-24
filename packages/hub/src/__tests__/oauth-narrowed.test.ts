@@ -534,6 +534,10 @@ describe("a vault of the app's own, made at Allow", () => {
     // picked by name it is the app's own, not one left behind
     putStatus = 503;
     expect(await saysAgain(await allow(next(), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).not.toContain("was made for this app");
+    putStatus = 201;
+    // nor is an ask for more, though the app sent the PKCE challenge of the first again
+    for (const over of [{}, { types: "task diary" }, { types: "task", scope: "vault:read" }, { types: "task", state: "t" }] as Record<string, string>[])
+      await saysAgain(await allow(asks(id, over), NEW("fresh")), "vault_taken");
     // and the first request pressed again much later is no double press
     db.prepare("UPDATE vault_owners SET created_at = ? WHERE vault_name = 'fresh'").run(new Date(Date.now() - 16 * 60_000).toISOString());
     await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "vault_taken");

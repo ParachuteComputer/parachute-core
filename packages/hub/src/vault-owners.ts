@@ -29,7 +29,7 @@ export function recordVaultOwner(
 
 /**
  * Mark a vault just made at Allow (oauth-handlers.ts) as made for this app: its next sign-in starts on it. `request`:
- * the authorize request it was made in, by its PKCE challenge, which every new request has anew.
+ * the authorize request it was made in, all the app sent (oauth-handlers.ts `requestOf`).
  */
 export function recordVaultMadeFor(db: Database, vaultName: string, clientId: string, request: string): void {
   db.prepare("UPDATE vault_owners SET made_for_client = ?, made_in_request = ? WHERE vault_name = ?").run(clientId, request, vaultName);
