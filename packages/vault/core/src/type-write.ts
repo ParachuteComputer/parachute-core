@@ -68,7 +68,7 @@ export type TypeRefusal = { message: string; needsAdmin: boolean; /** refused be
 
 /** What write access may do with types, for the refusal's words. */
 export const WRITE_MAY =
-  "With write access you can create and update types, edit descriptions, add fields, set parent_names, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
+  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields, set parent_names, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
 
 /** What a member is told when a change to the vault's shape is refused. */
 export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
@@ -614,8 +614,10 @@ export function writeRenameProblem(
       .all(`${base}/`) as { name: string }[];
     for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
   }
+  // A plain tag's rename moves plain tags only (notes.ts renameTag), so a type beneath its name stays put.
+  const plain = !!(getPlainTag(db, oldName) ?? getPlainTag(db, from));
   for (const { src, dst } of moves) {
-    if (isType(db, src) && (hasDottedRoot(src) || hasDottedRoot(dst))) return needs(`Renaming "${src}" to "${dst}" (${APPS_OWN})`);
+    if (!plain && isType(db, src) && (hasDottedRoot(src) || hasDottedRoot(dst))) return needs(`Renaming "${src}" to "${dst}" (${APPS_OWN})`);
     if (!namedAsParent(db, dst)) continue;
     const binds = bindingUp(db, [src]);
     if (binds) {

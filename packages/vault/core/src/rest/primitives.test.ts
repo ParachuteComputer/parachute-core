@@ -66,6 +66,15 @@ describe("core/src/rest/scope.ts host callback", () => {
     }
   });
 
+  test("a name under a root whose parent, at any depth, is outside the key's reach stays out: reading it would name that parent", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (const [name, parent] of [["journal"], ["recipe"], ["recipe/base"], ["recipe/soup", "recipe/base"], ["recipe/diary", "journal"], ["recipe/diary/old", "recipe/diary"]] as const) {
+      await store.upsertTagRecord(name!, { kind: "type", ...(parent && { parent_names: [parent] }) });
+    }
+    const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
+    expect([...(await expandTokenTagScope(store, ["recipe"], host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
+  });
+
   test("state: invalid fails closed for both async and sync expansion", async () => {
     const store = new SqliteStore(new Database(":memory:"));
     const host: PrivateTagsHost = {

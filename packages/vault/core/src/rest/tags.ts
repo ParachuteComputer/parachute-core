@@ -83,7 +83,7 @@ function typeWriteRefusal(problem: TypeRefusal): Response {
     return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
   }
   return problem.needsAdmin
-    ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin", hint: "an admin key can make this change; a write key may define a new type, add fields, or make lossless changes" }, 403)
+    ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin", hint: "an admin key can make this change; a write key may define a new type (not one named by a domain), add fields, or make lossless changes" }, 403)
     : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
 }
 

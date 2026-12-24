@@ -432,7 +432,9 @@ export async function ensure(
     if (no) throw new ConnectError(no.why, no.message);
     // Another app got there first: what is left of the same steps, and nothing the person hasn't agreed to.
     const under = (x: Step) => (x.kind === "define" && x.parent_names?.[0]) || "";
-    next = plan(report, d, { describeFields: true, setup: Object.fromEntries(refused.map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"])) });
+    // Only the refused types are planned again, so one that wasn't offered can't take a field name from one that was.
+    const again = (type: string) => refused.some((x) => x.step.type === type);
+    next = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: Object.fromEntries(refused.map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"])) });
     next.steps = next.steps.flatMap((n) => refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : [])));
   }
   return report;

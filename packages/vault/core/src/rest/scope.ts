@@ -29,7 +29,7 @@ import type { NoteVisible } from "../notes.js";
 import type { TagFieldViolation } from "../tag-schemas.js";
 import { ParentCycleError } from "../tag-schemas.js";
 import { IndexedFieldError, IndexedFieldLimitError } from "../indexed-fields.js";
-import { getTagExpansion, stripTagHash } from "../tag-hierarchy.js";
+import { DEFAULT_TAG_NAME, getTagExpansion, stripTagHash, type TagHierarchy } from "../tag-hierarchy.js";
 import { isSkillTypeName } from "../skills.js";
 import { BUILTINS, LEGACY_SCOPE_ALIASES, OLD_PLAIN_PLATFORM_NAMES } from "../builtin-types.js";
 import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "../skills-rev.js";
@@ -147,7 +147,7 @@ export async function expandTokenTagScope(
     aliasedPriv,
     await store.expandTagsWithDescendants(aliasedScoped),
     aliasedPriv.length > 0 ? await store.expandTagsWithDescendants(aliasedPriv) : new Set(),
-    store.getTagHierarchy().allTags,
+    store.getTagHierarchy(),
   );
 }
 
@@ -169,7 +169,7 @@ export function expandTokenTagScopeNow(
     for (const t of tags) for (const x of getTagExpansion(hierarchy, t, "subtypes")) out.add(x);
     return out;
   };
-  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv), hierarchy.allTags);
+  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv), hierarchy);
 }
 
 function deniedScope(): TagScopeSet {
@@ -178,11 +178,20 @@ function deniedScope(): TagScopeSet {
   return denied;
 }
 
-function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>, known: ReadonlySet<string>): TagScopeSet {
+function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>, hierarchy: TagHierarchy): TagScopeSet {
   const out = new TagScopeSet(expanded);
   // Records of `recipe/soup` or `dev.example.app/thing` are in scope for `recipe` or `dev.example.app` by their first
-  // part alone (`noteWithinTagScope`), so those names are too: the type list and one type's fields name them.
-  for (const t of known) if (scoped_tags.includes(t.split("/")[0]!)) out.add(t);
+  // part alone (`noteWithinTagScope`), so those names are too: the type list and one type's fields name them. Not one
+  // under a parent this key can't see: reading the type would name that parent and its fields.
+  const byName = [...hierarchy.allTags].filter((t) => !out.has(t) && scoped_tags.includes(t.split("/")[0]!));
+  for (const t of byName) out.add(t);
+  for (let hid = byName.length > 0; hid; ) {
+    hid = false;
+    for (const [parent, children] of hierarchy.childrenOf) {
+      if (out.has(parent) || parent === DEFAULT_TAG_NAME) continue;
+      for (const c of children) if (!expanded.has(c) && out.delete(c)) hid = true;
+    }
+  }
   out.scopedRoots = [...scoped_tags];
   if (priv.length > 0) {
     // Exempt = covered by the token itself: in the expanded allowlist, or

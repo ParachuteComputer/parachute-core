@@ -360,6 +360,13 @@ describe("a missing type with a suggested parent", () => {
     expect(v.writes().map((w) => w.body)).toEqual([{ description: "Contacts", parent_names: ["person"], fields: { phones: texts } }]);
   });
 
+  test("the parent, a type of the app's too, changed meanwhile: a field nobody was asked about doesn't push out one that was agreed", async () => {
+    const v = vault(person({}));
+    const two: Declaration = { uses: [use({ phones: { type: "array" } }), use({ phones: text }, { type: "contact", suggested_parent: "person" })], types: [] };
+    await ensure(v.session, two, async () => ((v.types.person!.fields = { nick: text }), true));
+    expect(v.types.contact).toMatchObject({ parent_names: ["person"], fields: { phones: text } });
+  });
+
   test("the parent went away meanwhile: the type isn't made another way than was agreed", async () => {
     const v = vault(person({ email: text }));
     expect((await ensure(v.session, d, async () => delete v.types.person)).types[0]!.state).toBe("missing");

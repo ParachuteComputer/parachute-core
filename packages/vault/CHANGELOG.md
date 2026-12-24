@@ -12,7 +12,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `manage-types` answer `insufficient_scope` for one, for a new parent that is one, and for a merge or a rename onto one.
   Plain tags with a dot are unaffected. A record write that names one declares no fields on it.
 - A tag-scoped key's type and tag lists, `GET /api/types/:name` and `/effective` include names under its roots by `/`
-  (`recipe/soup` for `recipe`), whose records it could already read and write.
+  (`recipe/soup` for `recipe`), whose records it could already read and write; not one
+  with a parent outside its reach.
 - An applet's `opens` takes a type named by a domain, up to 128 characters. The Parachute app's own check must take it too.
 
 ### Added

@@ -173,6 +173,7 @@ describe("an app's own or a shared type (a dot in the first part) is admin's", (
   });
   it("a plain tag with a dot is a label: write renames, merges and deletes it as before", () => {
     const db = app();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('nodejs/snippet', 'user', 0)").run(); // a type beneath stays where it is
     expect(writeRenameProblem(db, "nodejs", "deno.js", me, false)).toBeNull();
     expect(writeMergeProblem(db, ["nodejs"], "node.js", me, false)).toBeNull();
     expect(writeMergeProblem(db, ["node.js"], "book", me, false)).toBeNull();
