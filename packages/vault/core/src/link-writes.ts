@@ -47,7 +47,7 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** `[[words]]`, `[[words|shown]]` (or `\|`, as in a table), `[[words#part]]` → the text a reader sees, for every case of `words`. */
 function unbracket(content: string, words: string): string {
   const w = escapeRe(words);
-  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*)?[ \\t\\\\]*\\|([^\\]]+)\\]\\]`, "gi"), "$1");
+  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*|[ \\t\\\\]*)\\|([^\\]]+)\\]\\]`, "gi"), "$1");
   return content.replace(new RegExp(`!?\\[\\[(${w}(?:#[^\\]|]*)?)\\]\\]`, "gi"), "$1");
 }
 

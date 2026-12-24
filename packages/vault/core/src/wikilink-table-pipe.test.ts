@@ -239,6 +239,27 @@ describe("whose link an old row was (Codex rounds 1 and 2)", () => {
     }
   });
 
+  test("a narrow writer adding a plain [[Secret]] beside the owner's old table link leaves it the owner's", async () => {
+    const n = await old("N", escaped, null, { display: "Label" });
+    syncWikilinks(db, n.id, `[[Secret]] ${escaped}`, narrow, "narrow");
+    expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+    const m = await old("M", escaped, null, { display: "Label" });
+    syncWikilinks(db, m.id, "[[Secret]]", narrow, "narrow");
+    expect(rowsOf(m.id)).toEqual([row("Secret", null, "narrow")]);
+  });
+
+  test("two old rows for one record, the owner's and a narrow key's: the owner's wins on a save and a restore", async () => {
+    const text = `${escaped} [[Secret \\|Other]]`;
+    const n = await old("N", text, null, { display: "Label" });
+    db.prepare(`INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at)
+      VALUES (?, 'body', 'wikilink', 'Secret \\', 'secret \\', 'missing', 'narrow', '{"display":"Other"}', '2026-01-01')`).run(n.id);
+    const saved = snapshotLinks(db, n.id);
+    syncWikilinks(db, n.id, text);
+    expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+    restoreSavedLinks(db, n.id, saved);
+    expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+  });
+
   test("an old link bound through a title ending in a backslash points at what its words name now", async () => {
     const titled = await create("Drive", "# Secret\\\n");
     const n = await old("N", escaped, null, { display: "Label" });
@@ -258,6 +279,17 @@ describe("the other readers of the same brackets", () => {
       const edits = planLinkEdits(db, plan, { remove: [{ target: "Garden/Tools" }] }, text);
       expect(edits.content).toBe(table("Spade"));
     }
+  });
+
+  test("links.remove stays quick on a long run of backslashes after a part", async () => {
+    await create("Secret", "x");
+    const text = "[[Secret]] " + "[[Secret#".repeat(1000) + "\\".repeat(9000);
+    const plan = await create("Plan", text);
+    const t0 = performance.now();
+    planLinkEdits(db, plan, { remove: [{ target: "Secret" }] }, text);
+    expect(performance.now() - t0).toBeLessThan(5000); // 60 s when the part and the escape could share the run
+    const cells = "[[Secret#h\\|a]] [[Secret#h \\|b]] [[Secret \\|c]] [[Secret|d]]";
+    expect(planLinkEdits(db, plan, { remove: [{ target: "Secret" }] }, cells).content).toBe("a b c d");
   });
 
   test("renaming a tag follows into a table link to its page", async () => {

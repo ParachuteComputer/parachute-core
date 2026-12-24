@@ -183,7 +183,8 @@ vault already in use keeps its own, so it doesn't claim another vault's identity
 import into the same vault resolves it in that key's view again, so a link that waited for a record the key can't see
 waits again. A key the importing door can't place sees nothing, so its links all come back waiting (frozen ones
 included). An import into the same vault that isn't a restore applies the export's scopes to rows with the same words
-too. Import reads formats 1, 2, 3 and 4 (format 3's `links` list by
+too. Words ending in a `\` (`Target\`, how `[[Target\|Words]]` was once listed) give their scope to `Target` as well when
+the text names it only with an escaped pipe and the export gives it no scope. Import reads formats 1, 2, 3 and 4 (format 3's `links` list by
 target id included). Git-history import reads format 4 as format 3 (it keeps bodies and fields). Pinned by
 `core/src/portable-md-v4.test.ts`.
 
