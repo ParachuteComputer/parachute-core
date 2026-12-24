@@ -84,7 +84,7 @@ export function resyncRewrittenBody(
   reword: (words: string) => string,
   writer?: LinkWriter,
 ): void {
-  carryEscapedPipeRows(db, sourceId, before, before, undefined);
+  carryEscapedPipeRows(db, sourceId, before, before, undefined, reword);
   const moves: [string, string][] = [];
   const old = new Set<string>();
   for (const { target } of parseWikilinks(before)) {
@@ -121,7 +121,7 @@ export const newReading = (words: string): string | null => (words.endsWith("\\"
  * `Target` has a row.
  * `writer` is undefined for a rewrite, or a key with no name: only `before` counts.
  */
-export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined): void {
+export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined, reword = (words: string) => words): void {
   if (!content.includes("\\|")) return;
   const links = parseWikilinks(content);
   const rows = readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP);
@@ -130,8 +130,10 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
   const was = before === undefined || before === content ? links : parseWikilinks(before);
   const wasEscaped = before === undefined ? new Map<string, string>() : escapedTargets(was);
   const wasPlain = new Set(was.map((l) => linkTextKey(l.target)));
-  const widens = (scope: string, target: string) =>
-    seesNamed(db, "body", target, scope) && !(writer && seesNamed(db, "body", target, writer));
+  const widens = (scope: string, target: string) => {
+    const now = reword(target); // the record already has its new path
+    return seesNamed(db, "body", now, scope) && !(writer && seesNamed(db, "body", now, writer));
+  };
   const moves: [string, string][] = [];
   for (const row of rows) {
     const from = row.text_key;

@@ -372,6 +372,25 @@ describe("a rename keeps each link's writer", () => {
     expect(brief((await store.getNoteByPath("Slashes"))!.id)).toEqual([{ words: "Slash\\\\", state: "missing", target: null, scope: "key-a" }]);
   });
 
+  test("the record itself is renamed: one old row for both links gives neither a wider view", async () => {
+    const seesAll = (id: string) => getNoteTags(db, id).some((t) => t === "mine" || t === "theirs");
+    setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesAll : null));
+    const target = await store.createNote("h", { path: "dir/Hidden", tags: ["theirs"], ...own });
+    const made: string[] = [];
+    for (const as of [{ linkVisible: seesAll, linkScope: "key-wide", ...own }, narrow]) {
+      // The owner's own link to the record, so the rename reaches the note.
+      const n = await store.createNote("[[Hidden\\]] [[Hidden\\|x]]", { tags: ["mine"], ...as });
+      await store.updateNote(n.id, { append: " [[dir/Hidden]]", ...own });
+      db.prepare("DELETE FROM links WHERE source_id = ? AND text_key = 'hidden'").run(n.id);
+      made.push(n.id);
+    }
+    await store.updateNote(target.id, { path: "dir/New", ...own });
+    const [wide, a] = made.map((id) => links(id).find((r) => r.text_key === "new"));
+    expect(await body(made[0]!)).toContain("[[New\\|x]]");
+    expect(wide).toBeUndefined();
+    expect(a).toMatchObject({ state: "missing", scope: "key-a" });
+  });
+
   test("a note's saved scopes go back without reading the note again for each", async () => {
     const N = 3000;
     const src = await store.createNote(Array.from({ length: N }, (_, i) => `[[X${i}\\|y]]`).join(" "), { path: "S", tags: ["mine"], ...narrow });
