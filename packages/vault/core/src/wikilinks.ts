@@ -54,18 +54,20 @@ export function splitWikilinkAlias(inner: string): { before: string; display?: s
  * were `Target\`. Gives `Target`, or null when `written` doesn't end that way. `[[Target\]]` is recorded `Target\` too,
  * then and now, so the ending alone doesn't say which it was: callers also look at the text.
  */
-function wordsBeforeEscape(via: LinkVia, written: string): string | null {
+export function wordsBeforeEscape(via: LinkVia, written: string): string | null {
   return via === "body" && written.endsWith("\\") ? written.slice(0, escapeStart(written, written.length)).trim() || null : null;
 }
 
 /**
  * The targets (as row keys) a text writes with an escaped pipe, the ones an old `Target\` row can be about: `only` when
- * every mention is, `some` when it is named plainly too.
+ * every mention is, `some` when it is named another way too. `[[Target#part\|Words]]` is another way: its `\` ended the
+ * part, so it was always recorded as `Target`.
  */
 function escapedKeys(links: ParsedWikilink[]): Map<string, "only" | "some"> {
   const out = new Map<string, "only" | "some">();
-  for (const l of links) if (l.escaped) out.set(linkTextKey(l.target), "only");
-  for (const l of links) if (!l.escaped && out.has(linkTextKey(l.target))) out.set(linkTextKey(l.target), "some");
+  const whole = (l: ParsedWikilink) => l.escaped && l.anchor === undefined && l.blockRef === undefined;
+  for (const l of links) if (whole(l)) out.set(linkTextKey(l.target), "only");
+  for (const l of links) if (!whole(l) && out.has(linkTextKey(l.target))) out.set(linkTextKey(l.target), "some");
   return out;
 }
 

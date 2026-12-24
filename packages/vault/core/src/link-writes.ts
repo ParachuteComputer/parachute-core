@@ -13,7 +13,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
-import { readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
+import { readRows, resolveTargetForWriter, type LinkRow, wordsBeforeEscape } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { transaction } from "./txn.js";
 import { NOTIFICATION_TYPE } from "./notifications.js";
@@ -45,9 +45,9 @@ export interface LinkEditPlan {
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** `[[words]]`, `[[words|shown]]` (or `\|`, as in a table), `[[words#part]]` → the text a reader sees, for every case of `words`. */
-function unbracket(content: string, words: string): string {
+function unbracket(content: string, words: string, aliased = true): string {
   const w = escapeRe(words);
-  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*|[ \\t\\\\]*)\\|([^\\]]+)\\]\\]`, "gi"), "$1");
+  if (aliased) content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*|[ \\t\\\\]*)\\|([^\\]]+)\\]\\]`, "gi"), "$1");
   return content.replace(new RegExp(`!?\\[\\[(${w}(?:#[^\\]|]*)?)\\]\\]`, "gi"), "$1");
 }
 
@@ -93,7 +93,13 @@ export function planLinkEdits(
     gone.push(...mine.filter((r) => r.state !== "external" && ((targetId !== null && r.target_id === targetId) || (r.text_key === key && wordsMay(r)))));
   }
   let body = content;
-  for (const r of gone) if (r.via === "body") body = unbracket(body, r.written);
+  for (const r of gone) {
+    if (r.via !== "body") continue;
+    // `[[Target\|shown]]` is the link to `Target`, not to `Target\`, once `Target` has its own row.
+    const plain = wordsBeforeEscape("body", r.written);
+    const other = plain !== null && rows.some((o) => o.via === "body" && o.text_key === linkTextKey(plain));
+    body = unbracket(body, r.written, !other);
+  }
 
   const unpointed: LinkEditPlan["unpointed"] = [];
   for (const p of edits.point ?? []) {

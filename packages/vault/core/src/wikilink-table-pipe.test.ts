@@ -260,6 +260,13 @@ describe("whose link an old row was (Codex rounds 1 and 2)", () => {
     expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
   });
 
+  test("an old export's scope passes by a table link with a part: that one was always recorded by its target", async () => {
+    const text = `${escaped} [[Secret#h\\|M]]`;
+    const n = await create("N", text);
+    restoreLinkScope(db, n.id, "body", "wikilink", "Secret\\", "narrow");
+    expect(rowsOf(n.id)).toEqual([row("Secret", secret, null)]);
+  });
+
   test("an old link bound through a title ending in a backslash points at what its words name now", async () => {
     const titled = await create("Drive", "# Secret\\\n");
     const n = await old("N", escaped, null, { display: "Label" });
@@ -279,6 +286,16 @@ describe("the other readers of the same brackets", () => {
       const edits = planLinkEdits(db, plan, { remove: [{ target: "Garden/Tools" }] }, text);
       expect(edits.content).toBe(table("Spade"));
     }
+  });
+
+  test("links.remove of [[Tools\\]] leaves the table link to Tools; an old row's table link still goes", async () => {
+    await create("Tools", "x");
+    const text = "[[Tools\\]] [[Tools\\|Spade]]";
+    const plan = await create("Plan", text);
+    const remove = () => planLinkEdits(db, plan, { remove: [{ target: "Tools\\" }] }, text).content;
+    expect(remove()).toBe("Tools\\ [[Tools\\|Spade]]");
+    db.prepare("DELETE FROM links WHERE written = 'Tools'").run(); // as before: one row for both
+    expect(remove()).toBe("Tools\\ Spade");
   });
 
   test("links.remove stays quick on a long run of backslashes after a part", async () => {
