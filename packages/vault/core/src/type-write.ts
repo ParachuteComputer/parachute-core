@@ -339,14 +339,14 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
 }
 
 /** What `strict` holds a value to. */
-const enforced = ({ type, enum: values, cardinality, target_types, fields, open, key }: SchemaField) => ({ type, values: values && [...values].sort(), cardinality, target_types, fields, open, key });
+const enforced = ({ type, enum: values, cardinality, target_types, fields, open, key }: SchemaField) => ({ type, values: values && [...values].sort(), cardinality: cardinality ?? "one", target_types: target_types && [...target_types].sort(), fields, open, key });
 
 /**
  * The first inherited rule this change takes off a field by letting another declaration decide it, on `name` or a type
  * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
  * a strict one, with other values allowed). Only taking parents off isn't counted: that is write's.
  */
-function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; from: string; by: string } | null {
+function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
   if (!change.fields && change.parent_names === undefined) return null;
   const now = loadSchemaConfig(db);
   const then = { ...now, tagToFields: new Map(now.tagToFields), tagToParents: new Map(now.tagToParents) };
@@ -356,7 +356,7 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
     const parents = ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean);
     let at = 0;
     for (const p of now.tagToParents.get(name) ?? []) if (p === parents[at]) at++;
-    if (at === parents.length && Object.keys(change.fields ?? {}).length === 0) return null; // the same parents in the same order, less some
+    if (at === parents.length && !Object.keys(change.fields ?? {}).some((f) => !Object.hasOwn(now.tagToFields.get(name) ?? {}, f))) return null; // the same parents in the same order, less some, and no new field
     then.tagToParents.set(name, parents);
   }
   for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
@@ -369,7 +369,7 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
       const filled = filledDefault(was);
       if (filled !== undefined && stable(filled) !== stable(filledDefault(is))) lost.push("default");
       if (was.spec.strict && is.spec.strict && stable(enforced(was.spec)) !== stable(enforced(is.spec))) lost.push("what strict allows");
-      if (lost.length > 0) return { type, field, lost, from: was.sourceTag, by: is.sourceTag };
+      if (lost.length > 0) return { type, field, lost, by: is.sourceTag };
     }
   }
   return null;
@@ -502,7 +502,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   const loosened = mayBind ? null : loosens(db, name, change);
   if (loosened) {
     return needs(
-      `Having "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} from "${loosened.from}" would be lost)`,
+      `Having "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost)`,
       ` That would take inherited rules off records that aren't all yours (or another type's).`,
     );
   }

@@ -238,6 +238,8 @@ describe("what a write key may do to the rules a type with others' records inher
     await store.upsertTagRecord("p", { fields: { status: str({ strict: true, enum: ["a"] }) } });
     await store.upsertTagRecord("q", { fields: { status: str({ strict: true, enum: ["a", "b"] }) } });
     await store.upsertTagRecord("same", { fields: { status: str({ strict: true, enum: ["a"], description: "in other words" }) } });
+    await store.upsertTagRecord("p", { fields: { status: str({ strict: true, enum: ["a"] }), who: { type: "reference", strict: true, target_types: ["p", "q"] } as any } });
+    await store.upsertTagRecord("same", { fields: { status: str({ strict: true, enum: ["a"], description: "in other words" }), who: { type: "reference", strict: true, cardinality: "one", target_types: ["q", "p"] } as any } });
     await contact(["p", "q", "same"]);
     expect(refused({ parent_names: ["q", "p", "same"] })).toBe(true);
     expect(refused({ parent_names: ["same", "p", "q"] })).toBe(false);
@@ -246,8 +248,10 @@ describe("what a write key may do to the rules a type with others' records inher
   it("taking a parent off is write's, also when another parent has the field; not with the field declared in the same call", async () => {
     await store.upsertTagRecord("person", { fields: { email: str({ strict: true }) } });
     await store.upsertTagRecord("loose", { fields: { email: str() } });
+    await store.upsertTagRecord("contact", { fields: { note: str() } });
     await contact(["person", "loose"]);
     expect(refused({ parent_names: ["loose"] })).toBe(false);
+    expect(refused({ parent_names: ["loose"], fields: { note: { type: "string" } } })).toBe(false); // its own, sent again
     expect(refused({ parent_names: ["loose", "person"] })).toBe(true);
     expect(refused({ parent_names: ["loose"], fields: { email: { type: "string" } } })).toBe(true);
   });
