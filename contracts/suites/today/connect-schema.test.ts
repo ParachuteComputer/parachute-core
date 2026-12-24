@@ -260,6 +260,41 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect([await add(1), await add(2)]).toEqual([201, 409]);
   });
 
+  test("the parent takes on a rule that refuses the app's records while the person is reading: they are asked again, and what they get takes them", async () => {
+    const op = operator();
+    const [up, type, mail3, must] = [`base3-${RUN}`, `kid-${RUN}`, F("mail3"), F("must")];
+    ok(await op.put(`/types/${enc(up)}`, { fields: { [mail3]: { type: "string" } } }));
+    const a = await app(await pass({ level: "write" }));
+    const d: Declaration = { uses: [{ type, suggested_parent: up, label: "Kid", why: "x", fields: { [mail3]: { type: "string" } } }], types: [] };
+    const offered: unknown[] = [];
+    await ensure(a.session, d, async (_, r) => {
+      if (offered.push(r.types[0]!.parent!.setup) === 1) ok(await op.put(`/types/${enc(up)}`, { fields: { [must]: { type: "string", strict: true, required: true } } }));
+      return true;
+    });
+    expect(offered).toEqual(["inherit", "standalone"]);
+    expect(await typeNow(type)).toMatchObject({ parent_names: null, fields: { [mail3]: { type: "string" } } });
+    expect((await op.post("/records", { types: [type], path: `${RUN}/Kid/1`, fields: { [mail3]: "a@example.test" } })).status).toBe(201);
+  });
+
+  test("one type in two folders: one write makes it, with its parent and both uses' fields", async () => {
+    const [up, type] = [`base4-${RUN}`, `twice-${RUN}`];
+    ok(await operator().put(`/types/${enc(up)}`, { description: "x" }));
+    const a = await app(await pass({ level: "write" }));
+    const at = (folder: string, field: string) => ({ type, folder: `${RUN}/${folder}/`, suggested_parent: up, label: folder, why: "x", fields: { [F(field)]: { type: "string" as const } } });
+    await ensure(a.session, { uses: [at("One", "one"), at("Two", "two")], types: [] }, async () => true);
+    expect(a.writes().length).toBe(1);
+    expect(await typeNow(type)).toMatchObject({ description: "One", parent_names: [up], fields: { [F("one")]: { type: "string" }, [F("two")]: { type: "string" } } });
+  });
+
+  test("a key limited to a type isn't told that one under it, hidden for a parent out of its reach, is missing", async () => {
+    const op = operator();
+    const [root, secret] = [`root-${RUN}`, `secret-${RUN}`];
+    for (const [t, body] of [[secret, { description: "x" }], [root, { description: "x" }], [`${root}/diary`, { parent_names: [secret] }]] as const) ok(await op.put(`/types/${enc(t)}`, body));
+    const a = await app(await pass({ level: "write", tags: [root] }));
+    expect((await inspect(a.session, declares({}, `${root}/diary`))).types[0]).toMatchObject({ state: "cannot-write", records: null });
+    expect((await inspect(a.session, declares({}, root))).types[0]).toMatchObject({ state: "fits" });
+  });
+
   test("the name is a plain tag here, not a type: refused in the vault's words, with nobody asked", async () => {
     const tag = `label-${RUN}`;
     expect((await operator().post("/records", { path: `${tag}/1`, tags: [tag] })).status).toBe(201);

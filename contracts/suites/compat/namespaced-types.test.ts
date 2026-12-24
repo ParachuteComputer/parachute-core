@@ -149,6 +149,17 @@ describe("a write key may not make or change one", () => {
     expect((await op.get(`/types/${enc(loose)}`)).status).toBe(200);
   });
 
+  test("rename or merge away its parent: the app's type is left as it was", async () => {
+    const [up, down, other] = [`client-${R}`, `${APP}/customer`, `misc-${R}`];
+    for (const t of [up, other]) ok(await op.put(`/types/${enc(t)}`, { description: t }), t);
+    ok(await op.put(`/types/${enc(down)}`, { parent_names: [up] }), "an app's type under a personal one");
+    await refusedBothWays(["POST", `/types/${enc(up)}/rename`, { new_name: `renamed-${R}` }], { action: "rename", old_name: up, new_name: `renamed-${R}` });
+    await refusedBothWays(["POST", "/types/merge", { sources: [up], target: other }], { action: "merge", sources: [up], target: other });
+    await refusedBothWays(["DELETE", `/types/${enc(up)}`], { action: "delete", name: up });
+    expect(ok(await op.get(`/types/${enc(down)}`), "the app's type").parent_names).toEqual([up]);
+    expect((await op.get(`/types/${enc(up)}`)).status).toBe(200);
+  });
+
   test("make a plain tag with such a name into a type", async () => {
     const tag = `${APP}/label`;
     ok(await op.post("/records", { path: `${R}/tagged`, tags: [tag], body: "x" }), "a tagged record");

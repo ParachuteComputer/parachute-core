@@ -171,7 +171,8 @@ function check(d: Declaration): void {
   const rows = d.access?.map((a) => a.type);
   for (const { type, fields, optional, own, suggested_parent: up } of wanted(d)) {
     need(own ? OWN.test(type) : !dotted(type), `${type} has ${own ? "no domain, as dev.example.app/name has" : "a domain"}`);
-    need(up === undefined || (up && typeof up === "string" && up !== type && !/^parachute\//.test(up)), `${type}: suggested_parent is another type's name, and none of Parachute's`);
+    need(up === undefined || (typeof up === "string" && up !== type && /^(?!parachute\/)[^#\s]/.test(up)), `${type}: suggested_parent is another type's name, and none of Parachute's`);
+    need(d.uses.every((u) => u.type !== type || [undefined, up ?? u.suggested_parent].includes(u.suggested_parent)), `${type}: suggested_parent differs between its uses`);
     need(own || optional || !rows || rows.includes(type), `${type}: access and uses differ`);
     checkFields(type, fields);
   }
@@ -252,14 +253,18 @@ async function call(s: SchemaSession, method: string, path: string, sent?: unkno
   return body;
 }
 
-/** One type's fields as the vault holds records to them, with those its parents give it. null: no such type. */
-const look = async (s: SchemaSession, type: string): Promise<Record<string, VaultField> | null> => {
+/** One type: its fields as the vault holds records to them, with those its parents give it, and its parents. null: no
+ *  such type. */
+const look = async (s: SchemaSession, type: string): Promise<{ fields: Record<string, VaultField>; parents: string[] } | null> => {
   const own = await call(s, "GET", typePath(type));
   const all = own && (await call(s, "GET", typePath(type) + "/effective"))?.effective_fields;
   // A vault up to 0.9.1 leaves a default out of /effective, and fills in only the type's own.
   for (const k in all) if (own.fields?.[k]?.default !== undefined) all[k].default = own.fields[k].default;
-  return all;
+  return all ? { fields: all, parents: own.parent_names ?? [] } : null;
 };
+
+/** Nothing to say of it to the person: as the app expects or undeclared, and not held to one record or filled in. */
+const plain = (f: FieldFinding): boolean => f.kind > "s" && !f.unique && f.default === undefined;
 
 const list = (s: SchemaSession, query: Record<string, string>) => call(s, "GET", `/api/records?${new URLSearchParams(query)}`);
 const count = async (s: SchemaSession, query: Record<string, string>): Promise<number> => (await list(s, { ...query, "aggregate[op]": "count" }))[0].value;
@@ -282,15 +287,18 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
         }
     return found.filter((f) => f.clash);
   };
+  const declared = wanted(d);
   const types = await Promise.all(
-    wanted(d).map(async ({ type, folder, fields, suggested_parent }): Promise<TypeReport> => {
-      const vault = await look(s, type);
-      seen[type] = JSON.stringify(vault);
+    declared.map(async ({ type, folder, fields }): Promise<TypeReport> => {
+      const now = await look(s, type);
+      const vault = now?.fields;
+      seen[type] = JSON.stringify(now);
       const at: Record<string, string> = folder ? { path_prefix: folder } : {};
       // Only a whole-vault sign-in sees the records in the folder that aren't of the type.
       const around = folder ? (held === "all" ? await count(s, at) : null) : 0;
-      // A key held to types is told "no such type" of one it can't see, so that isn't said to be missing.
-      const hidden = !vault && ![held].flat().some((h) => h === "all" || `${type}/`.startsWith(`${h}/`));
+      // A key held to types is told "no such type" of one it can't see, so that isn't said to be missing. Nor is a name
+      // under one of its types (`recipe/diary`): the vault hides that one when a parent of it is out of the key's reach.
+      const hidden = !vault && held !== "all" && !held.includes(type);
       let total = hidden ? null : 0;
       let records = total;
       let found: FieldFinding[] = [];
@@ -304,18 +312,19 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
       if (!vault && !hidden) {
         found = await clashing(type, fields, compare(fields, {}, []));
         // A suggestion that is a plain tag here (422) is no type to go under.
-        const up = suggested_parent && (await look(s, suggested_parent).catch((e) => { if (e.status !== 422) throw e; }));
+        // The type is one, however many folders it is used in: one parent, and one setup, that suits each use.
+        const uses = declared.filter((w) => w.type === type);
+        const name = uses.find((w) => w.suggested_parent)?.suggested_parent;
+        const up = name && (await look(s, name).catch((e) => { if (e.status !== 422) throw e; }));
         if (up) {
-          seen[suggested_parent!] = JSON.stringify(up);
-          const theirs = compare(fields, up, []);
-          parent = { type: suggested_parent!, records: await count(s, { type: suggested_parent! }), fields: theirs, setup: (dotted(suggested_parent!) && !canChangeTypes) || theirs.some((f) => /^[rn]/.test(f.kind)) ? "standalone" : "inherit" };
+          seen[name] = JSON.stringify(up);
+          const refuses = uses.some((w) => compare(w.fields, up.fields, []).some((f) => /^[rn]/.test(f.kind)));
+          parent = { type: name, records: await count(s, { type: name }), fields: compare(fields, up.fields, []), setup: (dotted(name) && !canChangeTypes) || refuses ? "standalone" : "inherit" };
         }
       }
       return {
         type,
-        // same and undeclared are fine; differs, needed and refuses, before "s", are worth a note. So is a value the
-        // vault holds to one record, or fills in.
-        state: !vault && !hidden ? "missing" : hidden || level === "read" ? "cannot-write" : found.every((f) => f.kind > "s" && !f.unique && f.default === undefined) ? "fits" : "notes",
+        state: !vault && !hidden ? "missing" : hidden || level === "read" ? "cannot-write" : found.every(plain) ? "fits" : "notes",
         records,
         elsewhere: total && total - records!,
         untyped: around && around - records!,
@@ -344,32 +353,39 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
   const left_out: Plan["left_out"] = [];
   /** What the steps so far say each field is: the vault has none of it yet, and would refuse the later type whole. */
   const told: Record<string, { type: string; as: FieldSpec }> = Object.create(null);
-  const steps = wanted(d).flatMap(({ type, fields, description, optional, own }, i): Step[] => {
+  const steps: Step[] = [];
+  wanted(d).forEach(({ type, fields, description, optional, own }, i) => {
     const t = r.types[i];
     const missing = t?.state === "missing";
-    if (missing ? optional : !own && !o?.describeFields) return [];
+    if (missing ? optional : !own && !o?.describeFields) return;
     const up = missing && (o?.setup?.[type] ?? t.parent?.setup) === "inherit" ? t.parent : undefined;
     const undeclared = (of: { fields: FieldFinding[] } | undefined, k: string) => of?.fields.find((f) => f.field === k && f.kind === "undeclared");
     const step: Step = missing ? { kind: "define", type, description, ...(up && { parent_names: [up.type] }), fields } : { kind: "add-fields", type, fields };
     const lacks = (k: string) => (missing ? !up || undeclared(up, k) : undeclared(t, k));
     if (own && !r.canChangeTypes) {
       if (missing || Object.keys(fields).some(lacks)) left_out.push({ type, message: `Only an admin sign-in can ${missing ? "add" : "change"} ${type}. It works anyway.` });
-      return [];
+      return;
     }
-    return part(step, (k) => {
+    const [next] = part(step, (k) => {
       if (!lacks(k)) return false;
       const as = fields[k]!;
       const first = told[k];
-      const clash = undeclared(t, k)?.clash ?? (first && first.type !== type && first.as.type !== as.type && { type: first.type, vault: words(first.as) });
+      const mine = first?.type === type;
+      const clash = undeclared(t, k)?.clash ?? (first && (mine ? !alike(first.as, as) : first.as.type !== as.type) && { type: first.type, vault: words(first.as) });
       if (clash) left_out.push({ type, field: k, message: `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is ${words(as)}. It works anyway.` });
       else told[k] ??= { type, as };
-      return !clash;
+      return !clash && !mine;
     });
+    // A type is made once: another use of it, in another folder, only adds its fields.
+    const made = missing && steps.find((x) => x.type === type);
+    if (made) Object.assign(made.fields, next!.fields);
+    else if (next) steps.push(next);
   });
   return { steps, left_out, seen: JSON.stringify(r.seen ?? {}) };
 }
 
-/** Do exactly this plan. Each type is looked at just before it is written, and again after. It throws when access has
+/** Do exactly this plan. Each type is looked at just before it is written, and again after. A type that is there is only
+ *  ever given fields. It throws when access has
  *  ended or the vault won't be read, unless something may have been written by then: that is in what it returns. */
 export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): Promise<Applied> {
   for (const { type, fields } of p.steps) checkFields(type, fields);
@@ -381,18 +397,20 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
   let sent = false;
   for (const step of p.steps) {
     const { type, fields, parent_names } = step as Step & { parent_names?: string[] };
-    const clash = (now: Record<string, VaultField> | null, lacking: boolean) => Object.keys(fields).some((k) => (its(now, k) ? !alike(now![k]!, fields[k]!) : lacking));
+    const define = step.kind === "define";
+    const clash = (now: Awaited<ReturnType<typeof look>>, lacking: boolean) => Object.keys(fields).some((k) => (its(now?.fields, k) ? !alike(now!.fields[k]!, fields[k]!) : lacking));
     try {
       const before = await look(s, type);
       const parents = await Promise.all((parent_names ?? []).map((p) => look(s, p)));
-      if (JSON.stringify(before) !== seen[type] || clash(before, false) || parents.some((p, i) => !p || JSON.stringify(p) !== seen[parent_names![i]!])) throw moved;
+      if (JSON.stringify(before) !== seen[type] || (define && before) || clash(before, false) || parents.some((p, i) => !p || JSON.stringify(p) !== seen[parent_names![i]!])) throw moved;
       sent = true;
       // Only a new type gets a description; undefined isn't sent.
       const lost = await call(s, "PUT", typePath(type), { description: (step as { description?: string }).description, parent_names, fields }).then(() => moved, (e) => e);
       if (final(lost)) throw lost;
-      // Written, or the answer was lost: look, don't repeat.
+      // Written, or the answer was lost: look, don't repeat. A type someone else made meanwhile may have the fields and
+      // not the parent.
       const now = await look(s, type);
-      if (!now || clash(now, true) || parents.some((p) => Object.keys(p!).some((k) => !now[k]))) throw lost;
+      if (!now || clash(now, true) || (define && `${now.parents}` !== `${parent_names ?? []}`)) throw lost;
       seen[type] = JSON.stringify(now);
       out.done.push(step);
     } catch (e: any) {
@@ -413,7 +431,8 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
  * Look, ask, add. `ask` gets the plan and the report, and nothing is sent unless it answers true, or with the person's
  * `setup` for a missing type whose suggested parent is there (`{ contact: "standalone" }`). It isn't asked when
  * there is nothing to add, or when this sign-in is known not to be allowed to (the report says so). If another app
- * changes a type meanwhile, what is still missing of what was agreed is added, and nothing more. If the vault
+ * changes a type meanwhile, what is still missing of what was agreed is added, and nothing more; `ask` is called again
+ * only when the parent agreed to has come to differ from what the app writes, or to refuse or fill in a value. If the vault
  * refuses or can't be reached, it throws the reason: `code` is the `why` of apply().
  */
 export async function ensure(
@@ -424,9 +443,16 @@ export async function ensure(
 ): Promise<Report> {
   let report = await inspect(s, d);
   let next = plan(report, d, o);
-  const yes = next.steps.length && report.canChangeTypes !== false && (await ask(next, report));
-  if (!yes) return report;
-  if (yes !== true) next = plan(report, d, { ...o, setup: yes });
+  /** Ask about `next`, and make it what was answered. false: not now. */
+  const agreed = async (build: (setup: Record<string, Setup>) => Plan): Promise<boolean> => {
+    const yes = await ask(next, report);
+    if (yes && yes !== true) next = build(yes);
+    return !!yes;
+  };
+  if (!next.steps.length || report.canChangeTypes === false || !(await agreed((setup) => plan(report, d, { ...o, setup })))) return report;
+  /** What the person was told of the parent of a missing type. */
+  const told = (r: Report, type: string) => r.types.flatMap((t) => (t.type === type && t.parent?.fields.filter((f) => !plain(f)).map((f) => JSON.stringify(f))) || []);
+  let shown = report;
   for (let tries = 5; next.steps.length && tries--; ) {
     const { refused } = await apply(s, next);
     // If access has ended, or the vault is away, looking again says so.
@@ -435,10 +461,20 @@ export async function ensure(
     if (no) throw new ConnectError(no.why, no.message);
     // Another app got there first: what is left of the same steps, and nothing the person hasn't agreed to.
     const under = (x: Step) => (x.kind === "define" && x.parent_names?.[0]) || "";
+    // Under a parent that has since become another thing to agree to, there is no yes yet.
+    const news = refused.map((x) => x.step).filter((x) => under(x) && told(report, x.type).some((f) => !told(shown, x.type).includes(f))).map((x) => x.type);
     // Only the refused types are planned again, so one that wasn't offered can't take a field name from one that was.
     const again = (type: string) => refused.some((x) => x.step.type === type);
-    next = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: Object.fromEntries(refused.map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"])) });
-    next.steps = next.steps.flatMap((n) => refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : [])));
+    const build = (setup: Record<string, Setup>): Plan => {
+      const left = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: { ...Object.fromEntries(refused.filter(({ step }) => !news.includes(step.type)).map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"] as const)), ...setup } });
+      left.steps = left.steps.flatMap((n) => (news.includes(n.type) ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
+      return left;
+    };
+    next = build({});
+    if (news.length) {
+      if (!(await agreed(build))) return report;
+      shown = report;
+    }
   }
   return report;
 }

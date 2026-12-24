@@ -126,7 +126,7 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
 
 - **`inspect(session, declaration)`** sends `GET` only: the type with the fields its parents give it, how many records
   there are, and the shapes in fifty of them. Each type is `fits`, `notes` (some fields work differently), `missing` or
-  `cannot-write` (a read-only sign-in, or a type this key can't see). Each field is one of:
+  `cannot-write` (a read-only sign-in, or a type this key can't see: with `records: null`, it may be there or not). Each field is one of:
 
   | | |
   |---|---|
@@ -147,9 +147,9 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   one meaning per field name and refuses a whole type over one that clashes, so the plan leaves such a field out:
   `left_out` lists each with a `message` to show (without a `field`, it is a type your app brings). The field
   works undescribed. `ensure` returns the report and asks only when there is something to add, so for these after it, read
-  `plan(report, declaration).left_out`.
+  `plan(report, declaration).left_out`. A type you use in two folders is made once, with both uses' fields.
 - **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
-  moved. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
+  moved, or a type to make is there already. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
   limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. `done` is what was
   added before that. It throws only when it is stopped before writing anything.
 
@@ -167,8 +167,8 @@ uses: [{ type: "contact", suggested_parent: "person", label: "Contacts", why: "â
 
 When the vault has no `contact` but has `person`, the report's `parent` says how your fields sit with `person`'s, how many
 records it has, and which `setup` to offer first: `inherit`, or `standalone` when a rule of `person`'s would refuse what you
-write, or when the parent is named by a domain and you aren't admin. The plan follows it. Under the parent, the one write names the parent and only the fields it lacks. For the other
-one, answer `ask` with the person's choice instead of `true`:
+write, or when the parent is named by a domain and you aren't admin. The plan follows it. Under the parent, the one write
+names the parent and only the fields it lacks. For the other one, answer `ask` with the person's choice instead of `true`:
 
 ```js
 await ensure(session, declaration, async (plan, found) => {
@@ -179,7 +179,8 @@ await ensure(session, declaration, async (plan, found) => {
 
 The other choice can leave out other fields: `left_out` of the plan for that `setup` says which, so read it before the
 person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's: `parent` isn't
-reported, and no parent is ever changed. If a key or an app reaches `person`, only admin may put a type under it
+reported, and no parent is ever changed. If the parent comes to refuse, fill in or hold otherwise what you write while the
+person is reading, `ask` is called again with what is so now, so let your card be shown twice. If a key or an app reaches `person`, only admin may put a type under it
 (`needs-admin`): offer `standalone`.
 
 **Types your app brings** are named `<authority>/<name>`: your domain reversed, then a name in lower case, at most 128
@@ -190,11 +191,11 @@ all the same, and its fields work undescribed.
 **A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
 `description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,
 `indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So are
-a name with a domain in `uses`, one without in `types`, and, if you pass your manifest's `access` rows along, a use or a
+a name with a domain in `uses`, one without in `types`, two suggested parents for one type, and, if you pass your manifest's `access` rows along, a use or a
 personal type that only one of the two names.
 
 **Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was reading,
-what is still missing of what they agreed to is added, without asking again. If both add the *same* field in two shapes
+what is still missing of what they agreed to is added, without asking again (but for a parent that changed, above). If both add the *same* field in two shapes
 within the same few milliseconds, the last one stays and the other app's report says `differs`: the vault has no
 conditional write for a type yet.
 

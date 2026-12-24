@@ -322,6 +322,12 @@ const APPS_OWN = "an app's or a shared type (its name starts with a domain)";
 const isType = (db: Database, name: string): boolean => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(name);
 /** A type whose first part has a dot. A plain tag with such a name (`node.js`) is a label like any other. */
 const dottedType = (db: Database, name: string): boolean => hasDottedRoot(name) && isType(db, name);
+/** Such a type that names one of `names` as its parent, if any: a rename rewrites that parent, and a merge or a delete
+ *  leaves it naming nothing, so either changes a type that is admin's. */
+const dottedTypeUnder = (db: Database, names: Iterable<string>): string | undefined =>
+  (db
+    .prepare("SELECT DISTINCT t.name FROM types t, json_each(CASE WHEN json_valid(t.parents) THEN t.parents ELSE '[]' END) p WHERE p.value IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify([...names])) as { name: string }[]).find((t) => hasDottedRoot(t.name))?.name;
 
 /**
  * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict
@@ -605,19 +611,21 @@ export function writeRenameProblem(
   if (reservedName(from) || reservedName(to)) return needs(`Renaming "${from}" to "${to}" (a name the vault keeps for itself)`);
   // A type that lists a new name as its parent inherits whatever the renamed type brings (T-581 review rounds 2-3).
   // The rename moves `from` and every `from/…` sub-type (notes.ts renameTag: the source as given, its sub-types by
-  // case-insensitive prefix), so each one is checked under the name it lands on.
+  // case-insensitive prefix), so each one is checked under the name it lands on. A plain tag's rename moves plain tags
+  // only, so a type beneath its name stays put.
+  const table = getPlainTag(db, oldName) ?? getPlainTag(db, from) ? "tags" : "types";
   const moves: { src: string; dst: string }[] = [];
   for (const base of new Set([oldName, from])) {
     moves.push({ src: base, dst: to });
     const subRows = db
-      .prepare("SELECT name FROM types WHERE instr(lower(name), lower(?)) = 1")
+      .prepare(`SELECT name FROM ${table} WHERE instr(lower(name), lower(?)) = 1`)
       .all(`${base}/`) as { name: string }[];
     for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
   }
-  // A plain tag's rename moves plain tags only (notes.ts renameTag), so a type beneath its name stays put.
-  const plain = !!(getPlainTag(db, oldName) ?? getPlainTag(db, from));
+  const under = dottedTypeUnder(db, moves.map((m) => m.src));
+  if (under !== undefined) return needs(`Renaming "${from}", which changes the parent of "${under}", ${APPS_OWN},`);
   for (const { src, dst } of moves) {
-    if (!plain && isType(db, src) && (hasDottedRoot(src) || hasDottedRoot(dst))) return needs(`Renaming "${src}" to "${dst}" (${APPS_OWN})`);
+    if (isType(db, src) && (hasDottedRoot(src) || hasDottedRoot(dst))) return needs(`Renaming "${src}" to "${dst}" (${APPS_OWN})`);
     if (!namedAsParent(db, dst)) continue;
     const binds = bindingUp(db, [src]);
     if (binds) {
@@ -662,6 +670,8 @@ export function writeMergeProblem(
   const named = sources.filter((s): s is string => typeof s === "string").flatMap((s) => [s, stripTagHash(s)]);
   const apps = named.find((n) => dottedType(db, n)) ?? (hasDottedRoot(target) && [target, stripTagHash(target), ...named].some((n) => isType(db, n)) ? target : undefined);
   if (apps !== undefined) return needs(`Merging "${stripTagHash(apps)}", ${APPS_OWN},`);
+  const under = dottedTypeUnder(db, named.filter((n) => n !== stripTagHash(target)));
+  if (under !== undefined) return needs(`Merging away the parent of "${under}", ${APPS_OWN},`);
   // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
   const binds = bindingUp(db, [target, stripTagHash(target)]);
   if (binds) {

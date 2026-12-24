@@ -70,7 +70,9 @@ types that single connection created):
 **An app's own or a shared type is admin's (Aaron, 2026-12-24).** Its name starts with a domain, reversed:
 `dev.example.app/thing`, `computer.parachute/contact`. The test is one character, a dot before the first `/`
 (`core/src/type-names.ts`). Write may not make, change, promote, rename, merge, migrate or delete such a type, put a type
-under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. The names
+under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. Nor may it rename or merge
+away the parent of one, which would change that type's `parent_names` or leave them naming nothing (a delete of any
+type's parent is refused already). The names
 sent are what counts: a type an admin already put under one is the person's own, so it still takes write's other changes
 and types under it, and write may take that parent off. A plain tag with a dot (`node.js`)
 stays a label like any other. A record may name such a type, made or not, as any type: a write puts the type on the

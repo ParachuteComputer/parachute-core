@@ -171,6 +171,25 @@ describe("an app's own or a shared type (a dot in the first part) is admin's", (
     expect(refused(writePromoteProblem("node.js", false))).toEqual(no);
     expect(writePromoteProblem("topic", false)).toBeNull();
   });
+  it("rename or merge away the parent of one, or a parent beneath it: the change would reach that type's declaration", () => {
+    const db = app();
+    db.prepare("INSERT INTO types (name, parents, origin, hidden) VALUES ('dev.example.app/customer', '[\"work/x\"]', 'user', 0)").run();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('work', 'user', 0)").run();
+    expect(refused(writeRenameProblem(db, "work/x", "contact", me, false))).toEqual(no);
+    expect(refused(writeRenameProblem(db, "work", "office", me, false))).toEqual(no);
+    expect(refused(writeMergeProblem(db, ["work/x"], "topic", me, false))).toEqual(no);
+    // Merged into, or under a person's own type only, it stays write's.
+    expect(writeMergeProblem(db, ["topic"], "work/x", me, false)).toBeNull();
+    db.prepare("UPDATE types SET name = 'mine' WHERE name = 'dev.example.app/customer'").run();
+    expect(writeRenameProblem(db, "work/x", "contact", me, false)).toBeNull();
+  });
+  it("a plain tag a type names as its parent, and the tags beneath it: the same", () => {
+    const db = app();
+    db.prepare("INSERT INTO types (name, parents, origin, hidden) VALUES ('dev.example.app/customer', '[\"nodejs/lib\"]', 'user', 0)").run();
+    db.prepare("INSERT INTO tags (name) VALUES ('nodejs/lib')").run();
+    expect(refused(writeRenameProblem(db, "nodejs", "deno", me, false))).toEqual(no);
+    expect(refused(writeMergeProblem(db, ["nodejs/lib"], "nodejs", me, false))).toEqual(no);
+  });
   it("a plain tag with a dot is a label: write renames, merges and deletes it as before", () => {
     const db = app();
     db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('nodejs/snippet', 'user', 0)").run(); // a type beneath stays where it is

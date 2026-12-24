@@ -9,7 +9,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Changed (types named by a domain; no schema change)
 - A type with a dot before its first `/` (`core/src/type-names.ts`: `<authority>/<name>`, with `typeToNsid` and `nsidToType` for
   ATProto's names) is admin's: without admin, `PUT`/`DELETE /api/types/:name`, `rename`, `merge`, `migrate`, `promote` and MCP
-  `manage-types` answer `insufficient_scope` for one, for a new parent that is one, and for a merge or a rename onto one.
+  `manage-types` answer `insufficient_scope` for one, for a new parent that is one, and for a merge or a rename onto one
+  or that takes away the parent of one.
   Plain tags with a dot are unaffected. A record write that names one declares no fields on it.
 - A tag-scoped key's type and tag lists, `GET /api/types/:name` and `/effective` include names under its roots by `/`
   (`recipe/soup` for `recipe`), whose records it could already read and write; not one
