@@ -87,6 +87,23 @@ describe("links on /view", () => {
       .toBe("<p><code>[[x]]</code> and <code>[a](https://example.org)</code> and <code>a ** b</code> and <code>c ** d</code></p>");
   });
 
+  test("emphasis and links can't close on a mark inside code or an address", async () => {
+    expect(await body("**Use `** [x](/y)` here**")).toBe("<p><strong>Use <code>** [x](/y)</code> here</strong></p>");
+    expect(await body("*a `*` b* and **[c](/d**e) f**"))
+      .toBe('<p><em>a <code>*</code> b</em> and <strong><a href="/d**e">c</a> f</strong></p>');
+    expect(await body("[a `](/x)` b](/y)")).toBe('<p><a href="/y">a <code>](/x)</code> b</a></p>');
+    expect(await body("**a [[Garden/Tools|b ** c]] d**")).toBe(`<p><strong>a ${toolsLink("b ** c")} d</strong></p>`);
+  });
+
+  test("an address keeps its backticks and brackets, and a link never holds a link", async () => {
+    expect(await body("[a](/`b`/[[c]])")).toBe('<p><a href="/`b`/[[c]]">a</a></p>');
+    expect(await body("[see [[Garden/Tools]] b](/y)")).toBe(`<p>[see ${toolsLink("Garden/Tools")} b](/y)</p>`);
+  });
+
+  test("text that looks like the renderer's own placeholders is only text", async () => {
+    expect(await body("\uFDD00\uFDD0 \uFDD10\uFDD1 \uFDD09\uFDD0 `x`")).toBe("<p>\uFFFD0\uFFFD \uFFFD0\uFFFD \uFFFD9\uFFFD <code>x</code></p>");
+  });
+
   test("HTML in code is escaped", async () => {
     expect(await body("`<script>alert(1)</script>`")).toBe("<p><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></p>");
   });
@@ -142,6 +159,18 @@ describe("tables on /view", () => {
       `<tbody><tr><td>1</td><td style="text-align:center"><a href="/vault/${V}/view/${tools}">Peas</a></td><td style="text-align:right">&lt;b&gt;March&lt;/b&gt;</td></tr>` +
       '<tr><td>2</td><td style="text-align:center">a | b <code>c</code></td><td></td></tr></tbody></table></div><p>After</p>',
     );
+  });
+
+  test("a wikilink whose pipe is escaped for the table links, by path or last part, only to what the reader may open", async () => {
+    const store = getVaultStore(V);
+    for (const path of ["One/Twice", "Two/Twice", "Far/Garden/Tools"]) await store.createNote("x", { path, tags: ["publish"] });
+    const once = (await store.createNote("x", { path: "One/Once", tags: ["publish"] })).id;
+    await store.createNote("x", { path: "Unseen/Once" });
+    const far = (await store.getNoteByPath("Far/Garden/Tools"))!.id;
+    const cells = ["Garden/Tools", "far/garden/tools", "Garden/Hidden", "Twice", "Garden/Nowhere", "Once"].map((t) => `| [[${t}\\|Spade]] |`);
+    const html = await body(["| a |", "|---|", ...cells].join("\n"));
+    const link = `<a href="/vault/${V}/view/${tools}">Spade</a>`;
+    expect([...html.matchAll(/<td>(.*?)<\/td>/g)].map((m) => m[1])).toEqual([link, link.replace(tools, far), "Spade", "Spade", "Spade", link.replace(tools, once)]);
   });
 
   test("lines with pipes but no separator of the same width stay text", async () => {

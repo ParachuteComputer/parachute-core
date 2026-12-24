@@ -161,33 +161,42 @@ function calloutBody(html: string): string {
 // Inline
 // ---------------------------------------------------------------------------
 
-/**
- * One pass over the raw text, leftmost first, so what one mark takes no other can reach into: code, `[[wikilink]]`,
- * `[label](address)` (one level of brackets in a label, of parentheses in an address), `**strong**`, `*em*`.
- */
-const INLINE = new RegExp(
-  [
-    /(?<!`)(?<ticks>`{1,32})(?!`)(?<code>.+?)(?<!`)\k<ticks>(?!`)/,
-    /(?<wiki>!?\[\[[^\[\]]+\]\])/,
-    /\[(?<label>(?:[^\[\]]|\[[^\[\]]*\](?!\())+)\]\((?<url>(?:[^()]|\([^()]*\))+)\)/,
-    /\*\*(?!\*\*)(?<strong>.+?)\*\*(?!\*)/,
-    /\*(?<em>(?:\*\*[^*]+\*\*|[^*])+?)\*(?!\*)/,
-  ].map((r) => r.source).join("|"),
-  "g",
-);
+const CODE = /(?<!`)(`{1,32})(?!`)(.+?)(?<!`)\1(?!`)/g;
+const WIKILINK = /!?\[\[[^\[\]]+\]\]/g;
+/** `[label](address)`: one level of brackets in a label and of parentheses in an address, and no link in a label. */
+const LINK = /\[((?:[^\[\]﷑]|\[[^\[\]﷑]*\](?!\())+)\]\(((?:[^()]|\([^()]*\))+)\)/g;
+const EMPHASIS = /\*\*(?!\*\*)(?<strong>.+?)\*\*(?!\*)|\*(?<em>(?:\*\*[^*]+\*\*|[^*])+?)\*(?!\*)/g;
 
+/** Unicode noncharacters, which text never holds: each brackets the number of a finished span (code; a link). */
+const HELD = /([﷐﷑])(\d+)\1/g;
+
+/**
+ * Tightest mark first: code, then `[[wikilinks]]`, then links, then emphasis. Each finished span is held out of the
+ * text behind its number, so no later mark can start or close inside it.
+ */
 function renderInline(text: string, wikilinkHref: WikilinkHref): string {
+  const held: { raw: string; html: string }[] = [];
+  const hold = (mark: string, raw: string, html: string) => `${mark}${held.push({ raw, html }) - 1}${mark}`;
+  const raw = (s: string): string => s.replace(HELD, (_m, _mark, n) => raw(held[n]!.raw));
+  const html = (s: string): string => s.replace(HELD, (_m, _mark, n) => held[n]!.html);
+
+  return html(emphasis(
+    text
+      .replace(/[﷐﷑]/g, "�")
+      .replace(CODE, (m, _ticks, code) => hold("﷐", m, `<code>${escapeHtml(code)}</code>`))
+      .replace(WIKILINK, (m) => hold("﷑", m, wikilink(raw(m), wikilinkHref)))
+      .replace(LINK, (m, label, url) => hold("﷑", m, anchor(safeAddress(raw(url)), html(emphasis(label))))),
+  ));
+}
+
+function emphasis(text: string): string {
   let out = "";
   let last = 0;
-  for (const m of text.matchAll(INLINE)) {
+  for (const m of text.matchAll(EMPHASIS)) {
+    const { strong, em } = m.groups!;
     out += escapeHtml(text.slice(last, m.index));
+    out += strong !== undefined ? `<strong>${emphasis(strong)}</strong>` : `<em>${emphasis(em!)}</em>`;
     last = m.index + m[0].length;
-    const { code, wiki, label, url, strong, em } = m.groups!;
-    if (code !== undefined) out += `<code>${escapeHtml(code)}</code>`;
-    else if (wiki !== undefined) out += wikilink(wiki, wikilinkHref);
-    else if (label !== undefined) out += anchor(safeAddress(url!), renderInline(label, wikilinkHref));
-    else if (strong !== undefined) out += `<strong>${renderInline(strong, wikilinkHref)}</strong>`;
-    else out += `<em>${renderInline(em!, wikilinkHref)}</em>`;
   }
   return out + escapeHtml(text.slice(last));
 }

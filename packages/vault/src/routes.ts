@@ -280,18 +280,44 @@ export async function handleDoctor(
 /**
  * Where the `[[wikilinks]]` in `note` lead on its page: the records the vault itself linked them to, and only those
  * `canSee` admits. A hidden record and a missing one look the same.
+ *
+ * In a table a label's pipe is written `\|`, and the vault reads `[[Garden/Tools\|Spade]]` as a link to `Garden/Tools\`,
+ * which is missing. So those names are looked up here, by path, else last part, among what `canSee` admits: in one
+ * pass over the paths however many there are, since anyone may ask for the page.
  */
 function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean): WikilinkHref {
   const vault = getVaultNameForStore(store);
-  let targets: Map<string, string | null> | undefined;
-  return (target) => {
-    if (!vault) return null;
-    targets ??= new Map(readRows(store.db, note.id, "body", WIKILINK_RELATIONSHIP).map((row) => {
-      const linked = row.target_id ? getNote(store.db, row.target_id) : null;
-      return [row.text_key, linked && canSee(linked) ? `/vault/${vault}/view/${encodeURIComponent(linked.id)}` : null];
-    }));
-    return targets.get(linkTextKey(target)) ?? null;
+  const hrefOf = (id: string) => {
+    const linked = getNote(store.db, id);
+    return linked && canSee(linked) ? `/vault/${vault}/view/${encodeURIComponent(id)}` : null;
   };
+  const read = () => {
+    const rows = readRows(store.db, note.id, "body", WIKILINK_RELATIONSHIP);
+    const targets = new Map(rows.map((row) => [row.text_key, row.target_id ? hrefOf(row.target_id) : null]));
+    const escaped = new Map<string, { exact: string[]; lastPart: string[] }>();
+    for (const { text_key: key } of rows) {
+      if (key.endsWith("\\") && !targets.has(key.slice(0, -1))) escaped.set(key.slice(0, -1), { exact: [], lastPart: [] });
+    }
+    if (escaped.size === 0) return targets;
+    for (const { id, path } of store.db.prepare("SELECT id, path FROM notes WHERE path IS NOT NULL").all() as { id: string; path: string }[]) {
+      const name = path.toLowerCase();
+      for (let at = 0; ; ) {
+        const found = escaped.get(name.slice(at))?.[at === 0 ? "exact" : "lastPart"];
+        const href = found && found.length < 2 ? hrefOf(id) : null; // two is already ambiguous
+        if (href) found!.push(href);
+        const slash = name.indexOf("/", at);
+        if (slash === -1) break;
+        at = slash + 1;
+      }
+    }
+    for (const [key, { exact, lastPart }] of escaped) {
+      const hits = exact.length > 0 ? exact : lastPart;
+      targets.set(key, hits.length === 1 ? hits[0]! : null);
+    }
+    return targets;
+  };
+  let targets: ReturnType<typeof read> | undefined;
+  return (target) => (vault ? (targets ??= read()).get(linkTextKey(target)) ?? null : null);
 }
 
 function isNotePublished(note: { tags?: string[]; metadata?: unknown }, publishedTag: string = "publish"): boolean {
