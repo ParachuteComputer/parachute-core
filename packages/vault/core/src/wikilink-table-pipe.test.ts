@@ -98,6 +98,38 @@ describe("links saved before the backslash was dropped", () => {
       .toEqual([{ written: "Garden/Tools", state: "bound", target_id: tools.id }]);
   });
 
+  test("a later save by someone else keeps the link in the view of the key that wrote it", async () => {
+    await create("Garden/Tools", "tools");
+    const plan = await create("Plan", table("[[Garden/Tools\\|Spade]]"));
+    setLinkScopeResolver(db, () => () => false);
+    db.prepare("UPDATE links SET written = ?, text_key = ?, state = 'missing', target_id = NULL, bound_at = NULL, scope = 'narrow' WHERE source_id = ?")
+      .run("Garden/Tools\\", "garden/tools\\", plan.id);
+    syncWikilinks(db, plan.id, `${plan.content}\nmore`);
+    expect(db.prepare("SELECT written, state, scope FROM links WHERE source_id = ?").all(plan.id))
+      .toEqual([{ written: "Garden/Tools", state: "missing", scope: "narrow" }]);
+  });
+
+  test("a plain link beside it wins, and a target that does end in a backslash stays itself", async () => {
+    const tools = await create("Garden/Tools", "tools");
+    const plan = await create("Plan", "[[Garden/Tools]] " + table("[[Garden/Tools\\|Spade]]") + "[[Garden/Tools\\]]");
+    const rows = () => db.prepare("SELECT written, state, target_id, scope FROM links WHERE source_id = ? ORDER BY written").all(plan.id);
+    const want = [
+      { written: "Garden/Tools", state: "bound", target_id: tools.id, scope: null },
+      { written: "Garden/Tools\\", state: "missing", target_id: null, scope: null },
+    ];
+    expect(rows()).toEqual(want);
+    restoreSavedLinks(db, plan.id, snapshotLinks(db, plan.id));
+    expect(rows()).toEqual(want);
+
+    // The two old rows of `[[Garden/Tools]]` and `[[Garden/Tools\\|Spade]]`, the second a narrow key's.
+    const text = "[[Garden/Tools]] " + table("[[Garden/Tools\\|Spade]]");
+    const saved = snapshotLinks(db, plan.id).map((l) => (l.written.endsWith("\\") ? { ...l, scope: "narrow" } : l));
+    setLinkScopeResolver(db, () => () => false);
+    syncWikilinks(db, plan.id, text);
+    restoreSavedLinks(db, plan.id, saved);
+    expect(rows()).toEqual([want[0]]);
+  });
+
   test("an old export's scope lands on the link: it stays out of what its key can't see", async () => {
     await create("Garden/Tools", "tools");
     const plan = await create("Plan", table("[[Garden/Tools\\|Spade]]"));

@@ -39,9 +39,12 @@ export function splitWikilinkAlias(inner: string): { before: string; display?: s
   return { before: inner.slice(0, end), display: inner.slice(pipe + 1) };
 }
 
-/** The words of a saved body link (a delete version, an export) from before a table's `\|` was read as a pipe. */
-function savedWords(via: LinkVia, written: string): string {
-  return via === "body" ? written.replace(/\s*\\$/, "") : written;
+/**
+ * A body link's words as recorded before a table's `\|` was read as a pipe (a row, a delete version, an export):
+ * `Target\`. Gives `Target`, or null when `written` doesn't end that way. Callers look for `written` itself first.
+ */
+function wordsBeforeEscape(via: LinkVia, written: string): string | null {
+  return via === "body" && written.endsWith("\\") ? written.slice(0, -1).trim() || null : null;
 }
 
 /**
@@ -514,9 +517,9 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
  * waits again, and one that view can bind is bound.
  */
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
-  const row = db.prepare(
-    `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
-  ).get(sourceId, via, relationship, linkTextKey(savedWords(via, words))) as LinkRow | null;
+  const at = (w: string) => readOne(db, { source_id: sourceId, via, relationship, text_key: linkTextKey(w) });
+  const plain = wordsBeforeEscape(via, words);
+  const row = at(words) ?? (plain ? at(plain) : null);
   if (!row || row.state === "external") return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);
@@ -704,6 +707,19 @@ function syncRows(
   const byKey = new Map(existing.map((r) => [`${r.relationship}\u0000${r.text_key}`, r]));
   let added = 0;
   let removed = 0;
+  // A row recorded as `Target\` whose words now read as `Target` is that link: it keeps its scope and metadata (D2).
+  for (const row of existing) {
+    const plain = row.state === "external" ? null : wordsBeforeEscape(via, row.written);
+    if (!plain) continue;
+    const [was, now] = [row.text_key, linkTextKey(plain)].map((k) => `${row.relationship}\u0000${k}`) as [string, string];
+    if (desired.has(was) || !desired.has(now) || byKey.has(now)) continue;
+    db.prepare("UPDATE links SET written = ?, text_key = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
+      .run(plain, linkTextKey(plain), row.source_id, row.via, row.relationship, row.text_key);
+    row.written = plain;
+    row.text_key = linkTextKey(plain);
+    byKey.delete(was);
+    byKey.set(now, row);
+  }
   for (const row of existing) {
     if (!owns(row)) continue;
     if (!desired.has(`${row.relationship}\u0000${row.text_key}`)) {
@@ -1569,10 +1585,19 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
   const created = nowIso();
   for (const entry of saved) {
     if (!entry || typeof entry.written !== "string" || !LINK_VIA_SET.has(entry.via) || typeof entry.relationship !== "string") continue;
-    const s = entry.external === true ? entry : { ...entry, written: savedWords(entry.via, entry.written) };
-    const external = s.external === true;
-    const key = linkTextKey(s.written, external);
-    const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });
+    const external = entry.external === true;
+    const at = (key: string) => readOne(db, { source_id: sourceId, via: entry.via, relationship: entry.relationship, text_key: key });
+    let s = entry;
+    let key = linkTextKey(s.written, external);
+    let have = at(key);
+    const plain = have || external ? null : wordsBeforeEscape(s.via, s.written);
+    if (plain) {
+      s = { ...s, written: plain };
+      key = linkTextKey(plain);
+      // `[[Target]]` was saved too: the one link there is now is that one, in its own writer's view.
+      if (saved.some((o) => o?.via === "body" && o.relationship === s.relationship && typeof o.written === "string" && linkTextKey(o.written) === key)) continue;
+      have = at(key);
+    }
     if (have) {
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
       setMetadata(db, have, merged);
