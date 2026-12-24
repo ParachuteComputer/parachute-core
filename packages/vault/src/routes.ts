@@ -373,6 +373,12 @@ export async function handleViewNote(
   h1, h2, h3, h4, h5, h6 { margin-top: 1.5em; margin-bottom: 0.5em; }
   ul { padding-left: 1.5em; }
   li.task { list-style: none; margin-left: -1.5em; }
+  li.task input {
+    appearance: none; display: inline-grid; place-content: center; width: 1em; height: 1em; margin: 0 0.25em 0.2em 0;
+    vertical-align: text-bottom; border: 1.5px solid; border-radius: 3px; color: inherit; font-size: 1em;
+  }
+  li.task input:checked { background: currentColor; }
+  li.task input:checked::before { content: "\\2713"; color: #fff; font: bold 0.8em/1 sans-serif; }
   .table { overflow-x: auto; margin: 1em 0; }
   table { border-collapse: collapse; }
   th, td { border: 1px solid #767676; padding: 0.35em 0.75em; text-align: left; vertical-align: top; }
@@ -385,7 +391,7 @@ export async function handleViewNote(
     body { background: #1a1a1a; color: #e0e0e0; }
     pre, code, th, .callout { background: #2a2a2a; }
     a { color: #66b3ff; }
-    input { color-scheme: dark; }
+    li.task input:checked::before { color: #1a1a1a; }
   }
 </style>
 </head>
