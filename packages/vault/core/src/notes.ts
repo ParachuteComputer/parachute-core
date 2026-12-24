@@ -3530,7 +3530,8 @@ export function renameTag(
   newName: string,
   attr?: { actor?: string | null; via?: string | null },
   policy: HistoryPolicy = DEFAULT_HISTORY_POLICY,
-  opts?: { space?: "type" | "tag" },
+  /** `renamed` runs once the tags have their new names, before links are resolved in a key's view of them. */
+  opts?: { space?: "type" | "tag"; renamed?: () => void },
 ): RenameTagResult {
   newName = stripTagHash(newName);
   if (isBuiltinType(oldName) || isBuiltinType(newName)) {
@@ -3756,6 +3757,7 @@ export function renameTag(
       }
     }
     // The links follow the text, once the `_tags/` records they name have their new paths too.
+    opts?.renamed?.();
     for (const b of rewrittenBodies) resyncRewrittenBody(db, b.id, b.before, b.after, (w) => rewriteNoteBody(`[[${w}]]`, renames).slice(2, -2));
 
     return {

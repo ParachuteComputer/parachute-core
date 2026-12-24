@@ -2347,7 +2347,12 @@ export class BunSqliteStore implements Store {
   }
 
   async renameTag(oldName: string, newName: string, opts?: { actor?: string; via?: string }): Promise<noteOps.RenameTagResult> {
-    const result = noteOps.renameTag(this.db, oldName, newName, opts, this.historyPolicy);
+    let result: noteOps.RenameTagResult;
+    try {
+      result = noteOps.renameTag(this.db, oldName, newName, opts, this.historyPolicy, { renamed: () => { this._tagHierarchy = null; } });
+    } finally {
+      this._tagHierarchy = null; // also when it rolled back after `renamed`
+    }
     // Vault#240: the cascade rewrites parent_names in OTHER tag rows as
     // part of the same transaction, plus tokens.scoped_tags and
     // indexed_fields.declarer_tags. Both caches are tag-keyed, so they

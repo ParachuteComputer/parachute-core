@@ -11,9 +11,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
   next saved, became a new row with no scope, which could heal onto a record the writing key can't see. Words a rename
   itself introduces take the renamer's view. Where the new words already have another writer's row, that row stays.
-  A row an older version kept for `[[X\]]` and `[[X\|label]]` together gives both links its scope on the next
-  save, restore or import. It doesn't where its key sees the record and the saving key can't (that key's scope is used), or on a rename (the
-  second link then has no row until the note is saved). Rows already widened aren't swept. A repaired `reference` value's row now
+  A row an older version kept for `[[X\]]` and `[[X\|label]]` together gives both links its scope on the next save,
+  restore or import. Where the saving key sees fewer of the records the words name, the second link gets that key's
+  scope. Where each key sees one the other doesn't, or on a rename when the row's key sees the record, it has no row.
+- A restore by a scoped key gives each link back to the key that wrote it, unless the restoring key sees fewer of the
+  records its words name. Before, every link took the restoring key's scope.
+- Rows already widened aren't swept. A repaired `reference` value's row now
   has the new path as its words at once, so `links.remove` by that path takes the value too, and a (forced) write of
   the old path back is a new value, which names nothing.
 
