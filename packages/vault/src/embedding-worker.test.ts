@@ -532,6 +532,17 @@ describe("types the person hides are not embedded", () => {
     expect(getNoteVectorRows(db, chat.id)).toEqual([]);
   });
 
+  it("a record edited while its type is hidden, then shown again before a sweep, is embedded as it reads now", async () => {
+    await store.upsertTagRecord("ai-chat", { kind: "type", hidden: true });
+    const note = await store.createNote("the old words", { path: "n" });
+    await worker.embedNote(store, note);
+    await store.typeNote(note.id, ["ai-chat"], { skillAuthority: "caller-may" });
+    await worker.embedNote(store, await store.updateNote(note.id, { content: "the new words" }));
+    await store.upsertTagRecord("ai-chat", { hidden: false });
+    expect((await worker.sweepOnce()).processed).toBe(1);
+    expect(provider.calls.at(-1)![0]).toContain("the new words");
+  });
+
   it("a sweep drops the vectors of a type hidden before, or of a record given a hidden type, and embeds them once it is shown", async () => {
     await store.upsertTagRecord("ai-chat", { kind: "type", hidden: true });
     const note = await store.createNote("a note that becomes a chat", { path: "n" });

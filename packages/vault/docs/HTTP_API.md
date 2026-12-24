@@ -1962,7 +1962,7 @@ Versions are **not** full-text searchable.
   list, or `if_skills_rev`, they all go or none do.
 - `POST /vault/{name}/api/vault/tidy` (**`vault:admin`**, no body; box only) rewrites the vault's file. SQLite keeps a
   deleted record's text in free pages, and the search index keeps its words, so after an erase the text can still be
-  read out of `vault.db` until this has run. It merges the search index, runs `VACUUM`, empties the write-ahead log and
+  read out of `vault.db` until this has run. It builds the search index again, runs `VACUUM`, empties the write-ahead log and
   answers `{ok: true, bytes_before, bytes_after, took_ms}`.
   - **The server answers nothing else while it runs**, for any vault it holds: seconds for most vaults, longer for one
     of many gigabytes. Run it once, after the last delete, not after each. If the client gives up waiting, it still finishes.

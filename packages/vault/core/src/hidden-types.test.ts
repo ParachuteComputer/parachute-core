@@ -138,6 +138,13 @@ describe("the brief and hidden types", () => {
     const md = brief(buildVaultProjection(db, { brief: true }));
     expect(line(md, "- Kept here:")).toStartWith("- Kept here: types note (3); folders Notes/ (3). Before you add");
     expect(line(md, "- Hidden:")).toBe("- Hidden: ai-chat (8), ask by type.");
+    // Nor is it named as a field's owner; a field another type has too is still that type's.
+    await store.upsertTagRecord("ai-chat", { fields: { sent: { type: "string", indexed: true }, topic: { type: "string", indexed: true } } });
+    await store.upsertTagRecord("note", { fields: { topic: { type: "string", indexed: true } } });
+    const fields = buildVaultProjection(db, { brief: true });
+    expect(fields.indexed_fields).toEqual([{ name: "topic", type: "string", tags: ["note"] }]);
+    expect(brief(fields).split("- Hidden:")[0]).not.toContain("ai-chat");
+    expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).toEqual(["sent", "topic"]);
     // The map itself (vault-info) still counts everything.
     expect(getVaultMap(db).path_buckets[0]).toEqual({ name: "AI Chats", count: 8 });
   });

@@ -1,7 +1,7 @@
 /**
- * Tidy a vault's file (`POST /api/vault/tidy`): merge the search index and rewrite the file, so nothing deleted is left
- * in it. SQLite only marks a deleted row's pages free, and the search index keeps a deleted record's words until its
- * segments are merged, so text that was erased (`erase_history`) can still be read out of `vault.db` with a hex editor.
+ * Tidy a vault's file (`POST /api/vault/tidy`): build the search index again and rewrite the file, so nothing deleted is
+ * left in it. SQLite only marks a deleted row's pages free, and the search index keeps a deleted record's words beside a
+ * delete marker, so text that was erased (`erase_history`) can still be read out of `vault.db` with a hex editor.
  *
  * Its own call, never a side effect of a delete: it rewrites the whole file and answers nothing else meanwhile. SQLite
  * runs on the server's one thread, so every vault this server holds waits.
@@ -105,7 +105,9 @@ export async function tidyVault(db: Database, room: DiskRoom = diskRoom): Promis
   refuseWithoutRoom(db, file, room);
   let truncated: { busy: number };
   try {
-    db.run("INSERT INTO notes_fts(notes_fts) VALUES('optimize')");
+    // Built again, not merged ('optimize'): a merge drops the delete markers, and the words in them, only when it reaches
+    // the index's top level, and an index merged a few times before has empty levels above. It then keeps them for good.
+    db.run("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')");
     const rowids = rowidsOf(db);
     db.run("VACUUM");
     // SQLite keeps rowids through a VACUUM of a table with an index, as `notes` has, but only promises it for an

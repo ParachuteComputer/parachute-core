@@ -86,6 +86,11 @@ export function dropHiddenTypeVectors(db: Database, type?: string): number {
     .run(...(type === undefined ? [] : [type])).changes;
 }
 
+/** Drop one note's vectors. */
+export function dropNoteVectors(db: Database, noteId: string): void {
+  db.prepare("DELETE FROM note_vectors WHERE note_id = ?").run(noteId);
+}
+
 /** Read a note's existing `note_vectors` rows — the shape `planStaleness` diffs against. */
 export function getNoteVectorRows(db: Database, noteId: string): ExistingVectorRow[] {
   return db

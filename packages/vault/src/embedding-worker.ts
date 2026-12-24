@@ -43,7 +43,7 @@ import { isNoEmbedNote } from "../core/src/notifications.ts";
 import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
 import { chunkNoteForEmbedding } from "../core/src/embedding/chunker.ts";
 import { planStaleness, contentHash } from "../core/src/embedding/staleness.ts";
-import { getNoteVectorRows, deleteObsoleteVectorRows, dropHiddenTypeVectors, mayHaveVectors, upsertNoteVector, getNotesPendingEmbedding } from "../core/src/embedding/vectors.ts";
+import { getNoteVectorRows, deleteObsoleteVectorRows, dropHiddenTypeVectors, dropNoteVectors, mayHaveVectors, upsertNoteVector, getNotesPendingEmbedding } from "../core/src/embedding/vectors.ts";
 import { normalize } from "../core/src/embedding/vector-codec.ts";
 
 /** Mirrors transcription-worker's safety-net cadence. */
@@ -113,8 +113,12 @@ export class EmbeddingWorker {
     if (typeof note.content !== "string") return true;
     const db = store.db;
     // A type the person hides gets no vectors: no call, so an import of thousands doesn't hold the queue (HookRegistry's
-    // cap) that live updates and the mirror share. The sweep drops any it had.
-    if (!mayHaveVectors(db, note.id)) return true;
+    // cap) that live updates and the mirror share. Any it had go now, not at the next sweep: shown again before that,
+    // the record would keep vectors of its old text and count as done.
+    if (!mayHaveVectors(db, note.id)) {
+      dropNoteVectors(db, note.id);
+      return true;
+    }
     const chunks = chunkNoteForEmbedding({ path: note.path, content: note.content });
     const existing = getNoteVectorRows(db, note.id);
     const plan = planStaleness(existing, chunks, this.provider.model);

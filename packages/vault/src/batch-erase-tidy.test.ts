@@ -188,6 +188,21 @@ describe("POST /api/vault/tidy", () => {
     expect(await store.searchNotes("platypus")).toHaveLength(1);
   });
 
+  test("a vault tidied before, then given an import bigger than itself, still loses every erased word", async () => {
+    // Merging the search index instead of building it again kept these words however often it ran: each merge left an
+    // empty level on top, and a merge that doesn't reach the top keeps the words of what was deleted.
+    const words = (w: string, n: number) => Array.from({ length: n }, (_, i) => w + (i * 7919).toString(36)).join(" ");
+    await note("base", words("base", 3000));
+    for (let i = 0; i < 4; i++) {
+      await note(`small-${i}`, `made up ${i}`);
+      await tidyVault(store.db);
+    }
+    const id = await note("Import/1", words("zebrafinch", 9000));
+    await post("/records/delete", { ids: [id], erase_history: true });
+    expect((await post("/vault/tidy", undefined)).status).toBe(200);
+    expect(onDisk("zebrafinch")).toBe(0);
+  });
+
   test("needs a whole vault's admin key", async () => {
     expect((await post("/vault/tidy", undefined, "write")).status).toBe(403);
     expect((await post("/vault/tidy", undefined, "admin", ["work"])).status).toBe(404);

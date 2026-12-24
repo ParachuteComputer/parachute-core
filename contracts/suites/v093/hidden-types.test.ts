@@ -54,7 +54,8 @@ let plain: string;
 
 beforeAll(async () => {
   for (const name of [CHAT, LETTER]) {
-    const made = await admin.put(`/types/${name}`, { description: "Made up." });
+    // An indexed field too: the brief lists those by the type that has them.
+    const made = await admin.put(`/types/${name}`, { description: "Made up.", fields: { [`sent_${r}`]: { type: "string", indexed: true } } });
     must(made.status === 200 || made.status === 201, `setup: type ${name} gave ${made.status} ${made.text.slice(0, 300)}`);
   }
   const create = async (path: string, body: string, types: string[], tags: string[] = []) => {

@@ -36,7 +36,7 @@ import * as noteOps from "./notes.ts";
 import { DOCS_ORIGIN, docsBriefLine } from "./docs-tool.ts";
 import type { VaultStats, VaultMap, VaultMapEntry } from "./types.ts";
 import { isBuiltinTypeName } from "./builtin-types.ts";
-import { hiddenTypeNames } from "./tag-kind.ts";
+import { hiddenTypeNames, personHiddenTypeNames } from "./tag-kind.ts";
 import { SKILL_TYPE } from "./skills.ts";
 
 /** Default live docs URL surfaced as `getting_started` (T-476). */
@@ -251,9 +251,14 @@ export function buildVaultProjection(
     });
   }
 
+  const brief = opts?.brief ? noteOps.getBriefMap(db, opts.countScope) : null;
+  // The brief names a type the person hides once, in its `Hidden:` line: not as a field's owner too.
+  const unnamed = opts?.brief ? personHiddenTypeNames(db) : new Set<string>();
   const indexedRows = listIndexedFields(db);
-  const indexed_fields: ProjectionIndexedField[] = indexedRows.map((row) => {
+  const indexed_fields: ProjectionIndexedField[] = indexedRows.flatMap((row) => {
     const declarers = [...row.declarerTags].sort();
+    const named = declarers.filter((t) => !unnamed.has(t));
+    if (named.length === 0) return [];
     // Recover the user-facing type from the first declarer's spec. Falls
     // back to a sqlite-derived label if the declarer's row is gone (race;
     // shouldn't happen because release drops the indexed_fields row, but
@@ -267,7 +272,7 @@ export function buildVaultProjection(
         break;
       }
     }
-    return { name: row.field, type: userType, tags: declarers };
+    return [{ name: row.field, type: userType, tags: named }];
   });
 
   const projection: VaultProjection = {
@@ -276,7 +281,6 @@ export function buildVaultProjection(
     query_hints: [...QUERY_HINTS],
     map: opts?.countScope ? noteOps.getVaultMap(db, opts.countScope) : noteOps.getVaultMap(db),
   };
-  const brief = opts?.brief ? noteOps.getBriefMap(db, opts.countScope) : null;
   if (brief) projection.brief = brief;
 
   // T-476: point any connected AI at the live docs (never a seeded note, which
