@@ -319,7 +319,7 @@ update-note { "id": "Seeds/my-idea", "state_transition": { "field": "state", "fr
 
 ### Wikilink auto-linking
 
-`[[wikilinks]]` in note content automatically create links in the graph. Supports aliases (`[[Name|display]]`), anchors (`[[Note#Section]]`), and embeds (`![[Image]]`). Unresolved links auto-resolve when the target note is created later. `[label](https://…)` and `<https://…>` record links out of the vault (see [Data model](#data-model)).
+`[[wikilinks]]` in note content automatically create links in the graph. Supports aliases (`[[Name|display]]`, or `[[Name\|display]]` in a table), anchors (`[[Note#Section]]`), and embeds (`![[Image]]`). Unresolved links auto-resolve when the target note is created later. `[label](https://…)` and `<https://…>` record links out of the vault (see [Data model](#data-model)).
 
 ### Obsidian import/export
 

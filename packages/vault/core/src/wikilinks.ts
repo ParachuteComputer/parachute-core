@@ -27,11 +27,25 @@ export interface ParsedWikilink {
 }
 
 /**
+ * Split the inside of a `[[...]]` at its first `|`: what comes before (target and `#part`) and the words shown. A
+ * `\` right before that pipe is the pipe's escape, as a table cell needs (`| [[Target\|Words]] |`), and is in
+ * neither. That holds outside a table too: a path can't hold a `\` (paths.ts), so the target never ends in one.
+ * The parser, the rename rewriter and `expand_links` all split here, so they agree on the target.
+ */
+export function splitWikilinkAlias(inner: string): { before: string; display?: string } {
+  const pipe = inner.indexOf("|");
+  if (pipe === -1) return { before: inner };
+  const end = inner[pipe - 1] === "\\" ? pipe - 1 : pipe;
+  return { before: inner.slice(0, end), display: inner.slice(pipe + 1) };
+}
+
+/**
  * Parse all [[wikilinks]] from markdown content.
  *
  * Handles:
  *   [[Target]]
  *   [[Target|Display Text]]
+ *   [[Target\|Display Text]] (the pipe escaped, as in a table cell)
  *   [[Target#Heading]]
  *   [[Target#^block-id]]
  *   [[Target#Heading|Display]]
@@ -52,16 +66,8 @@ export function parseWikilinks(content: string): ParsedWikilink[] {
     const embed = match[1] === "!";
     const inner = match[2]!;
 
-    // Split on | for display text: [[target|display]]
-    const pipeIdx = inner.indexOf("|");
-    let targetPart: string;
-    let display: string | undefined;
-    if (pipeIdx !== -1) {
-      targetPart = inner.slice(0, pipeIdx);
-      display = inner.slice(pipeIdx + 1);
-    } else {
-      targetPart = inner;
-    }
+    // Split on | (or \|) for display text: [[target|display]]
+    const { before: targetPart, display } = splitWikilinkAlias(inner);
 
     // Split on # for anchor: [[target#heading]] or [[target#^block-id]]
     let target: string;
@@ -174,7 +180,7 @@ function stripCode(content: string): string {
  * {@link parseWikilinks} would report it) and returns the replacement target
  * string, or `null`/`undefined` to leave that bracket alone. Everything else
  * about the bracket survives verbatim — the `!` embed marker, a `|display`
- * alias, a `#Heading` anchor, a `#^block-ref`, and any surrounding text.
+ * alias (its pipe still escaped if it was), a `#Heading` anchor, a `#^block-ref`, and any surrounding text.
  *
  * Brackets inside fenced/inline code are skipped, because {@link stripCode}
  * is applied before matching — same as the parser. That is deliberate: a
@@ -196,13 +202,11 @@ export function rewriteWikilinkTargets(
   while ((match = regex.exec(stripped)) !== null) {
     const inner = match[2]!;
     // Target part = everything before the first `#` (anchor/block-ref) or
-    // `|` (display alias), whichever comes first. Matches how
+    // `|` or `\|` (display alias), whichever comes first. Matches how
     // `parseWikilinks` splits, for every ordering of the two.
-    let boundary = inner.length;
+    let boundary = splitWikilinkAlias(inner).before.length;
     const hashIdx = inner.indexOf("#");
-    const pipeIdx = inner.indexOf("|");
     if (hashIdx !== -1) boundary = Math.min(boundary, hashIdx);
-    if (pipeIdx !== -1) boundary = Math.min(boundary, pipeIdx);
     const targetPart = inner.slice(0, boundary);
     const target = targetPart.trim();
     if (!target) continue;

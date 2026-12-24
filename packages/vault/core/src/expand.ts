@@ -11,7 +11,7 @@
 import { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import * as noteOps from "./notes.js";
-import { resolveWikilink } from "./wikilinks.js";
+import { resolveWikilink, splitWikilinkAlias } from "./wikilinks.js";
 
 export type ExpandMode = "full" | "summary";
 
@@ -133,8 +133,7 @@ function inCodeRange(pos: number, ranges: [number, number][]): boolean {
 
 function parseTarget(inner: string): string | null {
   // Strip display alias: "target|display" → "target"
-  const pipeIdx = inner.indexOf("|");
-  let targetPart = pipeIdx === -1 ? inner : inner.slice(0, pipeIdx);
+  let targetPart = splitWikilinkAlias(inner).before;
   // Strip anchor/block-ref: "target#heading" → "target"
   const hashIdx = targetPart.indexOf("#");
   if (hashIdx !== -1) targetPart = targetPart.slice(0, hashIdx);
