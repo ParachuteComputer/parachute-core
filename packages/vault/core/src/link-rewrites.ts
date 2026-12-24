@@ -12,8 +12,8 @@ import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, syncWikil
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Where the new words already have a row, one stays: the one
- * already bound to the record they name; otherwise the moved one, unless it is a narrow key's and the other isn't
- * (then the words were already someone's who sees everything). A row bound to another record than the one its new
+ * already bound to the record they name, or another writer's (the words were theirs first, and must not bind in the
+ * moved row's view); otherwise the moved one. A row bound to another record than the one its new
  * words name waits again, for the next sync or heal to bind it in its own writer's view.
  */
 export function moveLinkRows(
@@ -53,7 +53,7 @@ export function moveLinkRows(
     if (there) {
       const right = !names || there.target_id === names;
       if (there.state === "bound" && right) continue;
-      if (there.scope === null && row.scope !== null) {
+      if (there.scope !== row.scope) {
         if (!right) wait.run(sourceId, via, relationship, key);
         continue;
       }
@@ -127,6 +127,13 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
     moves.push([from, target]);
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target));
+}
+
+/** Whether `content` also links to a saved row's words `Target\` as plain `Target`, which then has a row of its own. */
+export function hasPlainReading(content: string, words: string): boolean {
+  if (!words.endsWith("\\")) return false;
+  const key = linkTextKey(words.slice(0, -1));
+  return parseWikilinks(content).some((l) => linkTextKey(l.target) === key && !linkPipe(l.raw)?.escaped);
 }
 
 /** The words of the links written `[[Target\|label]]`, by key. */
