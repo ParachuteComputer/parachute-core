@@ -798,4 +798,28 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
       await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
     }
   });
+
+  test("made, but it can't hold the app to a type it asked for: nothing is granted, and the page names the vault it left and starts on it", async () => {
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Odd garden ${runId("a")}`);
+    const name = `own-${runId("v")}`;
+    const before = await vaults();
+    try {
+      // a name in Parachute's own namespace that is no type of Parachute's: only the vault knows, once it is there
+      const page = await consentPage({ clientId, scope: "vault:read vault:write", types: "parachute/no-such-type" });
+      expect(page.status).toBe(200);
+      const r = await post(page, { new_vault: name, granted_type: "parachute/no-such-type" });
+      expect(r.status).toBe(400);
+      expect(r.headers.get("location")).toBeNull();
+      const again = await r.text();
+      expect(await vaults()).toEqual([...before, name].sort());
+      expect(/<p[^>]*role="alert">(.*?)<\/p>/s.exec(again)?.[1]).toContain(name);
+      expect(again).toMatch(new RegExp(`<input[^>]*name="vault_pick"[^>]*value="${name}"[^>]*checked`));
+      const left = await account("GET", `/account/vaults/${enc(name)}/statements`);
+      expect(left.status).toBe(200);
+      expect(left.body.grants.filter((g: any) => g.types)).toEqual([]);
+    } finally {
+      await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
+    }
+  });
 });
