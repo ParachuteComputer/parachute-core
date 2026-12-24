@@ -49,6 +49,7 @@ import {
   type LinkPointItem,
   type LinkRemoveItem,
 } from "../link-writes.js";
+import { deleteNotesByRef, parseDeleteIds, parseEraseHistory } from "../delete-notes.js";
 import * as linkOps from "../links.js";
 import { applySchemaDefaults, attachValidationStatus } from "../mcp.js";
 import { APPLET_TAG, appletWarning } from "../applet-record.js";
@@ -154,6 +155,7 @@ import {
   QUERY_ALIASES_NOTES,
   REMOVED_DATE_QUERY_PARAMS,
   RESTORE_NOTE_BODY_KEYS,
+  DELETE_NOTES_BODY_KEYS,
   RETRY_TRANSCRIPTION_BODY_KEYS,
   unknownBodyKeysRefusal,
   VERSIONS_QUERY_PARAMS,
@@ -649,6 +651,65 @@ async function handleNotesBase(
   }
 }
 
+/**
+ * `POST /notes/delete` (`POST /api/records/delete`): `{ids, erase_history?, if_skills_rev?}`, at most 500, all found
+ * before any is deleted: the MCP delete tool's list, through the same code (delete-notes.ts). The door's router asks for
+ * write, as for one delete. It can't see the body, so what erasing needs (admin) is asked here.
+ */
+async function deleteBatch(req: Request, url: URL, ctx: RestContext, visible: ((note: Note) => boolean) | undefined): Promise<Response> {
+  const { store, tagScope, writeCtx } = ctx;
+  if (url.search !== "") {
+    // Passed over, `?erase_history=true` would leave the history the caller meant to erase.
+    return json({ error: "this request takes its options in the body, not in the query", error_type: "invalid_request", hint: 'send {"ids": [...], "erase_history": true}' }, 400);
+  }
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return parsed.response;
+  const unknown = unknownBodyKeysRefusal(parsed.body, DELETE_NOTES_BODY_KEYS, { route: "POST /api/records/delete", aliases: { erase: "erase_history" } });
+  if (unknown) return unknown;
+  const wholeVault = tagScope.raw === null && tagScope.allowed === null && !tagScope.skillsPin && !tagScope.noHistory;
+  try {
+    const { results, ...rev } = await deleteNotesByRef(
+      store,
+      store.db,
+      {
+        refs: parseDeleteIds(parsed.body.ids),
+        erase: parseEraseHistory(parsed.body.erase_history),
+        ifSkillsRev: parsed.body.if_skills_rev,
+        field: "ids",
+      },
+      {
+        visible,
+        ...(writeCtx.standing?.admin === true ? { eraseHistory: wholeVault ? "all" : "visible" } : {}),
+        hideSkills: skillsAreHidden(store.db, tagScope),
+        actor: writeCtx.actor,
+        via: writeCtx.via,
+        skillAuthority: skillAuthorityFromMay(writeCtx.maySkills),
+        standing: writeCtx.standing,
+      },
+    );
+    return Response.json(
+      { deleted: results.filter((r) => r.deleted).length, results, ...rev },
+      { headers: rev.skills_rev_after !== undefined ? { "X-Parachute-Skills-Rev-After": rev.skills_rev_after } : undefined },
+    );
+  } catch (e: any) {
+    const said = DELETE_REFUSAL_STATUS[e?.error_type];
+    if (said === undefined) throw e;
+    const { error_type, field, missing, candidates, required_scope, done, failed, limit } = e;
+    // Stopped part way: the status is the failure's own, and the body says which records are already gone.
+    const status = error_type === "partial_failure" ? (conflictResponse(e.cause)?.status ?? 500) : said;
+    return json({ error: e.message, error_type, field, missing, candidates, required_scope, done, failed, limit }, status);
+  }
+}
+
+const DELETE_REFUSAL_STATUS: Record<string, number> = {
+  invalid_request: 400,
+  insufficient_scope: 403,
+  not_found: 404,
+  ambiguous_path: 409,
+  batch_too_large: 413,
+  partial_failure: 500,
+};
+
 async function handleNotesInner(
   req: Request,
   subpath: string,
@@ -661,6 +722,8 @@ async function handleNotesInner(
   const url = new URL(req.url);
   const method = req.method;
   const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(writeCtx.maySkills);
+
+  if (subpath === "/delete" && method === "POST") return deleteBatch(req, url, ctx, scopeVisible);
 
   // ---- Collection routes (no ID in path) ----
   if (subpath === "") {

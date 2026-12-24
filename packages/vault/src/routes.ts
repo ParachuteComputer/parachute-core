@@ -76,6 +76,7 @@ import {
 import { createBoxDoorHost, type VaultConfigLike } from "./box-door-host.ts";
 import { applyTranscriptWriteback, markersFor } from "./transcript-segments.ts";
 import { transcriptPathFor } from "./transcript-note.ts";
+import { NoRoomToTidyError, tidyVault, VaultBusyError } from "./tidy.ts";
 
 // Re-export portable REST primitives and helpers moved to `core/src/rest/`
 // (T-700 Pass 2 K-1a / K-1b) so existing box callers and tests stay untouched.
@@ -1456,6 +1457,20 @@ export function handleSkills(req: Request, store: Store, auth: Pick<AuthResult, 
     status: 200,
     headers: { "Cache-Control": "no-store" },
   });
+}
+
+/** POST /api/vault/tidy — unscoped administrators; the vault answers nothing else until it is done (tidy.ts). */
+export async function handleTidy(store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
+  if (tagScope.raw !== null) return json({ error: "Not found", error_type: "not_found" }, 404);
+  try {
+    return json({ ok: true, ...(await tidyVault(store.db)) });
+  } catch (err) {
+    if (err instanceof VaultBusyError) return Response.json({ error: err.message, error_type: "vault_busy" }, { status: 503, headers: { "Retry-After": "5" } });
+    if (err instanceof NoRoomToTidyError) {
+      return json({ error: err.message, error_type: "insufficient_storage", ...(err.needed !== null ? { needed_bytes: err.needed, free_bytes: err.free } : {}) }, 507);
+    }
+    throw err;
+  }
 }
 
 /** POST /api/history/compact — unscoped administrators; absent bounds are unbounded. */

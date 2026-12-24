@@ -12,7 +12,7 @@ export function restRouteName(method: string, apiPath: string): string | null {
   if (!/^\/notes(\/|$)/.test(apiPath)) return null;
   const parts = apiPath.split("/").filter(Boolean);
   const SUBS = new Set(["attachments", "retry-transcription", "versions", "imports", "restore"]);
-  const shape = parts.slice(0, 4).map((p, i) => (i === 0 ? p : i === 1 ? ":id" : i === 2 ? (SUBS.has(p) ? p : "?") : ":x"));
+  const shape = parts.slice(0, 4).map((p, i) => (i === 0 ? p : i === 1 ? (p === "delete" && parts.length === 2 && method.toUpperCase() === "POST" ? p : ":id") : i === 2 ? (SUBS.has(p) ? p : "?") : ":x"));
   return `rest ${method.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 8)} /api/${shape.join("/")}`;
 }
 

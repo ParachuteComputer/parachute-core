@@ -5,10 +5,11 @@ import { Database } from "bun:sqlite";
 import type { Store, Note, QueryOpts, Attachment } from "./types.js";
 import { filterAttachmentsForDisplay, parseTranscriptionAttachOptions } from "./transcription/segments.js";
 import { transactionAsync } from "./txn.js";
+import { deleteNotesByRef, parseDeleteIds, parseEraseHistory } from "./delete-notes.js";
 import * as noteOps from "./notes.js";
 import { filterMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, validatePath } from "./notes.js";
 import { normalizePath } from "./paths.js";
-import { isNoteIdShape, ULID_REGEX } from "./ulid.js";
+import { ULID_REGEX } from "./ulid.js";
 import { countNoteVersions } from "./history.js";
 import { QueryError } from "./query-operators.js";
 import { TAG_EXPAND_MODES, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
@@ -3324,12 +3325,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     {
       name: "delete-note",
       execute: async (params) => {
-        // T-412: `ids` deletes a list, `erase_history` also erases every version (no tombstone). Every reference is
-        // resolved before anything is deleted, so a list naming a missing note deletes nothing.
-        const erase = params.erase_history === true;
-        if (params.erase_history !== undefined && params.erase_history !== null && typeof params.erase_history !== "boolean") {
-          throw structuredError("`erase_history` must be a boolean", { error_type: "invalid_request", field: "erase_history" });
-        }
+        // T-412: `ids` deletes a list, `erase_history` also erases every version (delete-notes.ts, as REST's batch does).
+        const erase = parseEraseHistory(params.erase_history);
         const hasList = params.ids !== undefined && params.ids !== null;
         const hasOne = params.id !== undefined && params.id !== null;
         if (hasList === hasOne) {
@@ -3339,129 +3336,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             hint: "pass the note's id or path (or its unique H1 title, or the unique last part of its path), or `ids` (a list) for several",
           });
         }
-        if (erase && !opts?.eraseHistory) {
-          throw structuredError("erase_history needs the vault's admin scope: erasing history is irreversible", {
-            error_type: "insufficient_scope",
-            field: "erase_history",
-            required_scope: "vault:admin",
-          });
-        }
-        let refs: string[];
-        if (hasList) {
-          if (!Array.isArray(params.ids) || params.ids.length === 0) {
-            throw structuredError("`ids` must be a non-empty list of note ids or paths", { error_type: "invalid_request", field: "ids" });
-          }
-          if (params.ids.length > MAX_BATCH_SIZE) throw new BatchTooLargeError(params.ids.length);
-          refs = params.ids.map((v: unknown, i: number) => {
-            if (typeof v !== "string" || v.trim() === "") {
-              throw structuredError(`\`ids[${i}]\` must be a note id or path`, { error_type: "invalid_request", field: "ids" });
-            }
-            return v;
-          });
-        } else {
-          refs = [requireNoteReference(params.id)];
-        }
-        // An id whose note is gone but whose history is left: only an unscoped admin erasing history may name it.
-        const leftover = (ref: string) =>
-          erase && opts?.eraseHistory === "all" && isNoteIdShape(ref) && countNoteVersions(db, ref) > 0;
-        const targets: string[] = [];
-        const missing: string[] = [];
-        for (const ref of refs) {
-          // Erasing can't be undone, so it takes only an exact id or path (resolveNoteExact): never a case-folded
-          // path or an H1 title that might name another note.
-          let note: Note | null;
-          try {
-            note = erase ? resolveNoteExact(db, ref, resolveVisibility) : resolveNote(db, ref, resolveVisibility);
-          } catch (err) {
-            // delete-note has no `extension` parameter, so AmbiguousPathError's own hint would point nowhere.
-            if (erase && err instanceof noteOps.AmbiguousPathError) {
-              throw structuredError(`"${ref}" names more than one note; name the one to erase by its id`, {
-                error_type: "ambiguous_path",
-                field: hasList ? "ids" : "id",
-                candidates: err.candidates,
-              });
-            }
-            throw err;
-          }
-          const id = note ? note.id : leftover(ref) ? ref : null;
-          if (id === null) missing.push(ref);
-          else if (!targets.includes(id)) targets.push(id);
-        }
-        if (missing.length > 0) {
-          throw structuredError(`Note not found: ${missing.map((m) => `"${m}"`).join(", ")}`, {
-            error_type: "not_found",
-            field: hasList ? "ids" : "id",
-            missing,
-          });
-        }
-        if (!allowsSkillWrite(callerSkillAuthority)) {
-          const skillTypes = skillTypeNames(db);
-          for (const id of targets) {
-            const targetTags = noteOps.getNoteTags(db, id);
-            if (isSkillTags(targetTags, skillTypes)) {
-              throw new SkillWriteError("remove a skill");
-            }
-            if (hasAppletType(targetTags)) {
-              if (writeStanding.scoped) {
-                throw new BuiltinRecordError(
-                  "A tag-scoped key cannot delete or untype this record: it is a Parachute app record, and those need an unscoped key.",
-                  { error_type: "builtin_class_forbidden", status: 403 },
-                );
-              }
-              throw new AppletWriteError("remove an applet");
-            }
-          }
-        }
-        const ifSkillsRev = params.if_skills_rev;
-        if (ifSkillsRev !== undefined && !isValidIfSkillsRev(ifSkillsRev)) {
-          throw new QueryError("if_skills_rev must be a non-empty string", "INVALID_REQUEST", {
-            error_type: "invalid_request",
-            field: "if_skills_rev",
-            got: ifSkillsRev,
-            hint: "pass the rev returned by GET /api/skills",
-          });
-        }
-        const hideSkills = Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin));
-        if (ifSkillsRev !== undefined && hideSkills) {
-          throw new SkillsConflictError(ifSkillsRev);
-        }
-        const skillTypesBeforeDel = skillTypeNames(db);
-        const anyTargetIsSkill = targets.some((id) => isSkillTags(noteOps.getNoteTags(db, id), skillTypesBeforeDel));
-        // One transaction when a skill is involved: then a failure part way undoes every delete, so it is reported as
-        // the failure it is. Otherwise each note is its own transaction, and a failure says which were already done.
-        const deleteInOneTxn = ifSkillsRev !== undefined || anyTargetIsSkill;
-        const runDeleteAll = async () => {
-          if (ifSkillsRev !== undefined) {
-            const cur = computeSkillsRev(db);
-            if (cur !== ifSkillsRev) throw new SkillsConflictError(ifSkillsRev, cur);
-          }
-          const results: Record<string, unknown>[] = [];
-          for (const id of targets) {
-            try {
-              if (erase) {
-                const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority, standing: writeStanding });
-                results.push({ deleted: r.deleted, id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
-              } else {
-                await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority, standing: writeStanding });
-                results.push({ deleted: true, id });
-              }
-            } catch (err) {
-              // Each note is its own transaction: say which were already done, so a retry can name the rest.
-              // In one transaction (a skill among them) the failure undid them all, so it is reported as it came.
-              if (results.length === 0 || deleteInOneTxn) throw err;
-              throw structuredError(`delete-note stopped at "${id}": ${err instanceof Error ? err.message : String(err)}`, {
-                error_type: "partial_failure",
-                field: "ids",
-                done: results.map((r) => r.id),
-                failed: id,
-              });
-            }
-          }
-          const skillsRevAfter = !hideSkills && (ifSkillsRev !== undefined || anyTargetIsSkill) ? computeSkillsRev(db) : null;
-          return { results, skillsRevAfter };
-        };
-        const { results, skillsRevAfter } = await (deleteInOneTxn ? withSerializedAsyncTxn(db, runDeleteAll) : runDeleteAll());
-        const withRev = skillsRevAfter !== null ? { skills_rev_after: skillsRevAfter } : {};
+        const refs = hasList ? parseDeleteIds(params.ids) : [requireNoteReference(params.id)];
+        const { results, ...withRev } = await deleteNotesByRef(store, db, { refs, erase, ifSkillsRev: params.if_skills_rev, field: hasList ? "ids" : "id" }, {
+          visible: resolveVisibility,
+          eraseHistory: opts?.eraseHistory,
+          lastPart: true,
+          hideSkills: Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin)),
+          actor: writeActor,
+          via: writeVia,
+          skillAuthority: callerSkillAuthority,
+          standing: writeStanding,
+        });
         if (!hasList) return { ...results[0]!, ...withRev };
         return { deleted: results.filter((r) => r.deleted).length, results, ...withRev };
       },

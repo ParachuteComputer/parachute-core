@@ -68,10 +68,10 @@ export function recordsRoute(apiPath: string): RecordsRoute | null {
   return { kind, twin: `/${kind === "records" ? "notes" : "tags"}${m[2] ?? ""}` };
 }
 
-/** The record tool a REST method is the twin of: its parameter words and its answer words. */
-export function recordTool(method: string): "create-record" | "update-record" | "delete-record" | "query-records" {
+/** The record tool a REST request is the twin of (`twin` is its `/notes…` path): its parameter words and its answer words. */
+export function recordTool(method: string, twin?: string): "create-record" | "update-record" | "delete-record" | "query-records" {
   const m = method.toUpperCase();
-  if (m === "POST") return "create-record";
+  if (m === "POST") return twin === "/notes/delete" ? "delete-record" : "create-record";
   if (m === "PATCH" || m === "PUT") return "update-record";
   if (m === "DELETE") return "delete-record";
   return "query-records";
@@ -181,18 +181,18 @@ export function recordsQueryIn(kind: "records" | "types", search: URLSearchParam
  * The twin's JSON body: record words → note words (paramsIn, the record tools' own). A record's `fields` are
  * never walked. Not an object (an array, a string): passed on as it came, for the twin to answer.
  */
-export function recordsBodyIn(method: string, body: unknown): { body: unknown } | RecordsRefusal {
+export function recordsBodyIn(method: string, body: unknown, twin?: string): { body: unknown } | RecordsRefusal {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { body };
   try {
-    return { body: paramsIn(recordTool(method), body as Record<string, unknown>) };
+    return { body: paramsIn(recordTool(method, twin), body as Record<string, unknown>) };
   } catch (err) {
     return refusalOf(err);
   }
 }
 
 /** A `/api/records` JSON answer (success or error) in record words: the record tools' own `resultOut`. */
-export function recordsAnswerOut(method: string, answer: unknown): unknown {
-  return resultOut(recordTool(method), answer);
+export function recordsAnswerOut(method: string, answer: unknown, twin?: string): unknown {
+  return resultOut(recordTool(method, twin), answer);
 }
 
 /**

@@ -228,7 +228,7 @@ export async function handleRecordsRest(
           if (patchRefusal) return patchRefusal;
           checkedBody = true;
         }
-        const moved = recordsBodyIn(req.method, parsed);
+        const moved = recordsBodyIn(req.method, parsed, route.twin);
         if ("status" in moved) return refusal(moved);
         let movedBody = moved.body;
         // The record door's tags hold plain labels: reserved/built-in names are refused (422), while user types
@@ -266,7 +266,7 @@ export async function handleRecordsRest(
   }
   const answer = await res.json();
   // Schema 34: `/api/types` returns types without the retired `kind` column.
-  const out0 = route.kind === "records" ? recordsAnswerOut(req.method, answer) : answer;
+  const out0 = route.kind === "records" ? recordsAnswerOut(req.method, answer, route.twin) : answer;
   const out = res.status < 300 && typeInTagsWarnings.length > 0 ? attachNameWarnings(out0, typeInTagsWarnings) : out0;
   const h = new Headers(res.headers);
   h.delete("content-length");
