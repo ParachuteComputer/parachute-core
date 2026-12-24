@@ -14,9 +14,10 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
+import { extractH1Title } from "./notes.js";
 import { parseWikilinks, readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
-import { blankCode, tableRowTest } from "./markdown-ranges.js";
+import { blankCode, linkPipe, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
 import { NOTIFICATION_TYPE } from "./notifications.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
@@ -42,41 +43,71 @@ export interface LinkEditPlan {
   rows: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">[];
   /**
    * Words `links.point` couldn't place: not in the body as `[[words]]`, the target isn't one record the writer sees, or
-   * its path can't be written in a link.
+   * it has no name a link can hold.
    */
   unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" | "target_not_writable" }[];
 }
 
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
-function unbracket(content: string, words: string): string {
-  return replaceLinks(content, new RegExp(`!?\\[\\[(${escapeRe(words)}(?:#[^\\]|]*?)?)(?:\\\\?\\|([^\\]]+))?\\]\\]`, "gid"), (part) => part(2) ?? part(1)!);
+/** A body link as written: `[[target#part|label]]`. */
+interface WrittenLink {
+  embed: string;
+  target: string;
+  /** The `#part`, with its `#`; empty when it has none. */
+  part: string;
+  label?: string;
+  at: number;
 }
 
 /**
- * Replace each match of `re` (flags `gd`) that is a link, not a sample in code: matched against the body with its code
- * blanked (as the link parser reads it), with `part` giving each group as the body has it.
+ * Replace each link in `content` the parser reads (none in code) with what `to` gives for it; null leaves it as it is.
  */
-function replaceLinks(content: string, re: RegExp, to: (part: (group: number) => string | undefined, offset: number) => string): string {
+function replaceLinks(content: string, to: (link: WrittenLink) => string | null): string {
   let out = "";
   let last = 0;
-  for (const m of blankCode(content).matchAll(re)) {
-    const at = m.indices!;
-    out += content.slice(last, m.index) + to((g) => (at[g] ? content.slice(...at[g]) : undefined), m.index);
-    last = m.index + m[0].length;
+  for (const m of blankCode(content).matchAll(/(!?)\[\[([^\[\]\n]+?)\]\]/g)) {
+    const inner = m[2]!;
+    const pipe = linkPipe(inner);
+    const head = inner.slice(0, pipe?.end);
+    const hash = head.indexOf("#");
+    const end = m.index + m[0].length;
+    const next = to({
+      embed: m[1]!,
+      target: (hash === -1 ? head : head.slice(0, hash)).trim(),
+      part: hash === -1 ? "" : head.slice(hash).trimEnd(),
+      // From the body itself: a label may hold a code span.
+      label: pipe ? content.slice(end - 2 - (inner.length - pipe.label), end - 2).trim() : undefined,
+      at: m.index,
+    });
+    if (next === null) continue;
+    out += content.slice(last, m.index) + next;
+    last = end;
   }
   return out + content.slice(last);
 }
 
+/** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
+function unbracket(content: string, words: string): string {
+  const key = linkTextKey(words);
+  return replaceLinks(content, (l) => (linkTextKey(l.target) === key ? l.label || l.target + l.part : null));
+}
+
 /**
- * Whether `[[path|words]]` reads back as one link to `path`. A path is any text its writer chose: one holding `]]`,
- * `|`, `#` or a backtick would end the link, the cell or the name early, and could write another link.
+ * The words that name record `id` in a link the writer makes: its path, its path with its extension (two records may
+ * share a path), or its title when it has no path. Null when none of them both reads back whole and finds the record.
+ * A path is any text its writer chose: one holding `]]`, `|`, `#` or a backtick would end the link, the cell or the
+ * name early, and could write another link.
  */
-function isWritable(path: string): boolean {
-  const raw = `[[${path}|x]]`;
-  const read = parseWikilinks(raw);
-  return !path.includes("`") && read.length === 1 && read[0]!.raw === raw && read[0]!.target === path && read[0]!.display === "x";
+function linkNameOf(db: Database, id: string, visible?: (noteId: string) => boolean): string | null {
+  const note = db.prepare("SELECT path, extension, content FROM notes WHERE id = ?").get(id) as { path: string | null; extension: string | null; content: string | null } | null;
+  if (!note) return null;
+  const names = note.path ? [note.path, `${note.path}.${note.extension || "md"}`] : [extractH1Title(note.content ?? "")];
+  return names.find((name) => {
+    if (!name || name.includes("`")) return false;
+    const raw = `[[${name}|x]]`;
+    const read = parseWikilinks(raw);
+    return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
+      resolveTargetForWriter(db, name, visible) === id;
+  }) ?? null;
 }
 
 /** A field value's words, as the field sync keyed them: the brackets and display of `[[x|y]]` are not the words. */
@@ -127,21 +158,26 @@ export function planLinkEdits(
   for (const p of edits.point ?? []) {
     const words = p.words.trim();
     const targetId = resolveTargetForWriter(db, p.target.trim(), visible);
-    const path = targetId ? (db.prepare("SELECT path FROM notes WHERE id = ?").get(targetId) as { path: string | null } | null)?.path : null;
     if (!targetId) {
       unpointed.push({ words, target: p.target, reason: "target_not_found" });
       continue;
     }
-    if (!isWritable(path ?? targetId)) {
+    const name = linkNameOf(db, targetId, visible);
+    if (name === null) {
       unpointed.push({ words, target: p.target, reason: "target_not_writable" });
       continue;
     }
     // Only plain `[[words]]` (or `[[words#part]]`) is pointed; a link that already says where it goes keeps it.
-    const re = new RegExp(`(!?)\\[\\[(${escapeRe(words)})(#[^\\]|]*)?\\]\\]`, "gid");
+    const key = linkTextKey(words);
     const before = body;
     const inTableRow = tableRowTest(body);
-    body = replaceLinks(body, re, (part, at) =>
-      `${part(1)}[[${path ?? targetId}${part(3) ?? ""}${inTableRow(at) ? "\\|" : "|"}${part(2)}]]`);
+    body = replaceLinks(body, ({ embed, target, part, label, at }) => {
+      if (label !== undefined || part.endsWith("\\")) return null;
+      const pipe = inTableRow(at) ? "\\|" : "|";
+      if (linkTextKey(target) === key) return `${embed}[[${name}${part}${pipe}${target}]]`;
+      // The words may name the part too: `[[words#part]]` shown whole.
+      return linkTextKey(target + part) === key ? `${embed}[[${name}${pipe}${target}${part}]]` : null;
+    });
     if (body === before) unpointed.push({ words, target: p.target, reason: "words_not_found" });
   }
 
@@ -262,7 +298,7 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
       : u.reason === "target_not_writable"
-      ? `links.point: the path of "${u.target}" has characters a [[link]] can't hold (such as [ ] | # or a backtick), so [[${u.words}]] was left as it was. Rename that record first.`
+      ? `links.point: "${u.target}" has no name a [[link]] can hold (no path, or one with [ ] | # or a backtick), so [[${u.words}]] was left as it was. Give that record another path first.`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;

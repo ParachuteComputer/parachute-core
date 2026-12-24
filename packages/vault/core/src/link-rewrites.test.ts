@@ -154,6 +154,16 @@ describe("a rename keeps each link's writer", () => {
     expect(hidden(d.id)).toMatchObject(missing);
   });
 
+  test("a rename takes over no `Hidden\\` row without a scope: whose words it was for isn't known", async () => {
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const old = await store.createNote("o", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Hidden\\]] [[Old]]", { path: "S", tags: ["mine"], ...own });
+    // As the parser before this change left it when the narrow key wrote [[Hidden\|x]]: the owner's row, kept.
+    db.prepare("UPDATE notes SET content = '| [[Hidden\\|x]] | [[Old]]' WHERE id = ?").run(src.id);
+    await store.updateNote(old.id, { path: "New", ...narrow });
+    expect(links(src.id).filter((r) => r.target_id !== old.id && r.state === "bound")).toEqual([]);
+  });
+
   test("a delete or an export from before the pipe was read keeps the key's scope when it comes back", async () => {
     await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
     const text = "| [[Hidden\\|x]] |";
@@ -290,6 +300,9 @@ describe("links.point", () => {
     ["a table with no outer pipes", "a | b\n--- | ---\n[[foo bar]] | baz", true],
     ["its header", "[[foo bar]] | b\n:-- | --:\nx | y", true],
     ["a row after one that is only code", "a | b\n--- | ---\n`x`\n[[foo bar]] | c", true],
+    ["the header of a table in a list", "- | [[foo bar]] | b |\n  |---|---|\n  | x | y |", true],
+    ["a row of a table in a list", "- | a | b |\n  |---|---|\n  [[foo bar]] | y", true],
+    ["a list item over dashes outside it", "- [[foo bar]] a | b\n---|---", false],
     ["a lone row", "| [[foo bar]] | baz |", true],
     ["a table in a quote", "> | a | b |\n> |---|---|\n> | [[foo bar]] | baz |", true],
     ["plain text", "see [[foo bar]] here", false],
@@ -315,6 +328,35 @@ describe("links.point", () => {
       expect(await body(src.id)).toBe(text);
       expect(plan.unpointed).toEqual([{ words: "foo bar", target: path, reason: "target_not_writable" }]);
     }
+  });
+
+  test("the words are the parser's: spaces around them don't matter, a broken bracket or a label isn't them", async () => {
+    const src = await store.createNote("[[ foo bar#part ]] [[foo bar#a [[Other]] [[foo bar#a\nb]]", { path: "S", ...own });
+    await edit(src.id, point);
+    expect(await body(src.id)).toBe("[[Things/Target#part|foo bar]] [[foo bar#a [[Other]] [[foo bar#a\nb]]");
+    const labelled = await store.createNote("| [[foo|x]] | b |", { path: "S2", ...own });
+    const plan = await edit(labelled.id, { point: [{ words: "foo|x", target: "Things/Target" }] });
+    expect(plan.unpointed).toMatchObject([{ reason: "words_not_found" }]);
+  });
+
+  test("the name written finds the record: its extension when two share a path, its title when it has no path", async () => {
+    await store.createNote("d", { path: "D", ...own });
+    const csv = await store.createNote("a,b", { path: "D", extension: "csv", ...own });
+    const titled = await store.createNote("# My title\n", { ...own });
+    const nameless = await store.createNote("no title", { ...own });
+    for (const [to, text] of [[csv, "[[D.csv|w]]"], [titled, "[[My title|w]]"]] as const) {
+      const src = await store.createNote("[[w]]", { ...own });
+      await edit(src.id, { point: [{ words: "w", target: to.id }] });
+      expect(await body(src.id)).toBe(text);
+      expect(links(src.id).map((r) => r.target_id)).toEqual([to.id]);
+    }
+    const src = await store.createNote("[[w]]", { ...own });
+    expect((await edit(src.id, { point: [{ words: "w", target: nameless.id }] })).unpointed).toMatchObject([{ reason: "target_not_writable" }]);
+    expect(await body(src.id)).toBe("[[w]]");
+    // A key that sees only one of the two is told nothing of the other: it writes the plain path.
+    const mine = await store.createNote("m", { path: "E", tags: ["mine"], ...own });
+    await store.createNote("x", { path: "E", extension: "csv", tags: ["theirs"], ...own });
+    expect(planLinkEdits(db, src, { point: [{ words: "w", target: mine.id }] }, "[[w]]", sees).content).toBe("[[E|w]]");
   });
 
   test("a sample in code is left alone, and words only there are not found", async () => {
@@ -367,6 +409,21 @@ describe("links.remove leaves code alone", () => {
     expect(links(src.id)).toEqual([]);
   });
 
+  test("every way the parser reads a link to it goes, and no other link with it", async () => {
+    await store.createNote("t", { path: "Target", ...own });
+    await store.createNote("o", { path: "Other", ...own });
+    for (const [text, after] of [
+      ["[[ Target ]] [[Target | x]] [[Target|]] | [[Target \\|y]] |", "Target x Target | y |"],
+      ["[[Target|a [[Other]] and [[Target]]", "[[Target|a [[Other]] and Target"],
+      ["[[Target#a [[Other]] and [[Target]]", "[[Target#a [[Other]] and Target"],
+    ] as const) {
+      const src = await store.createNote(text, { ...own });
+      await edit(src.id, { remove: [{ target: "Target" }] });
+      expect(await body(src.id)).toBe(after);
+      expect(links(src.id).map((r) => r.written)).toEqual(text.includes("Other") ? ["Other"] : []);
+    }
+  });
+
   test("backticks that aren't code hide no link", async () => {
     await store.createNote("t", { path: "Target", ...own });
     for (const [text, after] of [
@@ -409,6 +466,7 @@ test("long bodies are read in linear time: unclosed fences, many spans on one li
   parseWikilinks("`a` ".repeat(200_000));
   parseWikilinks("- ".repeat(100_000) + "x\n" + "> ".repeat(100_000) + "\n    a".repeat(50_000));
   parseWikilinks("> ```\n\n".repeat(50_000));
+  parseWikilinks("\\``".repeat(30_000));
   planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "[[w]] | b\n".repeat(50_000));
   expect(performance.now() - t0).toBeLessThan(6_000);
 });

@@ -172,8 +172,9 @@ function codeSpans(s: string, from: number, to: number, ranges: [number, number]
     while (s[e] === "`") e++;
     return e - i;
   };
-  // Lengths of 3 or more backticks with no later run of that length.
+  // Run lengths with no later run of that length: for 3 or more in the stretch, for 1 and 2 on the line.
   const unmatched = new Set<number>();
+  const unmatchedOnLine = new Set<number>();
   let eol = -1; // the end of the line `i` is on, when `eol >= i`
   for (let i = from; i < to; ) {
     if (s[i] === "\\" && s[i + 1] !== "\n") {
@@ -185,9 +186,13 @@ function codeSpans(s: string, from: number, to: number, ranges: [number, number]
       continue;
     }
     const run = runAt(i);
-    if (eol < i) eol = lineEnd(s, i);
+    if (eol < i) {
+      eol = lineEnd(s, i);
+      unmatchedOnLine.clear();
+    }
     const stop = run >= 3 ? to : Math.min(eol, to);
-    let close = unmatched.has(run) ? -1 : s.indexOf("`", i + run);
+    const none = run >= 3 ? unmatched : unmatchedOnLine;
+    let close = none.has(run) ? -1 : s.indexOf("`", i + run);
     while (close !== -1 && close < stop) {
       const len = runAt(close);
       if (len === run) break;
@@ -197,7 +202,7 @@ function codeSpans(s: string, from: number, to: number, ranges: [number, number]
       ranges.push([i, close + run]);
       i = close + run;
     } else {
-      if (run >= 3) unmatched.add(run);
+      none.add(run);
       i += run;
     }
   }
@@ -263,11 +268,14 @@ export function tableRowTest(content: string): (offset: number) => boolean {
   }
   const lines = (read + content.slice(last)).split("\n");
   const text = lines.map((l) => l.replace(/^[ \t>]+/, ""));
+  // A table's header may stand beside the marker of the list item that holds it.
+  const cellsOf = text.map((l) => l.replace(/^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+/, ""));
   const depth = lines.map((l) => /^[ \t>]*/.exec(l)![0].replace(/[ \t]/g, "").length); // of quote marks
-  const rows = text.map((l) => l.startsWith("|"));
+  const rows = cellsOf.map((l) => l.startsWith("|"));
   for (let i = 1; i < lines.length; i++) {
-    // The line above is the header: in the same quote, with as many cells.
-    if (!isDelimiter(text[i]!) || depth[i - 1] !== depth[i] || cells(text[i - 1]!).length !== cells(text[i]!).length || text[i - 1]!.trim() === "") continue;
+    // The line above is the header: in the same quote and list item, with as many cells.
+    if (!isDelimiter(text[i]!) || depth[i - 1] !== depth[i] || cells(cellsOf[i - 1]!).length !== cells(text[i]!).length || text[i - 1]!.trim() === "") continue;
+    if (cellsOf[i - 1] !== text[i - 1] && !/^[ \t>]*(?: {2}|\t)/.test(lines[i]!)) continue;
     rows[i - 1] = true;
     const quoted = depth[i];
     for (; i < lines.length && depth[i] === quoted && text[i]!.trim() !== "" && !OTHER_BLOCK.test(text[i]!); i++) rows[i] = true;

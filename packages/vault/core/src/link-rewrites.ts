@@ -105,22 +105,20 @@ export function currentWords(db: Database, sourceId: string, via: LinkVia, writt
 
 /**
  * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words is the link to `Target`
- * now, and still its writer's. Only a link written that way takes its row over, and only when `Target` has none.
- * A row with no scope could be for the words `[[Target\]]` instead: where those are still written, or a narrow key
- * wrote `content` (`narrow`), it isn't taken over, so that key gets no link it couldn't make.
+ * now, and still its writer's: its scope carries over. Only a link written that way takes its row over, and only when
+ * `Target` has none. A row with no scope is left to go: it could be for the owner's `[[Target\]]`, and must not become
+ * the row of a link a narrow key wrote.
  */
-export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, narrow = false): void {
+export function carryEscapedPipeRows(db: Database, sourceId: string, content: string): void {
   if (!content.includes("\\|")) return;
   const links = parseWikilinks(content);
-  const written = new Set(links.map((l) => linkTextKey(l.target)));
   const rows = new Map(readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP).map((r) => [r.text_key, r]));
   const moves: [string, string][] = [];
   for (const { raw, target, anchor, blockRef } of links) {
     if (anchor !== undefined || blockRef !== undefined || !linkPipe(raw)?.escaped) continue;
     const from = `${target}\\`;
     const row = rows.get(linkTextKey(from));
-    if (!row || rows.has(linkTextKey(target))) continue;
-    if (row.scope === null && (narrow || written.has(row.text_key))) continue;
+    if (!row || row.scope === null || rows.has(linkTextKey(target))) continue;
     moves.push([from, target]);
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target));

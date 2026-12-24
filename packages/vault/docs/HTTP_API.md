@@ -2620,7 +2620,8 @@ URI (as written), scoped like every filter.
   direct link. A `[[link]]` shown in code (a code span, a ``` or ~~~ block, an indented block) is sample text and stays.
 - `links.point: [{words, target}]` says which record a `[[words]]` link in the body means; the body is rewritten as
   `[[path|words]]`, or `[[path\|words]]` in a table row, where a bare pipe would end the cell. Code is left alone. A record
-  whose path a link can't hold (`]]`, `|`, `#`, a backtick) isn't pointed at: the words stay, with a `link_not_pointed` warning.
+  with no path is written by its title, and one sharing its path with another as `path.ext`. One whose name a link can't
+  hold (`[`, `]`, `|`, `#`, a backtick) isn't pointed at: the words stay, with a `link_not_pointed` warning.
   Refused with `422 invalid_link`, `field: "links.point"`, unless each item has both.
 - A `links.add` whose relationship is a reference field of the record's type is refused with
   `422 link_is_field`: the link belongs in the field, and the hint is the update that writes it there.

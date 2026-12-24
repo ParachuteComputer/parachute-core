@@ -14,7 +14,7 @@ the wire-level detail.
 - **Fixed: pointing a link in a table (`links.point`) broke the table.** It now writes `[[Target\|words]]` there, and a
   link written that way is read as a link to `Target`.
 - **Security: pointing a link at a record with `]]` in its path could write a second link.** Such a record isn't pointed
-  at now, nor one with `|`, `#` or a backtick in its path; the answer says so.
+  at now, nor one with `[`, `]`, `|`, `#` or a backtick in its path; the answer says so.
 - **Fixed: removing or pointing a link changed samples in code.** Code spans and fenced blocks are left as they are,
   `~~~` blocks, indented blocks and spans of several backticks too, and `[[words]]` in them no longer count as links.
 - **Fixed: after a tag rename, links in the text it rewrote were still known by the old words.**
