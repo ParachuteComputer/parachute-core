@@ -2621,7 +2621,7 @@ URI (as written), scoped like every filter.
 - `links.point: [{words, target}]` says which record a `[[words]]` link in the body means; the body is rewritten as
   `[[path|words]]`, or `[[path\|words]]` in a table row, where a bare pipe would end the cell. Code is left alone. A record
   with no path is written by its title. `path.ext` is written where the plain path wouldn't do: another record shares it,
-  or the body has a link by it that goes elsewhere, or another key's that this write removes. One whose name a link can't
+  or the body has a link by it that goes elsewhere, or another key's that is still waiting or that this write removes. One whose name a link can't
   hold (`[`, `]`, `|`, `#`, a backtick) isn't pointed at: the words stay, with a `link_not_pointed` warning.
   Refused with `422 invalid_link`, `field: "links.point"`, unless each item has both.
 - A `links.add` whose relationship is a reference field of the record's type is refused with

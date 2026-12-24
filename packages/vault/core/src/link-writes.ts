@@ -320,7 +320,7 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
       : u.reason === "target_not_writable"
-      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by, so [[${u.words}]] was left as it was. Its path is missing, is another record's too or has [ ] | # or a backtick in it; or this body has, or had until this write, someone else's link by that name.`
+      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by, so [[${u.words}]] was left as it was. Its path is missing, is another record's too or has [ ] | # or a backtick in it; or this body has a link by that name to another record, or someone else's. Another path for that record would do.`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;

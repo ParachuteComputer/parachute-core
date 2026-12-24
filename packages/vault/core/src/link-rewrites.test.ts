@@ -379,6 +379,12 @@ describe("links.point", () => {
     const waiting = await store.createNote("[[E]] [[w]]", { ...own });
     expect((await asKey(waiting.id, "[[E]] [[w]]", { point: [{ words: "w", target: "E" }] })).filter((r) => r.target_id === e.id)).toMatchObject([{ written: "E.md", scope: "key-a" }]);
 
+    // A row under the old reading doesn't matter where the plain words have a row: nothing carries over.
+    const both = await store.createNote("[[T]] [[w]]", { ...own });
+    db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', 'T\\', 't\\', 'missing', 'key-a', '{}', '')").run(both.id);
+    await edit(both.id, { point: [{ words: "w", target: "T" }] });
+    expect(await body(both.id)).toBe("[[T]] [[T|w]]");
+
     const hidden = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
     const legacy = await store.createNote("| [[Hidden\\|x]] | [[w]] |", { tags: ["mine"], ...narrow });
     db.prepare("UPDATE links SET written = 'Hidden\\', text_key = 'hidden\\' WHERE source_id = ? AND text_key = 'hidden'").run(legacy.id);

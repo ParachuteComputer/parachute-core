@@ -21,7 +21,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `links.point` at a record with no name a link can hold (no path or title, or one with `[`, `]`, `|`, `#`, a backtick) leaves the words as they were and
   answers with the `link_not_pointed` warning. Before, the path was written as it was and could write another link. `path.ext` is
   written where the plain path wouldn't do (another record shares it, or the body has a link by it that goes elsewhere, or
-  another key's that this write removes), and a record with no path is written by its title (before, by its id, which finds nothing).
+  another key's that is still waiting or that this write removes), and a record with no path is written by its title (before, by its id, which finds nothing).
 - `links.remove` and `links.point` find links as the parser reads them: with spaces around the words, with an empty label,
   and never across another link's brackets.
 - `links.remove` and `links.point` skip code. One scanner (`core/src/markdown-ranges.ts`) now says what is code for them,
