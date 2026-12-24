@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProvisionVaultResult } from "../admin-vaults.ts";
-import { getClient, registerClient } from "../clients.ts";
+import { deleteClient, getClient, registerClient } from "../clients.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
 import { findGrant, recordGrant } from "../grants.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
@@ -485,6 +485,33 @@ describe("a vault of the app's own, made at Allow", () => {
     expect(res.status).toBe(403);
     expect(await res.text()).toMatch(/fresh[^<]* was made for this app, and nothing was granted/);
     nothingKept(id);
+  });
+
+  test("an app deleted while its vault was being made: the page says which vault was left", async () => {
+    const id = app();
+    const made = create;
+    create = async (name) => {
+      const r = await made(name);
+      deleteClient(db, id);
+      return r;
+    };
+    const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("The vault <code>fresh</code> was made for this app, and nothing was granted.");
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test("a new vault named like one made for this app before: that one, with what is in it, isn't picked for the person", async () => {
+    const id = app();
+    expect((await allow(asks(id, { types: "task" }), NEW("fresh"))).status).toBe(302);
+    db.prepare("UPDATE vault_owners SET created_at = ? WHERE vault_name = 'fresh'").run(new Date(Date.now() - 16 * 60_000).toISOString());
+    for (const [form, why] of [[NEW("fresh"), "vault_taken"], [NEW("fresh").slice(0, 2), "types_none"]] as [[string, string][], CardError][]) {
+      const html = await saysAgain(await allow(asks(id, { types: "task" }), form), why);
+      expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")], why).toEqual([false, true]);
+      expect(html).not.toContain("was made for this app");
+      expect(html).toContain('name="new_vault" value="fresh"');
+    }
   });
 
   test("pressed twice, one vault is made and both answers are for it", async () => {

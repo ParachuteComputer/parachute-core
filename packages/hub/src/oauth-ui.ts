@@ -1225,6 +1225,8 @@ export function renderNotFoundPage(pathname: string): string {
 }
 
 export interface UnknownClientViewProps {
+  /** The vault an Allow had just made for this app when its registration went: said, so nobody finds it unexplained. */
+  madeVault?: string;
   /** The unknown client_id the request carried. Surfaced verbatim for debugging. */
   clientId: string;
   /**
@@ -1330,7 +1332,8 @@ export function renderUnknownClient(props: UnknownClientViewProps): string {
           This <code>client_id</code> is not registered with this hub:
           <code>${safeClientId}</code>.
         </p>
-      </div>
+      </div>${props.madeVault ? `
+      <p>The vault <code>${escapeHtml(props.madeVault)}</code> was made for this app, and nothing was granted.</p>` : ""}
       ${resetSection}
     </div>`;
   return baseDocument("Unknown application", body);

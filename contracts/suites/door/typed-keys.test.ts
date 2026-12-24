@@ -794,6 +794,12 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
         expect(v.body.grant.types).toEqual({ plant: ALL });
       }
       expect(await vaults()).toEqual([...before, name].sort());
+      // an ask for a new vault that fails never turns into the vault of that name the app has already
+      const failed = await post(await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" }), { new_vault: name });
+      expect(failed.status).toBe(400);
+      const again = await failed.text();
+      expect(again).toMatch(/<input[^>]*name="vault_pick"[^>]*value=":new:"[^>]*checked/);
+      expect(again).not.toMatch(new RegExp(`<input[^>]*name="vault_pick"[^>]*value="${name}"[^>]*checked`));
     } finally {
       await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
     }

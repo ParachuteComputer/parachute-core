@@ -1201,11 +1201,13 @@ function unknownClientResponse(
   clientId: string,
   redirectUri: string | null,
   deps: OAuthDeps,
+  madeVault?: string,
 ): Response {
   const selfOriginRedirectPath = resolveSelfOriginRedirectPath(redirectUri, deps);
   return htmlResponse(
     renderUnknownClient({
       clientId,
+      ...(madeVault ? { madeVault } : {}),
       selfOriginRedirectPath,
     }),
     400,
@@ -2792,19 +2794,21 @@ async function handleConsentSubmit(
       params.state,
     );
   }
+  /** The vault this Allow made, once it has. */
+  let madeNow: string | undefined;
   const noLongerApproved = (made?: string): Response | null => {
     const now = getClient(db, client.clientId);
-    return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps) : now.status !== "approved" ? notApproved(made) : null;
+    return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps, made) : now.status !== "approved" ? notApproved(made) : null;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
-  // When the vault picked is one an Allow of this app made, just now or on an earlier try, the page says so and starts
-  // on it: nobody should find it unexplained.
+  // When the vault is one an Allow of this app made, this one or an earlier try whose vault is picked by name, the page
+  // says so and starts on it: nobody should find it unexplained. "A new vault" that wasn't made stays just that, also
+  // when the name typed is one made for this app before: that one has things in it, and the person asked for an empty one.
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
   const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
     const pick = String(form.get("vault_pick") ?? "");
-    const picked = pick === VAULT_PICK_NEW ? String(form.get("new_vault") ?? "").trim() : pick;
-    const made = vaultsMadeFor(db, session.userId, client.clientId).find((v) => v.name === picked)?.name;
+    const made = pick === VAULT_PICK_NEW ? madeNow : vaultsMadeFor(db, session.userId, client.clientId).find((v) => v.name === pick)?.name;
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
     const gone = noLongerApproved(made);
     if (gone) return gone;
@@ -3003,6 +3007,7 @@ async function handleConsentSubmit(
       const name = String(form.get("new_vault") ?? "").trim();
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
       if (problem) return cardAgain(problem);
+      madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile
       const gone = noLongerApproved(name);
       if (gone) return gone;
