@@ -4420,7 +4420,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
 export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
   const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
-  for (const [field, { spec, sourceTag }] of resolveNoteSchemas(schemas, { tags }).mergedFields) {
+  // In the order a record's types are read back, so the gate below and the write agree whatever order the caller gave.
+  tags = [...tags].sort();
+  const { mergedFields } = resolveNoteSchemas(schemas, { tags });
+  for (const [field, { spec, sourceTag }] of mergedFields) {
     if (sourceTag === "_default" || spec.unique || isBuiltinTypeName(sourceTag)) continue;
     const value = defaultForField(spec);
     if (value !== undefined) defaults[field] = value;
@@ -4430,6 +4433,8 @@ export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, 
     if (!fields || isBuiltinTypeName(tag)) continue;
     for (const [field, fieldSchema] of Object.entries(fields)) {
       if (field in defaults) continue;
+      const decides = mergedFields.get(field);
+      if (decides?.spec.unique && decides.sourceTag !== tag) continue;
       const value = defaultForField(fieldSchema);
       if (value !== undefined) defaults[field] = value;
     }
@@ -4455,11 +4460,11 @@ export async function applySchemaDefaults(
     const note = noteOps.getNote(db, noteId);
     if (!note) continue;
     // One that a strict rule of the record's types refuses is left out: it would make the record's next edit fail.
-    // So is one that isn't the default of the type that decides the field there, when that type has its own.
+    // So is one the record's types together don't offer: another type's default or `unique` decides the field there.
     const defaults = { ...offered };
     const types = (note.tags ?? []).filter((t) => !gone.has(t.toLowerCase()));
     const deciding = schemaDefaultsFor(db, types);
-    for (const f of Object.keys(offered)) if (f in deciding && JSON.stringify(deciding[f]) !== JSON.stringify(offered[f])) delete defaults[f];
+    for (const f of Object.keys(offered)) if (JSON.stringify(deciding[f]) !== JSON.stringify(offered[f])) delete defaults[f];
     for (const v of strictViolations(store.validateNoteAgainstSchemas({ tags: types, metadata: offered }))) {
       // `field` is the field's name, or a path into its value (`address.city`).
       if (v.field in offered) delete defaults[v.field];

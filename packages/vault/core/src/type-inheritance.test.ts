@@ -176,6 +176,23 @@ describe("defaults", () => {
     expect(swapped.metadata.status).toBe("active");
   });
 
+  it("types added in any order fill the same default; none where another type holds the field unique", async () => {
+    await store.upsertTagRecord("alpha", { fields: { status: str({ default: "a" }) } });
+    await store.upsertTagRecord("zeta", { fields: { status: str({ default: "z" }), code: str({ default: "none" }) } });
+    await store.upsertTagRecord("person", { fields: { code: str({ unique: true }) } });
+    await store.upsertTagRecord("friend", { parent_names: ["person"] });
+    const tool = (name: string) => generateMcpTools(store).find((t) => t.name === name)!;
+    for (const add of [["zeta", "alpha"], ["alpha", "zeta"]]) {
+      const n = await tool("create-note").execute({ content: "x", tags: ["friend"] }) as any;
+      const after = await tool("update-note").execute({ id: n.id, tags: { add }, force: true }) as any;
+      expect(after.metadata.status).toBe("a");
+    }
+    for (let i = 0; i < 2; i++) {
+      const n = await tool("create-note").execute({ content: "x", tags: ["friend", "zeta"] }) as any;
+      expect(n.metadata).toEqual({ status: "z" });
+    }
+  });
+
   it("a built-in type's own default (a view's layout) isn't written into its record", async () => {
     const create = generateMcpTools(store, { maySkills: true }).find((t) => t.name === "create-note")!;
     const n = await create.execute({ content: "{}", path: "Views/Board", types: ["parachute/view"], metadata: { contract: 1, name: "Board", query: {} } }) as any;
