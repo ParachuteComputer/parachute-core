@@ -167,7 +167,7 @@ describe("tables on /view", () => {
     const once = (await store.createNote("x", { path: "One/Once", tags: ["publish"] })).id;
     await store.createNote("x", { path: "Unseen/Once" });
     const far = (await store.getNoteByPath("Far/Garden/Tools"))!.id;
-    const cells = ["Garden/Tools", "far/garden/tools", "Garden/Hidden", "Twice", "Garden/Nowhere", "Once"].map((t) => `| [[${t}\\|Spade]] |`);
+    const cells = ["Garden/Tools", "far/garden/tools", "Garden/Hidden", "Twice", "Garden/Nowhere", "Once "].map((t) => `| [[${t}\\|Spade]] |`);
     const html = await body(["| a |", "|---|", ...cells].join("\n"));
     const link = `<a href="/vault/${V}/view/${tools}">Spade</a>`;
     expect([...html.matchAll(/<td>(.*?)<\/td>/g)].map((m) => m[1])).toEqual([link, link.replace(tools, far), "Spade", "Spade", "Spade", link.replace(tools, once)]);

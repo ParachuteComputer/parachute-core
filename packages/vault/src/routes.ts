@@ -296,7 +296,8 @@ function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean
     const targets = new Map(rows.map((row) => [row.text_key, row.target_id ? hrefOf(row.target_id) : null]));
     const escaped = new Map<string, { exact: string[]; lastPart: string[] }>();
     for (const { text_key: key } of rows) {
-      if (key.endsWith("\\") && !targets.has(key.slice(0, -1))) escaped.set(key.slice(0, -1), { exact: [], lastPart: [] });
+      const name = key.slice(0, -1).trim();
+      if (key.endsWith("\\") && !targets.has(name)) escaped.set(name, { exact: [], lastPart: [] });
     }
     if (escaped.size === 0) return targets;
     for (const { id, path } of store.db.prepare("SELECT id, path FROM notes WHERE path IS NOT NULL").all() as { id: string; path: string }[]) {
