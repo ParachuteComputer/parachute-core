@@ -1,7 +1,7 @@
 /**
  * Which parts of a Markdown body are code (where `[[words]]` is sample text, not a link) and which are table rows
  * (where a bare `|` ends the cell). Close to CommonMark/GFM, with two deliberate differences, both so a link's row
- * doesn't come and go while someone types: a fence that never closes isn't code yet, and a span of one or two
+ * doesn't come and go while someone types: a fence with no close and no end of its quote isn't code yet, and a span of one or two
  * backticks ends on its own line.
  */
 
@@ -38,7 +38,7 @@ export function codeRanges(content: string): [number, number][] {
     const { depth, indent } = place(open[1]!);
     if (unclosed.some((u) => mark.startsWith(u.mark) && u.depth === depth && indent <= u.indent)) return null;
     for (let line = lineEnd(at) + 1; line <= n; line = lineEnd(line) + 1) {
-      if (depth > 0) {
+      if (depth > 0 && line < n) {
         QUOTE.lastIndex = line;
         if (place(QUOTE.exec(content)![0]).depth < depth) return line - 1; // the quote ended, and the fence with it
       }
@@ -127,8 +127,10 @@ export function tableRowTest(content: string): (offset: number) => boolean {
   let read = "";
   let last = 0;
   for (const [start, end] of codeRanges(content)) {
-    // A block reads as a blank line; a span is still something in its cell.
-    read += content.slice(last, start) + (content.slice(start, end).includes("\n") ? " " : "x").repeat(end - start);
+    // A block reads as a blank line (one whose quote ended at once is a single line); a span is something in its cell.
+    FENCE_OPEN.lastIndex = start;
+    const block = content.slice(start, end).includes("\n") || ((start === 0 || content[start - 1] === "\n") && FENCE_OPEN.test(content));
+    read += content.slice(last, start) + (block ? " " : "x").repeat(end - start);
     last = end;
   }
   const lines = (read + content.slice(last)).split("\n");

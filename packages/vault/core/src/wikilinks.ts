@@ -1559,7 +1559,8 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     if (!was || typeof was.written !== "string" || !LINK_VIA_SET.has(was.via) || typeof was.relationship !== "string") continue;
     const s = { ...was, written: was.external ? was.written : currentWords(db, sourceId, was.via as LinkVia, was.written) };
     // Saved under both readings: the plain one says whose link it is.
-    if (s.written !== was.written && saved.some((o) => o?.via === "body" && typeof o.written === "string" && linkTextKey(o.written) === linkTextKey(s.written))) continue;
+    const plain = s.written !== was.written && saved.find((o) => o?.via === "body" && typeof o.written === "string" && linkTextKey(o.written) === linkTextKey(s.written));
+    if (plain) s.scope = plain.scope;
     const external = s.external === true;
     const key = linkTextKey(s.written, external);
     const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });

@@ -140,7 +140,8 @@ describe("a rename keeps each link's writer", () => {
     restoreLinkScope(db, imported.id, "body", "wikilink", "Hidden\\", "key-a");
     const both = await store.createNote(`${text} [[Hidden]] [x](https://Ex.com/A\\)`, { path: "Both", ...own });
     const ext = { ...saved, written: "https://Ex.com/A\\", scope: null, external: true as const };
-    restoreSavedLinks(db, both.id, [{ ...saved, written: "Hidden", scope: null }, saved, ext]);
+    restoreSavedLinks(db, both.id, [{ ...saved, written: "Hidden", scope: null }, { ...saved, metadata: { note: "x" } }, ext]);
+    expect(links(both.id).find((r) => r.written === "Hidden")!.metadata).toContain('"note":"x"');
     expect(links(both.id).map((r) => [r.written, r.state, r.scope])).toEqual([["Hidden", "bound", null], ["https://Ex.com/A\\", "external", null]].sort((a, b) => (String(a[0]).toLowerCase() < String(b[0]).toLowerCase() ? -1 : 1)));
     for (const { id } of [restored, imported]) {
       expect(brief(id)).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
@@ -270,6 +271,7 @@ describe("links.point", () => {
     ["a quote over a table line outside it", "> [[foo bar]] a\n|---|", false],
     ["a list right after a table", "| a |\n|---|\n| x |\n- [[foo bar]]", false],
     ["a quote right after a table", "| a |\n|---|\n| x |\n> [[foo bar]]", false],
+    ["text after a table and a quoted fence", "| a |\n|---|\n| x |\n> ```\n[[foo bar]]", false],
     ["text after a table in a code fence", "```\n| a |\n|---|\n```\n[[foo bar]]", false],
   ])("%s", async (_name, text, inTable) => {
     const src = await store.createNote(text, { path: "S", ...own });
@@ -321,6 +323,7 @@ describe("links.remove leaves code alone", () => {
     for (const [text, after] of [
       ["\\`[[Target]]\\`", "\\`Target\\`"],
       ["> ~~~\n> a\n\n[[Target]]\n\n> ~~~\n> b\n> ~~~", "> ~~~\n> a\n\nTarget\n\n> ~~~\n> b\n> ~~~"],
+      ["> ```\n> [[Target]]\n", "> ```\n> Target\n"],
       ["one ` alone\n[[Target]] and ` again", "one ` alone\nTarget and ` again"],
       ["``` never closed\n[[Target]]", "``` never closed\nTarget"],
       ["`` a ` [[Target]] ` b", "`` a ` [[Target]] ` b"],
