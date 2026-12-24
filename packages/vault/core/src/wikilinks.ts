@@ -75,7 +75,7 @@ function escapedKeys(links: ParsedWikilink[]): Map<string, "only" | "some"> {
  * Whether an old `Target\` row with this metadata was `[[Target\|Words]]` for sure: it has words and no part, and no
  * other target ends in a `\` and has words. Without words it may have been `[[Target\]]`, or both.
  */
-function surelyEscaped(meta: Record<string, unknown>): boolean {
+export function surelyEscaped(meta: Record<string, unknown>): boolean {
   return "display" in meta && !("anchor" in meta) && !("block_ref" in meta);
 }
 
@@ -593,7 +593,7 @@ export function isScopeFrozen(db: Database, scope: string | null): boolean {
 
 const ROW_COLS = "source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at";
 
-function parseMeta(raw: string | null | undefined): Record<string, unknown> {
+export function parseMeta(raw: string | null | undefined): Record<string, unknown> {
   if (!raw || raw === "{}") return {};
   try {
     const v = JSON.parse(raw);

@@ -13,7 +13,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
-import { readRows, resolveTargetForWriter, type LinkRow, wordsBeforeEscape } from "./wikilinks.js";
+import { readRows, resolveTargetForWriter, type LinkRow, parseMeta, surelyEscaped, wordsBeforeEscape } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { transaction } from "./txn.js";
 import { NOTIFICATION_TYPE } from "./notifications.js";
@@ -44,10 +44,10 @@ export interface LinkEditPlan {
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** `[[words]]`, `[[words|shown]]` (or `\|`, as in a table), `[[words#part]]` → the text a reader sees, for every case of `words`. */
-function unbracket(content: string, words: string, aliased = true): string {
+/** `[[words]]`, `[[words|shown]]` (or `\|`, as in a table), `[[words#part]]` → the text a reader sees, for every case of `words`. `escaped` false leaves `[[words\|shown]]` and `[[words|shown]]`. */
+function unbracket(content: string, words: string, escaped = true): string {
   const w = escapeRe(words);
-  if (aliased) content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*|[ \\t\\\\]*)\\|([^\\]]+)\\]\\]`, "gi"), "$1");
+  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*${escaped ? "|[ \\t\\\\]*" : ""})\\|([^\\]]+)\\]\\]`, "gi"), "$1");
   return content.replace(new RegExp(`!?\\[\\[(${w}(?:#[^\\]|]*)?)\\]\\]`, "gi"), "$1");
 }
 
@@ -95,9 +95,10 @@ export function planLinkEdits(
   let body = content;
   for (const r of gone) {
     if (r.via !== "body") continue;
-    // `[[Target\|shown]]` is the link to `Target`, not to `Target\`, once `Target` has its own row.
+    // `[[Target\|shown]]` is the link to `Target`, not to `Target\`, once `Target` has its own row (an old row
+    // with words is the table link's own).
     const plain = wordsBeforeEscape("body", r.written);
-    const other = plain !== null && rows.some((o) => o.via === "body" && o.text_key === linkTextKey(plain));
+    const other = plain !== null && !surelyEscaped(parseMeta(r.metadata)) && rows.some((o) => o.via === "body" && o.text_key === linkTextKey(plain));
     body = unbracket(body, r.written, !other);
   }
 

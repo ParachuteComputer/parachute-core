@@ -296,6 +296,17 @@ describe("the other readers of the same brackets", () => {
     expect(remove()).toBe("Tools\\ [[Tools\\|Spade]]");
     db.prepare("DELETE FROM links WHERE written = 'Tools'").run(); // as before: one row for both
     expect(remove()).toBe("Tools\\ Spade");
+
+    // `[[Tools\#h|x]]` is a link to `Tools\` whatever else is there.
+    const part = "[[Tools]] [[Tools\\#h|Spade]]";
+    const b = await create("B", part);
+    expect(planLinkEdits(db, b, { remove: [{ target: "Tools\\" }] }, part).content).toBe("[[Tools]] Spade");
+    // An old row with words is the table link's own, though `[[Tools]]` has a row too.
+    const both = "[[Tools]] [[Tools\\|Spade]]";
+    const c = await create("C", both);
+    db.prepare(`INSERT INTO links (source_id, via, relationship, written, text_key, state, metadata, created_at)
+      VALUES (?, 'body', 'wikilink', 'Tools\\', 'tools\\', 'missing', '{"display":"Spade"}', '2026-01-01')`).run(c.id);
+    expect(planLinkEdits(db, c, { remove: [{ target: "Tools\\" }] }, both).content).toBe("[[Tools]] Spade");
   });
 
   test("links.remove stays quick on a long run of backslashes after a part", async () => {
