@@ -24,7 +24,9 @@ import {
   listUnresolvedWikilinks,
   listZeroVisibleAmbiguousAsUnresolved,
   listResolvedToInvisibleAsUnresolved,
+  readRows,
 } from "../core/src/wikilinks.ts";
+import { linkTextKey, WIKILINK_RELATIONSHIP } from "../core/src/link-schema.ts";
 import { getNote } from "../core/src/notes.ts";
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
@@ -77,6 +79,8 @@ import { createBoxDoorHost, type VaultConfigLike } from "./box-door-host.ts";
 import { applyTranscriptWriteback, markersFor } from "./transcript-segments.ts";
 import { transcriptPathFor } from "./transcript-note.ts";
 import { NoRoomToTidyError, tidyVault, VaultBusyError } from "./tidy.ts";
+import { getVaultNameForStore } from "./vault-store.ts";
+import { escapeHtml, renderMarkdown, type WikilinkHref } from "./view-markdown.ts";
 
 // Re-export portable REST primitives and helpers moved to `core/src/rest/`
 // (T-700 Pass 2 K-1a / K-1b) so existing box callers and tests stay untouched.
@@ -273,87 +277,21 @@ export async function handleDoctor(
 // Published notes — public, no-auth HTML rendering
 // ---------------------------------------------------------------------------
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function renderMarkdown(md: string): string {
-  const lines = md.split("\n");
-  const out: string[] = [];
-  let inCodeBlock = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-
-    if (line.trimStart().startsWith("```")) {
-      if (inCodeBlock) {
-        out.push("</code></pre>");
-        inCodeBlock = false;
-      } else {
-        out.push("<pre><code>");
-        inCodeBlock = true;
-      }
-      continue;
-    }
-    if (inCodeBlock) {
-      out.push(escapeHtml(line));
-      continue;
-    }
-
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      out.push("");
-      continue;
-    }
-
-    const headerMatch = trimmed.match(/^(#{1,6})\s+(.+)/);
-    if (headerMatch) {
-      const level = headerMatch[1]!.length;
-      out.push(`<h${level}>${inlineMarkdown(escapeHtml(headerMatch[2]!))}</h${level}>`);
-      continue;
-    }
-
-    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-      const items: string[] = [trimmed.slice(2)];
-      while (i + 1 < lines.length) {
-        const next = lines[i + 1]!.trim();
-        if (next.startsWith("- ") || next.startsWith("* ")) {
-          items.push(next.slice(2));
-          i++;
-        } else break;
-      }
-      out.push("<ul>");
-      for (const item of items) {
-        out.push(`<li>${inlineMarkdown(escapeHtml(item))}</li>`);
-      }
-      out.push("</ul>");
-      continue;
-    }
-
-    out.push(`<p>${inlineMarkdown(escapeHtml(trimmed))}</p>`);
-  }
-
-  if (inCodeBlock) out.push("</code></pre>");
-  return out.join("\n");
-}
-
-function inlineMarkdown(html: string): string {
-  html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\*(.+?)\*/g, "<em>$1</em>");
-  html = html.replace(/`(.+?)`/g, "<code>$1</code>");
-  html = html.replace(/\[(.+?)\]\((.+?)\)/g, (_match, text, url) => {
-    const decoded = url.replace(/&amp;/g, "&");
-    if (/^(https?:|mailto:|#|\/)/i.test(decoded)) {
-      return `<a href="${url}">${text}</a>`;
-    }
-    return text;
-  });
-  return html;
+/**
+ * Where the `[[wikilinks]]` in `note` lead on its page: the records the vault itself linked them to, and only those
+ * `canSee` admits. A hidden record and a missing one look the same.
+ */
+function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean): WikilinkHref {
+  const vault = getVaultNameForStore(store);
+  let targets: Map<string, string | null> | undefined;
+  return (target) => {
+    if (!vault) return null;
+    targets ??= new Map(readRows(store.db, note.id, "body", WIKILINK_RELATIONSHIP).map((row) => {
+      const linked = row.target_id ? getNote(store.db, row.target_id) : null;
+      return [row.text_key, linked && canSee(linked) ? `/vault/${vault}/view/${encodeURIComponent(linked.id)}` : null];
+    }));
+    return targets.get(linkTextKey(target)) ?? null;
+  };
 }
 
 function isNotePublished(note: { tags?: string[]; metadata?: unknown }, publishedTag: string = "publish"): boolean {
@@ -373,11 +311,12 @@ export async function handleViewNote(
   options: { authenticated?: boolean; publishedTag?: string; visible?: (note: Note) => boolean } = {},
 ): Promise<Response> {
   const { publishedTag = "publish", visible } = options;
+  const canSee = (n: Note) => isNotePublished(n, publishedTag) || ((options.authenticated ?? false) && (!visible || visible(n)));
   let note: Note | null;
   try {
     // Ambiguity resolves among the notes this reader may see (published, or
     // readable by its pass), so a hidden note's id never appears in a 409.
-    note = await resolveNote(store, idOrPath, (n) => isNotePublished(n, publishedTag) || ((options.authenticated ?? false) && (!visible || visible(n))));
+    note = await resolveNote(store, idOrPath, canSee);
   } catch (e: any) {
     // vault#331 N1 — surface AmbiguousPathError as 409. The HTML view
     // route doesn't otherwise return JSON, but the structured body is
@@ -398,7 +337,7 @@ export async function handleViewNote(
   }
 
   const title = note.path?.split("/").pop()?.replace(/\.[^.]+$/, "") ?? note.id;
-  const rendered = renderMarkdown(note.content);
+  const rendered = renderMarkdown(note.content, viewWikilinks(store, note, canSee));
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -433,10 +372,20 @@ export async function handleViewNote(
   a { color: #0066cc; }
   h1, h2, h3, h4, h5, h6 { margin-top: 1.5em; margin-bottom: 0.5em; }
   ul { padding-left: 1.5em; }
+  li.task { list-style: none; margin-left: -1.5em; }
+  .table { overflow-x: auto; margin: 1em 0; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #767676; padding: 0.35em 0.75em; text-align: left; vertical-align: top; }
+  th { background: #f5f5f5; }
+  .callout { display: flex; gap: 0.75em; margin: 1em 0; padding: 0.75em 1em; border-left: 4px solid #767676; border-radius: 4px; background: #f5f5f5; }
+  .callout div { min-width: 0; overflow-wrap: anywhere; }
+  .callout p { margin: 0 0 0.5em; }
+  .callout p:last-child { margin-bottom: 0; }
   @media (prefers-color-scheme: dark) {
     body { background: #1a1a1a; color: #e0e0e0; }
-    pre, code { background: #2a2a2a; }
+    pre, code, th, .callout { background: #2a2a2a; }
     a { color: #66b3ff; }
+    input { color-scheme: dark; }
   }
 </style>
 </head>
