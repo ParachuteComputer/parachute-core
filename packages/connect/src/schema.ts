@@ -185,6 +185,10 @@ function check(d: Declaration): void {
 
 // ── comparing one field ─────────────────────────────────────────────────────────────────────────────────────
 
+/** What an object has under a name of its own. Names come from the app and the vault, and one may be `constructor`: look
+ *  each up with this, and gather them by spreading, or in an object without a prototype, so `__proto__` is kept too. */
+const its = <T>(of: Record<string, T> | null | undefined, k: string): T | undefined => (of && Object.hasOwn(of, k) ? of[k] : undefined);
+
 const isMany = (f: VaultField) => f.cardinality === "many" || f.type === "array";
 
 /** Would the vault find the app's value the right kind of thing? */
@@ -206,8 +210,8 @@ function takes(v: VaultField, a: VaultField): boolean {
     kindFits(v, a) &&
     !v.enum?.length &&
     (!to || !!a.target_types?.every((t) => to.includes(t))) &&
-    (v.open !== false || Object.keys(known).every((k) => v.fields?.[k])) &&
-    Object.entries(v.fields ?? {}).every(([k, f]) => (known[k] ? takes(f, known[k]) : !f.required))
+    (v.open !== false || Object.keys(known).every((k) => its(v.fields, k))) &&
+    Object.entries(v.fields ?? {}).every(([k, f]) => (its(known, k) ? takes(f, known[k]!) : !f.required))
   );
 }
 
@@ -218,9 +222,6 @@ const WORDS: Record<string, string> = { string: "text", integer: "whole number",
 
 const words = (f: VaultField): string =>
   (isMany(f) ? "list of " : "") + (WORDS[f.type ?? "json"] ?? f.type) + (f.enum?.length ? `, one of: ${f.enum.join(", ")}` : "") + (f.strict ? ", strict" : "") + (f.unique ? ", unique" : "") + (f.default != null ? `, default ${typeof f.default === "string" ? f.default : JSON.stringify(f.default)}` : "");
-
-/** Its own, so a field may be called `constructor`. */
-const its = <T>(of: Record<string, T> | null | undefined, k: string): T | undefined => (of && Object.hasOwn(of, k) ? of[k] : undefined);
 
 function compare(fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): FieldFinding[] {
   const out: FieldFinding[] = [];
@@ -263,7 +264,7 @@ const look = async (s: SchemaSession, type: string): Promise<{ fields: Record<st
   const own = await call(s, "GET", typePath(type));
   const all = own && (await call(s, "GET", typePath(type) + "/effective"))?.effective_fields;
   // A vault up to 0.9.1 leaves a default out of /effective, and fills in only the type's own.
-  for (const k in all) if (own.fields?.[k]?.default !== undefined) all[k].default = own.fields[k].default;
+  for (const k in all) if (its<VaultField>(own.fields, k)?.default !== undefined) all[k].default = own.fields[k].default;
   return all ? { fields: all, parents: own.parent_names ?? [] } : null;
 };
 
@@ -278,7 +279,7 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
   check(d);
   const { level, types: held, owner } = s.reach();
   const canChangeTypes = level === "read" || Array.isArray(held) || owner === false ? false : level === "admin" || null;
-  const seen: Record<string, string> = {};
+  const seen: Record<string, string> = Object.create(null);
   let all: Promise<{ name: string; origin?: string; fields?: Record<string, VaultField> | null }[]>;
   /** Say which of these undescribed fields the vault would refuse to have described: one name is one kind of value across
    *  its types, indexed in all or in none (its collectCrossTagFieldViolations). */
@@ -363,7 +364,7 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
     const t = r.types[i];
     const missing = t?.state === "missing";
     if (missing ? declared.every((w) => w.type !== type || w.optional) : !own && !o?.describeFields) return;
-    const up = missing && (o?.setup?.[type] ?? t.parent?.setup) === "inherit" ? t.parent : undefined;
+    const up = missing && (its(o?.setup, type) ?? t.parent?.setup) === "inherit" ? t.parent : undefined;
     const undeclared = (of: { fields: FieldFinding[] } | undefined, k: string) => of?.fields.find((f) => f.field === k && f.kind === "undeclared");
     const step: Step = missing ? { kind: "define", type, description: declared.find((w) => w.type === type && !w.optional)!.description, ...(up && { parent_names: [up.type] }), fields } : { kind: "add-fields", type, fields };
     const lacks = (k: string) => (missing ? !up || undeclared(up, k) : undeclared(t, k));
@@ -386,7 +387,7 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
     });
     // A type is made once: another use of it, in another folder, only adds its fields.
     const made = missing && steps.find((x) => x.type === type);
-    if (made) Object.assign(made.fields, next!.fields);
+    if (made) made.fields = { ...made.fields, ...next!.fields };
     else if (next) steps.push(next);
   });
   return { steps, left_out, seen: JSON.stringify(r.seen ?? {}) };
@@ -420,7 +421,7 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
       const now = await look(s, type);
       if (!now || clash(now, true) || (define && `${now.parents}` !== `${parent_names ?? []}`)) throw lost;
       // What someone else changed at the same moment is still news to a later step.
-      const had: Record<string, VaultField> = Object.assign({}, ...parents.map((p) => p!.fields), before?.fields);
+      const had: Record<string, VaultField> = Object.assign(Object.create(null), ...parents.map((p) => p!.fields), before?.fields);
       const ours = (k: string, v = its(now.fields, k)) => JSON.stringify(v) === JSON.stringify(its(had, k)) || (!its(had, k) && its(fields, k) && !(v!.strict || v!.required || v!.unique || v!.indexed || v!.default !== undefined));
       if ((define || `${now.parents}` === `${before!.parents}`) && Object.keys({ ...had, ...now.fields }).every((k) => ours(k))) seen[type] = JSON.stringify(now);
       out.done.push(step);
@@ -444,8 +445,8 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
  * there is nothing to add, or when this sign-in is known not to be allowed to (the report says so). If another app
  * changes a type meanwhile, what is still missing of what was agreed is added, and nothing more; `ask` is called again
  * only when the parent agreed to is gone, or has come to differ from what the app writes, or to refuse or fill in a
- * value. It asks five times at most, and tries five times after each yes; then the report says what is still missing. If the vault refuses or can't be reached, it
- * throws the reason: `code` is the `why` of apply().
+ * value. It asks five times at most, and tries five times after each yes; then the report says what is still
+ * missing. If the vault refuses or can't be reached, it throws the reason: `code` is the `why` of apply().
  */
 export async function ensure(
   s: SchemaSession,
@@ -484,7 +485,7 @@ export async function ensure(
     const again = (type: string) => refused.some((x) => x.step.type === type) && (asking || !news.includes(type));
     const build = (setup: Record<string, Setup>): Plan => {
       const left = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: { ...Object.fromEntries(refused.filter(({ step }) => !news.includes(step.type)).map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"] as const)), ...setup } });
-      left.steps = left.steps.flatMap((n) => (asking && n.kind === "define" && refused.some(({ step }) => step.type === n.type && step.kind === "define") ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
+      left.steps = left.steps.flatMap((n) => (asking && n.kind === "define" && refused.some(({ step }) => step.type === n.type && step.kind === "define") ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => its(step.fields, k)) : []))));
       return left;
     };
     next = build({});

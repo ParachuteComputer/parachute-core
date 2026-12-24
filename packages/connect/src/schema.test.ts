@@ -23,11 +23,11 @@ const normal = (fields: Record<string, any>) =>
 /** Speaks GET and PUT /api/types and GET /api/records as rest/tags.ts and rest/notes.ts do: PUT merges fields, and
  *  refuses them all when another type has one of the names for something else. */
 function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: Partial<Reach> } = {}) {
-  const types = structuredClone(o.types ?? {});
+  const types: Record<string, VaultType> = Object.assign(Object.create(null), structuredClone(o.types ?? {})); // no name is there before it is made
   const calls: { method: string; path: string; body?: any }[] = [];
   const hooks: { before?: (method: string, path: string) => { status: number; body: unknown } | void; after?: (method: string, path: string) => void } = {};
   const reach: Reach = { level: "write", types: "all", owner: null, applets: true, ...o.reach };
-  const inEffect = (type: string): Record<string, any> => ({ ...types[type]?.inherited, ...Object.assign({}, ...(types[type]?.parent_names ?? []).map(inEffect)), ...types[type]?.fields });
+  const inEffect = (type: string): Record<string, any> => ({ ...types[type]?.inherited, ...Object.assign(Object.create(null), ...(types[type]?.parent_names ?? []).map(inEffect)), ...types[type]?.fields });
   const answer = (method: string, path: string, body: any): { status: number; body: unknown } => {
     const url = new URL(path, "http://vault.test");
     const [, name, sub] = /^\/api\/types\/([^/]+)(\/effective)?$/.exec(url.pathname) ?? [];
@@ -616,6 +616,57 @@ describe("a field name another type has for something else", () => {
     const turn: Declaration = { uses: [kinds.uses[0]!, kinds.uses[1]!, use({ x: text }, { type: "b", folder: "B/" })], types: [] };
     const t = plan(await inspect(v.session, turn), turn);
     expect([t.steps.map((s) => s.fields), t.left_out.map((x) => x.field)]).toEqual([[{ x: text }, { y: text }], ["x"]]);
+  });
+
+  describe("a name every object has, or that sets its prototype, is a name like any other", () => {
+    const names = ["constructor", "toString", "__proto__"];
+    /** As JSON gives it: `{ __proto__: … }` in code would set the prototype. */
+    const named = <T>(name: string, f: T): Record<string, T> => JSON.parse(JSON.stringify({ "~": f }).replace("~", name));
+    const keys = (v: ReturnType<typeof vault>, type: string) => Object.keys(v.types[type]!.fields!);
+
+    for (const name of names) {
+      test(`${name}: a parent had it at the yes and lost it before the write: not added to the type unasked`, async () => {
+        const v = vault(person(named(name, text)));
+        const d = uses({ ...named(name, text), vat: text }, { type: "contact", suggested_parent: "person" });
+        await ensure(v.session, d, async (p) => {
+          expect(Object.keys(p.steps[0]!.fields)).toEqual(["vat"]);
+          v.types.person!.fields = {};
+          return true;
+        });
+        expect(keys(v, "contact")).toEqual(["vat"]);
+      });
+
+      test(`${name}: only the second folder has it: in the step, and in the write`, async () => {
+        const v = vault();
+        const d: Declaration = { uses: [use({ vat: text }), use(named(name, text), { folder: "Clients/" })], types: [] };
+        expect(Object.keys(plan(await inspect(v.session, d), d).steps[0]!.fields)).toEqual(["vat", name]);
+        await ensure(v.session, d, yes);
+        expect(Object.keys(v.writes()[0]!.body.fields)).toEqual(["vat", name]);
+      });
+
+      test(`${name}: a part of a group that only one side has`, async () => {
+        const kind = async (theirs: object, ours: object) => (await inspect(vault(person({ g: { type: "object", strict: true, ...theirs } })).session, uses({ g: { type: "object", ...ours } }))).types[0]!.fields[0]!.kind;
+        expect(await kind({ open: false, fields: { city: text } }, { fields: named(name, text) })).toBe("refuses");
+        expect(await kind({ fields: named(name, text) }, { fields: { city: text } })).toBe("same");
+        expect(await kind({ fields: named(name, { ...text, required: true }) }, { fields: { city: text } })).toBe("refuses");
+      });
+
+      test(`${name}: as a type, made under the parent that is offered first`, async () => {
+        const v = vault(person({}));
+        const d = uses({ vat: text }, { type: name, suggested_parent: "person" });
+        const p = plan(await inspect(v.session, d), d, { setup: {} });
+        expect(p.steps).toMatchObject([{ parent_names: ["person"] }]);
+        expect(Object.keys(JSON.parse(p.seen)).sort()).toEqual([name, "person"].sort());
+      });
+    }
+
+    test("__proto__: another client takes it off the parent as the plan writes there: seen to have changed", async () => {
+      const both: Declaration = { uses: [use({ nick: text }), use({ email: text }, { type: "contact", suggested_parent: "person" })], types: [] };
+      const v = vault(person(named("__proto__", text)));
+      const p = plan(await inspect(v.session, both), both, { describeFields: true });
+      v.hooks.after = (m) => void (m === "PUT" && (v.types.person!.fields = { nick: text }));
+      expect(await apply(v.session, p)).toMatchObject({ done: [{ type: "person" }], refused: [{ why: "changed" }] });
+    });
   });
 
   test("two types of one plan: the second leaves out what the first will have for something else", async () => {

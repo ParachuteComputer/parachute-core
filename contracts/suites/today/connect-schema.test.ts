@@ -326,6 +326,16 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect((await typeNow(type)).fields).toEqual({ [field]: { type: "string" } });
   });
 
+  test("a field called __proto__ that only the second folder has is sent with the rest: the vault's refusal is heard, not a yes with the field gone", async () => {
+    const [type, one] = [`proto-${RUN}`, F("one2")];
+    const at = (folder: string, fields: string) => ({ type, folder: `${RUN}/${folder}/`, label: folder, why: "x", fields: JSON.parse(fields) as Record<string, FieldSpec> });
+    const a = await app(await pass({ level: "write" }));
+    const d: Declaration = { uses: [at("One", `{"${one}":{"type":"string"}}`), at("Two", '{"__proto__":{"type":"string"}}')], types: [] };
+    await expect(ensure(a.session, d, async () => true)).rejects.toMatchObject({ code: "needs-admin", message: expect.stringContaining("__proto__") });
+    expect(a.writes().map((w) => Object.keys(w.body.fields))).toEqual([[one, "__proto__"]]);
+    expect((await operator().get(`/types/${enc(type)}`)).status).toBe(404);
+  });
+
   test("one type in two folders: one write makes it, with its parent and both uses' fields", async () => {
     const [up, type] = [`base4-${RUN}`, `twice-${RUN}`];
     ok(await operator().put(`/types/${enc(up)}`, { description: "x" }));
