@@ -6,7 +6,7 @@ import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
 import { blankCode, linkPipe } from "./markdown-ranges.js";
-import { carryEscapedPipeRows, currentWords } from "./link-rewrites.js";
+import { carryEscapedPipeRows, currentWords, newReading } from "./link-rewrites.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
@@ -1570,11 +1570,23 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
   const given = new Map<string, string>();
-  for (const was of saved) {
+  const plainOf = new Map<string, SavedLink>(); // the saved body links, by their words
+  for (const o of saved) {
+    if (o?.via !== "body" || o.external || typeof o.written !== "string") continue;
+    const key = linkTextKey(o.written);
+    if (!plainOf.has(key)) plainOf.set(key, o);
+  }
+  // `[[X\]]` and `[[X\|label]]` used to share the row `X\`: its key is the second's too, whose row the sync just made.
+  const shared = [...plainOf.values()].flatMap((o): SavedLink[] => {
+    const now = newReading(o.written);
+    if (!o.scope || now === null || plainOf.has(linkTextKey(now)) || currentWords(db, sourceId, "body", o.written) !== o.written) return [];
+    return readOne(db, { source_id: sourceId, via: "body", relationship: o.relationship, text_key: linkTextKey(now) }) ? [{ ...o, written: now, metadata: {} }] : [];
+  });
+  for (const was of shared.length > 0 ? [...saved, ...shared] : saved) {
     if (!was || typeof was.written !== "string" || !LINK_VIA_SET.has(was.via) || typeof was.relationship !== "string") continue;
     const s = { ...was, written: was.external ? was.written : currentWords(db, sourceId, was.via as LinkVia, was.written) };
     // Saved under both readings: the plain one says whose link it is.
-    const plain = s.written !== was.written && saved.find((o) => o?.via === "body" && !o.external && typeof o.written === "string" && linkTextKey(o.written) === linkTextKey(s.written));
+    const plain = s.written !== was.written && plainOf.get(linkTextKey(s.written));
     if (plain) s.scope = plain.scope;
     const external = s.external === true;
     const key = linkTextKey(s.written, external);

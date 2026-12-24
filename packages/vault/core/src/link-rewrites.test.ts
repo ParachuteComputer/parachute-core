@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { exportVaultToDir, importPortableVault } from "./portable-md.ts";
 import { SqliteStore } from "./store.ts";
 import { getNoteTags } from "./notes.ts";
-import { moveLinkRows } from "./link-rewrites.ts";
+import { moveLinkRows, restoreLinkScopes } from "./link-rewrites.ts";
 import { planLinkEdits, applyLinkRemovals, type LinkPointItem, type LinkRemoveItem } from "./link-writes.ts";
 import { parseExternalLinks, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets, setLinkScopeResolver, snapshotLinks, type LinkRow } from "./wikilinks.ts";
 
@@ -313,6 +313,79 @@ describe("a rename keeps each link's writer", () => {
       rmSync(dir, { recursive: true, force: true });
     }
     for (const key of ["key-a", "key-wide"]) expect(brief((await store.getNoteByPath(`By ${key}`))!.id)).toEqual(waits);
+  });
+
+  test("a narrow key's one old row for `[[Hidden\\]]` and `[[Hidden\\|x]]` covers both, whoever writes, restores or imports next", async () => {
+    const seesAll = (id: string) => getNoteTags(db, id).some((t) => t === "mine" || t === "theirs");
+    setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesAll : null));
+    const wide = { linkVisible: seesAll, linkScope: "key-wide", ...own };
+    const h = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const old = await store.createNote("o", { path: "Old", tags: ["mine"], ...own });
+    const text = "[[Hidden\\]] [[Hidden\\|x]] [[Old]]";
+    // The old reader kept one row, `Hidden\\`, for both links.
+    const legacy = async (path: string, as: object) => {
+      const n = await store.createNote(text, { path, tags: ["mine"], ...as });
+      db.prepare("DELETE FROM links WHERE source_id = ? AND text_key = 'hidden'").run(n.id);
+      return n.id;
+    };
+    const hidden = (id: string) => links(id).find((r) => r.text_key === "hidden");
+    const waits = { state: "missing", target_id: null, scope: "key-a" };
+
+    const appended = await legacy("Appended", narrow);
+    await store.updateNote(appended, { append: " more", ...wide });
+    expect(hidden(appended)).toMatchObject(waits);
+    expect(links(appended).find((r) => r.text_key === "hidden\\")).toMatchObject(waits);
+
+    // The other way round, the link isn't given the wide key's view by a narrow one's edit.
+    const wides = await legacy("Wides", wide);
+    await store.updateNote(wides, { append: " more", ...narrow });
+    expect(hidden(wides)).toMatchObject(waits);
+
+    const saved = snapshotLinks(db, await legacy("Deleted", narrow));
+    const restored = await store.createNote(text, { path: "Restored", tags: ["mine"], ...own });
+    expect(hidden(restored.id)).toMatchObject({ target_id: h.id });
+    restoreSavedLinks(db, restored.id, saved);
+    expect(hidden(restored.id)).toMatchObject(waits);
+
+    const renamed = await legacy("Renamed", narrow);
+    await legacy("Exported", narrow);
+    const dir = mkdtempSync(join(tmpdir(), "link-rewrites-"));
+    try {
+      await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+      await store.updateNote(old.id, { path: "New", ...own });
+      await store.updateNote(renamed, { append: " more", ...wide });
+      expect(hidden(renamed)).toMatchObject(waits);
+      await importPortableVault(store, { inDir: dir, blowAway: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(hidden((await store.getNoteByPath("Exported"))!.id)).toMatchObject(waits);
+  });
+
+  test("a note's saved scopes go back without reading the note again for each", async () => {
+    const N = 3000;
+    const src = await store.createNote(Array.from({ length: N }, (_, i) => `[[X${i}\\|y]]`).join(" "), { path: "S", tags: ["mine"], ...narrow });
+    db.prepare("UPDATE links SET written = written || '\\', text_key = text_key || '\\' WHERE source_id = ?").run(src.id);
+    const saved = snapshotLinks(db, src.id);
+    const back = await store.createNote(await body(src.id), { path: "B", tags: ["mine"], ...own });
+    const entries = saved.map((s) => ({ via: "body" as const, relationship: s.relationship, words: s.written, scope: s.scope! }));
+    let reads = 0;
+    const query = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (/FROM links WHERE source_id = \?( AND via = \?)?$/.test(sql)) reads++;
+      return query(sql);
+    }) as typeof db.prepare;
+    const started = performance.now();
+    try {
+      // The same entries many times over: a file can hold any number of them.
+      restoreLinkScopes(db, back.id, await body(src.id), Array.from({ length: 5 }, () => entries).flat());
+      restoreSavedLinks(db, back.id, saved);
+    } finally {
+      db.prepare = query;
+    }
+    expect(reads).toBeLessThan(5);
+    expect(performance.now() - started).toBeLessThan(10_000);
+    expect(links(back.id).filter((r) => r.scope === "key-a").length).toBe(N);
   });
 
   test("an export of both readings comes back with the plain words' writer, a key or the owner", async () => {

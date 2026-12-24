@@ -7,7 +7,7 @@
 import type { Database } from "bun:sqlite";
 import { linkPipe } from "./markdown-ranges.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia } from "./link-schema.js";
-import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, seesNamed, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
+import { giveScope, parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, seesNamed, syncWikilinks, type LinkRow, type LinkWriter, type ParsedWikilink } from "./wikilinks.js";
 
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
@@ -104,8 +104,8 @@ export function resyncRewrittenBody(
 export function currentWords(db: Database, sourceId: string, via: LinkVia, written: string): string {
   const now = via === "body" ? newReading(written) : null;
   if (now === null) return written;
-  const key = linkTextKey(written);
-  return readRows(db, sourceId, "body").some((r) => r.text_key === key) ? written : now;
+  const has = db.prepare("SELECT 1 FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
+  return has.get(sourceId, WIKILINK_RELATIONSHIP, linkTextKey(written)) ? written : now;
 }
 
 /** `Target` for the words (or key) `Target\`, the old reading of `[[Target\|label]]` (`Target \` with a space); else null. */
@@ -114,9 +114,10 @@ export const newReading = (words: string): string | null => (words.endsWith("\\"
 /**
  * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words may be that link's, and then
  * its scope carries over to `Target`; or it is a `[[Target\]]`'s, whoever wrote that. It carries over when `before`, the
- * body it was kept for, has the first and not the second; when it is `writer`'s own; or when the writer sees everything
- * (`writer` null), which can only narrow. Otherwise the link is new words, the writer's: a key must not get a link that
- * binds in another key's view. A row with no scope never carries over, and none does where `Target` has a row.
+ * body it was kept for, has the first; when it is `writer`'s own; or when the writer sees everything (`writer` null),
+ * which can only narrow. Otherwise the link is new words, the writer's: a key must not get a link that binds in another
+ * key's view. Where `before` has both, the row was both's and either may be the writer's: it doesn't carry over if its
+ * key sees the record and the writer doesn't. A row with no scope never carries over, and none does where `Target` has a row.
  * `writer` is undefined for a rewrite, or a key with no name: only `before` counts.
  */
 export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before: string | undefined, writer: string | null | undefined): void {
@@ -128,22 +129,50 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
   const was = before === undefined || before === content ? links : parseWikilinks(before);
   const wasEscaped = before === undefined ? new Map<string, string>() : escapedTargets(was);
   const wasPlain = new Set(was.map((l) => linkTextKey(l.target)));
+  const widens = (scope: string, target: string) =>
+    !!writer && seesNamed(db, "body", target, scope) && !seesNamed(db, "body", target, writer);
   const moves: [string, string][] = [];
   for (const row of rows) {
     const from = row.text_key;
     const key = newReading(from);
     const target = key === null ? undefined : escaped.get(key);
     if (key === null || target === undefined || row.scope === null || keys.has(key)) continue;
-    if (writer !== null && row.scope !== writer && !(wasEscaped.has(key) && !wasPlain.has(from))) continue;
+    if (writer !== null && row.scope !== writer && !(wasEscaped.has(key) && !(wasPlain.has(from) && widens(row.scope, target)))) continue;
     moves.push([from, target]);
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target));
 }
 
-/** Whether `content` also links to a saved row's words `Target\` as plain `Target`, which then has a row of its own. */
-export function hasPlainReading(content: string, words: string): boolean {
-  const now = newReading(words);
-  return now !== null && parseWikilinks(content).some((l) => linkTextKey(l.target) === linkTextKey(now) && !readOtherwise(l));
+/**
+ * Give a record's links the scopes an export saved for them (`content` is the body they were saved with). An entry
+ * under the old reading, `Target\`, is `Target`'s now, unless `content` also has a plain `[[Target]]`: that one says
+ * whose link it is. A row has one key, so only the first entry for it counts.
+ */
+export function restoreLinkScopes(
+  db: Database,
+  sourceId: string,
+  content: string,
+  entries: readonly { via: "body" | "field"; relationship: string; words: string; scope: string }[],
+): void {
+  const byRow = new Map<string, (typeof entries)[number]>();
+  for (const e of entries) {
+    const row = `${e.via}\u0000${e.relationship}\u0000${linkTextKey(e.words)}`;
+    if (!byRow.has(row)) byRow.set(row, e);
+  }
+  const all = [...byRow.values()];
+  const body = new Set(all.filter((e) => e.via === "body").map((e) => linkTextKey(e.words)));
+  const links = [...body].some((key) => newReading(key) !== null) ? parseWikilinks(content) : [];
+  const plain = new Set(links.filter((l) => !readOtherwise(l)).map((l) => linkTextKey(l.target)));
+  const escaped = escapedTargets(links);
+  const given = new Map<string, string>();
+  for (const { via, relationship, words, scope } of all) {
+    const now = via === "body" ? newReading(words) : null;
+    if (now === null || plain.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope);
+    if (now === null) continue;
+    const key = linkTextKey(now);
+    // Beside a real `[[Target\]]` the two shared a row. The export doesn't say if they still did: the narrower view.
+    if (escaped.has(key) && !plain.has(key) && !body.has(key)) giveScope(db, given, sourceId, via, relationship, now, scope);
+  }
 }
 
 /** Written `[[Target\|label]]`, which used to be read as `Target\`. (`[[Target#part\|label]]` was read as `Target`.) */

@@ -104,8 +104,8 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
-import { currentWords, hasPlainReading } from "./link-rewrites.js";
-import { giveScope, isExternalUri, scopeView } from "./wikilinks.js";
+import { restoreLinkScopes } from "./link-rewrites.js";
+import { isExternalUri, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
 
 // ---------------------------------------------------------------------------
@@ -3867,12 +3867,7 @@ async function importVaultReplay(
   // (D1, D3: into the vault the export came from only), so one that waited for a record the key can't see waits again.
   if (!opts.dryRun && sameVault) {
     for (const [sourceId, portable] of seenNotes) {
-      const given = new Map<string, string>();
-      for (const l of portable.link_scopes ?? []) {
-        // Saved under the old reading of `[[X\|label]]` (`X\`) beside a plain `[[X]]`: the plain one says whose link it is.
-        if (currentWords(store.db, sourceId, l.via, l.words) !== l.words && hasPlainReading(portable.content, l.words)) continue;
-        giveScope(store.db, given, sourceId, l.via, l.relationship, l.words, l.scope);
-      }
+      if (portable.link_scopes) restoreLinkScopes(store.db, sourceId, portable.content, portable.link_scopes);
     }
   }
 
