@@ -6,8 +6,13 @@
  */
 
 /** What may stand before a fence on its line: indent, quote marks, list markers. */
-const FENCE_OPEN = /(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*(`{3,}(?!`)(?![^\n]*`)|~{3,})/y;
-const FENCE_CLOSE = /[ \t>]*(`{3,}|~{3,})[ \t\r]*(?=\n|$)/y;
+const FENCE_OPEN = /((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}(?!`)(?![^\n]*`)|~{3,})/y;
+const FENCE_CLOSE = /([ \t>]*)(`{3,}|~{3,})[ \t\r]*(?=\n|$)/y;
+/** How many quote marks a line's prefix holds, and how far it indents after the last one. */
+const place = (prefix: string) => ({
+  depth: prefix.split(">").length - 1,
+  indent: prefix.slice(prefix.lastIndexOf(">") + 1).replace(/\t/g, "    ").length,
+});
 
 /** The code spans and fenced blocks of `content`, in order, as `[start, end)` offsets. */
 export function codeRanges(content: string): [number, number][] {
@@ -18,21 +23,27 @@ export function codeRanges(content: string): [number, number][] {
     const e = content.indexOf("\n", i);
     return e === -1 ? n : e;
   };
-  // Shortest opening fence per mark that found no close: a later one as long won't either (keeps the scan linear).
-  const unclosed: Record<string, number> = { "`": Infinity, "~": Infinity };
+  // Opening fences that found no close: a later one that is as long and no deeper won't either (no second scan).
+  const unclosed: { mark: string; depth: number; indent: number }[] = [];
   // Lengths of 3 or more backticks with no later run of that length.
   const unmatched = new Set<number>();
 
   const fenceEnd = (at: number): number | null => {
     FENCE_OPEN.lastIndex = at;
-    const mark = FENCE_OPEN.exec(content)?.[1];
-    if (!mark || mark.length >= unclosed[mark[0]!]!) return null;
+    const open = FENCE_OPEN.exec(content);
+    if (!open) return null;
+    const mark = open[2]!;
+    const { depth, indent } = place(open[1]!);
+    if (unclosed.some((u) => mark.startsWith(u.mark) && u.depth === depth && indent <= u.indent)) return null;
     for (let line = lineEnd(at) + 1; line <= n; line = lineEnd(line) + 1) {
       FENCE_CLOSE.lastIndex = line;
-      const close = FENCE_CLOSE.exec(content)?.[1];
-      if (close && close[0] === mark[0] && close.length >= mark.length) return lineEnd(line);
+      const close = FENCE_CLOSE.exec(content);
+      if (!close || !close[2]!.startsWith(mark)) continue;
+      // A fence shown inside this one (quoted, or indented as code) doesn't close it.
+      const at = place(close[1]!);
+      if (at.depth === depth && at.indent <= indent + 3) return lineEnd(line);
     }
-    unclosed[mark[0]!] = mark.length;
+    unclosed.push({ mark, depth, indent });
     return null;
   };
   const runAt = (i: number) => {
@@ -43,6 +54,7 @@ export function codeRanges(content: string): [number, number][] {
 
   let i = 0;
   let lineStart = true;
+  let eol = -1; // the end of the line `i` is on, when `eol >= i`
   while (i < n) {
     if (lineStart) {
       lineStart = false;
@@ -61,7 +73,8 @@ export function codeRanges(content: string): [number, number][] {
       i += 2; // an escaped backtick opens nothing
     } else if (ch === "`") {
       const run = runAt(i);
-      const stop = run >= 3 ? n : lineEnd(i);
+      if (eol < i) eol = lineEnd(i);
+      const stop = run >= 3 ? n : eol;
       let close = unmatched.has(run) ? -1 : content.indexOf("`", i + run);
       while (close !== -1 && close < stop) {
         const len = runAt(close);
@@ -101,10 +114,17 @@ const OTHER_BLOCK = /^\s*(?:#{1,6}\s|[-*+]\s|\d{1,9}[.)]\s)/;
 
 /**
  * Whether an offset is in a table row: a line of a GFM table, or any line starting with `|` (a row on its way into a
- * table). `blanked` is the body with its code blanked, so a table shown in a code block is none.
+ * table). A table shown in a code block is none. Ask in order of offset: each answer goes on from the last.
  */
-export function tableRowTest(blanked: string): (offset: number) => boolean {
-  const lines = blanked.split("\n");
+export function tableRowTest(content: string): (offset: number) => boolean {
+  let read = "";
+  let last = 0;
+  for (const [start, end] of codeRanges(content)) {
+    // A block reads as a blank line; a span is still something in its cell.
+    read += content.slice(last, start) + (content.slice(start, end).includes("\n") ? " " : "x").repeat(end - start);
+    last = end;
+  }
+  const lines = (read + content.slice(last)).split("\n");
   const text = lines.map((l) => l.replace(/^[ \t>]+/, ""));
   const depth = lines.map((l) => /^[ \t>]*/.exec(l)![0].replace(/[ \t]/g, "").length); // of quote marks
   const rows = text.map((l) => l.startsWith("|"));
@@ -114,9 +134,10 @@ export function tableRowTest(blanked: string): (offset: number) => boolean {
     const quoted = depth[i];
     for (; i < lines.length && depth[i] === quoted && text[i]!.trim() !== "" && !OTHER_BLOCK.test(text[i]!); i++) rows[i] = true;
   }
+  let line = 0;
+  let end = lines[0]!.length;
   return (offset) => {
-    let line = 0;
-    for (let end = lines[0]!.length; end < offset; end += lines[line]!.length + 1) line++;
+    while (end < offset && line < lines.length - 1) end += lines[++line]!.length + 1;
     return rows[line] ?? false;
   };
 }

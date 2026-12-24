@@ -6,7 +6,7 @@ import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
 import { blankCode } from "./markdown-ranges.js";
-import { carryEscapedPipeRows } from "./link-rewrites.js";
+import { carryEscapedPipeRows, currentWords } from "./link-rewrites.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
@@ -503,7 +503,7 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const row = db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
-  ).get(sourceId, via, relationship, linkTextKey(words)) as LinkRow | null;
+  ).get(sourceId, via, relationship, linkTextKey(currentWords(db, sourceId, via, words))) as LinkRow | null;
   if (!row || row.state === "external") return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);
@@ -786,8 +786,8 @@ export function syncWikilinks(
     if (ext.embed) derived.embed = true;
     desired.set(`${WIKILINK_REL}\u0000${linkTextKey(ext.uri, true)}`, { relationship: WIKILINK_REL, written: ext.uri, external: true, derived });
   }
-  const writer = { visible, scope: visible ? scope ?? null : null };
   carryEscapedPipeRows(db, noteId, content);
+  const writer = { visible, scope: visible ? scope ?? null : null };
   const { added, removed, rows } = syncRows(db, noteId, "body", desired, writer, () => true);
   const unresolved: string[] = [];
   const ambiguous: AmbiguousWikilinkTarget[] = [];
@@ -1555,8 +1555,9 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
-  for (const s of saved) {
-    if (!s || typeof s.written !== "string" || !LINK_VIA_SET.has(s.via) || typeof s.relationship !== "string") continue;
+  for (const was of saved) {
+    if (!was || typeof was.written !== "string" || !LINK_VIA_SET.has(was.via) || typeof was.relationship !== "string") continue;
+    const s = { ...was, written: currentWords(db, sourceId, was.via as LinkVia, was.written) };
     const external = s.external === true;
     const key = linkTextKey(s.written, external);
     const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });

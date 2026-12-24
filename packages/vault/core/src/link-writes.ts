@@ -122,7 +122,7 @@ export function planLinkEdits(
     // Only plain `[[words]]` (or `[[words#part]]`) is pointed; a link that already says where it goes keeps it.
     const re = new RegExp(`(!?)\\[\\[(${escapeRe(words)})(#[^\\]|]*)?\\]\\]`, "gid");
     const before = body;
-    const inTableRow = tableRowTest(blankCode(body));
+    const inTableRow = tableRowTest(body);
     body = replaceLinks(body, re, (part, at) =>
       `${part(1)}[[${path ?? targetId}${part(3) ?? ""}${inTableRow(at) ? "\\|" : "|"}${part(2)}]]`);
     if (body === before) unpointed.push({ words, target: p.target, reason: "words_not_found" });

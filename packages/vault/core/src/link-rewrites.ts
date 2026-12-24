@@ -41,12 +41,21 @@ export function moveLinkRows(
     `INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
+  const wait = db.prepare(
+    `UPDATE links SET state = 'missing', target_id = NULL, was_id = NULL, bound_at = NULL
+      WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+  );
   for (const { to, row } of moving.values()) {
     const key = linkTextKey(to);
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
     const there = rows.get(key);
     if (there) {
-      if ((there.state === "bound" && (!names || there.target_id === names)) || (there.scope === null && row.scope !== null)) continue;
+      const right = !names || there.target_id === names;
+      if (there.state === "bound" && right) continue;
+      if (there.scope === null && row.scope !== null) {
+        if (!right) wait.run(sourceId, via, relationship, key);
+        continue;
+      }
       del.run(sourceId, via, relationship, key);
     }
     const was = row.target_id ?? row.was_id;
@@ -78,6 +87,13 @@ export function resyncRewrittenBody(
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target));
   syncWikilinks(db, sourceId, after, writer?.visible, writer?.scope);
+}
+
+/** The words a saved body link goes by now: one saved as `Target\` (below) is `Target`, unless its text still says so. */
+export function currentWords(db: Database, sourceId: string, via: LinkVia, written: string): string {
+  if (via !== "body" || !written.endsWith("\\")) return written;
+  const key = linkTextKey(written);
+  return readRows(db, sourceId, "body").some((r) => r.text_key === key) ? written : written.slice(0, -1);
 }
 
 /**

@@ -10,7 +10,7 @@ import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.ts";
 import { getNoteTags } from "./notes.ts";
 import { planLinkEdits, applyLinkRemovals, type LinkPointItem, type LinkRemoveItem } from "./link-writes.ts";
-import { parseExternalLinks, parseWikilinks, rewriteWikilinkTargets, setLinkScopeResolver, type LinkRow } from "./wikilinks.ts";
+import { parseExternalLinks, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets, setLinkScopeResolver, type LinkRow } from "./wikilinks.ts";
 
 const own = { skillAuthority: "owner" as const };
 let db: Database;
@@ -130,6 +130,28 @@ describe("a rename keeps each link's writer", () => {
     }
   });
 
+  test("a delete or an export from before the pipe was read keeps the key's scope when it comes back", async () => {
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const text = "| [[Hidden\\|x]] |";
+    const saved = { via: "body", relationship: "wikilink", written: "Hidden\\", target: null, metadata: {}, scope: "key-a" } as const;
+    const restored = await store.createNote(text, { path: "Restored", ...own });
+    restoreSavedLinks(db, restored.id, [saved]);
+    const imported = await store.createNote(text, { path: "Imported", ...own });
+    restoreLinkScope(db, imported.id, "body", "wikilink", "Hidden\\", "key-a");
+    for (const { id } of [restored, imported]) {
+      expect(brief(id)).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
+    }
+  });
+
+  test("the owner's own [[New]], bound by title to another record, follows the renamed one", async () => {
+    await store.createNote("# New", { path: "Y", tags: ["mine"], ...own });
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...narrow });
+    await store.updateNote(src.id, { content: "[[Old]] [[New]]", ...own });
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: null }]);
+  });
+
   test("a rename that only changes the case keeps the row, under the words as written now", async () => {
     const target = await store.createNote("t", { path: "old", tags: ["mine"], ...own });
     const src = await store.createNote("[[old]]", { path: "Src", tags: ["mine"], ...narrow });
@@ -223,6 +245,7 @@ describe("links.point", () => {
   test.each([
     ["a table with no outer pipes", "a | b\n--- | ---\n[[foo bar]] | baz", true],
     ["its header", "[[foo bar]] | b\n:-- | --:\nx | y", true],
+    ["a row after one that is only code", "a | b\n--- | ---\n`x`\n[[foo bar]] | c", true],
     ["a lone row", "| [[foo bar]] | baz |", true],
     ["a table in a quote", "> | a | b |\n> |---|---|\n> | [[foo bar]] | baz |", true],
     ["plain text", "see [[foo bar]] here", false],
@@ -263,6 +286,8 @@ describe("links.remove leaves code alone", () => {
     ["a backtick fence", "```md\n[[Target]]\n```"],
     ["a longer fence holding a shorter one", "````\n```\n[[Target]]\n```\n[[Target]]\n````"],
     ["a tilde fence", "~~~\n[[Target|x]]\n~~~"],
+    ["a fence showing a quoted fence", "```\n> ```\n[[Target]]\n> ```\n```"],
+    ["a fence showing an indented one", "```\n    ```\n[[Target]]\n```"],
     ["a fence in a list", "- a\n  ```\n  [[Target]]\n  ```"],
     ["a fence in a quote", "> ~~~\n> ![[Target]]\n> ~~~"],
   ])("%s", async (_name, code) => {
@@ -297,9 +322,12 @@ test("the link parser, the external-link parser and the rename rewrite skip the 
   expect(rewriteWikilinkTargets(text, () => "New")).toBe(text.replace("[[Out]]", "[[New]]"));
 });
 
-test("a long run of unclosed fences and backticks is read in linear time", () => {
-  const text = "```a\n~~~~\n".repeat(20_000) + "` `` ``` [[X]]";
+test("long bodies are read in linear time: unclosed fences, many spans on one line, many matches", async () => {
+  const src = await store.createNote("", { path: "Long", ...own });
+  await store.createNote("t", { path: "Target", ...own });
   const t0 = performance.now();
-  parseWikilinks(text);
-  expect(performance.now() - t0).toBeLessThan(2_000);
+  parseWikilinks("```a\n~~~~\n".repeat(20_000) + "` `` ``` [[X]]");
+  parseWikilinks("`a` ".repeat(200_000));
+  planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "[[w]] | b\n".repeat(50_000));
+  expect(performance.now() - t0).toBeLessThan(6_000);
 });
