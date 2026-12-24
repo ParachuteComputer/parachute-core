@@ -39,6 +39,11 @@ export function splitWikilinkAlias(inner: string): { before: string; display?: s
   return { before: inner.slice(0, end), display: inner.slice(pipe + 1) };
 }
 
+/** The words of a saved body link (a delete version, an export) from before a table's `\|` was read as a pipe. */
+function savedWords(via: LinkVia, written: string): string {
+  return via === "body" ? written.replace(/\s*\\$/, "") : written;
+}
+
 /**
  * Parse all [[wikilinks]] from markdown content.
  *
@@ -511,7 +516,7 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const row = db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
-  ).get(sourceId, via, relationship, linkTextKey(words)) as LinkRow | null;
+  ).get(sourceId, via, relationship, linkTextKey(savedWords(via, words))) as LinkRow | null;
   if (!row || row.state === "external") return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);
@@ -1562,8 +1567,9 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
-  for (const s of saved) {
-    if (!s || typeof s.written !== "string" || !LINK_VIA_SET.has(s.via) || typeof s.relationship !== "string") continue;
+  for (const entry of saved) {
+    if (!entry || typeof entry.written !== "string" || !LINK_VIA_SET.has(entry.via) || typeof entry.relationship !== "string") continue;
+    const s = entry.external === true ? entry : { ...entry, written: savedWords(entry.via, entry.written) };
     const external = s.external === true;
     const key = linkTextKey(s.written, external);
     const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });

@@ -9,7 +9,10 @@ import { SqliteStore } from "./store.js";
 import { expandContent } from "./expand.js";
 import { planLinkEdits } from "./link-writes.js";
 import { getLinks } from "./links.js";
-import { getContentWikilinkWarnings, getUnresolvedLinksForNote, parseWikilinks, rewriteWikilinkTargets } from "./wikilinks.js";
+import {
+  getContentWikilinkWarnings, getUnresolvedLinksForNote, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets,
+  setLinkScopeResolver, snapshotLinks, syncWikilinks,
+} from "./wikilinks.js";
 
 let store: SqliteStore;
 let db: Database;
@@ -81,6 +84,29 @@ describe("the vault's link records", () => {
   });
 });
 
+describe("links saved before the backslash was dropped", () => {
+  test("a record deleted then and restored now has one link, bound", async () => {
+    const tools = await create("Garden/Tools", "tools");
+    const plan = await create("Plan", table("[[Garden/Tools \\| Spade]]"));
+    // As the earlier version recorded it.
+    db.prepare("UPDATE links SET written = ?, text_key = ?, state = 'missing', target_id = NULL, bound_at = NULL WHERE source_id = ?")
+      .run("Garden/Tools \\", "garden/tools \\", plan.id);
+    const saved = snapshotLinks(db, plan.id);
+    syncWikilinks(db, plan.id, plan.content);
+    restoreSavedLinks(db, plan.id, saved);
+    expect(db.prepare("SELECT written, state, target_id FROM links WHERE source_id = ?").all(plan.id))
+      .toEqual([{ written: "Garden/Tools", state: "bound", target_id: tools.id }]);
+  });
+
+  test("an old export's scope lands on the link: it stays out of what its key can't see", async () => {
+    await create("Garden/Tools", "tools");
+    const plan = await create("Plan", table("[[Garden/Tools\\|Spade]]"));
+    setLinkScopeResolver(db, () => () => false);
+    restoreLinkScope(db, plan.id, "body", "wikilink", "Garden/Tools\\", "narrow");
+    expect(db.prepare("SELECT state, scope FROM links WHERE source_id = ?").all(plan.id)).toEqual([{ state: "missing", scope: "narrow" }]);
+  });
+});
+
 describe("the other readers of the same brackets", () => {
   test("links.remove takes the brackets out and leaves the words", async () => {
     await create("Garden/Tools", "tools");
@@ -90,6 +116,13 @@ describe("the other readers of the same brackets", () => {
       const edits = planLinkEdits(db, plan, { remove: [{ target: "Garden/Tools" }] }, text);
       expect(edits.content).toBe(table("Spade"));
     }
+  });
+
+  test("renaming a tag follows into a table link to its page", async () => {
+    await store.createNote("x", { path: "T", tags: ["task"], skillAuthority: "admin" } as never);
+    const plan = await create("Plan", table("[[_tags/task\\|Tasks]] [[_tags/task \\| Tasks]] [[_tags/tasks\\|Other]]"));
+    await store.renameTag("task", "todo");
+    expect(await contentOf(plan.id)).toBe(table("[[_tags/todo\\|Tasks]] [[_tags/todo \\| Tasks]] [[_tags/tasks\\|Other]]"));
   });
 
   test("expand_links finds the record", async () => {

@@ -3833,9 +3833,9 @@ function rewriteNoteBody(content: string, renames: { from: string; to: string }[
       "g",
     );
     out = out.replace(tagRe, `$1#${to}`);
-    // `[[_tags/oldname]]` and `[[_tags/oldname#...]]` wikilink targets.
+    // `[[_tags/oldname]]`, `[[_tags/oldname#...]]` and `[[_tags/oldname|...]]` (or `\|`, as in a table) wikilink targets.
     const wikiRe = new RegExp(
-      `\\[\\[_tags/${escapeRegex(from)}(?=[\\]|#])`,
+      `\\[\\[_tags/${escapeRegex(from)}(?=[\\]|#]|[ \\t]*\\\\?\\|)`,
       "g",
     );
     out = out.replace(wikiRe, `[[_tags/${to}`);
