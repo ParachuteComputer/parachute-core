@@ -362,6 +362,30 @@ describe("links.point", () => {
     expect(links(theirs.id).filter((r) => r.target_id === hidden.id).map((r) => [r.written, r.scope])).toEqual([["Hidden.md", null]]);
   });
 
+  test("a pointed link never takes another writer's row: one being removed, one still waiting, one under the old reading", async () => {
+    const asKey = async (id: string, text: string, edits: Parameters<typeof planLinkEdits>[2]) => {
+      const plan = planLinkEdits(db, { id }, edits, text, sees, "key-a");
+      await store.updateNote(id, { content: plan.content!, ...narrow });
+      applyLinkRemovals(db, plan.rows);
+      return links(id);
+    };
+    const t = await store.createNote("t", { path: "T", tags: ["mine"], ...own });
+    const removed = await store.createNote("[[T]] and [[w]]", { ...own });
+    const after = await asKey(removed.id, "[[T]] and [[w]]", { remove: [{ target: "T" }], point: [{ words: "w", target: "T" }] });
+    expect(after.map((r) => [r.target_id, r.scope])).toEqual([[t.id, "key-a"]]);
+
+    const e = await store.createNote("e", { path: "E", tags: ["mine"], ...own });
+    await store.createNote("x", { path: "E", extension: "csv", tags: ["theirs"], ...own });
+    const waiting = await store.createNote("[[E]] [[w]]", { ...own });
+    expect((await asKey(waiting.id, "[[E]] [[w]]", { point: [{ words: "w", target: "E" }] })).filter((r) => r.target_id === e.id)).toMatchObject([{ written: "E.md", scope: "key-a" }]);
+
+    const hidden = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const legacy = await store.createNote("| [[Hidden\\|x]] | [[w]] |", { tags: ["mine"], ...narrow });
+    db.prepare("UPDATE links SET written = 'Hidden\\', text_key = 'hidden\\' WHERE source_id = ? AND text_key = 'hidden'").run(legacy.id);
+    await edit(legacy.id, { point: [{ words: "w", target: "Hidden" }] });
+    expect(links(legacy.id).filter((r) => r.target_id === hidden.id)).toMatchObject([{ written: "Hidden.md", scope: null }]);
+  });
+
   test("removing and pointing at one record in one write leaves the pointed link its row", async () => {
     const src = await store.createNote("[[Things/Target]] and [[w]]", { ...own });
     await edit(src.id, { remove: [{ target: "Things/Target" }], point: [{ words: "w", target: "Things/Target" }] });

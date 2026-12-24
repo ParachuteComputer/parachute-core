@@ -100,17 +100,29 @@ function unbracket(content: string, words: string): string {
  * The words that name record `id` in a link the writer makes: its path, its path with its extension (two records may
  * share a path), or its title when it has no path. Null when none of them both reads back whole and finds the record.
  * A path is any text its writer chose: one holding `]]`, `|`, `#` or a backtick would end the link, the cell or the
- * name early, and could write another link. Words the body (`rows`) already has a link by are no use when that link
- * goes to another record, or is a key's that may not see this one: the new link would share its row.
+ * name early, and could write another link. Words the body already has a link by are no use when that link
+ * goes to another record, or is another writer's and doesn't go to this one or is being removed (`gone`): the new link
+ * would share its row, and so its scope.
  */
-function linkNameOf(db: Database, id: string, rows: LinkRow[], visible?: (noteId: string) => boolean, writerScope?: string | null): string | null {
+function linkNameOf(
+  db: Database,
+  id: string,
+  body: LinkRow[],
+  gone: LinkRow[],
+  visible?: (noteId: string) => boolean,
+  writerScope: string | null = null,
+): string | null {
   const note = db.prepare("SELECT path, extension, content FROM notes WHERE id = ?").get(id) as { path: string | null; extension: string | null; content: string | null } | null;
   if (!note) return null;
   const names = note.path ? [note.path, `${note.path}.${note.extension || "md"}`] : [extractH1Title(note.content ?? "")];
   return names.find((name) => {
     if (!name || name.includes("`")) return false;
-    const has = rows.find((r) => r.via === "body" && r.text_key === linkTextKey(name));
-    if (has && has.target_id !== id && (has.state === "bound" || (has.scope !== null && has.scope !== writerScope))) return false;
+    const key = linkTextKey(name);
+    const has = body.find((r) => r.text_key === key);
+    if (has && has.state === "bound" && has.target_id !== id) return false;
+    if (has && has.scope !== writerScope && (has.target_id !== id || gone.includes(has))) return false;
+    // A row under the old reading of `[[name\|x]]` carries over with its scope (link-rewrites.ts).
+    if (body.some((r) => r.text_key === `${key}\\` && r.scope !== null && r.scope !== writerScope)) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
@@ -170,7 +182,7 @@ export function planLinkEdits(
       unpointed.push({ words, target: p.target, reason: "target_not_found" });
       continue;
     }
-    const name = linkNameOf(db, targetId, rows, visible, writerScope);
+    const name = linkNameOf(db, targetId, rows.filter((r) => r.via === "body"), gone, visible, writerScope ?? null);
     if (name === null) {
       unpointed.push({ words, target: p.target, reason: "target_not_writable" });
       continue;
