@@ -300,11 +300,18 @@ export function tagDeniedByPrivateTags(tag: string, allowed: Set<string> | null)
   return !(allowed.has(tag) || allowed.scopedRoots.some((s) => under(tag, s)));
 }
 
+/** Does the scope reach notes by this tag: in the allowlist, or under one of its roots by name? */
+const tagReachedByScope = (tag: string, allowed: TagScopeSet): boolean => allowed.has(tag) || allowed.scopedRoots.includes(tag.split("/")[0]!);
+/** A note with these tags is one the scope can't read ({@link noteWithinTagScope}). */
+const tagsHiddenFromScope = (tags: string[], allowed: TagScopeSet): boolean =>
+  tags.some((t) => tagDeniedByPrivateTags(t, allowed)) || !tags.some((t) => tagReachedByScope(t, allowed));
+
 /**
  * Scoped `list-tags` counts under private tags (vault#766). Core's counts are
  * vault-wide; once a private tag hides a co-tagged note, an in-scope tag's
  * `count` / `expanded_count` would still include it and leak its existence.
- * Subtract the notes the caller can't see. No-op when nothing is private.
+ * Subtract the notes the caller can't see. So with a subtype outside the scope, under a type the scope reaches only by
+ * its name (`broth` under `recipe/soup`, for `recipe`). No-op when nothing is private and every subtype is in scope.
  */
 export async function scrubTagCountsForPrivateTags<T extends { name: string; count: number; expanded_count?: number }>(
   store: Store,
@@ -312,7 +319,10 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
   allowed: Set<string> | null,
 ): Promise<T[]> {
   if (!(allowed instanceof TagScopeSet)) return tags;
-  if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) return tags;
+  if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) {
+    const under = await store.expandTagsWithDescendants(tags.map((t) => t.name));
+    if ([...under].every((t) => tagReachedByScope(t, allowed))) return tags;
+  }
   const rows = store.db.prepare("SELECT note_id, name AS tag_name FROM record_names").all() as { note_id: string; tag_name: string }[];
   const byNote = new Map<string, string[]>();
   for (const r of rows) {
@@ -320,7 +330,7 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
     if (l) l.push(r.tag_name);
     else byNote.set(r.note_id, [r.tag_name]);
   }
-  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => tagDeniedByPrivateTags(t, allowed)));
+  const hidden = [...byNote.values()].filter((ts) => tagsHiddenFromScope(ts, allowed));
   if (hidden.length === 0) return tags;
   const out: T[] = [];
   for (const t of tags) {
@@ -967,7 +977,7 @@ export function scopedCountFilterWithSkillsPin(
 
 /**
  * Subtract hidden skill notes from `list-tags` counts when `skillsPin` withholds skills. Runs after
- * {@link scrubTagCountsForPrivateTags}, so a note that one already took off (it carries a private tag) is not taken off twice.
+ * {@link scrubTagCountsForPrivateTags}, so a note that one already took off is not taken off twice.
  */
 export async function scrubTagCountsForHiddenSkills<T extends { name: string; count: number; expanded_count?: number }>(
   store: Store,
@@ -989,8 +999,7 @@ export async function scrubTagCountsForHiddenSkills<T extends { name: string; co
     if (l) l.push(r.tag_name);
     else byNote.set(r.note_id, [r.tag_name]);
   }
-  const privatelyHidden = (ts: string[]) => allowed instanceof TagScopeSet && ts.some((t) => tagDeniedByPrivateTags(t, allowed));
-  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => skillSet.has(t)) && !privatelyHidden(ts));
+  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => skillSet.has(t)) && !(allowed instanceof TagScopeSet && tagsHiddenFromScope(ts, allowed)));
   if (hidden.length === 0) return tags;
   const out: T[] = [];
   for (const t of tags) {

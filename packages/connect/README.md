@@ -177,7 +177,8 @@ await ensure(session, declaration, async (plan, found) => {
 });
 ```
 
-Without a `person` in the vault the hint means nothing. Once the type is there it is the person's: `parent` isn't
+The other choice can leave out other fields: `left_out` of the plan for that `setup` says which, so read it before the
+person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's: `parent` isn't
 reported, and no parent is ever changed. If a key or an app reaches `person`, only admin may put a type under it
 (`needs-admin`): offer `standalone`.
 

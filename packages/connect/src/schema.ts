@@ -214,11 +214,14 @@ const WORDS: Record<string, string> = { string: "text", integer: "whole number",
 const words = (f: VaultField): string =>
   (isMany(f) ? "list of " : "") + (WORDS[f.type ?? "json"] ?? f.type) + (f.enum?.length ? `, one of: ${f.enum.join(", ")}` : "") + (f.strict ? ", strict" : "") + (f.unique ? ", unique" : "") + (f.default != null ? `, default ${typeof f.default === "string" ? f.default : JSON.stringify(f.default)}` : "");
 
+/** Its own, so a field may be called `constructor`. */
+const its = <T>(of: Record<string, T> | null | undefined, k: string): T | undefined => (of && Object.hasOwn(of, k) ? of[k] : undefined);
+
 function compare(fields: Fields, vault: Record<string, VaultField>, records: { fields?: Record<string, unknown> }[]): FieldFinding[] {
   const out: FieldFinding[] = [];
   for (const field in { ...fields, ...vault }) {
     const a = fields[field];
-    const v = vault[field];
+    const v = its(vault, field)!;
     let kind: FieldFinding["kind"] = "needed";
     let odd = 0;
     if (a) {
@@ -274,7 +277,7 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
     if (canChangeTypes !== false && found.length)
       for (const o of await (all ??= call(s, "GET", "/api/types?include_schema=true&include_hidden=true")))
         for (const f of found) {
-          const v = o.fields?.[f.field];
+          const v = its(o.fields, f.field);
           if (v && !f.clash && o.name !== type && o.origin !== "builtin" && (v.type !== fields[f.field]!.type || v.indexed)) f.clash = { type: o.name, vault: words(v) + (v.indexed ? ", indexed" : "") };
         }
     return found.filter((f) => f.clash);
@@ -340,7 +343,7 @@ function part(s: Step, keep: (field: string) => unknown): Step[] {
 export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; setup?: Record<string, Setup> }): Plan {
   const left_out: Plan["left_out"] = [];
   /** What the steps so far say each field is: the vault has none of it yet, and would refuse the later type whole. */
-  const told: Record<string, { type: string; as: FieldSpec }> = {};
+  const told: Record<string, { type: string; as: FieldSpec }> = Object.create(null);
   const steps = wanted(d).flatMap(({ type, fields, description, optional, own }, i): Step[] => {
     const t = r.types[i];
     const missing = t?.state === "missing";
@@ -378,7 +381,7 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
   let sent = false;
   for (const step of p.steps) {
     const { type, fields, parent_names } = step as Step & { parent_names?: string[] };
-    const clash = (now: Record<string, VaultField> | null, lacking: boolean) => Object.keys(fields).some((k) => (now?.[k] ? !alike(now[k], fields[k]!) : lacking));
+    const clash = (now: Record<string, VaultField> | null, lacking: boolean) => Object.keys(fields).some((k) => (its(now, k) ? !alike(now![k]!, fields[k]!) : lacking));
     try {
       const before = await look(s, type);
       const parents = await Promise.all((parent_names ?? []).map((p) => look(s, p)));

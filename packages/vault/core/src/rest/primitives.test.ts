@@ -11,6 +11,7 @@ import {
   MAX_JSON_BODY_BYTES,
   expandTokenTagScope,
   expandTokenTagScopeNow,
+  scrubTagCountsForPrivateTags,
   jsonWithWarnings,
   noteWithinTagScope,
   parseJsonBody,
@@ -73,6 +74,19 @@ describe("core/src/rest/scope.ts host callback", () => {
     }
     const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
     expect([...(await expandTokenTagScope(store, ["recipe"], host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
+  });
+
+  test("a count leaves out records of a subtype the key can't reach", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("recipe/soup", { kind: "type" });
+    await store.upsertTagRecord("broth", { kind: "type", parent_names: ["recipe/soup"] });
+    await store.createNote("a", { tags: ["recipe/soup"] });
+    await store.createNote("b", { tags: ["broth"] });
+    await store.createNote("c", { tags: ["broth", "recipe/stew"] }); // reached by its other name
+    const allowed = await expandTokenTagScope(store, ["recipe"], { vaultName: "demo", privateTags: () => ({ state: "none" }) });
+    const listed = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
+    expect(listed).toMatchObject([{ count: 1, expanded_count: 3 }]);
+    expect(await scrubTagCountsForPrivateTags(store, listed, allowed)).toMatchObject([{ count: 1, expanded_count: 2 }]);
   });
 
   test("state: invalid fails closed for both async and sync expansion", async () => {

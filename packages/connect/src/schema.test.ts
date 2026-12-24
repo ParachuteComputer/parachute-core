@@ -411,6 +411,13 @@ describe("a field name another type has for something else", () => {
     expect(Object.keys(v.types.company!.fields!)).toEqual(["name"]);
   });
 
+  test("a field may be called what every object has", async () => {
+    const v = vault(person({}));
+    const c = uses(JSON.parse('{"constructor":{"type":"string"},"toString":{"type":"string"}}'), { type: "building" });
+    const p = plan(await inspect(v.session, c), c);
+    expect([Object.keys(p.steps[0]!.fields), p.left_out]).toEqual([["constructor", "toString"], []]);
+  });
+
   test("a type that is there gets the others; what it already lists isn't looked for", async () => {
     const v = vault({ types: { ...company, contact: { fields: { email: { type: "string", indexed: true } } } } });
     const p = plan(await inspect(v.session, d), d, { describeFields: true });
