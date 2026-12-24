@@ -722,7 +722,6 @@ async function handleNotesInner(
   const url = new URL(req.url);
   const method = req.method;
   const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(writeCtx.maySkills);
-  const mayNameType = (t: string) => tagScope.raw === null || tagVisibleInScope(t, tagScope.allowed, tagScope.raw);
 
   if (subpath === "/delete" && method === "POST") return deleteBatch(req, url, ctx, scopeVisible);
 
@@ -867,7 +866,7 @@ async function handleNotesInner(
             visible: buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
           });
           // `scan` (0.9.2): a metadata operator or date_filter on a field that isn't indexed.
-          const semanticWarnings: QueryWarning[] = [...(parsed.limitWarnings ?? []), ...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter }), ...meaningWarnings(db, semanticResult, parsed.queryOpts ?? {}, mayNameType)];
+          const semanticWarnings: QueryWarning[] = [...(parsed.limitWarnings ?? []), ...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter }), ...meaningWarnings(db, semanticResult, parsed.queryOpts ?? {})];
           let filtered = filterNotesByVisibility(db, semanticResult.notes, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
           // Apply the same scoped presence filters as the structured list.
           filtered = narrowByVisibleAmbiguity(
@@ -1067,7 +1066,7 @@ async function handleNotesInner(
               if (h.meaning === "unavailable") {
                 searchWarnings.push({ code: "semantic_unavailable", message: `hybrid search ranked by keyword only: ${h.meaningReason ?? "no embedding provider"}` });
               } else {
-                searchWarnings.push(...meaningWarnings(db, h, searchOpts, mayNameType));
+                searchWarnings.push(...meaningWarnings(db, h, searchOpts));
               }
             } else {
               rawResults = await store.searchNotes(search, searchOpts);

@@ -184,7 +184,8 @@ export const QUERY_HINTS: readonly string[] = [
  *   - `indexed_fields`: one entry per row in the `indexed_fields` table.
  *     The user-facing `type` is drawn from the first declarer's spec —
  *     declarers must agree on type (enforced at write time) so picking the
- *     first is unambiguous. `tags` lists every declarer, sorted.
+ *     first is unambiguous. `tags` lists every declarer, sorted. With `brief`,
+ *     types the person hides aren't among them, nor a field only they have.
  *
  *   - `stats`: included when `opts.includeStats === true`. Uses the
  *     existing `getVaultStats` shape unchanged — camelCase keys, full
@@ -851,7 +852,7 @@ function renderBrief(args: BriefArgs, fit: number, hidden: string | null = null)
       const moreFields = projection.indexed_fields.length - shownFields.length;
       if (moreFields > 0) lines.push(`  - and ${moreFields} more (vault-info lists them all)`);
     }
-  } else {
+  } else if (!projection.brief?.hidden.length) { // a hidden type's own were left out: "none" could be untrue
     lines.push(w(`- No indexed metadata fields.`));
   }
 

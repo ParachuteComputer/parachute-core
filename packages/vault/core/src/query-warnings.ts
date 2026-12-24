@@ -494,21 +494,20 @@ function embeddingsPendingWarning(pending: number, totalCandidates: number): Que
 /**
  * What a search by meaning (or a hybrid one's meaning arm) says about the records it couldn't rank: those still waiting
  * for their vectors, and those that get none because the person hides their type. An empty page would read as "nothing
- * like that is here". Both counts are over the records the caller can see. A type is named only when the caller named it and
- * `mayName` admits it: that a type outside a scoped caller's tags is hidden (so, that it exists) isn't the caller's to learn.
+ * like that is here". Both counts are over the records the caller can see. A type is named only when the caller named it; a
+ * scoped caller's out-of-scope names were rewritten before this (rest/scope.ts `scopeQueryTags`, mcp-scope.ts).
  */
 export function meaningWarnings(
   db: Database,
   result: { pendingCount: number; totalCandidates: number; hiddenWithoutVectors: number },
   asked: { types?: string[]; tags?: string[] },
-  mayName: (type: string) => boolean = () => true,
 ): QueryWarning[] {
   const out: QueryWarning[] = [];
   if (result.pendingCount > 0) out.push(embeddingsPendingWarning(result.pendingCount, result.totalCandidates));
   const n = result.hiddenWithoutVectors;
   if (n > 0) {
     const hidden = personHiddenTypeNames(db);
-    const types = [...new Set([...(asked.types ?? []), ...(asked.tags ?? [])].map(stripTagHash))].filter((t) => hidden.has(t) && mayName(t));
+    const types = [...new Set([...(asked.types ?? []), ...(asked.tags ?? [])].map(stripTagHash))].filter((t) => hidden.has(t));
     out.push({
       code: "hidden_type_no_vectors",
       message:

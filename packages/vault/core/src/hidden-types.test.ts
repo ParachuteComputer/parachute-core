@@ -155,8 +155,10 @@ describe("the brief and hidden types", () => {
     expect(brief(buildVaultProjection(db, { brief: true }))).not.toContain("Hidden:");
     await create("t", "AI Chats/1", ["ai-chat"]);
     db.prepare("DELETE FROM notes WHERE path = 'Notes/1'").run();
+    await store.upsertTagRecord("ai-chat", { fields: { sent: { type: "string", indexed: true } } });
     const md = brief(buildVaultProjection(db, { brief: true }));
     expect(line(md, "- Kept here:")).toBeUndefined();
+    expect(md).not.toContain("No indexed metadata fields");
     expect(line(md, "- Hidden:")).toBe("- Hidden: ai-chat (1), ask by type.");
   });
 
@@ -180,7 +182,7 @@ describe("the brief and hidden types", () => {
     const names = Array.from({ length: 12 }, (_, i) => `kind-${i}`);
     const projection = {
       tags: names.map((name) => ({ name, description: "x", parents: [], effective_parents: [], fields: null, effective_fields: {}, relationships: null })),
-      indexed_fields: [],
+      indexed_fields: [{ name: "due", type: "date", tags: ["kind-0"] }],
       query_hints: [],
       map: { total_notes: 9, tags: names.map((name) => ({ name, count: 9, kind: "type" as const })), path_buckets: [], unfiled_notes: 0 },
     } as VaultProjection;

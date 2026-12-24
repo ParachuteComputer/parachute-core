@@ -18,6 +18,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ### Fixed
 - MCP `query-records {semantic: true}` ignored `type`, `exclude_type` and hidden types.
+- REST: a tag-scoped key's `?type=` or `?exclude_type=` naming a type outside its tags now answers as one that doesn't exist, as on MCP.
+  A record it sees that also had that type came back, which confirmed the name.
 
 ### Added
 - `POST /api/records/delete` (`{ids, erase_history?, if_skills_rev?}`, at most 500) and `POST /api/vault/tidy` (docs/HTTP_API.md, "Deleting and

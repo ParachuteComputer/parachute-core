@@ -1,8 +1,8 @@
 // Batch delete over REST, and the tidy that makes an erase reach the file.
 //
 // An AI export brought in and taken out again left its text in vault.db 102 times over, though every record and version
-// was gone: SQLite keeps a deleted row's bytes in free pages, and the search index keeps its words until its segments
-// are merged. The contracts (suites/v093/batch-erase.test.ts) see the routes over HTTP; this reads the file's bytes
+// was gone: SQLite keeps a deleted row's bytes in free pages, and the search index keeps its words beside a delete
+// marker. The contracts (suites/v093/batch-erase.test.ts) see the routes over HTTP; this reads the file's bytes
 // and stands in the way of a tidy (an open transaction, another reader, a full disk), which they can't.
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";

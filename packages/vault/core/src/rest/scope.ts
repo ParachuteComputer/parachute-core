@@ -685,7 +685,7 @@ export const OUT_OF_SCOPE_QUERY_TAG = "\u0000out-of-scope";
  * for queries whose tags are all in scope — the input object is returned by
  * reference in both cases.
  */
-export function scopeQueryTags<T extends { tags?: string[]; excludeTags?: string[] }>(
+export function scopeQueryTags<T extends { tags?: string[]; excludeTags?: string[]; types?: string[]; excludeTypes?: string[] }>(
   opts: T,
   allowed: Set<string> | null,
   rawRoots: string[] | null,
@@ -693,10 +693,15 @@ export function scopeQueryTags<T extends { tags?: string[]; excludeTags?: string
   if (rawRoots === null || !opts) return opts;
   const tags = scopeQueryTagList(opts.tags, allowed, rawRoots);
   const excludeTags = scopeQueryTagList(opts.excludeTags, allowed, rawRoots);
-  if (tags === opts.tags && excludeTags === opts.excludeTags) return opts;
+  // A type is a name a scope admits or not, as a tag is, and answered the same guess: `?type=diary`.
+  const types = scopeQueryTagList(opts.types, allowed, rawRoots);
+  const excludeTypes = scopeQueryTagList(opts.excludeTypes, allowed, rawRoots);
+  if (tags === opts.tags && excludeTags === opts.excludeTags && types === opts.types && excludeTypes === opts.excludeTypes) return opts;
   const next: T = { ...opts };
   if (tags !== opts.tags) next.tags = tags;
   if (excludeTags !== opts.excludeTags) next.excludeTags = excludeTags;
+  if (types !== opts.types) next.types = types;
+  if (excludeTypes !== opts.excludeTypes) next.excludeTypes = excludeTypes;
   return next;
 }
 
