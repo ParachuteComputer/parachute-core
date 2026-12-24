@@ -76,6 +76,60 @@ describe("a rename keeps each link's writer", () => {
     ]);
   });
 
+  test("a moved record whose old name still finds it: the field's row moves all the same, and links.remove takes the value", async () => {
+    await store.upsertTagRecord("task", { fields: { refs: { type: "reference", many: true } as any } });
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("", { path: "Src", tags: ["mine", "task"], metadata: { refs: ["Old"] }, ...narrow });
+    await store.updateNote(target.id, { path: "Archive/Old", ...own });
+    expect(brief(src.id)).toEqual([{ words: "Archive/Old", state: "bound", target: target.id, scope: "key-a" }]);
+    const plan = planLinkEdits(db, { id: src.id }, { remove: [{ target: "Archive/Old" }] }, "");
+    expect(plan.editMetadata({ refs: ["Archive/Old"] })).toEqual({ refs: [] });
+  });
+
+  test("a new path that isn't read as a link takes no other link's writer away", async () => {
+    await store.createNote("t", { path: "Team/Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]] and [[Team/Old]]", { path: "Src", tags: ["mine"], ...narrow });
+    await store.updateNote((await store.getNoteByPath("Team/Old"))!.id, { path: "[2024]/New", ...own });
+    expect(await body(src.id)).toBe("[[New]] and [[[2024]/New]]");
+    expect(links(src.id).find((r) => r.text_key === "new")).toMatchObject({ state: "bound", scope: "key-a" });
+  });
+
+  test("words that came to name the renamed record point at it, not at the one they were bound to before", async () => {
+    await store.createNote("# Old", { path: "X", tags: ["mine"], ...own });
+    const target = await store.createNote("t", { path: "Draft", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]] [[Draft]]", { path: "Src", tags: ["mine"], ...narrow });
+    await store.updateNote(target.id, { path: "Old", ...own });
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect(await body(src.id)).toBe("[[New]] [[New]]");
+    expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: "key-a" }]);
+    // In the renamed record's own body they come to name itself: no link, and none to X.
+    const self = await store.createNote("[[Old]]", { path: "Draft", tags: ["mine"], ...narrow });
+    expect(links(self.id).map((r) => r.state)).toEqual(["bound"]);
+    await store.updateNote(self.id, { path: "Old", ...own });
+    await store.updateNote(self.id, { path: "New2", ...own });
+    expect(await body(self.id)).toBe("[[New2]]");
+    expect(links(self.id)).toEqual([]);
+  });
+
+  test("a table link kept under its old reading (`Hidden\\`) stays its writer's when the record is next saved or rewritten", async () => {
+    const other = await store.createNote("o", { path: "Other", tags: ["mine"], ...own });
+    await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    const legacy = async (path: string) => {
+      const n = await store.createNote("| [[Hidden\\|x]] | [[Other]] |", { path, tags: ["mine"], ...narrow });
+      db.prepare("UPDATE links SET written = 'Hidden\\', text_key = 'hidden\\' WHERE source_id = ? AND text_key = 'hidden'").run(n.id);
+      expect(links(n.id).map((r) => r.written)).toContain("Hidden\\");
+      return n.id;
+    };
+    const saved = await legacy("Saved");
+    const renamed = await legacy("Renamed");
+    await store.updateNote(saved, { content: "| [[Hidden\\|x]] | [[Other]] | more", ...own });
+    await store.updateNote(other.id, { path: "Another", ...own });
+    for (const id of [saved, renamed]) {
+      expect(links(id).find((r) => r.text_key === "hidden")).toMatchObject({ state: "missing", target_id: null, scope: "key-a" });
+      expect(links(id).length).toBe(2);
+    }
+  });
+
   test("a rename that only changes the case keeps the row, under the words as written now", async () => {
     const target = await store.createNote("t", { path: "old", tags: ["mine"], ...own });
     const src = await store.createNote("[[old]]", { path: "Src", tags: ["mine"], ...narrow });
@@ -110,13 +164,14 @@ describe("a rename keeps each link's writer", () => {
     expect(brief(mixed.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: null }]);
   });
 
-  test("a reference field's repaired value keeps its writer when the field is next saved", async () => {
+  test("a reference field's repaired value moves its row, so the link keeps its writer when the field is next saved", async () => {
     await store.upsertTagRecord("task", { fields: { refs: { type: "reference", many: true } as any } });
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("", { path: "Src", tags: ["mine", "task"], metadata: { refs: ["Old"] }, ...narrow });
     await store.updateNote(target.id, { path: "New", ...own });
     expect((await store.getNote(src.id))!.metadata).toEqual({ refs: ["New"] });
     const field = { words: "New", state: "bound", target: target.id, scope: "key-a" };
+    expect(brief(src.id)).toEqual([field] as any);
     // The owner adds a value beside it.
     const other = await store.createNote("o", { path: "Other", ...own });
     await store.updateNote(src.id, { metadata: { refs: ["New", "Other"] }, ...own });
@@ -174,6 +229,7 @@ describe("links.point", () => {
     ["text with a pipe and no table", "this | that, [[foo bar]]", false],
     ["a heading over a rule", "[[foo bar]]\n---\ntext", false],
     ["a list right after a table", "| a |\n|---|\n| x |\n- [[foo bar]]", false],
+    ["a quote right after a table", "| a |\n|---|\n| x |\n> [[foo bar]]", false],
     ["text after a table in a code fence", "```\n| a |\n|---|\n```\n[[foo bar]]", false],
   ])("%s", async (_name, text, inTable) => {
     const src = await store.createNote(text, { path: "S", ...own });

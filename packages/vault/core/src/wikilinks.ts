@@ -6,7 +6,7 @@ import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
 import { blankCode } from "./markdown-ranges.js";
-import { keepRenamedFieldRows } from "./link-rewrites.js";
+import { carryEscapedPipeRows } from "./link-rewrites.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
@@ -787,6 +787,7 @@ export function syncWikilinks(
     desired.set(`${WIKILINK_REL}\u0000${linkTextKey(ext.uri, true)}`, { relationship: WIKILINK_REL, written: ext.uri, external: true, derived });
   }
   const writer = { visible, scope: visible ? scope ?? null : null };
+  carryEscapedPipeRows(db, noteId, content);
   const { added, removed, rows } = syncRows(db, noteId, "body", desired, writer, () => true);
   const unresolved: string[] = [];
   const ambiguous: AmbiguousWikilinkTarget[] = [];
@@ -839,7 +840,6 @@ export function syncFieldLinks(
     }
   }
   const scoped: LinkWriter | undefined = writer?.visible ? writer : undefined;
-  keepRenamedFieldRows(db, noteId, desired.values());
   syncRows(db, noteId, "field", desired, scoped, (row) =>
     looked.has(row.relationship) && (fields.references.has(row.relationship) || row.state === "external"));
 }

@@ -106,11 +106,13 @@ const OTHER_BLOCK = /^\s*(?:#{1,6}\s|[-*+]\s|\d{1,9}[.)]\s)/;
 export function tableRowTest(blanked: string): (offset: number) => boolean {
   const lines = blanked.split("\n");
   const text = lines.map((l) => l.replace(/^[ \t>]+/, ""));
+  const depth = lines.map((l) => /^[ \t>]*/.exec(l)![0].replace(/[ \t]/g, "").length); // of quote marks
   const rows = text.map((l) => l.startsWith("|"));
   for (let i = 1; i < lines.length; i++) {
     if (!isDelimiter(text[i]!) || text[i - 1]!.trim() === "") continue;
     rows[i - 1] = true;
-    for (; i < lines.length && text[i]!.trim() !== "" && !OTHER_BLOCK.test(text[i]!); i++) rows[i] = true;
+    const quoted = depth[i];
+    for (; i < lines.length && depth[i] === quoted && text[i]!.trim() !== "" && !OTHER_BLOCK.test(text[i]!); i++) rows[i] = true;
   }
   return (offset) => {
     let line = 0;

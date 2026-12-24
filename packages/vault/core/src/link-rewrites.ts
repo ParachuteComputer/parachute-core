@@ -6,15 +6,16 @@
  */
 import type { Database } from "bun:sqlite";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia } from "./link-schema.js";
-import { parseWikilinks, readRows, resolveLinkTarget, syncWikilinks, type LinkRow, type LinkWriter } from "./wikilinks.js";
+import { parseWikilinks, readRows, resolveLinkTarget, resolveWikilink, syncWikilinks, type LinkRow, type LinkWriter } from "./wikilinks.js";
 
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Where the new words already have a row, one stays: the one
- * already bound; otherwise the moved one, unless it is a narrow key's and the other isn't (then the words were
- * already someone's who sees everything).
+ * already bound to the record they name; otherwise the moved one, unless it is a narrow key's and the other isn't
+ * (then the words were already someone's who sees everything). A row bound to another record than the one its new
+ * words name waits again, for the next sync or heal to bind it in its own writer's view.
  */
-function moveLinkRows(
+export function moveLinkRows(
   db: Database,
   sourceId: string,
   via: LinkVia,
@@ -42,54 +43,49 @@ function moveLinkRows(
   );
   for (const { to, row } of moving.values()) {
     const key = linkTextKey(to);
+    const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
     const there = rows.get(key);
     if (there) {
-      if (there.state === "bound" || (there.scope === null && row.scope !== null)) continue;
+      if ((there.state === "bound" && (!names || there.target_id === names)) || (there.scope === null && row.scope !== null)) continue;
       del.run(sourceId, via, relationship, key);
     }
-    insert.run(sourceId, via, relationship, to, key, row.state, row.target_id, row.was_id, row.scope, row.bound_at, row.metadata, row.created_at);
-    rows.set(key, { ...row, written: to, text_key: key });
+    const was = row.target_id ?? row.was_id;
+    const moved: LinkRow = { ...row, written: to, text_key: key };
+    if (names && was && names !== was) Object.assign(moved, { state: "missing", target_id: null, was_id: null, bound_at: null });
+    insert.run(sourceId, via, relationship, to, key, moved.state, moved.target_id, moved.was_id, moved.scope, moved.bound_at, moved.metadata, moved.created_at);
+    rows.set(key, moved);
   }
 }
 
 /**
- * Before a field sync: a rename rewrote a reference value to its record's new path, and the row still has the old one.
- * Such a row (bound, its words no longer naming its record) moves to the value that names that record now.
+ * Bring a record's body rows to `after`, the body the vault just wrote over `before`. `reword` gives a link's words as
+ * the rewrite left them. Words no moved row explains are `writer`'s.
  */
-export function keepRenamedFieldRows(
+export function resyncRewrittenBody(
   db: Database,
   sourceId: string,
-  desired: Iterable<{ relationship: string; written: string; external: boolean }>,
+  before: string,
+  after: string,
+  reword: (words: string) => string,
+  writer?: LinkWriter,
 ): void {
-  const rows = readRows(db, sourceId, "field").filter((r) => r.state === "bound");
-  if (rows.length === 0) return;
-  const wanted = new Map<string, Map<string, string>>();
-  for (const d of desired) {
-    if (d.external) continue;
-    if (!wanted.has(d.relationship)) wanted.set(d.relationship, new Map());
-    wanted.get(d.relationship)!.set(linkTextKey(d.written), d.written);
+  carryEscapedPipeRows(db, sourceId, before);
+  const moves: [string, string][] = [];
+  for (const { target } of parseWikilinks(before)) {
+    // As the parser reads the new words: a path holding `#` or brackets isn't read whole.
+    const to = parseWikilinks(`[[${reword(target)}]]`)[0]?.target;
+    if (to !== undefined && to !== target) moves.push([target, to]);
   }
-  for (const [relationship, values] of wanted) {
-    const mine = rows.filter((r) => r.relationship === relationship);
-    const have = new Set(mine.map((r) => r.text_key));
-    const stale = mine.filter((r) => !values.has(r.text_key) && resolveLinkTarget(db, r.written) !== r.target_id);
-    if (stale.length === 0) continue;
-    const now = new Map([...values].filter(([key]) => !have.has(key)).map(([, v]) => [resolveLinkTarget(db, v), v]));
-    const moves = stale.flatMap((r) => (now.has(r.target_id) ? [[r.written, now.get(r.target_id)!] as const] : []));
-    if (moves.length > 0) moveLinkRows(db, sourceId, "field", relationship, moves);
-  }
+  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target));
+  syncWikilinks(db, sourceId, after, writer?.visible, writer?.scope);
 }
 
 /**
- * Bring a record's body rows to `after`, the body the vault just wrote over `before`. The rewrite changes words inside
- * brackets, never the brackets, so the two bodies' links pair up in order. Words no moved row explains are `writer`'s.
+ * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words is the link to `Target`
+ * now, and still its writer's.
  */
-export function resyncRewrittenBody(db: Database, sourceId: string, before: string, after: string, writer?: LinkWriter): void {
-  const was = parseWikilinks(before);
-  const now = parseWikilinks(after);
-  if (was.length === now.length) {
-    const moves = was.map((l, i) => [l.target, now[i]!.target] as const).filter(([from, to]) => from !== to);
-    if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, now.map((l) => l.target));
-  }
-  syncWikilinks(db, sourceId, after, writer?.visible, writer?.scope);
+export function carryEscapedPipeRows(db: Database, sourceId: string, content: string): void {
+  if (!content.includes("\\|")) return;
+  const targets = parseWikilinks(content).map((l) => l.target);
+  moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, targets.map((t) => [`${t}\\`, t] as const), targets);
 }

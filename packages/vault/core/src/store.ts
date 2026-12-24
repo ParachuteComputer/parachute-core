@@ -46,7 +46,7 @@ import {
   type LinkScopeResolver,
   resolveLinkTargetDetailed,
 } from "./wikilinks.js";
-import { resyncRewrittenBody } from "./link-rewrites.js";
+import { moveLinkRows, resyncRewrittenBody } from "./link-rewrites.js";
 import { normalizePath } from "./paths.js";
 import { chunkForInClause } from "./sql-in.js";
 import { timestampToMs } from "./cursor.js";
@@ -1394,7 +1394,7 @@ export class BunSqliteStore implements Store {
         const prior = readPriorNoteRow(this.db, sourceId);
         if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
         noteOps.updateNote(this.db, sourceId, { content: updated });
-        resyncRewrittenBody(this.db, sourceId, row.content, updated, writer);
+        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, writer);
         refreshCompactState(this.db, sourceId);
         rewritten?.add(sourceId);
       }
@@ -1413,9 +1413,8 @@ export class BunSqliteStore implements Store {
    * store-level index repair with no tag-scope filtering, version-captured
    * (`cascade-rename`), attributed, and bumping `updated_at`. Runs in the
    * caller's transaction; the indexed generated columns recompute from the
-   * metadata JSON on write. The link row keeps its old words until the field is
-   * next synced (`keepRenamedFieldRows`), so a client that writes the old path
-   * back still keeps the link.
+   * metadata JSON on write. The value's link row moves with it, so it keeps
+   * the scope of the key that wrote it.
    */
   private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (!note.path) return;
@@ -1462,6 +1461,8 @@ export class BunSqliteStore implements Store {
         }
         next ??= { ...source.metadata };
         next[field] = repaired;
+        const old = (Array.isArray(value) ? value : [value]).filter(matches) as string[];
+        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const));
       }
       if (!next) continue;
 
