@@ -745,7 +745,7 @@ function withoutDerived(meta: Record<string, unknown>): Record<string, unknown> 
  * always resolved afresh: its words changed, so what the old row was bound to says nothing.
  *
  * The owner's own table link stays the owner's. Otherwise a target also named plainly takes the writer's view, as new
- * words do. A row that may have been `[[Target\]]` never lends a narrow writer more than its own view, only less.
+ * words do. A row that may have been `[[Target\]]` binds nothing on a narrow writer's save that the writer can't see.
  */
 function rowBeforeEscape(db: Database, old: LinkRow[], want: DesiredLink, writer?: LinkWriter): { writer?: LinkWriter; row?: LinkRow } {
   const sure = old.filter((r) => surelyEscaped(parseMeta(r.metadata)));
@@ -756,7 +756,8 @@ function rowBeforeEscape(db: Database, old: LinkRow[], want: DesiredLink, writer
   const view = rowView(db, row, writer);
   const its: LinkWriter = { visible: view === null ? () => false : view, scope: row.scope };
   if (sure[0] || !writer?.visible || writer.scope === row.scope) return { writer: its, row };
-  // Not sure, and two narrow keys: the one that can't bind it.
+  // Not sure, and two narrow keys: the one that can't bind it now. A row holds one scope, so a record made later is
+  // bound by that key's view alone.
   return decide(db, "body", want.written, its.visible).state === "bound" ? { writer } : { writer: its, row };
 }
 
