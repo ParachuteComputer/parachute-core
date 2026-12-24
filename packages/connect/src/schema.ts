@@ -231,7 +231,7 @@ function compare(fields: Fields, vault: Record<string, VaultField>, records: { f
     let kind: FieldFinding["kind"] = "needed";
     let odd = 0;
     if (a) {
-      const used = records.map((r) => r.fields?.[field]).filter((x) => x != null);
+      const used = records.map((r) => its(r.fields, field)).filter((x) => x != null);
       // One value where the app expects a list, or the reverse.
       if (a.type !== "json") odd = used.filter((x) => Array.isArray(x) !== isMany(a)).length;
       if (v) kind = alike(v, a) ? "same" : (v.strict ? !takes(v, a) : v.indexed && !kindFits(v, a)) ? "refuses" : "differs";

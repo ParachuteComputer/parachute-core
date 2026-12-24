@@ -36,7 +36,7 @@ function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: 
       const t = types[type];
       if (method === "PUT") {
         if (Array.isArray(reach.types) || reach.owner === false) return { status: 403, body: { error: "Forbidden", message: "needs admin" } };
-        const violations = Object.entries(types).flatMap(([other, x]) => (other === type || x.origin === "builtin" ? [] : Object.entries(body.fields ?? {}).flatMap(([k, f]: [string, any]) => (x.fields?.[k] && (x.fields[k].type !== f.type || x.fields[k].indexed) ? [{ message: `${k}: ${other}` }] : []))));
+        const violations = Object.entries(types).flatMap(([other, x]) => (other === type || x.origin === "builtin" ? [] : Object.entries(body.fields ?? {}).flatMap(([k, f]: [string, any]) => (Object.hasOwn(x.fields ?? {}, k) && (x.fields![k].type !== f.type || x.fields![k].indexed) ? [{ message: `${k}: ${other}` }] : []))));
         if (violations.length) return { status: 422, body: { error_type: "tag_field_conflict", violations } };
         types[type] = { ...t, ...(body.parent_names && { parent_names: body.parent_names }), ...(body.description !== undefined && { description: body.description }), fields: { ...t?.fields, ...body.fields } };
         return { status: 200, body: {} };
@@ -649,6 +649,14 @@ describe("a field name another type has for something else", () => {
         expect(await kind({ open: false, fields: { city: text } }, { fields: named(name, text) })).toBe("refuses");
         expect(await kind({ fields: named(name, text) }, { fields: { city: text } })).toBe("same");
         expect(await kind({ fields: named(name, { ...text, required: true }) }, { fields: { city: text } })).toBe("refuses");
+      });
+
+      test(`${name}: records without it aren't said to hold another shape`, async () => {
+        const v = vault({ ...person({}), records: people({ nick: "a" }, { nick: "b" }) });
+        const d = uses(named(name, texts));
+        const r = await inspect(v.session, d);
+        expect(r.types[0]!.fields).toMatchObject([{ field: name, kind: "undeclared", vault: "not described" }]);
+        expect(plan(r, d, { describeFields: true }).steps).toHaveLength(1);
       });
 
       test(`${name}: as a type, made under the parent that is offered first`, async () => {
