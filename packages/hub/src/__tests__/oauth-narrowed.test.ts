@@ -502,6 +502,19 @@ describe("a vault of the app's own, made at Allow", () => {
     nothingKept(id);
   });
 
+  test("made again under the name of a vault the app had and the owner deleted: it is still said to be left", async () => {
+    const id = app();
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    vaults = ["default", "work"];
+    db.prepare("DELETE FROM vault_owners WHERE vault_name = 'fresh'").run();
+    await Bun.sleep(2);
+    putStatus = 503;
+    const html = await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "grant_failed");
+    expect(created).toEqual(["fresh", "fresh"]);
+    expect(html).toContain("The vault <code>fresh</code> was made for this app");
+    expect(box(html, "vault_pick", "fresh")).toBe(true);
+  });
+
   test("a new vault named like one made for this app before: that one, with what is in it, isn't picked for the person", async () => {
     const id = app();
     const has = await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")));

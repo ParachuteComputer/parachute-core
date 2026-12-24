@@ -39,13 +39,18 @@ export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: strin
     .all(ownerUserId, clientId);
 }
 
-/** Whether this app was ever given access to this vault by name: a code, a token or a remembered consent, ended or not. */
+/**
+ * Whether this app was given access by name to this vault since it was made: a code, a token or a remembered consent,
+ * ended or not, and whoever gave it. What it had of an earlier vault of the same name, deleted since, doesn't count.
+ */
 export function everGiven(db: Database, vaultName: string, clientId: string): boolean {
-  const names = "client_id = ?1 AND instr(' ' || scopes, ?2) > 0";
+  const given = (table: string, at: string) =>
+    `SELECT 1 FROM ${table} WHERE client_id = ?1 AND (instr(' ' || scopes, ?2) > 0 OR instr(' ' || scopes, ?3) > 0)
+       AND ${at} >= coalesce((SELECT created_at FROM vault_owners WHERE vault_name = ?4), '')`;
   return (
     db
-      .query(`SELECT 1 FROM auth_codes WHERE ${names} UNION ALL SELECT 1 FROM tokens WHERE ${names} UNION ALL SELECT 1 FROM grants WHERE ${names} LIMIT 1`)
-      .get(clientId, ` vault:${vaultName}:`) !== null
+      .query(`${given("auth_codes", "created_at")} UNION ALL ${given("tokens", "created_at")} UNION ALL ${given("grants", "granted_at")} LIMIT 1`)
+      .get(clientId, ` vault:${vaultName}:`, ` account:self:vaults:${vaultName}:`, vaultName) !== null
   );
 }
 

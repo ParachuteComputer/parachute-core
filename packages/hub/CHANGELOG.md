@@ -39,6 +39,8 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - The consent page's vault picker offers the hub's owner a new vault for the app. It is made before anything is
   granted; a name in use, a bad name or a failure brings the page back with the reason and grants nothing.
   If the vault was made and then didn't take the app's types, the page names that vault and starts on it.
+  A failed ask for a new vault never comes back with a vault the app already has picked, and an app deleted while its
+  vault was being made gets a page that names the vault.
 - Three nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
   `vault_owners.made_for_client`. Older releases ignore them.
 
