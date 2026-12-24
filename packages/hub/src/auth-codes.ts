@@ -18,6 +18,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { currentGrantGeneration } from "./grant-generation.ts";
+import { recordVaultsGiven } from "./vault-owners.ts";
 
 export const AUTH_CODE_TTL_SECONDS = 60;
 
@@ -156,6 +157,7 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     permissions,
     grantTypes ? JSON.stringify(grantTypes) : null,
   );
+  recordVaultsGiven(db, opts.scopes, createdAt);
   return {
     code,
     clientId: opts.clientId,

@@ -41,8 +41,9 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   If the vault was made and then didn't take the app's types, the page names that vault and starts on it.
   A failed ask for a new vault never comes back with a vault the app already has picked, and an app deleted while its
   vault was being made gets a page that names the vault.
-- Three nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
-  `vault_owners.made_for_client`. Older releases ignore them.
+  A new vault's name is taken once it is made, for the same app too; only a second press of the same page gets the same vault.
+- Five nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
+  `vault_owners.made_for_client`, `vault_owners.made_in_request`, `vault_owners.given_at`. Older releases ignore them.
 
 ### Added ("Only some types" on the consent page, for an app that names none; hub.db stays at 24)
 - When `GET /oauth/authorize` carries no `types` and asks for `vault:read` / `vault:write`, the page has a checkbox,

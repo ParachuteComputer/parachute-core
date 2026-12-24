@@ -181,7 +181,7 @@ import {
 } from "./users.ts";
 import { validateVaultName } from "./vault-name.ts";
 import { listVaultNames } from "./vault-names.ts";
-import { everGiven, recordVaultMadeFor, vaultsMadeFor } from "./vault-owners.ts";
+import { recordVaultMadeFor, vaultsMadeFor } from "./vault-owners.ts";
 import { isVaultEntry, shortName, vaultInstanceNameFor } from "./well-known.ts";
 import { familyKeyName, keyClaim, nextKeyName } from "./keys.ts";
 
@@ -1887,11 +1887,14 @@ function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly stri
 
 /** One making of a vault at a time per name, in this process: a second Allow waits and finds the first one's vault. */
 const makingVault = new Map<string, Promise<unknown>>();
-/** A vault this app's Allow just made is still that Allow's, for a retry or a double press. Later, its name is taken. */
+/** A vault an Allow just made is still that Allow's when the same request is pressed again. Later, its name is taken. */
 const SAME_ALLOW_MS = 15 * 60_000;
 
-/** Make the vault the person named for this app. Only a vault that is there and theirs comes back as null. */
-async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string): Promise<CardError | null> {
+/**
+ * Make the vault the person named for this app. Null when it is there for this very `request` (its PKCE challenge): made
+ * now, or by an earlier press of the same page. Any other vault of that name, this app's own too, is not a new one.
+ */
+async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string, request: string): Promise<CardError | null> {
   const create = deps.createVault;
   if (!create) return "vault_failed";
   if (!validateVaultName(name).ok) return "vault_name";
@@ -1902,11 +1905,11 @@ async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId:
       return made.status === 409 ? "vault_taken" : made.status === 400 ? "vault_name" : "vault_failed";
     }
     if (made.created) {
-      recordVaultMadeFor(db, name, clientId);
+      recordVaultMadeFor(db, name, clientId, request);
       return null;
     }
     const mine = vaultsMadeFor(db, userId, clientId).find((v) => v.name === name);
-    return mine && Date.now() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
+    return mine?.request === request && Date.now() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
   });
   const settled = making.catch(() => undefined);
   makingVault.set(name, settled);
@@ -2794,14 +2797,13 @@ async function handleConsentSubmit(
       params.state,
     );
   }
-  /** The vault this Allow, asked for a new one, goes on with: made now, or by the same Allow a moment ago. */
+  /** The vault this Allow, asked for a new one, goes on with: made now, or by an earlier press of the same page. */
   let madeNow: string | undefined;
-  /** `name` when it is a vault made for this app that the app was never given: left behind by an Allow that failed. */
+  /** `name` when it is a vault made for this app that no app was ever given: left behind by an Allow that failed. */
   const leftBehind = (name: string | undefined): string | undefined =>
     name &&
     listVaultNames((deps.loadServicesManifest ?? readServicesManifest)()).includes(name) &&
-    vaultsMadeFor(db, session.userId, client.clientId).some((v) => v.name === name) &&
-    !everGiven(db, name, client.clientId)
+    vaultsMadeFor(db, session.userId, client.clientId).some((v) => v.name === name && !v.given)
       ? name
       : undefined;
   const noLongerApproved = (made?: string): Response | null => {
@@ -3013,7 +3015,7 @@ async function handleConsentSubmit(
       // page comes back and nothing is.
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
       const name = String(form.get("new_vault") ?? "").trim();
-      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
+      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, params.codeChallenge);
       if (problem) return cardAgain(problem);
       madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile

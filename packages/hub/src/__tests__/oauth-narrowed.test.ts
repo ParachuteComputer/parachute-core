@@ -10,10 +10,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProvisionVaultResult } from "../admin-vaults.ts";
+import { issueAuthCode } from "../auth-codes.ts";
 import { deleteClient, getClient, registerClient } from "../clients.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
 import { findGrant, recordGrant } from "../grants.ts";
-import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { ensureNarrowedApps, hubDbPath, openHubDb } from "../hub-db.ts";
 import { setSetting } from "../hub-settings.ts";
 import { findRefreshToken, validateAccessToken } from "../jwt-sign.ts";
 import { type OAuthDeps, handleAuthorizeGet, handleAuthorizePost, handleRevoke, handleToken } from "../oauth-handlers.ts";
@@ -22,7 +23,7 @@ import { CARD_ERRORS, type CardError } from "../oauth-ui.ts";
 import { buildSessionCookie, createSession } from "../sessions.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
 import { createUser, setUserVaults } from "../users.ts";
-import { recordVaultOwner } from "../vault-owners.ts";
+import { recordVaultMadeFor, recordVaultOwner, recordVaultsGiven, renameVaultOwner, vaultsMadeFor } from "../vault-owners.ts";
 
 const ISSUER = "https://hub.example";
 const HOME = "https://app.example/cb";
@@ -513,29 +514,71 @@ describe("a vault of the app's own, made at Allow", () => {
     expect(created).toEqual(["fresh", "fresh"]);
     expect(html).toContain("The vault <code>fresh</code> was made for this app");
     expect(box(html, "vault_pick", "fresh")).toBe(true);
-    // given it through the account door since: it is the app's, not left behind
-    db.prepare("INSERT INTO auth_codes (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, created_at) VALUES ('c', ?, ?, ?, 'account:self:vaults:fresh:write', 'x', 'S256', ?, ?)").run(id, userId, HOME, new Date().toISOString(), new Date().toISOString());
+    // given with the whole account since: it is the app's, not left behind
+    issueAuthCode(db, { clientId: id, userId, redirectUri: HOME, scopes: ["account:self:vaults"], codeChallenge: "x", codeChallengeMethod: "S256" });
     expect(await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "grant_failed")).not.toContain("was made for this app");
   });
 
-  test("a new vault named like one made for this app before: that one, with what is in it, isn't picked for the person", async () => {
+  test("a new vault named like one this app has: refused right after too, and the one it has isn't picked for the person", async () => {
     const id = app();
-    const has = await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")));
-    expect(has.status).toBe(200);
-    // right after, while the name still counts as that Allow's: the app has the vault, so it isn't one left behind
-    putStatus = 503;
-    for (const form of [NEW("fresh"), [["vault_pick", "fresh"], ["granted_type", "task"]] as [string, string][]]) {
-      const html = await saysAgain(await allow(asks(id, { types: "task" }), form), "grant_failed");
-      expect(html).not.toContain("was made for this app");
-      expect(box(html, "vault_pick", ":new:")).toBe(form[0]?.[1] === ":new:");
-    }
-    db.prepare("UPDATE vault_owners SET created_at = ? WHERE vault_name = 'fresh'").run(new Date(Date.now() - 16 * 60_000).toISOString());
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    // the app asks again: another request, so not a second press of the first
+    const next = () => asks(id, { types: "task", code_challenge: randomBytes(32).toString("base64url") });
     for (const [form, why] of [[NEW("fresh"), "vault_taken"], [NEW("fresh").slice(0, 2), "types_none"]] as [[string, string][], CardError][]) {
-      const html = await saysAgain(await allow(asks(id, { types: "task" }), form), why);
+      const html = await saysAgain(await allow(next(), form), why);
       expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")], why).toEqual([false, true]);
       expect(html).not.toContain("was made for this app");
       expect(html).toContain('name="new_vault" value="fresh"');
     }
+    expect(grants.size).toBe(1);
+    // picked by name it is the app's own, not one left behind
+    putStatus = 503;
+    expect(await saysAgain(await allow(next(), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).not.toContain("was made for this app");
+    // and the first request pressed again much later is no double press
+    db.prepare("UPDATE vault_owners SET created_at = ? WHERE vault_name = 'fresh'").run(new Date(Date.now() - 16 * 60_000).toISOString());
+    await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "vault_taken");
+  });
+
+  test("a vault the app was given and never came back for isn't said to be left, once its code is cleaned up", async () => {
+    const id = app();
+    expect((await allow(asks(id, { types: "task" }), NEW("fresh"))).status).toBe(302);
+    db.prepare("UPDATE auth_codes SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
+    putStatus = 503;
+    const onIt: [string, string][] = [["vault_pick", "fresh"], ["granted_type", "task"]];
+    const html = await saysAgain(await allow(asks(id, { types: "task" }), onIt), "grant_failed");
+    expect(db.prepare("SELECT count(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
+    expect(html).not.toContain("was made for this app");
+  });
+
+  test("what counts as given: access that reaches that vault, kept through a rename; and any vault from before this was kept", () => {
+    const id = app();
+    const given = (name: string) => vaultsMadeFor(db, userId, id).find((v) => v.name === name)?.given;
+    const make = (name: string) => (recordVaultOwner(db, name, userId), recordVaultMadeFor(db, name, id, "r"));
+    for (const [scope, reaches] of [
+      ["vault:one:read", true],
+      ["account:self:vaults:one:write", true],
+      ["account:self:vaults", true],
+      ["vault:one-more:write", false],
+      ["account:self:vaults:other:write", false],
+      ["profile", false],
+    ] as [string, boolean][]) {
+      make("one"); // made again: starts over
+      expect(given("one")).toBe(false);
+      recordVaultsGiven(db, [scope], new Date().toISOString());
+      expect(given("one"), scope).toBe(reaches);
+    }
+    recordVaultsGiven(db, ["vault:one:read"], new Date().toISOString());
+    renameVaultOwner(db, "one", "two");
+    expect(given("two")).toBe(true);
+
+    make("older");
+    db.exec("ALTER TABLE vault_owners DROP COLUMN given_at");
+    db.exec("ALTER TABLE vault_owners DROP COLUMN made_in_request");
+    ensureNarrowedApps(db);
+    expect(given("older")).toBe(true);
+    make("newer");
+    ensureNarrowedApps(db); // at the next start: nothing to add, nothing marked
+    expect(given("newer")).toBe(false);
   });
 
   test("pressed twice, one vault is made and both answers are for it", async () => {

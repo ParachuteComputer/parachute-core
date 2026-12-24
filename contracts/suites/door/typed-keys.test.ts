@@ -772,14 +772,15 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
     }
   });
 
-  test("an app that asks for types gets a grant in the vault made for it, and the same name again right after is the same vault", async () => {
+  test("an app that asks for types gets a grant in the vault made for it, and pressing Allow twice is the same vault; asked anew, its name is taken", async () => {
     const { as } = await discover();
     const clientId = await register(as.registration_endpoint, `Held garden ${runId("a")}`);
     const name = `own-${runId("v")}`;
     const before = await vaults();
+    const verifier = randomBytes(32).toString("base64url");
     try {
+      // the same request both times, as a second press of the page's button sends it
       for (const round of [1, 2]) {
-        const verifier = randomBytes(32).toString("base64url");
         const page = await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" });
         expect(page.status).toBe(200);
         page.params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -794,6 +795,9 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
         expect(v.body.grant.types).toEqual({ plant: ALL });
       }
       expect(await vaults()).toEqual([...before, name].sort());
+      // the app asks again: that vault isn't new any more, so naming it for a new one opens nothing
+      const anew = await post(await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" }), { new_vault: name, granted_type: "plant" });
+      expect(anew.status, `${anew.headers.get("location")}`).toBe(400);
       // an ask for a new vault that fails never turns into the vault of that name the app has already
       const failed = await post(await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" }), { new_vault: name });
       expect(failed.status).toBe(400);
