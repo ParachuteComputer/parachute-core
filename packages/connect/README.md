@@ -178,10 +178,11 @@ await ensure(session, declaration, async (plan, found) => {
 ```
 
 The other choice can leave out other fields: `left_out` of the plan for that `setup` says which, so read it before the
-person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's: `parent` isn't
-reported, and no parent is ever changed. If the parent goes away, or comes to refuse, fill in or hold otherwise what you write, while the
-person is reading, `ask` is called again with what is so now, so let your card be shown twice. If a key or an app reaches `person`, only admin may put a type under it
-(`needs-admin`): offer `standalone`.
+person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's:
+`parent` isn't reported, and no parent is ever changed. If the parent goes away, or comes to refuse, fill in or hold
+otherwise what you write, while the person is reading, `ask` is called again with what is so now, so let your card be
+shown twice. If a key or an app reaches `person`, only admin may put a type under it (`needs-admin`): offer
+`standalone`.
 
 **Types your app brings** are named `<authority>/<name>`: your domain reversed, then a name in lower case, at most 128
 characters (`natal.unforced.dev` brings `dev.unforced.natal/chart`). Vaults after 0.9.1 let only admin make or change
@@ -191,7 +192,7 @@ all the same, and its fields work undescribed.
 **A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
 `description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,
 `indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So are
-a name with a domain in `uses`, one without in `types`, two suggested parents for one type, and, if you pass your manifest's `access` rows along, a use or a
+a name with a domain in `uses`, one without in `types`, a `#` before a name, two suggested parents for one type, and, if you pass your manifest's `access` rows along, a use or a
 personal type that only one of the two names.
 
 **Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was reading,

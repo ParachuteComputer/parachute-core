@@ -167,11 +167,15 @@ const dotted = (type: string) => /^[^/]*\./.test(type);
 const LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
 const OWN = new RegExp(`^(?=[a-z].{0,127}$)${LABEL}(\\.${LABEL})+(/[a-z0-9][a-z0-9_-]*)+$`);
 
+/** The vault reads `#contact` as `contact` in one call and not in the next. */
+const NAME = /^[^#\s]/;
+
 function check(d: Declaration): void {
   const rows = d.access?.map((a) => a.type);
   for (const { type, fields, optional, own, suggested_parent: up } of wanted(d)) {
+    need(NAME.test(type), `${type}: not a type's name`);
     need(own ? OWN.test(type) : !dotted(type), `${type} has ${own ? "no domain, as dev.example.app/name has" : "a domain"}`);
-    need(up === undefined || (typeof up === "string" && up !== type && /^(?!parachute\/)[^#\s]/.test(up)), `${type}: suggested_parent is another type's name, and none of Parachute's`);
+    need(up === undefined || (typeof up === "string" && up !== type && NAME.test(up) && !/^parachute\//.test(up)), `${type}: suggested_parent is another type's name, and none of Parachute's`);
     need(d.uses.every((u) => u.type !== type || [undefined, up ?? u.suggested_parent].includes(u.suggested_parent)), `${type}: suggested_parent differs between its uses`);
     need(own || optional || !rows || rows.includes(type), `${type}: access and uses differ`);
     checkFields(type, fields);
@@ -361,7 +365,7 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
     if (missing ? declared.every((w) => w.type !== type || w.optional) : !own && !o?.describeFields) return;
     const up = missing && (o?.setup?.[type] ?? t.parent?.setup) === "inherit" ? t.parent : undefined;
     const undeclared = (of: { fields: FieldFinding[] } | undefined, k: string) => of?.fields.find((f) => f.field === k && f.kind === "undeclared");
-    const step: Step = missing ? { kind: "define", type, description, ...(up && { parent_names: [up.type] }), fields } : { kind: "add-fields", type, fields };
+    const step: Step = missing ? { kind: "define", type, description: declared.find((w) => w.type === type && !w.optional)!.description, ...(up && { parent_names: [up.type] }), fields } : { kind: "add-fields", type, fields };
     const lacks = (k: string) => (missing ? !up || undeclared(up, k) : undeclared(t, k));
     if (own && !r.canChangeTypes) {
       if (missing || Object.keys(fields).some(lacks)) left_out.push({ type, message: `Only an admin sign-in can ${missing ? "add" : "change"} ${type}. It works anyway.` });
@@ -373,7 +377,7 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
       const first = told[k];
       const mine = first?.type === type;
       const clash = undeclared(t, k)?.clash ?? (first && (mine ? !alike(first.as, as) : first.as.type !== as.type) && { type: first.type, vault: words(first.as) });
-      if (clash) left_out.push({ type, field: k, message: `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is ${words(as)}. It works anyway.` });
+      if (clash) left_out.push({ type, field: k, message: `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.` });
       else told[k] ??= { type, as };
       return !clash && !mine;
     });
@@ -465,11 +469,12 @@ export async function ensure(
     // Under a parent that has since become another thing to agree to, or is gone, there is no yes yet.
     const gone = (type: string) => report.types.some((t) => t.type === type && t.state === "missing" && !t.parent);
     const news = refused.map((x) => x.step).filter((x) => under(x) && (gone(x.type) || told(report, x.type).some((f) => !told(shown, x.type).includes(f)))).map((x) => x.type);
+    // Asked again, they are shown each type to make in full, and that is what is written.
     // Only the refused types are planned again, so one that wasn't offered can't take a field name from one that was.
     const again = (type: string) => refused.some((x) => x.step.type === type);
     const build = (setup: Record<string, Setup>): Plan => {
       const left = plan({ ...report, types: report.types.filter((t) => again(t.type)) }, { uses: d.uses.filter((u) => again(u.type)), types: d.types.filter((t) => again(t.id)) }, { describeFields: true, setup: { ...Object.fromEntries(refused.filter(({ step }) => !news.includes(step.type)).map(({ step }) => [step.type, under(step) ? "inherit" : "standalone"] as const)), ...setup } });
-      left.steps = left.steps.flatMap((n) => (news.includes(n.type) || (setup[n.type] && refused.some(({ step }) => step.type === n.type && step.kind === "define")) ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
+      left.steps = left.steps.flatMap((n) => (news.length && n.kind === "define" && refused.some(({ step }) => step.type === n.type && step.kind === "define") ? [n] : refused.flatMap(({ step }) => (n.type === step.type && (n.kind !== "define" || (n.kind === step.kind && under(n) === under(step))) ? part(n, (k) => step.fields[k]) : []))));
       return left;
     };
     next = build({});

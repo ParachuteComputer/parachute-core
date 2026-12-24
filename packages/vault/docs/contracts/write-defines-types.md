@@ -69,17 +69,16 @@ types that single connection created):
 
 **An app's own or a shared type is admin's (Aaron, 2026-12-24).** Its name starts with a domain, reversed:
 `dev.example.app/thing`, `computer.parachute/contact`. The test is one character, a dot before the first `/`
-(`core/src/type-names.ts`). Write may not make, change, promote, rename, merge, migrate or delete such a type, put a type
-under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. Nor may it rename or merge
-away the parent of one, which would change that type's `parent_names` or leave them naming nothing (a delete of any
-type's parent is refused already). The names
-sent are what counts: a type an admin already put under one is the person's own, so it still takes write's other changes
-and types under it, and write may take that parent off. A plain tag with a dot (`node.js`)
-stays a label like any other. A record may name such a type, made or not, as any type: a write puts the type on the
-record and declares no fields on it. A name like that from before the rule stays the owner's; `doctor` lists it
-(`dotted_type_name`). The same three moves (a type under, a merge into, a rename onto) are admin's for a type a grant in
-force names: that is the tag-change guard's (`tag-scoped-tokens.md`, scope gap 6). Pinned by
-`contracts/suites/compat/namespaced-types.test.ts`.
+(`core/src/type-names.ts`). Write may not make, change, promote, rename, merge, migrate or delete such a type, put a
+type under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. Nor may it rename
+or merge away the parent of one, which would change that type's `parent_names` or leave them naming nothing (a delete
+of any type's parent is refused already). The names sent are what counts: a type an admin already put under one is the
+person's own, so it still takes write's other changes and types under it, and write may take that parent off. A plain
+tag with a dot (`node.js`) stays a label like any other. A record may name such a type, made or not, as any type: a
+write puts the type on the record and declares no fields on it. A name like that from before the rule stays the
+owner's; `doctor` lists it (`dotted_type_name`). The same three moves (a type under, a merge into, a rename onto) are
+admin's for a type a grant in force names: that is the tag-change guard's (`tag-scoped-tokens.md`, scope gap 6). Pinned
+by `contracts/suites/compat/namespaced-types.test.ts`.
 
 **Vault description stays admin (T-573).** Setting, replacing, or clearing the vault's description always requires
 unscoped, non-member `vault:admin` (`update-vault` over MCP, `PATCH /api/vault` over REST), or setting it at creation
