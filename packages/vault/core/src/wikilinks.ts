@@ -489,24 +489,34 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
   return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
 }
 
-/** Whether the key named `scope` (null: the owner) sees the record `words` name; true when they name none. */
+/** Whether the key named `scope` (null: the owner) sees a record that `words` name. */
 export function seesNamed(db: Database, via: LinkVia, words: string, scope: string | null): boolean {
-  const names = scope === null ? null : (via === "body" ? resolveWikilink : resolveLinkTarget)(db, words);
-  return !names || scopeView(db, scope!)(names);
+  return decide(db, via, words, scope === null ? undefined : scopeView(db, scope)).state !== "missing";
+}
+
+/**
+ * `restoreLinkScope` for each of a record's saved links in turn. Two that now have the same words share a row: the
+ * first key keeps it, unless it sees a record they name and the other doesn't. `given`: the rows' keys so far.
+ */
+export function giveScope(db: Database, given: Map<string, string>, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+  const now = currentWords(db, sourceId, via, words);
+  const row = `${via}\u0000${relationship}\u0000${linkTextKey(now)}`;
+  const has = given.get(row);
+  if (has && (!seesNamed(db, via, now, has) || seesNamed(db, via, now, scope))) return;
+  given.set(row, scope);
+  restoreLinkScope(db, sourceId, via, relationship, now, scope);
 }
 
 /**
  * Put a body or field link back in the view of the key that wrote it (a restore import: the text was re-read as the
  * importer). The row takes `scope` and is resolved again in that view: a link bound to a record the key can't see
- * waits again, and one that view can bind is bound. A row another key was already given stays that key's, unless only
- * that one sees the record.
+ * waits again, and one that view can bind is bound.
  */
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const row = db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   ).get(sourceId, via, relationship, linkTextKey(currentWords(db, sourceId, via, words))) as LinkRow | null;
   if (!row || row.state === "external") return;
-  if (row.scope && row.scope !== scope && seesNamed(db, via, row.written, scope)) return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);
   const view = scopeView(db, scope);
@@ -1559,7 +1569,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
-  const given = new Set<string>(); // rows a saved scope went to
+  const given = new Map<string, string>();
   for (const was of saved) {
     if (!was || typeof was.written !== "string" || !LINK_VIA_SET.has(was.via) || typeof was.relationship !== "string") continue;
     const s = { ...was, written: was.external ? was.written : currentWords(db, sourceId, was.via as LinkVia, was.written) };
@@ -1573,10 +1583,8 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
       setMetadata(db, have, merged);
       // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
-      const row = `${s.via} ${s.relationship} ${key}`;
-      if (s.scope && (!have.scope || given.has(row)) && have.state !== "external" && s.via !== "direct") {
-        given.add(row);
-        restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
+      if (s.scope && (!have.scope || given.has(`${s.via}\u0000${s.relationship}\u0000${key}`)) && have.state !== "external" && s.via !== "direct") {
+        giveScope(db, given, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
       }
       continue;
     }

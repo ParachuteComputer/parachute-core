@@ -288,9 +288,10 @@ describe("a rename keeps each link's writer", () => {
       const restored = await store.createNote(text, { tags: ["mine"], ...own });
       restoreSavedLinks(db, restored.id, saved);
       expect(brief(restored.id)).toEqual(waits);
-      const imported = await store.createNote(text, { tags: ["mine"], ...own });
-      for (const s of saved) restoreLinkScope(db, imported.id, "body", s.relationship, s.written, s.scope!);
-      expect(brief(imported.id)).toEqual(waits);
+      const exported = await store.createNote(text, { path: `By ${spaced}`, tags: ["mine"], ...own });
+      db.prepare("DELETE FROM links WHERE source_id = ?").run(exported.id);
+      insert.run(exported.id, "Hidden \\", "Hidden \\", spaced);
+      insert.run(exported.id, "Hidden\\", "Hidden\\", tight);
       // A rename gives them the same words.
       const moved = await store.createNote("[[One]] [[Two]]", { tags: ["mine"], ...own });
       db.prepare("DELETE FROM links WHERE source_id = ?").run(moved.id);
@@ -299,6 +300,19 @@ describe("a rename keeps each link's writer", () => {
       moveLinkRows(db, moved.id, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
       expect(brief(moved.id)).toEqual(waits);
     }
+    const both = await store.createNote("[[Hidden]]", { path: "Rewritten", tags: ["mine"], linkVisible: seesAll, linkScope: "key-wide", ...own });
+    const dir = mkdtempSync(join(tmpdir(), "link-rewrites-"));
+    try {
+      await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+      // Merged into a vault where the words are another key's by now: the export's key has them back.
+      db.prepare("UPDATE links SET scope = 'key-a', state = 'missing', target_id = NULL, bound_at = NULL WHERE source_id = ?").run(both.id);
+      await importPortableVault(store, { inDir: dir });
+      expect(brief(both.id)).toMatchObject([{ state: "bound", scope: "key-wide" }]);
+      await importPortableVault(store, { inDir: dir, blowAway: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    for (const key of ["key-a", "key-wide"]) expect(brief((await store.getNoteByPath(`By ${key}`))!.id)).toEqual(waits);
   });
 
   test("an export of both readings comes back with the plain words' writer, a key or the owner", async () => {

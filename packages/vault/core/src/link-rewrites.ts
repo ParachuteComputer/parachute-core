@@ -47,9 +47,10 @@ export function moveLinkRows(
     `UPDATE links SET state = 'missing', target_id = NULL, was_id = NULL, bound_at = NULL
       WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   );
-  const rank = ({ to, row }: { to: string; row: LinkRow }) =>
-    (seesNamed(db, via, to, row.scope) ? 4 : 0) + (row.state === "bound" ? 2 : 0) + (row.scope === null ? 1 : 0);
-  for (const { to, row } of moving.size < 2 ? moving.values() : [...moving.values()].sort((a, b) => rank(a) - rank(b))) {
+  const ranked = [...moving.values()].map(({ to, row }) => ({
+    to, row, rank: (seesNamed(db, via, to, row.scope) ? 4 : 0) + (row.state === "bound" ? 2 : 0) + (row.scope === null ? 1 : 0),
+  }));
+  for (const { to, row } of ranked.sort((a, b) => a.rank - b.rank)) {
     const key = linkTextKey(to);
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
     const there = rows.get(key);
