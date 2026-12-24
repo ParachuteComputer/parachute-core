@@ -1211,7 +1211,7 @@ export function ensureVaultOwners(db: Database): void {
  *   auth_codes.permissions        the `permissions` claim the code's tokens will carry, as text
  *   auth_codes.grant_types        JSON array of the types, for the app's key
  *   vault_owners.made_for_client  the client_id whose Allow made this vault
- *   vault_owners.made_in_request  the authorize request it was made in (a hash of all the app sent)
+ *   vault_owners.made_by_press    the press of Allow that made it (a hash of the page's id and all it sent)
  *   vault_owners.given_at         when an app was first given access to it; a vault from before this column counts as
  *                                 given, so it is never taken for one an Allow left behind
  *
@@ -1224,7 +1224,7 @@ export function ensureNarrowedApps(db: Database): void {
         ["auth_codes", "permissions"],
         ["auth_codes", "grant_types"],
         ["vault_owners", "made_for_client"],
-        ["vault_owners", "made_in_request"],
+        ["vault_owners", "made_by_press"],
         ["vault_owners", "given_at"],
       ] as const
     ).filter(([table, col]) => !(db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col));

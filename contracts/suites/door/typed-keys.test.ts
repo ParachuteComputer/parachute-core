@@ -452,7 +452,7 @@ const about = async (bearer: string) => reply(await safeFetch(`${vaultUrl()}/api
 const ALL = ["read", "create", "update", "delete"];
 
 /** The consent page an app would be shown for this ask: its status and its words (or where it was sent instead). */
-async function consentPage(ask: { clientId: string; types?: string; scope?: string }): Promise<{ status: number; location: string | null; html: string; params: Record<string, string>; authorize: string }> {
+async function consentPage(ask: { clientId: string; types?: string; scope?: string; verifier?: string }): Promise<{ status: number; location: string | null; html: string; params: Record<string, string>; authorize: string }> {
   const d = door();
   if (d.signIn.how !== "cookie") throw new Error("consentPage: this door has no consent page");
   const { as } = await discover();
@@ -460,7 +460,7 @@ async function consentPage(ask: { clientId: string; types?: string; scope?: stri
     client_id: ask.clientId,
     redirect_uri: REDIRECT,
     response_type: "code",
-    code_challenge: createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url"),
+    code_challenge: createHash("sha256").update(ask.verifier ?? randomBytes(32).toString("base64url")).digest("base64url"),
     code_challenge_method: "S256",
     scope: ask.scope ?? `vault:${d.vault}:read vault:${d.vault}:write`,
     ...(ask.types === undefined ? {} : { types: ask.types }),
@@ -778,22 +778,43 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
     const name = `own-${runId("v")}`;
     const before = await vaults();
     const verifier = randomBytes(32).toString("base64url");
+    const d = door();
+    if (d.signIn.how !== "cookie") throw new Error("no session");
+    const cookie = d.signIn.cookie;
+    const ask = { clientId, scope: "vault:read vault:write", types: "plant recipe", verifier };
+    /** What a browser sends when the person names a new vault on this page and presses Allow, `types` left ticked. */
+    const filled = (html: string, types: string[]) => {
+      const body = new URLSearchParams(asDrawn(html));
+      body.set("vault_pick", ":new:");
+      body.set("new_vault", name);
+      body.delete("granted_type");
+      for (const t of types) body.append("granted_type", t);
+      return body;
+    };
+    const press = async (to: string, body: URLSearchParams) =>
+      safeFetch(to, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded", origin: d.issuer, cookie: `${cookie}; parachute_hub_csrf=${body.get("__csrf")}` }, body });
     try {
-      // the same request both times, as a second press of the page's button sends it
+      const page = await consentPage(ask);
+      expect(page.status).toBe(200);
+      const body = filled(page.html, ["plant"]);
+      // the very same page, pressed twice
       for (const round of [1, 2]) {
-        const page = await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" });
-        expect(page.status).toBe(200);
-        page.params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
-        const r = await post(page, { new_vault: name, granted_type: "plant" });
+        const r = await press(page.authorize, body);
         expect(r.status, `round ${round}: ${r.headers.get("location")}`).toBe(302);
         const code = new URL(r.headers.get("location")!).searchParams.get("code")!;
         const tok = await form(as.token_endpoint, { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
         expect(tok.status).toBe(200);
-        const body: any = await tok.json();
-        const v = await reply(await safeFetch(`${vaultUrl(name)}/api/vault`, { headers: { authorization: `Bearer ${body.access_token}` } }));
+        const got: any = await tok.json();
+        const v = await reply(await safeFetch(`${vaultUrl(name)}/api/vault`, { headers: { authorization: `Bearer ${got.access_token}` } }));
         expect(v.status).toBe(200);
         expect(v.body.grant.types).toEqual({ plant: ALL });
       }
+      // the same page with more ticked is another Allow; and so is a page drawn for the very same address, which the app writes
+      expect((await press(page.authorize, filled(page.html, ["plant", "recipe"]))).status, "more ticked").toBe(400);
+      const replayed = await consentPage(ask);
+      expect(replayed.params).toEqual(page.params);
+      const r = await press(replayed.authorize, filled(replayed.html, ["plant"]));
+      expect(r.status, `the same address again: ${r.headers.get("location")}`).toBe(400);
       expect(await vaults()).toEqual([...before, name].sort());
       // the app asks again: that vault isn't new any more, so naming it for a new one opens nothing
       const anew = await post(await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" }), { new_vault: name, granted_type: "plant" });

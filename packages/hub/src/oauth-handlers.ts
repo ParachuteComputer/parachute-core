@@ -21,7 +21,7 @@
  * handlers stay focused on protocol logic and the templates stay focused
  * on presentation.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isSameOriginPath } from "./same-origin-path.ts";
 import type { Database } from "bun:sqlite";
 import {
@@ -1829,6 +1829,7 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
 
   return htmlResponse(
     renderConsent({
+      pageId: randomBytes(16).toString("base64url"),
       ...consentProps(
         client,
         parsed,
@@ -1852,7 +1853,8 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
       ...(again ? { ...(again.error ? { cardError: again.error } : {}), ...(again.madeVault ? { madeVault: again.madeVault } : {}), ticked: { scopes: again.scopes, extras: again.extras, types: again.types } } : {}),
     }),
     again?.error ? 400 : 200,
-    extra,
+    // never a kept copy: it would carry the id of a page drawn before
+    { ...extra, "cache-control": "no-store" },
   );
 }
 
@@ -1888,14 +1890,14 @@ function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly stri
 
 /** One making of a vault at a time per name, in this process: a second Allow waits and finds the first one's vault. */
 const makingVault = new Map<string, Promise<unknown>>();
-/** A vault an Allow just made is still that Allow's when the same request is pressed again. Later, its name is taken. */
+/** A vault an Allow just made is still that Allow's when the same page is pressed again. Later, its name is taken. */
 const SAME_ALLOW_MS = 15 * 60_000;
 
 /**
- * Make the vault the person named for this app. Null when it is there for this very `request` (`requestOf`): made
- * now, or by an earlier press of the same page. Any other vault of that name, this app's own too, is not a new one.
+ * Make the vault the person named for this app. Null when it is there for this very `press` (`pressOf`): made now, or
+ * by an earlier press of the same page. Any other vault of that name, this app's own too, is not a new one.
  */
-async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string, request: string): Promise<CardError | null> {
+async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string, press: string | null): Promise<CardError | null> {
   const create = deps.createVault;
   if (!create) return "vault_failed";
   if (!validateVaultName(name).ok) return "vault_name";
@@ -1906,11 +1908,11 @@ async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId:
       return made.status === 409 ? "vault_taken" : made.status === 400 ? "vault_name" : "vault_failed";
     }
     if (made.created) {
-      recordVaultMadeFor(db, name, clientId, request);
+      recordVaultMadeFor(db, name, clientId, press);
       return null;
     }
     const mine = vaultsMadeFor(db, userId, clientId).find((v) => v.name === name);
-    return mine?.request === request && Date.now() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
+    return press !== null && mine?.press === press && Date.now() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
   });
   const settled = making.catch(() => undefined);
   makingVault.set(name, settled);
@@ -3016,7 +3018,7 @@ async function handleConsentSubmit(
       // page comes back and nothing is.
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
       const name = String(form.get("new_vault") ?? "").trim();
-      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, requestOf(form));
+      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, pressOf(form));
       if (problem) return cardAgain(problem);
       madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile
@@ -3440,11 +3442,14 @@ function paramsFromForm(form: Awaited<ReturnType<Request["formData"]>>): Authori
   };
 }
 
-/** The authorize request a consent form was drawn for, as one value: the same for a second press, another for any other ask. */
-function requestOf(form: Awaited<ReturnType<Request["formData"]>>): string {
-  // whether the person ticked "Only some types" is theirs, not the app's ask
-  const asked = authorizeParamsToQuery({ ...paramsFromForm(form), onlyTypes: false });
-  return createHash("sha256").update(JSON.stringify(asked)).digest("hex");
+/**
+ * One press of Allow, as one value: the id the hub gave the page when it drew it, with all the page sent. The same page
+ * pressed twice gives the same; a page drawn again for the very same address, or with another choice on it, does not.
+ * The app writes the address, so nothing in it can tell the two apart. Null for a form with no page id.
+ */
+function pressOf(form: Awaited<ReturnType<Request["formData"]>>): string | null {
+  if (!form.get("page_id")) return null;
+  return createHash("sha256").update(JSON.stringify([...form].map(([k, v]) => [k, String(v)]))).digest("hex");
 }
 
 function authorizeParamsToQuery(p: AuthorizeFormParams): Record<string, string> {

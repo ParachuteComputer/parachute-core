@@ -107,6 +107,8 @@ const allow = (params: Record<string, string>, form: [string, string][]) =>
     }),
     deps,
   );
+/** The id the hub put on the page it drew: what tells a second press of one page from another page. */
+const pageId = (html: string): [string, string] => ["page_id", /name="page_id" value="([^"]+)"/.exec(html)?.[1] ?? ""];
 const token = (fields: Record<string, string>) => handleToken(db, new Request(`${ISSUER}/oauth/token`, { method: "POST", body: new URLSearchParams(fields) }), deps);
 const redeem = async (clientId: string, res: Response) => {
   const code = new URL(res.headers.get("location") ?? "").searchParams.get("code") ?? "";
@@ -516,7 +518,7 @@ describe("a vault of the app's own, made at Allow", () => {
     expect(box(html, "vault_pick", "fresh")).toBe(true);
     // given with the whole account since: it is the app's, not left behind
     issueAuthCode(db, { clientId: id, userId, redirectUri: HOME, scopes: ["account:self:vaults"], codeChallenge: "x", codeChallengeMethod: "S256" });
-    expect(await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "grant_failed")).not.toContain("was made for this app");
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).not.toContain("was made for this app");
   });
 
   test("a new vault named like one this app has: refused right after too, and the one it has isn't picked for the person", async () => {
@@ -535,12 +537,28 @@ describe("a vault of the app's own, made at Allow", () => {
     putStatus = 503;
     expect(await saysAgain(await allow(next(), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).not.toContain("was made for this app");
     putStatus = 201;
-    // nor is an ask for more, though the app sent the PKCE challenge of the first again
-    for (const over of [{}, { types: "task diary" }, { types: "task", scope: "vault:read" }, { types: "task", state: "t" }] as Record<string, string>[])
-      await saysAgain(await allow(asks(id, over), NEW("fresh")), "vault_taken");
-    // and the first request pressed again much later is no double press
+    // nor is the app's first request sent again, word for word, with no page id or one the app made up
+    for (const extra of [[], [["page_id", ""]], [["page_id", "x"]]] as [string, string][][])
+      await saysAgain(await allow(asks(id, { types: "task" }), [...NEW("fresh"), ...extra]), "vault_taken");
+  });
+
+  test("only one page's Allow pressed again gets the vault it made: not the same address opened again, more ticked, or much later", async () => {
+    const id = app();
+    const ask = asks(id, { types: "task diary" });
+    const first = pageId(await get(ask).text());
+    const press = (page: [string, string], ...more: [string, string][]) => allow(ask, [...NEW("fresh"), ...more, page]);
+    expect((await press(first)).status).toBe(302);
+    expect((await press(first)).status).toBe(302);
+    const drawn = get(ask);
+    expect(drawn.headers.get("cache-control")).toBe("no-store"); // or the browser could show the first page for it
+    const second = pageId(await drawn.text());
+    expect(second[1]).not.toBe(first[1]);
+    await saysAgain(await press(second), "vault_taken");
+    await saysAgain(await press(first, ["granted_type", "diary"]), "vault_taken");
+    // the page an error brings back is another page too
+    expect(pageId(await saysAgain(await press(second), "vault_taken"))[1]).not.toBe(second[1]);
     db.prepare("UPDATE vault_owners SET created_at = ? WHERE vault_name = 'fresh'").run(new Date(Date.now() - 16 * 60_000).toISOString());
-    await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "vault_taken");
+    await saysAgain(await press(first), "vault_taken");
   });
 
   test("a vault the app was given and never came back for isn't said to be left, once its code is cleaned up", async () => {
@@ -577,7 +595,7 @@ describe("a vault of the app's own, made at Allow", () => {
 
     make("older");
     db.exec("ALTER TABLE vault_owners DROP COLUMN given_at");
-    db.exec("ALTER TABLE vault_owners DROP COLUMN made_in_request");
+    db.exec("ALTER TABLE vault_owners DROP COLUMN made_by_press");
     ensureNarrowedApps(db);
     expect(given("older")).toBe(true);
     make("newer");
@@ -587,7 +605,8 @@ describe("a vault of the app's own, made at Allow", () => {
 
   test("pressed twice, one vault is made and both answers are for it", async () => {
     const id = app();
-    const both = await Promise.all([allow(asks(id, { types: "task" }), NEW("fresh")), allow(asks(id, { types: "task" }), NEW("fresh"))]);
+    const form = [...NEW("fresh"), pageId(await get(asks(id, { types: "task" })).text())];
+    const both = await Promise.all([allow(asks(id, { types: "task" }), form), allow(asks(id, { types: "task" }), form)]);
     expect(both.map((r) => r.status)).toEqual([302, 302]);
     expect(created).toEqual(["fresh"]);
     const redeemed = await Promise.all(both.map((r) => redeem(id, r)));
@@ -598,7 +617,8 @@ describe("a vault of the app's own, made at Allow", () => {
   test("made, but the vault didn't take the grant: Allow again uses the vault just made", async () => {
     const id = app();
     putStatus = 503;
-    const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
+    const form = [...NEW("fresh"), pageId(await get(asks(id, { types: "task" })).text())];
+    const res = await allow(asks(id, { types: "task" }), form);
     const html = await saysAgain(res, "grant_failed");
     nothingKept(id);
     // the page says the vault is there now, and starts on it, so nobody finds an empty vault they can't place
@@ -615,7 +635,7 @@ describe("a vault of the app's own, made at Allow", () => {
     expect(await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed")).not.toContain("was made for this app");
     putStatus = 201;
     expect((await redeem(id, await allow(asks(id, { types: "task" }), onIt))).status).toBe(200);
-    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), form))).status).toBe(200);
     expect(created).toEqual(["fresh"]);
     // another app can't take it by naming it
     await saysAgain(await allow(asks(app("Other"), { types: "task" }), NEW("fresh")), "vault_taken");

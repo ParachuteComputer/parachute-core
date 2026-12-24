@@ -99,6 +99,8 @@ export interface ConsentViewProps {
   clientId: string;
   scopes: string[];
   csrfToken: string;
+  /** This drawing of the page, made by the hub: a second press sends the same one, a page drawn anew has another. */
+  pageId?: string;
   /**
    * Set when the request includes one or more unnamed `vault:<verb>` scopes.
    * The consent screen renders a vault selector; on submit, the picked vault
@@ -464,6 +466,7 @@ export function renderConsent(props: ConsentViewProps): string {
     scopes,
     vaultPicker,
     csrfToken,
+    pageId,
     displayVault,
     staleAssignedVault,
     blockApproveForStaleAssignment,
@@ -678,6 +681,7 @@ export function renderConsent(props: ConsentViewProps): string {
         </section>
         <input type="hidden" name="__action" value="consent" />
         ${renderCsrfHiddenInput(csrfToken)}
+        ${pageId ? `<input type="hidden" name="page_id" value="${escapeHtml(pageId)}" autocomplete="off" />` : ""}
         ${renderHiddenInputs(params)}
         ${types?.pickIn ? `<input type="hidden" name="types_of" value="${escapeHtml(types.pickIn.vault)}" />
         <input type="hidden" name="types_unnamable" value="${types.pickIn.unnamable}" />` : ""}
