@@ -29,7 +29,8 @@ export interface ParsedWikilink {
 /**
  * Split the inside of a `[[...]]` at its first `|`: what comes before (target and `#part`) and the words shown. A
  * `\` right before that pipe is the pipe's escape, as a table cell needs (`| [[Target\|Words]] |`), and is in
- * neither. That holds outside a table too: a path can't hold a `\` (paths.ts), so the target never ends in one.
+ * neither. That holds outside a table too: a path can't hold a `\` (paths.ts). (An H1 title can: one ending in `\` is
+ * linked with words by its path.)
  * The parser, the rename rewriter and `expand_links` all split here, so they agree on the target.
  */
 export function splitWikilinkAlias(inner: string): { before: string; display?: string } {
@@ -519,7 +520,13 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const at = (w: string) => readOne(db, { source_id: sourceId, via, relationship, text_key: linkTextKey(w) });
   const plain = wordsBeforeEscape(via, words);
-  const row = at(words) ?? (plain ? at(plain) : null);
+  let row = at(words);
+  if (!row && plain) {
+    // An unescaped `[[Target]]` in the text is a link of its own, whose scope the export lists itself.
+    const text = (db.prepare("SELECT content FROM notes WHERE id = ?").get(sourceId) as { content: string | null } | null)?.content ?? "";
+    if (parseWikilinks(text).some((w) => linkTextKey(w.target) === linkTextKey(plain) && !w.raw.includes("\\|"))) return;
+    row = at(plain);
+  }
   if (!row || row.state === "external") return;
   db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
     .run(scope, row.source_id, row.via, row.relationship, row.text_key);

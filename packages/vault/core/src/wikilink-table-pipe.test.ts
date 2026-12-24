@@ -142,6 +142,11 @@ describe("links saved before the backslash was dropped", () => {
     setLinkScopeResolver(db, () => () => false);
     restoreLinkScope(db, plan.id, "body", "wikilink", "Garden/Tools\\", "narrow");
     expect(db.prepare("SELECT state, scope FROM links WHERE source_id = ?").all(plan.id)).toEqual([{ state: "missing", scope: "narrow" }]);
+
+    // With `[[Garden/Tools]]` beside it, the one link is that one's: the export would have named its scope if it had one.
+    const both = await create("Both", "[[Garden/Tools]] " + table("[[Garden/Tools\\|Spade]]"));
+    restoreLinkScope(db, both.id, "body", "wikilink", "Garden/Tools\\", "narrow");
+    expect(db.prepare("SELECT state, scope FROM links WHERE source_id = ?").all(both.id)).toEqual([{ state: "bound", scope: null }]);
   });
 });
 

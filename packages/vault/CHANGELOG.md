@@ -20,7 +20,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `[[Target\|Words]]`, how a table cell writes a link with words, links to `Target`. The `\` used to stay on the target, so the
   link counted as broken, had no backlink and wasn't followed by a rename (of a note or a tag), `expand_links` or healing. The rule is the same in and out of
   a table, and a rename keeps the escape. No schema change: a link already recorded as broken is put
-  right when its note's text is next saved, and until then a rename of its target still passes it by.
+  right when its note's text is next saved, and until then a rename of its target, or `links.remove` naming it, still passes it by.
 - MCP `query-records {semantic: true}` ignored `type`, `exclude_type` and hidden types.
 
 ### Added
