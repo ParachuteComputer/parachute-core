@@ -424,7 +424,7 @@ export function resolveNoteSchemas(
       const overridden = [existing.sourceTag, ...(existing.others ?? []).map((o) => o.sourceTag)]
         .some((t) => ancestorsOf(t).has(tagName));
       const dropped = droppedRules(existing.spec, spec);
-      if (spec.unique && !existing.spec.unique && !uniqueReaches(resolved, note.tags ?? [], tagName, fieldName)) dropped.push("unique");
+      if (spec.unique && !existing.spec.unique && tagName !== "_default" && !uniqueReaches(resolved, note.tags ?? [], tagName, fieldName)) dropped.push("unique");
       if (dropped.length === 0 && fieldSpecsEqual(existing.spec, spec)) continue;
       if (!overridden) (existing.others ??= []).push({ spec, sourceTag: tagName });
       conflicts.push({

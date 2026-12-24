@@ -4,6 +4,10 @@
  */
 import { beforeEach, describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exportVaultToDir, importPortableVault } from "./portable-md.js";
 import { SqliteStore } from "./store.js";
 import { generateMcpTools } from "./mcp.js";
 import { fieldsFromRecords } from "./type-declare.js";
@@ -111,10 +115,34 @@ describe("unique across subtypes", () => {
   });
 });
 
+describe("duplicates from before the rule", () => {
+  it("come back with their types: restored after a delete, and imported from an export", async () => {
+    await store.upsertTagRecord("person", { fields: { email: str() } });
+    await store.upsertTagRecord("friend", { parent_names: ["person"] });
+    await store.upsertTagRecord("colleague", { parent_names: ["person"] });
+    await make(["friend"], { email: "a@x" });
+    const c = await make(["colleague"], { email: "a@x" });
+    await store.upsertTagRecord("person", { fields: { email: str({ unique: true }) } });
+    await store.deleteNote(c.id, { skillAuthority: "caller-may" });
+    await store.restoreNoteVersion(c.id, 0, { skillAuthority: "caller-may" });
+    expect((await store.getNote(c.id))!.types).toEqual(["colleague"]);
+
+    const dir = mkdtempSync(join(tmpdir(), "type-inheritance-"));
+    try {
+      await exportVaultToDir(store, { outDir: dir });
+      const other = new SqliteStore(new Database(":memory:"));
+      await importPortableVault(other, { inDir: dir });
+      expect((await other.getNote(c.id))!.types).toEqual(["colleague"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("defaults", () => {
   it("nearest ancestor first; none from `_default`, which every record would take", async () => {
     await store.upsertTagRecord("_default", { fields: { lang: str({ default: "en" }) } });
-    await store.upsertTagRecord("person", { fields: { status: str({ default: "active" }), kind: str({ default: "human" }) } });
+    await store.upsertTagRecord("person", { fields: { status: str({ default: "active" }), kind: str({ default: "human" }), code: str({ unique: true, default: "none" }) } });
     await store.upsertTagRecord("contact", { parent_names: ["person"], fields: { status: str({ default: "near" }) } });
     await store.upsertTagRecord("pal", { parent_names: ["contact"] });
     const create = generateMcpTools(store).find((t) => t.name === "create-note")!;
@@ -135,6 +163,13 @@ describe("defaults", () => {
       const n = await tool("update-note").execute({ id, append: "more", force: true }) as any;
       expect(n.metadata ?? {}).not.toHaveProperty("status");
     }
+    // the subtype the record already has decides the field, with a default of its own
+    await store.upsertTagRecord("near", { parent_names: ["person"] });
+    const near = await tool("create-note").execute({ content: "x", tags: ["near"], metadata: { status: "active" } }) as any;
+    await store.upsertTagRecord("near", { fields: { status: str({ default: "near" }) } });
+    await store.updateNote(near.id, { metadata: {}, skillAuthority: "caller-may" });
+    const added = await tool("update-note").execute({ id: near.id, tags: { add: ["person"] }, force: true }) as any;
+    expect(added.metadata ?? {}).not.toHaveProperty("status");
     // a type leaving in the same update has no say
     const swap = await tool("create-note").execute({ content: "x", tags: ["atask"] }) as any;
     const swapped = await tool("update-note").execute({ id: swap.id, tags: { add: ["contact"], remove: ["atask"] }, force: true }) as any;

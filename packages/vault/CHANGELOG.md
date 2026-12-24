@@ -19,7 +19,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   field again without `unique` is left out. So `unique` now counts among the fields that bind: with write and not admin,
   adding a `unique` field, or a parent that has one, needs a type whose records are all the caller's (`403`, as `strict`).
 - **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
-  aren't filled. `_default`'s fields give neither. A default that a strict rule of the record's other types refuses is
+  aren't filled. `_default`'s fields give neither, and a `unique`
+  field's default stays with its own type. A default that a strict rule of the record's other types refuses is
   no longer written: it made the next edit fail.
 - On a record carrying a type and its subtype, the subtype's declaration decides on create and on edit. It was whichever
   came first: the caller's order on create, the alphabet on edit.

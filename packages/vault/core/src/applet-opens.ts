@@ -1,6 +1,7 @@
 /**
  * The app's own rules for an applet's `opens` (T-476), in one place: app-links.ts builds `open_in` from them and
- * applet-record.ts's advice reads them, so the two never disagree about whether the app honours an applet's `opens`.
+ * applet-record.ts's advice reads them, so the two never disagree about whether the app honours an applet's `opens`
+ * (which records it then claims is another matter: {@link Opens}).
  * Pure; imports nothing of the vault's.
  */
 /** One entry of an applet's `opens`: notes with the type or a subtype of it, under the folder. The app's own check

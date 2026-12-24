@@ -630,6 +630,8 @@ export class BunSqliteStore implements Store {
     nextMetadata?: Record<string, unknown>;
     skillAuthority: SkillAuthority | undefined;
     standing?: BuiltinWriteStanding;
+    /** A deleted record coming back with the types and values it had. */
+    restoring?: boolean;
   }): void {
     if (params.skillAuthority === "owner-below-door") return;
     const st = params.standing;
@@ -880,7 +882,8 @@ export class BunSqliteStore implements Store {
       // A record that already held this value under the rule isn't making a duplicate now: one from before the rule
       // reached its type (subtypes once weren't compared) must not lock the record. Records of the very type
       // that declares the rule are always compared, as before.
-      const held = existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t));
+      // A restored one is likewise what it was: refused here, it would come back without its type and not say so.
+      const held = params.restoring || (existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t)));
       const among = held ? (carried.has(typeName) ? [typeName] : []) : [...across];
       if (among.length === 0) continue;
       const rows = this.db
@@ -1553,6 +1556,7 @@ export class BunSqliteStore implements Store {
       nextMetadata: r.fields,
       skillAuthority: opts?.skillAuthority,
       standing: opts?.standing,
+      restoring: true,
     });
     // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
     const passes = (types: string[]) => {

@@ -4414,14 +4414,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
  * The defaults `applySchemaDefaults` would offer for these tags. The declaration that decides a field (schema-defaults.ts,
  * a parent's included) gives its default first; a field it has none for takes the first the tags themselves declare.
  * A parent's default whose field a subtype declares again isn't inherited: the subtype's own list may not take it.
- * `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults (builtin-types.ts)
+ * Nor is one whose field is `unique`: the second record would be refused. `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults (builtin-types.ts)
  * are for their readers: they are never written into a record.
  */
 export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
   const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
   for (const [field, { spec, sourceTag }] of resolveNoteSchemas(schemas, { tags }).mergedFields) {
-    if (sourceTag === "_default" || isBuiltinTypeName(sourceTag)) continue;
+    if (sourceTag === "_default" || spec.unique || isBuiltinTypeName(sourceTag)) continue;
     const value = defaultForField(spec);
     if (value !== undefined) defaults[field] = value;
   }
@@ -4448,15 +4448,19 @@ export async function applySchemaDefaults(
 ): Promise<string[]> {
   const offered = schemaDefaultsFor(db, tags);
   if (Object.keys(offered).length === 0) return [];
-  const gone = new Set(leaving.map(stripTagHash));
+  const gone = new Set(leaving.map((t) => stripTagHash(t).toLowerCase()));
 
   const mutated: string[] = [];
   for (const noteId of noteIds) {
     const note = noteOps.getNote(db, noteId);
     if (!note) continue;
     // One that a strict rule of the record's types refuses is left out: it would make the record's next edit fail.
+    // So is one that isn't the default of the type that decides the field there, when that type has its own.
     const defaults = { ...offered };
-    for (const v of strictViolations(store.validateNoteAgainstSchemas({ tags: (note.tags ?? []).filter((t) => !gone.has(t)), metadata: offered }))) {
+    const types = (note.tags ?? []).filter((t) => !gone.has(t.toLowerCase()));
+    const deciding = schemaDefaultsFor(db, types);
+    for (const f of Object.keys(offered)) if (f in deciding && JSON.stringify(deciding[f]) !== JSON.stringify(offered[f])) delete defaults[f];
+    for (const v of strictViolations(store.validateNoteAgainstSchemas({ tags: types, metadata: offered }))) {
       // `field` is the field's name, or a path into its value (`address.city`).
       if (v.field in offered) delete defaults[v.field];
       else for (const f of Object.keys(offered)) if (v.field.startsWith(`${f}.`) || v.field.startsWith(`${f}[`)) delete defaults[f];
