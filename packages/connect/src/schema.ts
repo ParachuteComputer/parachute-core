@@ -291,12 +291,13 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
         }
     return found.filter((f) => f.clash);
   };
+  // Each type is looked at once, whoever names it: what is said of it and what `seen` holds are then one state.
+  const looks: Record<string, ReturnType<typeof look>> = Object.create(null);
+  const once = (type: string) => (looks[type] ??= look(s, type).then((now) => ((seen[type] = JSON.stringify(now)), now)));
   const declared = wanted(d);
   const types = await Promise.all(
     declared.map(async ({ type, folder, fields }): Promise<TypeReport> => {
-      const now = await look(s, type);
-      const vault = now?.fields;
-      seen[type] = JSON.stringify(now);
+      const vault = (await once(type))?.fields;
       const at: Record<string, string> = folder ? { path_prefix: folder } : {};
       // Only a whole-vault sign-in sees the records in the folder that aren't of the type.
       const around = folder ? (held === "all" ? await count(s, at) : null) : 0;
@@ -319,9 +320,8 @@ export async function inspect(s: SchemaSession, d: Declaration): Promise<Report>
         // The type is one, however many folders it is used in: one parent, and one setup, that suits each use.
         const uses = declared.filter((w) => w.type === type);
         const name = uses.find((w) => w.suggested_parent)?.suggested_parent;
-        const up = name && (await look(s, name).catch((e) => { if (e.status !== 422) throw e; }));
+        const up = name && (await once(name).catch((e) => { if (e.status !== 422) throw e; }));
         if (up) {
-          seen[name] = JSON.stringify(up);
           const refuses = uses.some((w) => compare(w.fields, up.fields, []).some((f) => /^[rn]/.test(f.kind)));
           parent = { type: name, records: await count(s, { type: name }), fields: compare(fields, up.fields, []), setup: (dotted(name) && !canChangeTypes) || refuses ? "standalone" : "inherit" };
         }
@@ -356,7 +356,7 @@ function part(s: Step, keep: (field: string) => unknown): Step[] {
 export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; setup?: Record<string, Setup> }): Plan {
   const left_out: Plan["left_out"] = [];
   /** What the steps so far say each field is: the vault has none of it yet, and would refuse the later type whole. */
-  const told: Record<string, { type: string; as: FieldSpec }> = Object.create(null);
+  const told: Record<string, { type: string; as: FieldSpec }[]> = Object.create(null);
   const steps: Step[] = [];
   const declared = wanted(d);
   declared.forEach(({ type, fields, description, own }, i) => {
@@ -374,11 +374,12 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
     const [next] = part(step, (k) => {
       if (!lacks(k)) return false;
       const as = fields[k]!;
-      const first = told[k];
-      const mine = first?.type === type;
-      const clash = undeclared(t, k)?.clash ?? (first && (mine ? !alike(first.as, as) : first.as.type !== as.type) && { type: first.type, vault: words(first.as) });
+      const said = (told[k] ??= []);
+      const mine = said.find((x) => x.type === type);
+      const other = mine ? !alike(mine.as, as) && mine : said.find((x) => x.as.type !== as.type);
+      const clash = (!mine && undeclared(t, k)?.clash) || (other && { type: other.type, vault: words(other.as) });
       if (clash) left_out.push({ type, field: k, message: `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.` });
-      else told[k] ??= { type, as };
+      else if (!mine) said.push({ type, as });
       return !clash && !mine;
     });
     // A type is made once: another use of it, in another folder, only adds its fields.
@@ -390,8 +391,8 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
 }
 
 /** Do exactly this plan. Each type is looked at just before it is written, and again after. A type that is there is only
- *  ever given fields. It throws when access has
- *  ended or the vault won't be read, unless something may have been written by then: that is in what it returns. */
+ *  ever given fields. It throws when access has ended or the vault won't be read, unless something may have been written
+ *  by then: that is in what it returns. */
 export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): Promise<Applied> {
   for (const { type, fields } of p.steps) checkFields(type, fields);
   const seen = JSON.parse(p.seen);
@@ -416,7 +417,8 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
       // not the parent.
       const now = await look(s, type);
       if (!now || clash(now, true) || (define && `${now.parents}` !== `${parent_names ?? []}`)) throw lost;
-      seen[type] = JSON.stringify(now);
+      // What someone else changed at the same moment is still news to a later step.
+      if (Object.keys(now.fields).every((k) => its(fields, k) || parents.some((p) => its(p!.fields, k)) || JSON.stringify(its(before?.fields, k)) === JSON.stringify(now.fields[k]))) seen[type] = JSON.stringify(now);
       out.done.push(step);
     } catch (e: any) {
       if (final(e) && !sent) throw e;
@@ -437,8 +439,9 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
  * `setup` for a missing type whose suggested parent is there (`{ contact: "standalone" }`). It isn't asked when
  * there is nothing to add, or when this sign-in is known not to be allowed to (the report says so). If another app
  * changes a type meanwhile, what is still missing of what was agreed is added, and nothing more; `ask` is called again
- * only when the parent agreed to is gone, or has come to differ from what the app writes, or to refuse or fill in a value. If the vault
- * refuses or can't be reached, it throws the reason: `code` is the `why` of apply().
+ * only when the parent agreed to is gone, or has come to differ from what the app writes, or to refuse or fill in a
+ * value. After five tries it stops, and the report says what is missing. If the vault refuses or can't be reached, it
+ * throws the reason: `code` is the `why` of apply().
  */
 export async function ensure(
   s: SchemaSession,
@@ -478,10 +481,10 @@ export async function ensure(
       return left;
     };
     next = build({});
-    if (news.length) {
+    // Nobody is asked when no try is left to act on the answer.
+    if (news.length && tries) {
       if (!(await agreed(build))) return report;
       shown = report;
-      tries = 5;
     }
   }
   return report;

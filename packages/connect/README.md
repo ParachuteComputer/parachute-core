@@ -181,8 +181,8 @@ The other choice can leave out other fields: `left_out` of the plan for that `se
 person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's:
 `parent` isn't reported, and no parent is ever changed. If the parent goes away, or comes to refuse, fill in or hold
 otherwise what you write, while the person is reading, `ask` is called again with what is so now, so let your card be
-shown twice. If a key or an app reaches `person`, only admin may put a type under it (`needs-admin`): offer
-`standalone`.
+shown more than once. A vault that keeps changing is left after five tries: the report then says `missing`. If a key or
+an app reaches `person`, only admin may put a type under it (`needs-admin`): offer `standalone`.
 
 **Types your app brings** are named `<authority>/<name>`: your domain reversed, then a name in lower case, at most 128
 characters (`natal.unforced.dev` brings `dev.unforced.natal/chart`). Vaults after 0.9.1 let only admin make or change
@@ -191,14 +191,14 @@ all the same, and its fields work undescribed.
 
 **A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
 `description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,
-`indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So are
-a name with a domain in `uses`, one without in `types`, a `#` before a name, two suggested parents for one type, and, if you pass your manifest's `access` rows along, a use or a
-personal type that only one of the two names.
+`indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So
+are a name with a domain in `uses`, one without in `types`, a `#` before a name, two suggested parents for one type,
+and, if you pass your manifest's `access` rows along, a use or a personal type that only one of the two names.
 
-**Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was reading,
-what is still missing of what they agreed to is added, without asking again (but for a parent that changed, above). If both add the *same* field in two shapes
-within the same few milliseconds, the last one stays and the other app's report says `differs`: the vault has no
-conditional write for a type yet.
+**Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was
+reading, what is still missing of what they agreed to is added, without asking again (but for a parent that changed,
+above). If both add the *same* field in two shapes within the same few milliseconds, the last one stays and the other
+app's report says `differs`: the vault has no conditional write for a type yet.
 
 **`session.reach()`**, in the core, says what the sign-in may do, from the granted scope and the access token:
 `{ level, types, owner, applets }`. What nothing says is `"unknown"` or `null`. It is for your words; the vault decides.

@@ -496,16 +496,44 @@ describe("a missing type with a suggested parent", () => {
     }
   });
 
-  test("a yes given after many changes is still acted on", async () => {
+  test("a parent that never stops changing: asked again a few times, each yes acted on, and then left", async () => {
     const v = vault(person({ email: text }));
     let asked = 0;
+    let n = 0;
+    // Another value to agree to each time, just before the write looks.
+    v.hooks.before = (_, path) => void (asked && path === "/api/types/contact" && (v.types.person!.fields = { email: { ...text, default: `${n++}` } }));
+    const r = await ensure(v.session, d, async () => {
+      if (++asked > 20) throw new Error("asked for ever");
+      return true;
+    });
+    expect([asked, r.types[0]!.state, v.writes()]).toEqual([5, "missing", []]);
+    // It settles before the last look: the last yes is acted on.
+    const w = vault(person({ email: text }));
+    asked = 0;
+    await ensure(w.session, d, async () => (asked++ < 4 && (w.types.person!.fields = { email: { ...text, default: `${asked}` } }), true));
+    expect([asked, w.writes().length]).toEqual([5, 1]);
+  });
+
+  test("two missing types with one parent that changes as they are looked at: what is offered and what is written go by one look", async () => {
+    const both: Declaration = { uses: [use({ email: text }, { type: "contact", suggested_parent: "person" }), use({ nick: text }, { type: "client", suggested_parent: "person" })], types: [] };
+    const v = vault(person({ email: text }));
     let looks = 0;
-    // The parent moves before each write, and the fifth time into something the app's writes break.
-    v.hooks.after = (_, path) => {
-      if (path === "/api/types/person/effective" && looks < 9 && ++looks % 2) v.types.person!.fields = { email: text, [`n${looks}`]: text, ...(looks === 9 && strictSource) };
-    };
-    await ensure(v.session, d, async () => (asked++, true));
-    expect([asked, Object.keys(v.types)]).toEqual([2, ["person", "contact"]]);
+    v.hooks.after = (_, path) => void (path === "/api/types/person/effective" && !looks++ && (v.types.person!.fields = { email: text, ...strictSource }));
+    const p = plan(await inspect(v.session, both), both);
+    expect(looks).toBe(1);
+    expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ why: "changed" }, { why: "changed" }] });
+    expect(Object.keys(v.types)).toEqual(["person"]);
+  });
+
+  test("the parent is written in the same plan, and someone else changes it at that moment: their rule isn't taken for one that was agreed", async () => {
+    const both: Declaration = { uses: [use({ nick: text }), use({ email: text }, { type: "contact", suggested_parent: "person" })], types: [] };
+    const v = vault(person({ email: text }));
+    const p = plan(await inspect(v.session, both), both, { describeFields: true });
+    v.hooks.after = (m) => void (m === "PUT" && Object.assign(v.types.person!.fields!, strictSource));
+    expect(await apply(v.session, p)).toMatchObject({ done: [{ type: "person" }], refused: [{ step: { type: "contact" }, why: "changed" }] });
+    // Alone, the plan's own change to the parent is no news.
+    const w = vault(person({ email: text }));
+    expect((await apply(w.session, plan(await inspect(w.session, both), both, { describeFields: true }))).refused).toEqual([]);
   });
 
   test("a use that can do without the type adds its fields when another use makes it", async () => {
@@ -540,6 +568,17 @@ describe("a field name another type has for something else", () => {
     ]);
     expect(await apply(v.session, p)).toMatchObject({ done: [{ fields: { status: text } }], refused: [] });
     expect(v.types.contact!.fields).toEqual({ status: text });
+  });
+
+  test("two folders say one field two ways, and another type has it too: the first of the type's own is still what is listed", async () => {
+    const three: Declaration = { uses: [use({ email: text }, { type: "company" }), use({ email: text }, { type: "contact" }), use({ email: texts }, { type: "contact", folder: "Clients/", label: "Clients" })], types: [] };
+    const v = vault();
+    const p = plan(await inspect(v.session, three), three);
+    expect(p.steps.map((s) => [s.type, s.fields])).toEqual([["company", { email: text }], ["contact", { email: text }]]);
+    expect(p.left_out).toEqual([{ type: "contact", field: "email", message: "contact lists email as text, and Clients has it as list of text. It works anyway." }]);
+    // Every type that has a name counts, not only the first.
+    const kinds: Declaration = { uses: [use({ x: text }, { type: "a" }), use({ x: { type: "integer" }, y: text }, { type: "b" }), use({ x: { type: "integer" } }, { type: "b", folder: "B/" })], types: [] };
+    expect(plan(await inspect(v.session, kinds), kinds).steps.map((s) => s.fields)).toEqual([{ x: text }, { y: text }]);
   });
 
   test("two types of one plan: the second leaves out what the first will have for something else", async () => {
