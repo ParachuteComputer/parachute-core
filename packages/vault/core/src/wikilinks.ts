@@ -1597,6 +1597,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       // `[[Target]]` was saved too: the one link there is now is that one, in its own writer's view.
       if (saved.some((o) => o?.via === "body" && o.relationship === s.relationship && typeof o.written === "string" && linkTextKey(o.written) === key)) continue;
       have = at(key);
+      if (!have) continue; // the sync read the text and made no link of it (a link to the record itself)
     }
     if (have) {
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };

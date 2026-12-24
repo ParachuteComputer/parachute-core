@@ -98,6 +98,12 @@ describe("links saved before the backslash was dropped", () => {
       .toEqual([{ written: "Garden/Tools", state: "bound", target_id: tools.id }]);
   });
 
+  test("a saved link to the record itself stays no link", async () => {
+    const plan = await create("Plan", table("[[Plan\\|here]]"));
+    restoreSavedLinks(db, plan.id, [{ via: "body", relationship: "wikilink", written: "Plan\\", target: null, metadata: {}, scope: null }]);
+    expect(db.prepare("SELECT written FROM links").all()).toEqual([]);
+  });
+
   test("a later save by someone else keeps the link in the view of the key that wrote it", async () => {
     await create("Garden/Tools", "tools");
     const plan = await create("Plan", table("[[Garden/Tools\\|Spade]]"));
