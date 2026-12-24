@@ -52,6 +52,7 @@ import {
 import * as tagSchemaOps from "./tag-schemas.js";
 import type { TagFieldSchema } from "./tag-schemas.js";
 import {
+  filledDefault,
   loadSchemaConfig,
   resolveNoteSchemas,
   SchemaValidationError,
@@ -4422,10 +4423,9 @@ export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, 
   const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
   // In the order a record's types are read back, so the gate below and the write agree whatever order the caller gave.
-  for (const [field, { standing, unique }] of resolveNoteSchemas(schemas, { tags: [...tags].sort() }).mergedFields) {
-    if (unique) continue;
-    const from = standing.find((d) => d.sourceTag !== "_default" && !isBuiltinTypeName(d.sourceTag) && defaultForField(d.spec) !== undefined);
-    if (from) defaults[field] = defaultForField(from.spec);
+  for (const [field, merged] of resolveNoteSchemas(schemas, { tags: [...tags].sort() }).mergedFields) {
+    const value = filledDefault(merged);
+    if (value !== undefined) defaults[field] = value;
   }
   return defaults;
 }
@@ -4474,15 +4474,6 @@ export async function applySchemaDefaults(
     mutated.push(noteId);
   }
   return mutated;
-}
-
-/**
- * Resolve a field's backfill value — its declared `default` (vault#553
- * Decision B), or `undefined` when none was declared (the field stays
- * absent). Exported alongside `applySchemaDefaults` for `src/routes.ts`.
- */
-export function defaultForField(field: { default?: unknown }): unknown {
-  return field.default;
 }
 
 // ---------------------------------------------------------------------------

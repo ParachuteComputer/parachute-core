@@ -41,7 +41,7 @@ types that single connection created):
    `strict`, `unique` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
    `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
    another type names as its parent. On a type write may not bind, letting another
-   declaration decide a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed`, without that rule,
+   declaration decide a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed`, without that rule (or, when strict, allowing other values),
    is admin's too, for the type and every type under it: a field declared again on the type, or a parent placed before the
    one with the rule. Taking a parent off, and with it all it passed down, stays write's, as before; so does a field on a
    type that shares records with the one with the rule but neither is under the other (tag-data-model.md, "Walk semantics"). In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an

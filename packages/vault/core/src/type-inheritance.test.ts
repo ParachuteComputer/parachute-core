@@ -12,6 +12,7 @@ import { SqliteStore } from "./store.js";
 import { generateMcpTools } from "./mcp.js";
 import { fieldsFromRecords } from "./type-declare.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
+import { writeTypeProblem } from "./type-write.js";
 
 let store: SqliteStore;
 beforeEach(() => { store = new SqliteStore(new Database(":memory:")); });
@@ -123,10 +124,18 @@ describe("duplicates from before the rule", () => {
     await store.upsertTagRecord("person", { fields: { email: str() } });
     await store.upsertTagRecord("friend", { parent_names: ["person"] });
     await store.upsertTagRecord("colleague", { parent_names: ["person"] });
-    await make(["friend"], { email: "a@x" });
+    const f = await make(["friend"], { email: "a@x" });
     const c = await make(["colleague"], { email: "a@x" });
     await store.upsertTagRecord("person", { fields: { email: str({ unique: true }) } });
     await Bun.sleep(5); // the delete is later than the friend's last change, to the millisecond
+    await store.deleteNote(c.id, { skillAuthority: "caller-may" });
+    await store.restoreNoteVersion(c.id, 0, { skillAuthority: "caller-may" });
+    expect((await store.getNote(c.id))!.types).toEqual(["colleague"]);
+
+    // imported dates keep the offset they were written with: an hour ago is before the delete in any of them
+    const hourAgo = Date.now() - 3600_000;
+    store.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?")
+      .run(new Date(hourAgo + 10 * 3600_000).toISOString().replace("Z", "+10:00"), hourAgo, f.id);
     await store.deleteNote(c.id, { skillAuthority: "caller-may" });
     await store.restoreNoteVersion(c.id, 0, { skillAuthority: "caller-may" });
     expect((await store.getNote(c.id))!.types).toEqual(["colleague"]);
@@ -205,5 +214,41 @@ describe("defaults", () => {
     const n = await create.execute({ content: "{}", path: "Views/Board", types: ["parachute/view"], metadata: { contract: 1, name: "Board", query: {} } }) as any;
     expect(n.types ?? n.tags).toEqual(["parachute/view"]);
     expect(n.metadata).not.toHaveProperty("layout");
+  });
+});
+
+describe("what a write key may do to the rules a type with others' records inherits", () => {
+  const me = { by: "me", via: "key:w" } as any;
+  const refused = (change: Record<string, unknown>) => writeTypeProblem(store.db, "contact", change as any, me, false)?.needsAdmin === true;
+  const contact = async (parent_names: string[]) => {
+    await store.upsertTagRecord("contact", { parent_names });
+    const n = await make(["contact"], {});
+    store.db.prepare("UPDATE notes SET created_by = 'owner', last_updated_by = 'owner' WHERE id = ?").run(n.id);
+  };
+
+  it("the default that is filled counts, whichever parent gives it", async () => {
+    await store.upsertTagRecord("a", { fields: { status: str() } });
+    await store.upsertTagRecord("person", { fields: { status: str({ default: "active" }) } });
+    await contact(["a", "person"]);
+    expect(refused({ fields: { status: { type: "string" } } })).toBe(true);
+    expect(refused({ parent_names: ["person", "a"] })).toBe(false); // still filled
+  });
+
+  it("re-ordering two strict parents may not change what is enforced", async () => {
+    await store.upsertTagRecord("p", { fields: { status: str({ strict: true, enum: ["a"] }) } });
+    await store.upsertTagRecord("q", { fields: { status: str({ strict: true, enum: ["a", "b"] }) } });
+    await store.upsertTagRecord("same", { fields: { status: str({ strict: true, enum: ["a"], description: "in other words" }) } });
+    await contact(["p", "q", "same"]);
+    expect(refused({ parent_names: ["q", "p", "same"] })).toBe(true);
+    expect(refused({ parent_names: ["same", "p", "q"] })).toBe(false);
+  });
+
+  it("taking a parent off is write's, also when another parent has the field; not with the field declared in the same call", async () => {
+    await store.upsertTagRecord("person", { fields: { email: str({ strict: true }) } });
+    await store.upsertTagRecord("loose", { fields: { email: str() } });
+    await contact(["person", "loose"]);
+    expect(refused({ parent_names: ["loose"] })).toBe(false);
+    expect(refused({ parent_names: ["loose", "person"] })).toBe(true);
+    expect(refused({ parent_names: ["loose"], fields: { email: { type: "string" } } })).toBe(true);
   });
 });

@@ -504,7 +504,7 @@ export class BunSqliteStore implements Store {
         const merged = resolution.mergedFields.get(fieldName);
         // The field must actually be `reference` in THIS note's effective
         // schema — a descendant tag can override it to a non-reference type
-        // (first-in-walk wins), in which case this note doesn't get a link.
+        // (a subtype, then first-in-walk), in which case this note doesn't get a link.
         if (!merged || merged.spec.type !== "reference") continue;
         this.backfillOneReferenceField(note.id, fieldName, metadata[fieldName]);
       }
@@ -617,8 +617,8 @@ export class BunSqliteStore implements Store {
   /** Was the live record last changed before `at`? A machine write may leave `updated_at` alone, but not the history. */
   private unchangedSince(noteId: string, at: string): boolean {
     return !!this.db.prepare(
-      "SELECT 1 FROM notes n WHERE n.id = ?1 AND n.updated_at < ?2 AND NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.note_id = n.id AND v.superseded_at >= ?2)",
-    ).get(noteId, at);
+      "SELECT 1 FROM notes n WHERE n.id = ?1 AND n.updated_at_ms < ?3 AND NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.note_id = n.id AND v.superseded_at >= ?2)",
+    ).get(noteId, at, Date.parse(at));
   }
 
   /**

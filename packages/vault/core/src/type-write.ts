@@ -35,7 +35,7 @@ import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-typ
 import { chunkForInClause } from "./sql-in.js";
 import { historyCapOf } from "./history.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
-import { inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
+import { filledDefault, inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
@@ -338,10 +338,13 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
   return null;
 }
 
+/** What `strict` holds a value to. */
+const enforced = ({ type, enum: values, cardinality, target_types, fields, open, key }: SchemaField) => ({ type, values: values && [...values].sort(), cardinality, target_types, fields, open, key });
+
 /**
  * The first inherited rule this change takes off a field by letting another declaration decide it, on `name` or a type
- * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule. A field
- * the type no longer has at all isn't counted: taking a parent off is write's.
+ * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
+ * a strict one, with other values allowed). Only taking parents off isn't counted: that is write's.
  */
 function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; from: string; by: string } | null {
   if (!change.fields && change.parent_names === undefined) return null;
@@ -350,7 +353,11 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
   // A field the type already has is checked on its own, prop by prop.
   if (change.fields) then.tagToFields.set(name, { ...parseFieldsJson(JSON.stringify(change.fields)), ...now.tagToFields.get(name) });
   if (change.parent_names !== undefined) {
-    then.tagToParents.set(name, ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean));
+    const parents = ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean);
+    let at = 0;
+    for (const p of now.tagToParents.get(name) ?? []) if (p === parents[at]) at++;
+    if (at === parents.length && Object.keys(change.fields ?? {}).length === 0) return null; // the same parents in the same order, less some
+    then.tagToParents.set(name, parents);
   }
   for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
     const after = resolveNoteSchemas(then, { tags: [type] }).mergedFields;
@@ -359,7 +366,9 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
       if (!is) continue;
       const lost: string[] = (["strict", "required", "indexed"] as const).filter((rule) => was.spec[rule] && !is.spec[rule]);
       if (was.unique && !is.unique) lost.push("unique");
-      if (was.sourceTag !== "_default" && was.spec.default !== undefined && stable(was.spec.default) !== stable(is.spec.default)) lost.push("default");
+      const filled = filledDefault(was);
+      if (filled !== undefined && stable(filled) !== stable(filledDefault(is))) lost.push("default");
+      if (was.spec.strict && is.spec.strict && stable(enforced(was.spec)) !== stable(enforced(is.spec))) lost.push("what strict allows");
       if (lost.length > 0) return { type, field, lost, from: was.sourceTag, by: is.sourceTag };
     }
   }

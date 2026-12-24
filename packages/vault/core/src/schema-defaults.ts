@@ -1,7 +1,7 @@
 /**
  * Schema validation: walk the tags carried by a note (plus their ancestors via
  * `parent_names`), look up each ancestor's `fields` declaration, merge them
- * (first-in-walk wins on conflict), and validate the note's metadata against
+ * (a subtype overrides its ancestors, then first-in-walk wins), and validate the note's metadata against
  * the merged field map. Writes are never blocked — schemas are guidance. The
  * MCP/REST layer surfaces a `validation_status` block on create/update
  * responses with any warnings the agent can act on (type mismatch, enum
@@ -44,7 +44,7 @@
 import { Database } from "bun:sqlite";
 import { timestampToMs } from "./cursor.js";
 import { nearestName } from "./tag-hierarchy.js";
-import { builtinOf, validateStructuredFieldValue, type StructuredFieldSpec } from "./builtin-types.js";
+import { builtinOf, isBuiltinType, validateStructuredFieldValue, type StructuredFieldSpec } from "./builtin-types.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -111,7 +111,8 @@ export interface ValidationWarning {
    *   declared `cardinality` (vault#299).
    * `schema_conflict` — two ancestors declared the same field with
    * different specs, or the one that wins leaves out a rule of the other
-   * (strict, required, unique, cardinality); first-in-walk wins, the loser surfaces here so the
+   * (strict, required, unique, cardinality); a subtype overrides its ancestors, then
+   * first-in-walk wins, and the loser surfaces here so the
    * operator can resolve the disagreement.
    */
   reason:
@@ -345,6 +346,15 @@ interface MergedField {
   standing: { spec: SchemaField; sourceTag: string }[];
   /** Do the note's types hold the field `unique`, whichever type decides its other rules ({@link uniqueAcross})? */
   unique: boolean;
+}
+
+/**
+ * The default a record is filled with: the deciding declaration's, or when it has none, the next that no subtype
+ * overrides. None for a `unique` field, and none from `_default` or Parachute's own types (mcp.ts `schemaDefaultsFor`).
+ */
+export function filledDefault({ standing, unique }: MergedField): unknown {
+  if (unique) return undefined;
+  return standing.find((d) => d.sourceTag !== "_default" && !isBuiltinType(d.sourceTag) && d.spec.default !== undefined)?.spec.default;
 }
 
 interface NoteResolution {
