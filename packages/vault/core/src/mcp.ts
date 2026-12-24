@@ -5,10 +5,11 @@ import { Database } from "bun:sqlite";
 import type { Store, Note, QueryOpts, Attachment } from "./types.js";
 import { filterAttachmentsForDisplay, parseTranscriptionAttachOptions } from "./transcription/segments.js";
 import { transactionAsync } from "./txn.js";
+import { deleteNotesByRef, parseDeleteIds, parseEraseHistory } from "./delete-notes.js";
 import * as noteOps from "./notes.js";
 import { filterMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, validatePath } from "./notes.js";
 import { normalizePath } from "./paths.js";
-import { isNoteIdShape, ULID_REGEX } from "./ulid.js";
+import { ULID_REGEX } from "./ulid.js";
 import { countNoteVersions } from "./history.js";
 import { QueryError } from "./query-operators.js";
 import { TAG_EXPAND_MODES, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
@@ -24,7 +25,7 @@ import {
   assertNoAggregateScan,
   searchDidYouMeanWarning,
   searchAnyWordWarning,
-  embeddingsPendingWarning,
+  meaningWarnings,
   type QueryWarning,
 } from "./query-warnings.js";
 import { SEARCH_MODES, buildLiteralSearchQuery, isValidSearchMode, type SearchMode } from "./search-query.js";
@@ -1399,6 +1400,16 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
           expand = params.expand as TagExpandMode;
         }
+        // Schema 34 (§5.2): a call that names no type, tag, path or neighbour leaves hidden types out. One rule for
+        // every branch below: the list, search, meaning search and the rollup.
+        const typeFilter = (tags: string[] | undefined): Pick<QueryOpts, "types" | "excludeTypes" | "excludeHiddenTypes"> => {
+          const types = Array.isArray(params._types) ? (params._types as string[]) : undefined;
+          return {
+            types,
+            excludeTypes: Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined,
+            excludeHiddenTypes: params.include_hidden !== true && !types?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope,
+          };
+        };
 
         // --- Aggregation / rollup mode (top new-feature ask from a UX round) ---
         // Mutually exclusive with `search`/`cursor`/`semantic` (it composes with `near`) — a rollup returns
@@ -1444,20 +1455,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: aggRaw.field as string | undefined,
           };
           const aggTags = normalizeTags(params.tag);
-          const aggTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
-          const aggExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
-          const aggIncludeHidden = params.include_hidden === true;
           const aggExcludeTagsRaw = params.exclude_tags ?? params.excludeTags ?? params.exclude_tag;
           const aggExcludeTags = normalizeTags(aggExcludeTagsRaw);
-          const isUnnamedAgg = !aggIncludeHidden && !aggTypes?.length && !aggTags?.length && !params.path && !params.path_prefix && !nearScope;
           const aggFilterOpts: QueryOpts = {
             // near (+ optional `then`) → id set, pushed into SQL before every
             // other filter; the rollup spans the whole set (no LIMIT).
             ids: nearScope ? [...nearScope] : undefined,
             tags: aggTags,
-            types: aggTypes,
-            excludeTypes: aggExcludeTypes,
-            excludeHiddenTypes: isUnnamedAgg,
+            ...typeFilter(aggTags),
             tagMatch: (params.tag_match as "all" | "any") ?? (aggTags && aggTags.length > 1 ? "any" : undefined),
             expand,
             excludeTags: aggExcludeTags,
@@ -1607,6 +1612,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const excludeTags = normalizeTags(excludeTagsRaw);
           const semanticOpts: QueryOpts & { visible?: (note: Note) => boolean } = {
             tags,
+            ...typeFilter(tags),
             tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
             expand,
             excludeTags,
@@ -1643,12 +1649,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // silent fallback to keyword search.
           const semanticResult = await store.semanticSearch(params.near_text, semanticOpts);
           results = semanticResult.notes;
-          queryWarnings.push(...collectScanWarnings(db, semanticOpts));
-          if (semanticResult.pendingCount > 0) {
-            queryWarnings.push(
-              embeddingsPendingWarning(semanticResult.pendingCount, semanticResult.totalCandidates),
-            );
-          }
+          queryWarnings.push(...collectScanWarnings(db, semanticOpts), ...meaningWarnings(db, semanticResult, semanticOpts));
         } else if (params.search) {
           // `offset` under full-text search (vault contracts-brief V1.2):
           // `searchNotes` has no offset parameter at all — FTS5 ranks by
@@ -1697,15 +1698,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // expand/mode/sort reached searchNotes, so exclude_tags and
             // date_from were silently dropped (a well-formed result set
             // answering a different question).
-            const reqTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
-            const reqExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
-            const reqIncludeHidden = params.include_hidden === true;
-            const isUnnamedSearch = !reqIncludeHidden && !reqTypes?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope;
             const searchOpts = {
               tags,
-              types: reqTypes,
-              excludeTypes: reqExcludeTypes,
-              excludeHiddenTypes: isUnnamedSearch,
+              ...typeFilter(tags),
               tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
               expand,
               excludeTags,
@@ -1759,8 +1754,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   code: "semantic_unavailable",
                   message: `hybrid search ranked by keyword only: ${h.meaningReason ?? "no embedding provider"}`,
                 });
-              } else if (h.pendingCount > 0) {
-                queryWarnings.push(embeddingsPendingWarning(h.pendingCount, h.totalCandidates));
+              } else {
+                queryWarnings.push(...meaningWarnings(db, h, searchOpts));
               }
             } else {
               // T-461 (0.9.3 default, "auto"): a search that reads as a question in plain words (4+ words, 2+ content
@@ -1787,7 +1782,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   message:
                     'This search reads as a question, so it is ranked by keyword and meaning together (search_mode "hybrid"; see matched_by). Pass search_mode: "literal" for notes holding every word.',
                 });
-                if (auto.pendingCount > 0) queryWarnings.push(embeddingsPendingWarning(auto.pendingCount, auto.totalCandidates));
+                queryWarnings.push(...meaningWarnings(db, auto, searchOpts));
               } else {
                 results = await store.searchNotes(params.search as string, searchOpts);
                 // T-476 gptsim: a plain search of 2+ words that no record holds all of is answered with the records
@@ -1839,17 +1834,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             );
           }
           const tags = normalizeTags(params.tag);
-          const reqTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
-          const reqExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
-          const reqIncludeHidden = params.include_hidden === true;
           const excludeTagsRaw = params.exclude_tags ?? params.excludeTags ?? params.exclude_tag;
           const excludeTags = normalizeTags(excludeTagsRaw);
-          const isUnnamedQuery = !reqIncludeHidden && !reqTypes?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope;
           const queryOpts = {
             tags,
-            types: reqTypes,
-            excludeTypes: reqExcludeTypes,
-            excludeHiddenTypes: isUnnamedQuery,
+            ...typeFilter(tags),
             tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
             expand,
             excludeTags,
@@ -1901,7 +1890,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             collectUnknownTagWarnings(db, [...(queryOpts.tags ?? []), ...(queryOpts.types ?? [])], queryOpts.expand, store.getTagHierarchy()),
             collectScanWarnings(db, queryOpts),
           );
-          if (isUnnamedQuery) {
+          if (queryOpts.excludeHiddenTypes) {
             const hiddenCount = noteOps.countHiddenExcluded(db, queryOpts);
             if (hiddenCount > 0) (params as Record<string, unknown>)._hiddenExcluded = hiddenCount;
           }
@@ -3336,12 +3325,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     {
       name: "delete-note",
       execute: async (params) => {
-        // T-412: `ids` deletes a list, `erase_history` also erases every version (no tombstone). Every reference is
-        // resolved before anything is deleted, so a list naming a missing note deletes nothing.
-        const erase = params.erase_history === true;
-        if (params.erase_history !== undefined && params.erase_history !== null && typeof params.erase_history !== "boolean") {
-          throw structuredError("`erase_history` must be a boolean", { error_type: "invalid_request", field: "erase_history" });
-        }
+        // T-412: `ids` deletes a list, `erase_history` also erases every version (delete-notes.ts, as REST's batch does).
+        const erase = parseEraseHistory(params.erase_history);
         const hasList = params.ids !== undefined && params.ids !== null;
         const hasOne = params.id !== undefined && params.id !== null;
         if (hasList === hasOne) {
@@ -3351,129 +3336,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             hint: "pass the note's id or path (or its unique H1 title, or the unique last part of its path), or `ids` (a list) for several",
           });
         }
-        if (erase && !opts?.eraseHistory) {
-          throw structuredError("erase_history needs the vault's admin scope: erasing history is irreversible", {
-            error_type: "insufficient_scope",
-            field: "erase_history",
-            required_scope: "vault:admin",
-          });
-        }
-        let refs: string[];
-        if (hasList) {
-          if (!Array.isArray(params.ids) || params.ids.length === 0) {
-            throw structuredError("`ids` must be a non-empty list of note ids or paths", { error_type: "invalid_request", field: "ids" });
-          }
-          if (params.ids.length > MAX_BATCH_SIZE) throw new BatchTooLargeError(params.ids.length);
-          refs = params.ids.map((v: unknown, i: number) => {
-            if (typeof v !== "string" || v.trim() === "") {
-              throw structuredError(`\`ids[${i}]\` must be a note id or path`, { error_type: "invalid_request", field: "ids" });
-            }
-            return v;
-          });
-        } else {
-          refs = [requireNoteReference(params.id)];
-        }
-        // An id whose note is gone but whose history is left: only an unscoped admin erasing history may name it.
-        const leftover = (ref: string) =>
-          erase && opts?.eraseHistory === "all" && isNoteIdShape(ref) && countNoteVersions(db, ref) > 0;
-        const targets: string[] = [];
-        const missing: string[] = [];
-        for (const ref of refs) {
-          // Erasing can't be undone, so it takes only an exact id or path (resolveNoteExact): never a case-folded
-          // path or an H1 title that might name another note.
-          let note: Note | null;
-          try {
-            note = erase ? resolveNoteExact(db, ref, resolveVisibility) : resolveNote(db, ref, resolveVisibility);
-          } catch (err) {
-            // delete-note has no `extension` parameter, so AmbiguousPathError's own hint would point nowhere.
-            if (erase && err instanceof noteOps.AmbiguousPathError) {
-              throw structuredError(`"${ref}" names more than one note; name the one to erase by its id`, {
-                error_type: "ambiguous_path",
-                field: hasList ? "ids" : "id",
-                candidates: err.candidates,
-              });
-            }
-            throw err;
-          }
-          const id = note ? note.id : leftover(ref) ? ref : null;
-          if (id === null) missing.push(ref);
-          else if (!targets.includes(id)) targets.push(id);
-        }
-        if (missing.length > 0) {
-          throw structuredError(`Note not found: ${missing.map((m) => `"${m}"`).join(", ")}`, {
-            error_type: "not_found",
-            field: hasList ? "ids" : "id",
-            missing,
-          });
-        }
-        if (!allowsSkillWrite(callerSkillAuthority)) {
-          const skillTypes = skillTypeNames(db);
-          for (const id of targets) {
-            const targetTags = noteOps.getNoteTags(db, id);
-            if (isSkillTags(targetTags, skillTypes)) {
-              throw new SkillWriteError("remove a skill");
-            }
-            if (hasAppletType(targetTags)) {
-              if (writeStanding.scoped) {
-                throw new BuiltinRecordError(
-                  "A tag-scoped key cannot delete or untype this record: it is a Parachute app record, and those need an unscoped key.",
-                  { error_type: "builtin_class_forbidden", status: 403 },
-                );
-              }
-              throw new AppletWriteError("remove an applet");
-            }
-          }
-        }
-        const ifSkillsRev = params.if_skills_rev;
-        if (ifSkillsRev !== undefined && !isValidIfSkillsRev(ifSkillsRev)) {
-          throw new QueryError("if_skills_rev must be a non-empty string", "INVALID_REQUEST", {
-            error_type: "invalid_request",
-            field: "if_skills_rev",
-            got: ifSkillsRev,
-            hint: "pass the rev returned by GET /api/skills",
-          });
-        }
-        const hideSkills = Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin));
-        if (ifSkillsRev !== undefined && hideSkills) {
-          throw new SkillsConflictError(ifSkillsRev);
-        }
-        const skillTypesBeforeDel = skillTypeNames(db);
-        const anyTargetIsSkill = targets.some((id) => isSkillTags(noteOps.getNoteTags(db, id), skillTypesBeforeDel));
-        // One transaction when a skill is involved: then a failure part way undoes every delete, so it is reported as
-        // the failure it is. Otherwise each note is its own transaction, and a failure says which were already done.
-        const deleteInOneTxn = ifSkillsRev !== undefined || anyTargetIsSkill;
-        const runDeleteAll = async () => {
-          if (ifSkillsRev !== undefined) {
-            const cur = computeSkillsRev(db);
-            if (cur !== ifSkillsRev) throw new SkillsConflictError(ifSkillsRev, cur);
-          }
-          const results: Record<string, unknown>[] = [];
-          for (const id of targets) {
-            try {
-              if (erase) {
-                const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority, standing: writeStanding });
-                results.push({ deleted: r.deleted, id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
-              } else {
-                await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority, standing: writeStanding });
-                results.push({ deleted: true, id });
-              }
-            } catch (err) {
-              // Each note is its own transaction: say which were already done, so a retry can name the rest.
-              // In one transaction (a skill among them) the failure undid them all, so it is reported as it came.
-              if (results.length === 0 || deleteInOneTxn) throw err;
-              throw structuredError(`delete-note stopped at "${id}": ${err instanceof Error ? err.message : String(err)}`, {
-                error_type: "partial_failure",
-                field: "ids",
-                done: results.map((r) => r.id),
-                failed: id,
-              });
-            }
-          }
-          const skillsRevAfter = !hideSkills && (ifSkillsRev !== undefined || anyTargetIsSkill) ? computeSkillsRev(db) : null;
-          return { results, skillsRevAfter };
-        };
-        const { results, skillsRevAfter } = await (deleteInOneTxn ? withSerializedAsyncTxn(db, runDeleteAll) : runDeleteAll());
-        const withRev = skillsRevAfter !== null ? { skills_rev_after: skillsRevAfter } : {};
+        const refs = hasList ? parseDeleteIds(params.ids) : [requireNoteReference(params.id)];
+        const { results, ...withRev } = await deleteNotesByRef(store, db, { refs, erase, ifSkillsRev: params.if_skills_rev, field: hasList ? "ids" : "id" }, {
+          visible: resolveVisibility,
+          eraseHistory: opts?.eraseHistory,
+          lastPart: true,
+          hideSkills: Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin)),
+          actor: writeActor,
+          via: writeVia,
+          skillAuthority: callerSkillAuthority,
+          standing: writeStanding,
+        });
         if (!hasList) return { ...results[0]!, ...withRev };
         return { deleted: results.filter((r) => r.deleted).length, results, ...withRev };
       },

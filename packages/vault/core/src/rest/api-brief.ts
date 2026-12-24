@@ -205,6 +205,13 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
   },
   {
     method: "POST",
+    path: "/api/records/delete",
+    scope: "write",
+    mcp_tool: "delete-record",
+    summary: "Delete up to 500 records (`{ids: [...]}`): all or, if one isn't found, none. `erase_history: true` also erases their versions for good (admin).",
+  },
+  {
+    method: "POST",
     path: "/api/records/:id/restore",
     scope: "write",
     summary: "Restore an earlier version (`{version_ix, if_updated_at}`; `if_updated_at` is the record's current `updatedAt`, needed while the record exists).",

@@ -126,6 +126,6 @@ describe("semanticSearchNotes", () => {
   it("returns nothing (no throw) when the candidate set is empty", () => {
     const query = normalize(new Float32Array([1, 0, 0, 0]));
     const result = semanticSearchNotes(db, query, { tags: ["nonexistent"] }, MODEL);
-    expect(result).toEqual({ notes: [], pendingCount: 0, totalCandidates: 0 });
+    expect(result).toEqual({ notes: [], pendingCount: 0, totalCandidates: 0, hiddenWithoutVectors: 0 });
   });
 });

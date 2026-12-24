@@ -21,6 +21,7 @@ import { loadTagHierarchy, findParentCycle } from "./tag-hierarchy.js";
 import { timestampToMs } from "./cursor.js";
 import { closestParam, editDistance } from "./mcp-short.js";
 import { isParent, kindError, type TagKind } from "./tag-kind.js";
+import { dropHiddenTypeVectors } from "./embedding/vectors.js";
 import {
   BuiltinTypeLockedError,
   builtinOf,
@@ -941,6 +942,8 @@ export function upsertTagRecord(
        SET description = ?, fields = ?, relationships = ?, parents = ?, hidden = ?, max_versions = ?, updated_at = ?
      WHERE name = ?`,
   ).run(description, fields, relationships, parents, hidden, maxVersions, now, tag);
+  // Hiding a type drops its records' vectors (embedding/vectors.ts); showing it again leaves them pending.
+  if (hidden === 1 && !existing?.hidden) dropHiddenTypeVectors(db, tag);
 
   return getTagRecord(db, tag)!;
 }

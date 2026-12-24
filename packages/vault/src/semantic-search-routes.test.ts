@@ -159,3 +159,21 @@ describe("GET /notes?near_text=&semantic= (REST, EXPERIMENTAL)", () => {
     expect(w.total_candidates).toBe(2);
   });
 });
+
+it("the hidden-type warning names no type outside a scoped key's tags, whatever the key asks for", async () => {
+  const store = new BunStore(db, { embeddingProvider: new MockEmbeddingProvider() });
+  for (const t of ["chat", "diary"]) await store.upsertTagRecord(t, { kind: "type", hidden: true });
+  await store.createNote("made-up talk about kilns", { path: "c", types: ["chat"] });
+  await store.createNote("made-up diary about kilns", { path: "d", types: ["diary"] });
+  const scope = { allowed: new Set(["chat"]), raw: ["chat"], skillsPin: null };
+  for (const q of ["semantic=true&near_text=kilns", "search=kilns&search_mode=hybrid"]) {
+    const ask = async (tagScope?: typeof scope) => {
+      const res = await handleNotes(new Request(`${BASE}/notes?${q}&type=chat,diary`), store, "", undefined, tagScope);
+      return decodeWarningsHeader(res)?.find((w) => w.code === "hidden_type_no_vectors");
+    };
+    expect(await ask()).toMatchObject({ records: 2, types: ["chat", "diary"] });
+    const told = await ask(scope);
+    expect(told).toMatchObject({ records: 1, types: ["chat"] });
+    expect(told.message).not.toContain("diary");
+  }
+});

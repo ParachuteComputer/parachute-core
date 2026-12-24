@@ -12,6 +12,7 @@ import { encodeVector } from "./vector-codec.js";
 import type { Chunk } from "./chunker.js";
 import type { ExistingVectorRow } from "./staleness.js";
 import { noEmbedTypeNames } from "../notifications.js";
+import { PERSON_HIDDEN_TYPES_SQL } from "../tag-kind.js";
 
 /**
  * SQL fragment: `<colRef>` (a `content` column reference — bare `content`
@@ -39,15 +40,55 @@ export function nonBlankContentClause(colRef: string): string {
 }
 
 /**
- * SQL fragment: the note is one that gets embedded at all. Non-blank (above), and not of a built-in type that says
- * `embed: false` (T-668: `parachute/notification`), so those never count as pending and the sweep never picks them.
+ * SQL fragment: the note is one that gets embedded at all. Non-blank (above), not of a built-in type that says
+ * `embed: false` (T-668: `parachute/notification`), and not of a type the person hides ({@link hiddenFromMeaningClause}),
+ * so those never count as pending and the sweep never picks them.
  * `idRef` and `contentRef` are the note's `id` and `content` column references.
  */
 export function embeddableClause(idRef: string, contentRef: string): string {
+  const parts = [nonBlankContentClause(contentRef), `NOT ${hiddenFromMeaningClause(idRef)}`];
   const skip = noEmbedTypeNames();
-  if (skip.length === 0) return nonBlankContentClause(contentRef);
-  const names = skip.map((t) => `'${t.replace(/'/g, "''")}'`).join(", ");
-  return `${nonBlankContentClause(contentRef)} AND NOT EXISTS (SELECT 1 FROM record_types rt_embed WHERE rt_embed.note_id = ${idRef} AND rt_embed.type_name IN (${names}))`;
+  if (skip.length > 0) {
+    const names = skip.map((t) => `'${t.replace(/'/g, "''")}'`).join(", ");
+    parts.push(`NOT EXISTS (SELECT 1 FROM record_types rt_embed WHERE rt_embed.note_id = ${idRef} AND rt_embed.type_name IN (${names}))`);
+  }
+  return parts.join(" AND ");
+}
+
+/**
+ * SQL fragment: the note has a type the person hides. Such a record has no vectors: a plain question leaves it out
+ * anyway, and embedding thousands of them (an import) would hold up everything else that waits for the queue.
+ */
+export function hiddenFromMeaningClause(idRef: string): string {
+  return `EXISTS (SELECT 1 FROM record_types rt_hidden WHERE rt_hidden.note_id = ${idRef} AND rt_hidden.type_name IN (${PERSON_HIDDEN_TYPES_SQL}))`;
+}
+
+/**
+ * Whether a note may have vectors, as the database says now: it is there, and not of a type the person hides. Asked
+ * before an embed and again before its vectors are written, since the note can be deleted or its type hidden meanwhile.
+ */
+export function mayHaveVectors(db: Database, noteId: string): boolean {
+  return db.prepare(`SELECT 1 FROM notes WHERE id = ? AND NOT ${hiddenFromMeaningClause("notes.id")}`).get(noteId) != null;
+}
+
+/**
+ * Drop the vectors of every record of a type the person hides; `type` narrows it to one. Hiding a type does it for
+ * that type (tag-schemas.ts); the worker's sweep does it for all of them, which covers a type hidden before this
+ * was so, and a record that was given a hidden type. Returns how many rows went. Showing a type again needs nothing here: its records have no
+ * vectors, so they are pending.
+ */
+export function dropHiddenTypeVectors(db: Database, type?: string): number {
+  return db
+    .prepare(
+      `DELETE FROM note_vectors WHERE note_id IN (
+         SELECT note_id FROM record_types WHERE type_name IN (${PERSON_HIDDEN_TYPES_SQL}${type === undefined ? "" : " AND name = ?"}))`,
+    )
+    .run(...(type === undefined ? [] : [type])).changes;
+}
+
+/** Drop one note's vectors. */
+export function dropNoteVectors(db: Database, noteId: string): void {
+  db.prepare("DELETE FROM note_vectors WHERE note_id = ?").run(noteId);
 }
 
 /** Read a note's existing `note_vectors` rows — the shape `planStaleness` diffs against. */
@@ -114,7 +155,7 @@ export function countNotesPendingEmbedding(db: Database, model: string): { total
   ).n;
   const embedded = (
     db
-      .prepare("SELECT COUNT(DISTINCT note_id) AS n FROM note_vectors WHERE model = ?")
+      .prepare(`SELECT COUNT(DISTINCT note_id) AS n FROM note_vectors WHERE model = ? AND NOT ${hiddenFromMeaningClause("note_vectors.note_id")}`)
       .get(model) as { n: number }
   ).n;
   return { total, pending: Math.max(0, total - embedded) };

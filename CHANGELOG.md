@@ -18,6 +18,28 @@ the wire-level detail.
   unencrypted, and `backup now` and `backup status` count them (docs/BACKUPS.md, "Encrypted backups").
 - **Going back to 0.9.1:** it writes plain backups again and ignores the setting. It keeps encrypted snapshots by date and refuses to restore them.
 
+## Unreleased: hidden types stay out of the way, and a big import can be taken out again (no schema change)
+
+- **Read this if you have hidden a type: search by meaning no longer finds its records.** Hidden types get no vectors
+  any more. On upgrade the vectors they have are dropped, within about half a minute of the start. The records
+  themselves, search by words, and asking for the type by name are as before. A meaning search that asks for a hidden
+  type says that its records have no vectors, and how many. To have them back, show the type again (`hidden: false`):
+  its records are embedded again in the background. Parachute's own types (`parachute/*`, `guide`, `template`) are as
+  they were.
+- **Why:** an import of thousands of records (old AI chats) is best kept hidden, and embedding it held up live updates
+  and everything else that waits for the same queue.
+- **Fixed: a meaning search over MCP returned hidden records and ignored `type` and `exclude_type`.** It now keeps to
+  them, as HTTP did.
+- **The brief an AI gets on connecting no longer takes a hidden import for how you keep things.** Hidden types and
+  their folders are out of its examples. One line names them instead, `Hidden: ai-chat (812), ask by type.`, counting
+  only records that connection may see.
+- **`POST /api/records/delete` deletes up to 500 records in one request**, all or, if one isn't found, none. With
+  `"erase_history": true` (admin) their saved versions go too.
+- **`POST /api/vault/tidy` (admin) makes an erase reach the file.** Erased text stayed readable in `vault.db` until the
+  file was rewritten. Call it once after a big delete: the server answers nothing else while it runs, and it refuses
+  if the disk has no room for the copies. Backups, exports and a git mirror keep what they have.
+- **Going back to 0.9.1** embeds hidden types again.
+
 ## Unreleased: hold Claude or ChatGPT to some types when you sign it in (no schema change)
 
 - **The consent page offers "Only some types"** for an app that asks for a vault and names no types, as Claude and

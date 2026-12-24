@@ -37,6 +37,7 @@ import { chunkForInClause } from "./sql-in.js";
 import { escapeFtsToken } from "./search-query.js";
 import { getIndexedField } from "./indexed-fields.js";
 import { isOperatorObject, QueryError } from "./query-operators.js";
+import { personHiddenTypeNames } from "./tag-kind.js";
 
 export interface QueryWarning {
   code: string;
@@ -481,13 +482,44 @@ export function searchAnyWordWarning(rawQuery: string, sorted: boolean): QueryWa
  * semantic ranking, not a complete one. Callers only push this when
  * `pending > 0` (the common steady-state case attaches nothing).
  */
-export function embeddingsPendingWarning(pending: number, totalCandidates: number): QueryWarning {
+function embeddingsPendingWarning(pending: number, totalCandidates: number): QueryWarning {
   return {
     code: "embeddings_pending",
     message: `${pending} of ${totalCandidates} candidate note(s) have no embedding yet for the active model — results may be incomplete until the backfill catches up.`,
     pending,
     total_candidates: totalCandidates,
   };
+}
+
+/**
+ * What a search by meaning (or a hybrid one's meaning arm) says about the records it couldn't rank: those still waiting
+ * for their vectors, and those that get none because the person hides their type. An empty page would read as "nothing
+ * like that is here". Both counts are over the records the caller can see. A type is named only when the caller named it and
+ * `mayName` admits it, so a scoped caller is told no name outside its tags (over REST one it guesses it can still confirm,
+ * here as in the list: ws-subscribe.test.ts).
+ */
+export function meaningWarnings(
+  db: Database,
+  result: { pendingCount: number; totalCandidates: number; hiddenWithoutVectors: number },
+  asked: { types?: string[]; tags?: string[] },
+  mayName: (type: string) => boolean = () => true,
+): QueryWarning[] {
+  const out: QueryWarning[] = [];
+  if (result.pendingCount > 0) out.push(embeddingsPendingWarning(result.pendingCount, result.totalCandidates));
+  const n = result.hiddenWithoutVectors;
+  if (n > 0) {
+    const hidden = personHiddenTypeNames(db);
+    const types = [...new Set([...(asked.types ?? []), ...(asked.tags ?? [])].map(stripTagHash))].filter((t) => hidden.has(t) && mayName(t));
+    out.push({
+      code: "hidden_type_no_vectors",
+      message:
+        `${n} matching record${n === 1 ? " is" : "s are"} of a hidden type${types.length > 0 ? ` (${types.map((t) => `"${t}"`).join(", ")})` : ""} and ha${n === 1 ? "s" : "ve"} no vectors, ` +
+        "so search by meaning can't find them. Find them by their words instead (`search`). Showing the type again (`hidden: false` on it) gives them vectors.",
+      records: n,
+      ...(types.length > 0 ? { types } : {}),
+    });
+  }
+  return out;
 }
 
 /** `order_by` values that name a notes column (or a computed degree), never a metadata field: they don't scan. */

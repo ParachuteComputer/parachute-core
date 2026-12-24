@@ -909,7 +909,8 @@ export function wrapReadTool(
 function scopeSafeWarnings(warnings: unknown): { warnings?: unknown[] } {
   if (!Array.isArray(warnings)) return {};
   // `search_auto` and `semantic_unavailable` (hybrid search) say how the search ran, not what is in the vault.
-  // `limit_clamped` carries only the limit asked for and the one applied.
-  const kept = warnings.filter((w) => ["scan", "search_auto", "semantic_unavailable", "search_any_word", "limit_clamped"].includes((w as { code?: unknown } | null)?.code as string));
+  // `limit_clamped` carries only the limit asked for and the one applied. `hidden_type_no_vectors` counts only records
+  // the session can see, and names a type only when the call named it.
+  const kept = warnings.filter((w) => ["scan", "search_auto", "semantic_unavailable", "search_any_word", "limit_clamped", "hidden_type_no_vectors"].includes((w as { code?: unknown } | null)?.code as string));
   return kept.length > 0 ? { warnings: kept } : {};
 }

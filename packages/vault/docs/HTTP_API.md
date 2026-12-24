@@ -83,6 +83,8 @@ Version history is the first self-hosted-first feature tracked in this table.
 | `query-notes versions (MCP)` | honored | honored since [cloud#304](https://github.com/ParachuteComputer/parachute-cloud/pull/304) | Same shapes; held by cloud's own suite, not by this repo. |
 | `DELETE /notes/:id?erase_history=true` | honored | honored once cloud pins core with T-412 | T-412 |
 | `GET /history/deleted` | honored (write, since T-476) | honored at write since [cloud#435](https://github.com/ParachuteComputer/parachute-cloud/pull/435) (its router gates `isDeletedList` at write, as core's `routing.ts` does) | T-412, T-476 |
+| `POST /api/records/delete` (and `/api/notes/delete`) | honored | honored once cloud pins core with it | core's handler, so both doors get it from the pin |
+| `POST /api/vault/tidy` | honored | not there: a Durable Object's storage has no `VACUUM` | box only |
 | `delete-note` `ids` / `erase_history` (MCP) | honored | honored once cloud pins core with T-412 | T-412; core's tool, so both doors get it from the pin |
 | `has_broken_links` | honored | honored | [cloud#290](https://github.com/ParachuteComputer/parachute-cloud/pull/290) (B1) |
 | `has_ambiguous_links` | honored | honored | [cloud#290](https://github.com/ParachuteComputer/parachute-cloud/pull/290) (B1) |
@@ -1095,6 +1097,10 @@ A person's own field names are never renamed (a field called `content` stays `co
   `manage-types` may (`contracts/write-defines-types.md`). Built-in `parachute/*` types refuse every write
   (`builtin_type_locked`), admin and `force` included. Since schema 34, `/api/tags` lists plain tags only: a `PUT`
   with `fields`, or a read of a type's name, answers `422 use_types_endpoint` with the `/api/types/{name}` fix.
+- **A type you hide** (`PUT /api/types/{name}` with `{"hidden": true}`) stays out of a query that doesn't ask for it by
+  type, tag or path (or `include_hidden=true`), and is one line in the brief an AI gets on connecting (`Hidden: ai-chat
+  (812), ask by type.`). Its records have no vectors: hiding the type drops them, showing it again makes them anew. Asked
+  for, they are found by their words, not by meaning.
 
 **`/api/notes` is leaving.** It answers as before through 0.9, and every answer (success or error) carries
 `Deprecation: true` and `Link: </vault/{name}/api/records/...>; rel="successor-version"`. Each `/api/notes` route's
@@ -1389,6 +1395,10 @@ Query params:
     draws no line. What is compared is the record's name (the last segment of
     its `path`) with each section of its body; a record last saved before that
     (0.9.1 or older) is compared by its body alone until it is saved again.
+  - **`hidden_type_no_vectors` warning.** Records of a type you hid have no
+    vectors, so a search by meaning (`semantic=true`, or hybrid's meaning
+    part) can't rank them. When the query asks for some, the warning says
+    `records` (how many matched it) and `types` (those the query named).
   - **`superseded_by` field.** A search result (`search=` in every mode, and
     `semantic=true`) that another record links to with the relationship
     `supersedes` says so: `superseded_by: [{id, path}]`, the 5 newest, newest first. Absent
@@ -1943,6 +1953,26 @@ Versions are **not** full-text searchable.
   before anything is deleted, so a list naming a missing note deletes nothing.
   With `erase_history`, an unscoped admin may also name a note already deleted
   whose history is left; its history is erased and it reports `deleted: false`.
+- `POST /vault/{name}/api/records/delete` (`vault:write`) is that list over HTTP: `{"ids": [...]}`, up to 500 ids or
+  paths, answering `{deleted: <count>, results: [{deleted, id, history_erased?}]}`. One that isn't found is 404
+  `not_found` with `missing: [...]`, and nothing is deleted; over 500 is 413 `batch_too_large`. `"erase_history": true`
+  in the body also erases every version and needs **`vault:admin`** (403 `insufficient_scope`). An option in the query
+  is refused, so a misplaced `?erase_history=true` never passes for an erase. Each record is its own transaction: if
+  one fails part way, the answer is `partial_failure` with `done` (ids already gone) and `failed`. With a skill in the
+  list, or `if_skills_rev`, they all go or none do.
+- `POST /vault/{name}/api/vault/tidy` (**`vault:admin`**, no body; box only) rewrites the vault's file. SQLite keeps a
+  deleted record's text in free pages, and the search index keeps its words, so after an erase the text can still be
+  read out of `vault.db` until this has run. It builds the search index again, runs `VACUUM`, empties the write-ahead log and
+  answers `{ok: true, bytes_before, bytes_after, took_ms}`.
+  - **The server answers nothing else while it runs**, for any vault it holds: seconds for most vaults, longer for one
+    of many gigabytes. Run it once, after the last delete, not after each. If the client gives up waiting, it still finishes.
+  - It needs room for two copies of what is left in the vault: one in SQLite's temporary folder (`SQLITE_TMPDIR`,
+    `TMPDIR`, else `/var/tmp`), one beside the vault. Without it: 507 `insufficient_storage` with `needed_bytes` and
+    `free_bytes`, and nothing is touched.
+  - It waits for a write another request has under way. When another program holds the file (a backup, a CLI command)
+    it answers 503 `vault_busy`: nothing is lost, but erased text may still be in the file, so call it again.
+  - It cleans the vault's own file. Backups, exports, a git mirror and the disk's old blocks keep what they have.
+  - A tag-scoped key gets 404, as on `/history/compact`.
 - `GET /vault/{name}/api/history/deleted?limit=100&offset=0` requires
   **`vault:write`** (admin until T-476: write may delete and restore, so it may
   list what it can put back; read is 403) and lists deleted notes that still have history, newest

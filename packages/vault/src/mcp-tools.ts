@@ -172,6 +172,7 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
       countScope,
       statsScope: countScope,
       docsOrigin,
+      brief: true,
     });
     if (allowed) projection = filterProjectionByScope(projection, allowed);
   } else {
@@ -180,6 +181,7 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
       includeStats: true,
       ...(countScope ? { countScope, statsScope: countScope } : {}),
       docsOrigin,
+      brief: true,
     });
   }
   return projection;

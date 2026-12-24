@@ -504,3 +504,56 @@ describe("EmbeddingWorker.stop with a sweep in flight", () => {
     expect(opened).toEqual(["first"]);
   });
 });
+
+describe("types the person hides are not embedded", () => {
+  it("a bulk import of a hidden type never reaches the provider, so a visible record isn't kept waiting", async () => {
+    const hooks = new HookRegistry({ concurrency: 2, logger: silentLogger });
+    store = new SqliteStore(db, { hooks });
+    await store.upsertTagRecord("ai-chat", { kind: "type", hidden: true });
+    registerEmbeddingHook(hooks, worker, () => "default", silentLogger);
+    for (let i = 0; i < 50; i++) await store.createNote(`made-up talk ${i}`, { path: `Chats/${i}`, types: ["ai-chat"] });
+    const note = await store.createNote("a plain note", { path: "n" });
+    await hooks.drain();
+    expect(provider.calls.length).toBe(1);
+    expect(provider.calls[0]![0]).toContain("a plain note");
+    expect(await worker.sweepOnce()).toEqual({ processed: 0, vaults: 1 });
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
+  });
+
+  it("a type hidden while its record is being embedded leaves no vector behind", async () => {
+    await store.upsertTagRecord("ai-chat", { kind: "type" });
+    const chat = await store.createNote("made-up talk", { path: "c", types: ["ai-chat"] });
+    const embed = provider.embed.bind(provider);
+    provider.embed = async (input) => {
+      await store.upsertTagRecord("ai-chat", { hidden: true });
+      return embed(input);
+    };
+    expect(await worker.embedNote(store, chat)).toBe(true);
+    expect(getNoteVectorRows(db, chat.id)).toEqual([]);
+  });
+
+  it("a record edited while its type is hidden, then shown again before a sweep, is embedded as it reads now", async () => {
+    await store.upsertTagRecord("ai-chat", { kind: "type", hidden: true });
+    const note = await store.createNote("the old words", { path: "n" });
+    await worker.embedNote(store, note);
+    await store.typeNote(note.id, ["ai-chat"], { skillAuthority: "caller-may" });
+    await worker.embedNote(store, await store.updateNote(note.id, { content: "the new words" }));
+    await store.upsertTagRecord("ai-chat", { hidden: false });
+    expect((await worker.sweepOnce()).processed).toBe(1);
+    expect(provider.calls.at(-1)![0]).toContain("the new words");
+  });
+
+  it("a sweep drops the vectors of a type hidden before, or of a record given a hidden type, and embeds them once it is shown", async () => {
+    await store.upsertTagRecord("ai-chat", { kind: "type", hidden: true });
+    const note = await store.createNote("a note that becomes a chat", { path: "n" });
+    await worker.embedNote(store, note);
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
+    await store.typeNote(note.id, ["ai-chat"], { skillAuthority: "caller-may" });
+    await worker.sweepOnce();
+    expect(getNoteVectorRows(db, note.id)).toEqual([]);
+
+    await store.upsertTagRecord("ai-chat", { hidden: false });
+    expect((await worker.sweepOnce()).processed).toBe(1);
+    expect(getNoteVectorRows(db, note.id).length).toBe(1);
+  });
+});

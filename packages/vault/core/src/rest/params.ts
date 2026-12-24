@@ -326,6 +326,9 @@ export const RETRY_TRANSCRIPTION_BODY_KEYS: ReadonlySet<string> = new Set([
   "transcription",
 ]);
 
+/** `POST /api/records/delete`. */
+export const DELETE_NOTES_BODY_KEYS: ReadonlySet<string> = new Set(["ids", "erase_history", "if_skills_rev"]);
+
 export const RESTORE_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
   "version_ix",
   "origin",

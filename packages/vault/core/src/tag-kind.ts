@@ -71,6 +71,18 @@ export function hiddenTypeNames(db: Database): Set<string> {
   return new Set(rows.map((r) => r.name));
 }
 
+/**
+ * SQL: the names of the types the person hides. Not Parachute's own (`parachute/*`), nor `guide` and `template`, which
+ * the move to schema 34 hid by itself (schema.ts). Records of these types aren't embedded (embedding/vectors.ts) and
+ * are never the brief's examples (vault-projection.ts).
+ */
+export const PERSON_HIDDEN_TYPES_SQL = "SELECT name FROM types WHERE hidden = 1 AND origin = 'user' AND name NOT IN ('guide', 'template')";
+
+/** The names {@link PERSON_HIDDEN_TYPES_SQL} selects. */
+export function personHiddenTypeNames(db: Database): Set<string> {
+  return new Set((db.prepare(PERSON_HIDDEN_TYPES_SQL).all() as { name: string }[]).map((r) => r.name));
+}
+
 /** Whether some type names `name` as a parent. */
 export function isParent(db: Database, name: string): boolean {
   return !!db

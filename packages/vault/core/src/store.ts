@@ -2080,7 +2080,7 @@ export class BunSqliteStore implements Store {
   async hybridSearch(
     text: string,
     opts?: QueryOpts & { visible?: (note: Note) => boolean },
-  ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number }> {
+  ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number; hiddenWithoutVectors: number }> {
     const limit = typeof opts?.limit === "number" ? opts.limit : 50; // the same default as `search`
     const pool = { ...(opts ?? {}), limit: Math.max(HYBRID_POOL, limit) };
     const anyQuery = anyTermsQuery(text);
@@ -2092,11 +2092,13 @@ export class BunSqliteStore implements Store {
     let meaningReason: string | undefined;
     let pendingCount = 0;
     let totalCandidates = 0;
+    let hiddenWithoutVectors = 0;
     try {
       const r = await meaningP;
       meaningNotes = r.notes;
       pendingCount = r.pendingCount;
       totalCandidates = r.totalCandidates;
+      hiddenWithoutVectors = r.hiddenWithoutVectors;
     } catch (err) {
       if (!(err instanceof QueryError) || (err as QueryError & { error_type?: string }).error_type !== "semantic_unavailable") throw err;
       meaningReason = err.message;
@@ -2105,7 +2107,7 @@ export class BunSqliteStore implements Store {
     const fused = fuseRanks({ keyword: keyword.map((n) => n.id), meaning: meaningNotes?.map((n) => n.id) }).slice(0, limit);
     const byId = new Map<string, Note>([...keyword, ...(meaningNotes ?? [])].map((n) => [n.id, n]));
     const notes: Note[] = fused.map((h) => ({ ...byId.get(h.id)!, score: h.score, matched_by: Object.keys(h.ranks) }));
-    return { notes, meaning: meaningNotes ? "ok" : "unavailable", meaningReason, pendingCount, totalCandidates };
+    return { notes, meaning: meaningNotes ? "ok" : "unavailable", meaningReason, pendingCount, totalCandidates, hiddenWithoutVectors };
   }
 
   // ---- Tags & Types ----

@@ -6,6 +6,23 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (hidden types; no schema change)
+- Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,
+  not by the sweep, and `embeddings_pending` doesn't count them. Hiding a type deletes its records' `note_vectors`; each
+  sweep deletes any left (a type hidden before the upgrade, a record given a hidden type). Showing it again makes its records pending.
+- A meaning search (or a hybrid one) whose filter lets hidden records in answers with a `hidden_type_no_vectors` warning:
+  `records`, how many matched and can't be ranked, and `types`, those the call named.
+- The connect-time brief leaves hidden types' records out of its map, folders and "Kept here" examples, and adds
+  `- Hidden: <type> (<count>), ask by type.` when there is room. `vault-info` and `GET /api` are unchanged.
+  For other hosts: pass `brief: true` to `buildVaultProjection`, and call `dropHiddenTypeVectors` (`embedding/vectors.ts`) in the drain.
+
+### Fixed
+- MCP `query-records {semantic: true}` ignored `type`, `exclude_type` and hidden types.
+
+### Added
+- `POST /api/records/delete` (`{ids, erase_history?, if_skills_rev?}`, at most 500) and `POST /api/vault/tidy` (docs/HTTP_API.md, "Deleting and
+  forgetting"). MCP `delete-record` and the REST route run one function, `core/src/delete-notes.ts`.
+
 ### Security (links out of the vault; no schema change)
 - A `file:` URI is never a link, like `javascript:`, `data:` and `vbscript:`, in any case (`FILE:///x` too): not as
   `[label](file:…)`, `<file:…>`, a `scheme://` field value, `links.add {href}` (refused on `links.add.N.href`) or a link

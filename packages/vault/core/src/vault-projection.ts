@@ -34,9 +34,9 @@ import {
 import { DEFAULT_TAG_NAME } from "./tag-hierarchy.ts";
 import * as noteOps from "./notes.ts";
 import { DOCS_ORIGIN, docsBriefLine } from "./docs-tool.ts";
-import type { VaultStats, VaultMap } from "./types.ts";
+import type { VaultStats, VaultMap, VaultMapEntry } from "./types.ts";
 import { isBuiltinTypeName } from "./builtin-types.ts";
-import { hiddenTypeNames } from "./tag-kind.ts";
+import { hiddenTypeNames, personHiddenTypeNames } from "./tag-kind.ts";
 import { SKILL_TYPE } from "./skills.ts";
 
 /** Default live docs URL surfaced as `getting_started` (T-476). */
@@ -104,6 +104,13 @@ export interface VaultProjection {
    * can't be reconstructed by post-hoc filtering an unscoped rollup.
    */
   map: VaultMap;
+  /**
+   * For the connect-time brief only (`buildVaultProjection`'s `brief`), and only when the person hides a type:
+   * what "Kept here" is drawn from, and the hidden types this caller may see (`noteOps.getBriefMap`).
+   */
+  brief?: { hidden: VaultMapEntry[]; map: VaultMap };
+  /** For the brief too: a hidden type's indexed field isn't in `indexed_fields`, so an empty list doesn't mean none. */
+  fields_left_out?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +186,8 @@ export const QUERY_HINTS: readonly string[] = [
  *   - `indexed_fields`: one entry per row in the `indexed_fields` table.
  *     The user-facing `type` is drawn from the first declarer's spec —
  *     declarers must agree on type (enforced at write time) so picking the
- *     first is unambiguous. `tags` lists every declarer, sorted.
+ *     first is unambiguous. `tags` lists every declarer, sorted. With `brief`,
+ *     types the person hides aren't among them, nor a field only they have.
  *
  *   - `stats`: included when `opts.includeStats === true`. Uses the
  *     existing `getVaultStats` shape unchanged — camelCase keys, full
@@ -215,6 +223,8 @@ export function buildVaultProjection(
      * to omit `getting_started`.
      */
     docsOrigin?: string | null;
+    /** The projection is for a connect-time brief: hidden types are no examples in it, and are named on a line of their own. */
+    brief?: boolean;
   },
 ): VaultProjection {
   const resolved = loadSchemaConfig(db);
@@ -244,9 +254,17 @@ export function buildVaultProjection(
     });
   }
 
+  const brief = opts?.brief ? noteOps.getBriefMap(db, opts.countScope) : null;
+  // The brief names a type the person hides once, in its `Hidden:` line: not as a field's owner too.
+  const unnamed = opts?.brief ? personHiddenTypeNames(db) : new Set<string>();
+  const seen = (t: string) => opts?.countScope?.tagFilter?.includes(t) ?? true;
+  let fieldsLeftOut = false; // by that, a field this caller may know of
   const indexedRows = listIndexedFields(db);
-  const indexed_fields: ProjectionIndexedField[] = indexedRows.map((row) => {
+  const indexed_fields: ProjectionIndexedField[] = indexedRows.flatMap((row) => {
     const declarers = [...row.declarerTags].sort();
+    const named = declarers.filter((t) => !unnamed.has(t));
+    if (declarers.some(seen) && !named.some(seen)) fieldsLeftOut = true;
+    if (named.length === 0) return [];
     // Recover the user-facing type from the first declarer's spec. Falls
     // back to a sqlite-derived label if the declarer's row is gone (race;
     // shouldn't happen because release drops the indexed_fields row, but
@@ -260,7 +278,7 @@ export function buildVaultProjection(
         break;
       }
     }
-    return { name: row.field, type: userType, tags: declarers };
+    return [{ name: row.field, type: userType, tags: named }];
   });
 
   const projection: VaultProjection = {
@@ -269,6 +287,8 @@ export function buildVaultProjection(
     query_hints: [...QUERY_HINTS],
     map: opts?.countScope ? noteOps.getVaultMap(db, opts.countScope) : noteOps.getVaultMap(db),
   };
+  if (fieldsLeftOut) projection.fields_left_out = true;
+  if (brief) projection.brief = brief;
 
   // T-476: point any connected AI at the live docs (never a seeded note, which
   // goes stale per vault and on shared vaults could be rewritten by a member).
@@ -577,6 +597,17 @@ export function keptHere(
   return { line: `- Kept here: ${parts.join("; ")}. ${how}`, shown };
 }
 
+/**
+ * The types the person hides, in one line: a question that names no type leaves their records out, so an AI that was
+ * never told of them would say there are none. Null when there is nothing to say.
+ */
+export function hiddenLine(hidden: readonly VaultMapEntry[] | undefined): string | null {
+  const shown = (hidden ?? []).filter((t) => t.count > 0 && briefName(t.name) !== "");
+  if (shown.length === 0) return null;
+  const more = shown.length - 5;
+  return `- Hidden: ${shown.slice(0, 5).map((t) => `${briefName(t.name)} (${t.count})`).join(", ")}${more > 0 ? `, and ${more} more` : ""}, ask by type.`;
+}
+
 /** {@link keptHere}'s line alone. */
 export function keptHereLine(map: VaultMap | undefined, level: 0 | 1 | 2 = 0): string | null {
   return keptHere(map, level)?.line ?? null;
@@ -645,7 +676,7 @@ export const BRIEF_BUDGET_CHARS = 3200;
  * The connect-time brief, fitted to its budget (T-476 structsims). On most vaults the first rendering fits. A vault
  * with many types or indexed fields used to pass the budget only while its lists happened to be short (the names
  * alone could run to 1,500 characters); now the lists give way, in the order a reader misses them least, and what
- * the connection is for and how to shape a record always stay: (1) the declared type names "Kept here" already
+ * the connection is for and how to shape a record always stay: the line naming the hidden types goes first, then (1) the declared type names "Kept here" already
  * gives are not said twice, and indexed fields are cut to three, (2) the declared names become a count, (3) "Kept
  * here" keeps its five most used types, (4) strict fields are cut to three types, (5) indexed and strict fields
  * become one line of counts and "Kept here" names its single most used type. After the last stage nothing a writer
@@ -659,6 +690,9 @@ export const BRIEF_BUDGET_CHARS = 3200;
 export function projectionToMarkdown(args: BriefArgs): string {
   const own = typeof args.description === "string" ? briefDescription(args.description).length : 0;
   let out = renderBrief(args, 0);
+  // The hidden types' line goes before anything else does: it only ever takes room that is free.
+  const hidden = hiddenLine(args.projection.brief?.hidden);
+  if (hidden && out.length - own + hidden.length + 1 <= BRIEF_BUDGET_CHARS) return renderBrief(args, 0, hidden);
   for (let fit = 1; fit <= PAGES_POINTER_FIT && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
   return out;
 }
@@ -672,7 +706,7 @@ const LAST_FIT = 5;
  */
 const PAGES_POINTER_FIT = LAST_FIT + 1;
 
-function renderBrief(args: BriefArgs, fit: number): string {
+function renderBrief(args: BriefArgs, fit: number, hidden: string | null = null): string {
   const { vaultName, description, projection, coordinates } = args;
   const w = args.words ?? ((s: string) => s);
   const stats = projection.stats;
@@ -769,8 +803,9 @@ function renderBrief(args: BriefArgs, fit: number): string {
 
   // T-476 structsims: what is kept here, from use (keptHereLine).
   // The line holds the vault's own names: only its tool name takes the door's words (a type named `note` stays `note`).
-  const kept = keptHere(projection.map, fit >= LAST_FIT ? 2 : fit >= 3 ? 1 : 0, w);
+  const kept = keptHere(projection.brief?.map ?? projection.map, fit >= LAST_FIT ? 2 : fit >= 3 ? 1 : 0, w);
   if (kept) lines.push(kept.line);
+  if (hidden) lines.push(hidden);
 
   if (projection.tags.length === 0) {
     lines.push(w(`- No types declared yet — every record is freeform.`));
@@ -823,7 +858,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
       const moreFields = projection.indexed_fields.length - shownFields.length;
       if (moreFields > 0) lines.push(`  - and ${moreFields} more (vault-info lists them all)`);
     }
-  } else {
+  } else if (!projection.fields_left_out) {
     lines.push(w(`- No indexed metadata fields.`));
   }
 

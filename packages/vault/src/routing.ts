@@ -102,6 +102,7 @@ import {
   handleViewNote,
   handleDoctor,
   handleHistoryCompact,
+  handleTidy,
   handleDeletedNotes,
   handleWriters,
   handleSkills,
@@ -1452,6 +1453,8 @@ export async function route(
   const isNoteHistoryErase = (req.method === "DELETE" && /^\/notes\/[^/]+\/versions$/.test(apiSubpath)) ||
     (eraseParam !== null && eraseParam !== "false");
   const isHistoryCompact = req.method === "POST" && apiSubpath === "/history/compact";
+  // Rewrites the vault's file (tidy.ts), so what was erased is out of it too.
+  const isTidy = req.method === "POST" && apiSubpath === "/vault/tidy";
   const isDeletedList = req.method === "GET" && apiSubpath === "/history/deleted";
   // T-476 / T-581 (docs/contracts/write-defines-types.md, "REST"): `/api/types/*` (the record door) takes the rule
   // MCP's manage-types has: an unscoped owner write credential without admin may perform lossless schema evolution
@@ -1459,7 +1462,7 @@ export async function route(
   // stays admin: Prism calls it, and its suite pins a write pass's 403 there.
   const typeWriteOnly = !!recordsDoor && isTagSchemaMutation &&
     !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
-  const requiredVerb = isReadOnlyPost ? "read" : typeWriteOnly ? "write" : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact) ? "admin" : isDeletedList ? "write" : verbForMethod(req.method);
+  const requiredVerb = isReadOnlyPost ? "read" : typeWriteOnly ? "write" : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact || isTidy) ? "admin" : isDeletedList ? "write" : verbForMethod(req.method);
   if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
     // T-797 H4: a key without write asking to change a type on the record door is a write short, not an admin short:
     // an owner's write key may define a type and add fields there (typeWriteOnly above). `/api/tags/*` stays admin.
@@ -1470,7 +1473,7 @@ export async function route(
       ? SCOPE_READ
       : typeWriteShort
         ? SCOPE_WRITE
-        : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact)
+        : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact || isTidy)
           ? SCOPE_ADMIN
           : isDeletedList ? SCOPE_WRITE : scopeForMethod(req.method);
     const vaultScoped = requiredApiScope.replace("vault:", `vault:${vaultName}:`);
@@ -1592,6 +1595,7 @@ export async function route(
   }
   if (apiPath.startsWith("/tags")) return handleTags(req, store, apiPath.slice(5), tagScope, writeCtx);
   if (isHistoryCompact) return handleHistoryCompact(req, store, tagScope);
+  if (isTidy) return handleTidy(store, tagScope);
   if (isDeletedList) return handleDeletedNotes(req, store, tagScope);
   if (req.method === "GET" && apiSubpath === "/writers") return handleWriters(req, store, tagScope);
   if (apiPath === "/find-path") return handleFindPath(req, store, tagScope);
