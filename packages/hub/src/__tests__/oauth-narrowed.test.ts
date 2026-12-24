@@ -481,7 +481,9 @@ describe("a vault of the app's own, made at Allow", () => {
     const id = app();
     const made = create;
     create = (name) => (db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id), made(name));
-    expect((await allow(asks(id), NEW("fresh"))).status).toBe(403);
+    const res = await allow(asks(id), NEW("fresh"));
+    expect(res.status).toBe(403);
+    expect(await res.text()).toMatch(/fresh[^<]* was made for this app, and nothing was granted/);
     nothingKept(id);
   });
 
@@ -502,10 +504,15 @@ describe("a vault of the app's own, made at Allow", () => {
     const html = await saysAgain(res, "grant_failed");
     nothingKept(id);
     // the page says the vault is there now, and starts on it, so nobody finds an empty vault they can't place
-    expect(html).toContain("The new vault <code>fresh</code> was made for this app");
+    const says = "The vault <code>fresh</code> was made for this app";
+    expect(html).toContain(says);
     expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")]).toEqual([true, false]);
+    // and again when the next try, on that vault, fails too; not of a vault that was there before
+    const onIt: [string, string][] = [["vault_pick", "fresh"], ["granted_type", "task"]];
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), onIt), "grant_failed")).toContain(says);
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed")).not.toContain("was made for this app");
     putStatus = 201;
-    expect((await redeem(id, await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"], ["granted_type", "task"]]))).status).toBe(200);
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), onIt))).status).toBe(200);
     expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
     expect(created).toEqual(["fresh"]);
     // another app can't take it by naming it

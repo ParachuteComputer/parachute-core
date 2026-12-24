@@ -1334,7 +1334,7 @@ interface CardAgain {
   types: readonly string[];
   /** The person ticked "Only some types". */
   onlyTypes: boolean;
-  /** The vault this Allow made before it failed. */
+  /** The vault the grant failed in, when an Allow of this app made it. */
   madeVault?: string;
 }
 
@@ -2750,10 +2750,10 @@ async function handleConsentSubmit(
     // for both cases.
     return unknownClientResponse(params.clientId, params.redirectUri, deps);
   }
-  const notApproved = () =>
+  const notApproved = (made?: string) =>
     htmlError(
       "App not yet approved",
-      `This client_id is registered but has not been approved. Sign in as admin and approve at /admin/approve-client/${client.clientId}, or send the link to your hub operator.`,
+      `This client_id is registered but has not been approved. Sign in as admin and approve at /admin/approve-client/${client.clientId}, or send the link to your hub operator.${made ? ` The vault "${made}" was made for this app, and nothing was granted.` : ""}`,
       403,
     );
   if (client.status !== "approved") {
@@ -2792,17 +2792,17 @@ async function handleConsentSubmit(
       params.state,
     );
   }
-  const noLongerApproved = (): Response | null => {
+  const noLongerApproved = (made?: string): Response | null => {
     const now = getClient(db, client.clientId);
-    return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps) : now.status !== "approved" ? notApproved() : null;
+    return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps) : now.status !== "approved" ? notApproved(made) : null;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
   // goes through the address, which the app writes: an app can't pick a vault for the person or make up an error.
-  // `made`: a vault this Allow made before it failed; the page says so and starts on it.
+  // `made`: the vault it failed in, when an Allow of this app made it; the page says so and starts on it.
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
   const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }, made?: string): Response => {
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
-    const gone = noLongerApproved();
+    const gone = noLongerApproved(made);
     if (gone) return gone;
     if (typeof error !== "string") {
       const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" ") };
@@ -2980,7 +2980,6 @@ async function handleConsentSubmit(
   // unnamed scope to `vault:<picked>:<verb>` so vault's strict per-resource
   // enforcement (Phase 1) sees a name it can match against the URL.
   const unnamedVerbs = unnamedVaultVerbs(scopes);
-  let madeVault: string | undefined;
   if (unnamedVerbs.length > 0) {
     const pickedVault = String(form.get("vault_pick") ?? "").trim();
     if (!pickedVault) {
@@ -3000,9 +2999,8 @@ async function handleConsentSubmit(
       const name = String(form.get("new_vault") ?? "").trim();
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
       if (problem) return cardAgain(problem);
-      madeVault = name;
       // making it took a while: the app may have been unapproved meanwhile
-      const gone = noLongerApproved();
+      const gone = noLongerApproved(name);
       if (gone) return gone;
       scopes = narrowVaultScopes(scopes, name);
     } else if (pickedVault === VAULT_PICK_ACCOUNT) {
@@ -3205,7 +3203,10 @@ async function handleConsentSubmit(
   }
   if (types) {
     const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types });
-    return "error" in allowed ? cardAgain(allowed.error, madeVault) : allowed;
+    if (!("error" in allowed)) return allowed;
+    // the vault may be one this app's Allow made, just now or on an earlier try: nobody should find it unexplained
+    const vault = unnamedVerbs.length > 0 ? vaultOf(scopes) : null;
+    return cardAgain(allowed.error, vaultsMadeFor(db, session.userId, client.clientId).find((v) => v.name === vault)?.name);
   }
   return issueAuthCodeRedirect(db, params, scopes, session.userId, deps, askedHere);
 }
