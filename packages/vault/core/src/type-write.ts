@@ -35,7 +35,7 @@ import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-typ
 import { chunkForInClause } from "./sql-in.js";
 import { historyCapOf } from "./history.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
-import { inheritHistoryCaps, loadSchemaConfig, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
+import { inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
@@ -339,6 +339,34 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
 }
 
 /**
+ * The first inherited rule this change takes off a field by letting another declaration decide it, on `name` or a type
+ * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule. A field
+ * the type no longer has at all isn't counted: taking a parent off is write's.
+ */
+function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; from: string; by: string } | null {
+  if (!change.fields && change.parent_names === undefined) return null;
+  const now = loadSchemaConfig(db);
+  const then = { ...now, tagToFields: new Map(now.tagToFields), tagToParents: new Map(now.tagToParents) };
+  // A field the type already has is checked on its own, prop by prop.
+  if (change.fields) then.tagToFields.set(name, { ...parseFieldsJson(JSON.stringify(change.fields)), ...now.tagToFields.get(name) });
+  if (change.parent_names !== undefined) {
+    then.tagToParents.set(name, ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean));
+  }
+  for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
+    const after = resolveNoteSchemas(then, { tags: [type] }).mergedFields;
+    for (const [field, was] of resolveNoteSchemas(now, { tags: [type] }).mergedFields) {
+      const is = after.get(field);
+      if (!is) continue;
+      const lost: string[] = (["strict", "required", "indexed"] as const).filter((rule) => was.spec[rule] && !is.spec[rule]);
+      if (was.unique && !is.unique) lost.push("unique");
+      if (was.sourceTag !== "_default" && was.spec.default !== undefined && stable(was.spec.default) !== stable(is.spec.default)) lost.push("default");
+      if (lost.length > 0) return { type, field, lost, from: was.sourceTag, by: is.sourceTag };
+    }
+  }
+  return null;
+}
+
+/**
  * The first type whose records would keep fewer past versions once `parents` replaces a type's parents, or the `gone`
  * types are removed, in words; or null. Taking a parent away can do it as well as adding one: of two equally near caps
  * the larger holds, and without it the smaller does. Only admin may lower how much history is kept.
@@ -443,32 +471,6 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     }
     return null;
   };
-  // Declaring an inherited field again on the type overrides the parent's rules for its records (schema-defaults.ts), so
-  // without them it would take them off records that aren't all the caller's.
-  const looseningProblem = (fields: Record<string, unknown>): TypeRefusal | null => {
-    if (mayBind) return null;
-    const parents = ((change.parent_names === undefined ? record?.parent_names : change.parent_names) ?? []) as unknown[];
-    const inherited = resolveNoteSchemas(loadSchemaConfig(db), { tags: parents.filter((p): p is string => typeof p === "string").map(stripTagHash).filter((p) => p && p !== name) }).mergedFields;
-    for (const [field, spec] of Object.entries(fields)) {
-      const from = inherited.get(field);
-      if (!from) continue;
-      const { sourceTag, spec: rule } = from;
-      const lost = [
-        ...(rule.strict ? ["strict"] : []),
-        ...(rule.required ? ["required"] : []),
-        ...(from.unique ? ["unique"] : []),
-        ...(sourceTag !== "_default" && rule.default !== undefined ? ["default"] : []),
-        ...(rule.indexed && (spec as { indexed?: unknown } | null)?.indexed !== true ? ["indexed"] : []),
-      ];
-      if (lost.length > 0) {
-        return needs(
-          `Declaring "${field}" again on "${name}", which inherits it from "${sourceTag}" (${lost.join(", ")}),`,
-          ` That would take the inherited rules off records that aren't all yours (or another type's): "${name}" has the field already.`,
-        );
-      }
-    }
-    return null;
-  };
   // A new parent passes its fields down (schema-defaults.ts): a parent whose field is required, strict, unique or has a
   // default binds this type's records as if the field were added here, so the same rule holds (T-581 review: define a
   // fresh `base` with a strict field, then name it as the parent of a type the person's records carry).
@@ -488,13 +490,20 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     const falls = capFalls(db, { parents: [name, next] }, mayBind);
     if (falls) return needs(`Changing the parents of "${name}" (${falls.why})`);
   }
-  if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>) ?? looseningProblem((change.fields ?? {}) as Record<string, unknown>);
+  const loosened = mayBind ? null : loosens(db, name, change);
+  if (loosened) {
+    return needs(
+      `Having "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} from "${loosened.from}" would be lost)`,
+      ` That would take inherited rules off records that aren't all yours (or another type's).`,
+    );
+  }
+  if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   // A plain tag: owner write may promote it to a type (across any non-reserved tag), optionally adding non-binding
   // fields, description, or parent_names in the same call.
   if (plainTag) {
     if (change.kind !== "type") return needs(`Changing "${name}", a plain tag,`);
     if (reservedName(name)) return needs(`Making "${name}", a name the vault keeps for itself, a type`);
-    return bindingProblem((change.fields ?? {}) as Record<string, unknown>) ?? looseningProblem((change.fields ?? {}) as Record<string, unknown>);
+    return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   }
   const existing = (record?.fields ?? {}) as unknown as Record<string, Record<string, unknown>>;
   const incoming = (change.fields ?? {}) as Record<string, unknown>;
@@ -581,8 +590,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     }
   }
   // New fields only from here (existing ones passed above).
-  const added = Object.fromEntries(Object.entries(incoming).filter(([f]) => !Object.hasOwn(existing, f)));
-  return bindingProblem(added) ?? looseningProblem(added);
+  return bindingProblem(Object.fromEntries(Object.entries(incoming).filter(([f]) => !Object.hasOwn(existing, f))));
 }
 
 /**

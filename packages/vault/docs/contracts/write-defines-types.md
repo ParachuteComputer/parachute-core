@@ -40,9 +40,11 @@ types that single connection created):
    (tag-data-model.md, "Schema inheritance"), so naming a parent (or a parent's parent) with a `required`,
    `strict`, `unique` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
    `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
-   another type names as its parent. Declaring again, on a type write may not bind,
-   a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed` is admin's too: the new declaration
-   replaces the inherited one, and would take its rules off records that aren't the caller's. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an
+   another type names as its parent. On a type write may not bind, letting another
+   declaration decide a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed`, without that rule,
+   is admin's too, for the type and every type under it: a field declared again on the type, or a parent placed before the
+   one with the rule. Taking a parent off, and with it all it passed down, stays write's, as before; so does a field on a
+   type that shares records with the one with the rule but neither is under the other (tag-data-model.md, "Walk semantics"). In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an
    existing field stays admin. The fields `published` and `_` names are never write's to declare.
 3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by
    0 records of that type (and subtypes) is allowed. Dropping an `enum` value carried by ≥ 1 record stays admin (naming

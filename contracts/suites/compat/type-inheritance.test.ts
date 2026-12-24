@@ -170,6 +170,16 @@ describe("compat/type-inheritance: a write key can't bind others' records with u
     expect([refused.status, String(refused.body?.message)]).toEqual([403, expect.stringContaining("needs admin")]);
     expect((await make([contact], { [email]: "a@example.com" })).status).toBe(409);
     expect((await make([contact], { [email]: 5 })).status).toBe(422);
+    // nor through a parent placed before the one with the rules, or a field on one that already is
+    const [loose, mid, both] = [runId("loose"), runId("mid"), runId("both")];
+    expect((await w.put(`/types/${enc(loose)}`, { fields: { [email]: { type: "string" } } })).status).toBe(200);
+    expect((await w.put(`/types/${enc(contact)}`, { parent_names: [loose, person] })).status).toBe(403);
+    expect((await w.put(`/types/${enc(contact)}`, { parent_names: [], fields: { [email]: { type: "string" } } })).status).toBe(403);
+    await type(mid, { description: "The owner's" });
+    await type(both, { parent_names: [mid, person] });
+    expect((await w.put(`/types/${enc(mid)}`, { fields: { [email]: { type: "string" } } })).status).toBe(403);
+    // the parent with the rules first: it still decides
+    expect((await w.put(`/types/${enc(contact)}`, { parent_names: [person, loose] })).status).toBe(200);
     // a field with no rules to lose, and a new one, are still write's to declare
     expect((await w.put(`/types/${enc(contact)}`, { fields: { [note]: { type: "string", description: "x" }, [field("new")]: { type: "string" } } })).status).toBe(200);
     // and so is a stricter type's field on a type nobody has records of
