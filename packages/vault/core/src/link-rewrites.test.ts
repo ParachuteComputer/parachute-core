@@ -143,6 +143,10 @@ describe("a rename keeps each link's writer", () => {
     restoreSavedLinks(db, both.id, [{ ...saved, written: "Hidden", scope: null }, { ...saved, metadata: { note: "x" } }, ext]);
     expect(links(both.id).find((r) => r.written === "Hidden")!.metadata).toContain('"note":"x"');
     expect(links(both.id).map((r) => [r.written, r.state, r.scope])).toEqual([["Hidden", "bound", null], ["https://Ex.com/A\\", "external", null]].sort((a, b) => (String(a[0]).toLowerCase() < String(b[0]).toLowerCase() ? -1 : 1)));
+    // A link out with the same words is no plain reading of it.
+    const uri = await store.createNote("[[https://Ex.com/b\\|x]] <https://Ex.com/b>", { path: "Uri", ...own });
+    restoreSavedLinks(db, uri.id, [{ ...saved, written: "https://Ex.com/b\\" }, { ...ext, written: "https://Ex.com/b" }]);
+    expect(links(uri.id).filter((r) => r.state !== "external").map((r) => r.scope)).toEqual(["key-a"]);
     for (const { id } of [restored, imported]) {
       expect(brief(id)).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
     }
