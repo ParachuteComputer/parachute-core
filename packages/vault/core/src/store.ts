@@ -614,6 +614,13 @@ export class BunSqliteStore implements Store {
     refuseAppletWrite(shape, false);
   }
 
+  /** Was the live record last changed before `at`? A machine write may leave `updated_at` alone, but not the history. */
+  private unchangedSince(noteId: string, at: string): boolean {
+    return !!this.db.prepare(
+      "SELECT 1 FROM notes n WHERE n.id = ?1 AND n.updated_at < ?2 AND NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.note_id = n.id AND v.superseded_at >= ?2)",
+    ).get(noteId, at);
+  }
+
   /**
    * Store-level built-in write-class and shape enforcement (§6.2).
    * Runs below every route (REST, MCP, restore, field migration, triggers) so no path can bypass class or shape rules.
@@ -630,8 +637,8 @@ export class BunSqliteStore implements Store {
     nextMetadata?: Record<string, unknown>;
     skillAuthority: SkillAuthority | undefined;
     standing?: BuiltinWriteStanding;
-    /** A deleted record coming back with the types and values it had. */
-    restoring?: boolean;
+    /** A deleted record coming back: when it was deleted, and the values it held then. */
+    restoring?: { deletedAt: string; fields: Record<string, unknown> };
   }): void {
     if (params.skillAuthority === "owner-below-door") return;
     const st = params.standing;
@@ -882,8 +889,10 @@ export class BunSqliteStore implements Store {
       // A record that already held this value under the rule isn't making a duplicate now: one from before the rule
       // reached its type (subtypes once weren't compared) must not lock the record. Records of the very type
       // that declares the rule are always compared, as before.
-      // A restored one is likewise what it was: refused here, it would come back without its type and not say so.
-      const held = params.restoring || (existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t)));
+      const held = existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t));
+      // Nor does a restore make one with a record nobody changed since the delete: the two shared the value before it.
+      // (Versions don't keep a live record's types, so one changed since can't be told from one that took the value.)
+      const back = !isBuiltinType(typeName) && params.restoring && params.restoring.fields[field] === val ? params.restoring : null;
       const among = held ? (carried.has(typeName) ? [typeName] : []) : [...across];
       if (among.length === 0) continue;
       const rows = this.db
@@ -904,6 +913,7 @@ export class BunSqliteStore implements Store {
         let m: Record<string, unknown> = {};
         try { m = JSON.parse(row.metadata ?? "{}"); } catch {}
         if (m[field] !== val) continue;
+        if (back && this.unchangedSince(row.id, back.deletedAt)) continue;
         if (st?.isVisible) {
           const other = noteOps.getNote(this.db, row.id);
           if (!other || !st.isVisible(other)) continue;
@@ -1556,7 +1566,7 @@ export class BunSqliteStore implements Store {
       nextMetadata: r.fields,
       skillAuthority: opts?.skillAuthority,
       standing: opts?.standing,
-      restoring: true,
+      restoring: { deletedAt: tomb.superseded_at, fields: getVersion(this.db, id, tomb.version_ix)?.metadata ?? {} },
     });
     // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
     const passes = (types: string[]) => {

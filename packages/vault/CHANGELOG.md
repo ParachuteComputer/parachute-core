@@ -18,11 +18,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   already share a value stay editable; a create, a changed value or a type given is refused. A subtype that declares the
   field again without `unique` is left out. So `unique` now counts among the fields that bind: with write and not admin,
   adding a `unique` field, or a parent that has one, needs a type whose records are all the caller's (`403`, as `strict`).
+- With write and not admin, declaring an inherited field again on such a type is refused too (`403`) when the inherited one
+  is `required`, `strict`, `unique`, `indexed` or has a `default`: it took those rules off others' records.
+- Restoring a deleted record whose `unique` value another record of the family took meanwhile leaves the type off
+  (`types_left_off`). Two that already shared it come back as they were, if the other is unchanged since the delete.
 - **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
-  aren't filled. `_default`'s fields give neither, and a `unique`
-  field's default stays with its own type. A default that a strict rule of the record's other types refuses is
+  aren't filled. `_default`'s fields give neither, and a field held
+  `unique` is never filled, its own type's `default` included: the second record was refused after it was saved. A default that a strict rule of the record's other types refuses is
   no longer written: it made the next edit fail.
-- On a record carrying a type and its subtype, the subtype's declaration decides on create and on edit. It was whichever
+- On a record carrying a type and its subtype, or two types under one parent, the subtype that declares a field decides
+  over the parent, on create and on edit. It was whichever
   came first: the caller's order on create, the alphabet on edit.
 - A write's `open_in` names an applet whose `opens` has a parent of the record's type. `linksFor` (`app-links.ts`) takes
   the hierarchy as a fourth argument; without it a type claims only itself.

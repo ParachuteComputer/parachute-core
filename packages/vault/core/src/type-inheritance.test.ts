@@ -38,6 +38,9 @@ describe("whose field decides", () => {
     await store.upsertTagRecord("a", { parent_names: ["p", "q"] });
     await store.upsertTagRecord("b", { parent_names: ["p"] });
     for (const tags of [["a"], ["a", "b"], ["b", "a"]]) expect(decider(tags, "f")).toBe("p");
+    // but a subtype of the parent both reach does, in any order
+    await store.upsertTagRecord("c", { parent_names: ["p"], fields: { f: str({ enum: ["y"] }) } });
+    for (const tags of [["b", "c"], ["c", "b"], ["b", "c", "p"]]) expect(decider(tags, "f")).toBe("c");
   });
 
   it("a dropped `unique` is named exactly where duplicates are let in", async () => {
@@ -123,6 +126,7 @@ describe("duplicates from before the rule", () => {
     await make(["friend"], { email: "a@x" });
     const c = await make(["colleague"], { email: "a@x" });
     await store.upsertTagRecord("person", { fields: { email: str({ unique: true }) } });
+    await Bun.sleep(5); // the delete is later than the friend's last change, to the millisecond
     await store.deleteNote(c.id, { skillAuthority: "caller-may" });
     await store.restoreNoteVersion(c.id, 0, { skillAuthority: "caller-may" });
     expect((await store.getNote(c.id))!.types).toEqual(["colleague"]);
@@ -191,6 +195,9 @@ describe("defaults", () => {
       const n = await tool("create-note").execute({ content: "x", tags: ["friend", "zeta"] }) as any;
       expect(n.metadata).toEqual({ status: "z" });
     }
+    // nor where one type declares both
+    await store.upsertTagRecord("ticket", { fields: { ref: str({ unique: true, default: "none" }) } });
+    for (let i = 0; i < 2; i++) expect((await tool("create-note").execute({ content: "x", tags: ["ticket"] }) as any).metadata ?? {}).toEqual({});
   });
 
   it("a built-in type's own default (a view's layout) isn't written into its record", async () => {

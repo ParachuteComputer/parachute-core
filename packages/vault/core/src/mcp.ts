@@ -4412,32 +4412,20 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
  */
 /**
  * The defaults `applySchemaDefaults` would offer for these tags. The declaration that decides a field (schema-defaults.ts,
- * a parent's included) gives its default first; a field it has none for takes the first the tags themselves declare.
- * A parent's default whose field a subtype declares again isn't inherited: the subtype's own list may not take it.
- * Nor is one whose field is `unique`: the second record would be refused. `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults (builtin-types.ts)
- * are for their readers: they are never written into a record.
+ * a parent's included) gives its default; when it has none, the next that no subtype among them overrides. A parent's
+ * default whose field a subtype declares again isn't inherited: the subtype's own list may not take it.
+ * A field any of them holds `unique` gets none, its own type's included: the second record would be refused, after it
+ * was saved. `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults
+ * (builtin-types.ts) are for their readers: they are never written into a record.
  */
 export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
   const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
   // In the order a record's types are read back, so the gate below and the write agree whatever order the caller gave.
-  tags = [...tags].sort();
-  const { mergedFields } = resolveNoteSchemas(schemas, { tags });
-  for (const [field, { spec, sourceTag }] of mergedFields) {
-    if (sourceTag === "_default" || spec.unique || isBuiltinTypeName(sourceTag)) continue;
-    const value = defaultForField(spec);
-    if (value !== undefined) defaults[field] = value;
-  }
-  for (const tag of tags) {
-    const fields = schemas.tagToFields.get(tag);
-    if (!fields || isBuiltinTypeName(tag)) continue;
-    for (const [field, fieldSchema] of Object.entries(fields)) {
-      if (field in defaults) continue;
-      const decides = mergedFields.get(field);
-      if (decides?.spec.unique && decides.sourceTag !== tag) continue;
-      const value = defaultForField(fieldSchema);
-      if (value !== undefined) defaults[field] = value;
-    }
+  for (const [field, { standing, unique }] of resolveNoteSchemas(schemas, { tags: [...tags].sort() }).mergedFields) {
+    if (unique) continue;
+    const from = standing.find((d) => d.sourceTag !== "_default" && !isBuiltinTypeName(d.sourceTag) && defaultForField(d.spec) !== undefined);
+    if (from) defaults[field] = defaultForField(from.spec);
   }
   return defaults;
 }
