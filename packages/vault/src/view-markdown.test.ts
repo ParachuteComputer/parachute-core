@@ -87,6 +87,15 @@ describe("links on /view", () => {
       .toBe("<p><code>[[x]]</code> and <code>[a](https://example.org)</code> and <code>a ** b</code> and <code>c ** d</code></p>");
   });
 
+  test("HTML in code is escaped", async () => {
+    expect(await body("`<script>alert(1)</script>`")).toBe("<p><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></p>");
+  });
+
+  test("a label may hold brackets, but not another link", async () => {
+    expect(await body("[`a[0]`](/x) [[Draft] Title](/y)")).toBe('<p><a href="/x"><code>a[0]</code></a> <a href="/y">[Draft] Title</a></p>');
+    expect(await body("[see [a](/x) b](/y)")).toBe('<p>[see <a href="/x">a</a> b](/y)</p>');
+  });
+
   test("an unclosed or stray bracket leaves the links after it alone", async () => {
     expect(await body("[[Garden/Tools and [the seed list](https://example.org/seeds)"))
       .toBe(`<p>[[Garden/Tools and ${SEEDS}</p>`);
@@ -141,6 +150,17 @@ describe("tables on /view", () => {
     expect(tagsIn(await body("```\n| a |\n|---|\n```"))).not.toContain("table");
   });
 
+  test("a line with a labelled wikilink above a rule isn't a table", async () => {
+    expect(await body("See [[Garden/Tools|tools]]\n---\nnext | thing"))
+      .toBe(`<p>See <a href="/vault/${V}/view/${tools}">tools</a></p>\n<p>---</p>\n<p>next | thing</p>`);
+  });
+
+  test("a heading, list or code block right after a table ends it", async () => {
+    for (const [next, tag] of [["# h | i", "h1"], ["- h | i", "ul"], ["```a|b", "pre"]] as const) {
+      expect(await body(`| a |\n|---|\n| b |\n${next}`)).toContain(`</table></div>\n<${tag}>`);
+    }
+  });
+
   test("a wide header over many short rows doesn't multiply into a huge page", async () => {
     const wide = 2000;
     const md = `${"|a".repeat(wide)}|\n${"|-".repeat(wide)}|\n${"|x|\n".repeat(wide)}`;
@@ -149,11 +169,12 @@ describe("tables on /view", () => {
 });
 
 test("task items are read-only checkboxes; other items are as before", async () => {
-  expect((await body("- [x] Buy **twine**\n- [ ] Dig\n* [X] Done\n- plain\n- [x](https://a.example)\n- [y] no")).replace(/\n/g, "")).toBe(
+  expect((await body("- [x] Buy **twine**\n- [ ] Dig\n* [X] Done\n- plain\n- [x](https://a.example)\n- [y] no\n- [x] a\rb")).replace(/\n/g, "")).toBe(
     '<ul><li class="task"><label><input type="checkbox" disabled checked> Buy <strong>twine</strong></label></li>' +
     '<li class="task"><label><input type="checkbox" disabled> Dig</label></li>' +
     '<li class="task"><label><input type="checkbox" disabled checked> Done</label></li>' +
-    '<li>plain</li><li><a href="https://a.example">x</a></li><li>[y] no</li></ul>',
+    '<li>plain</li><li><a href="https://a.example">x</a></li><li>[y] no</li>' +
+    '<li class="task"><label><input type="checkbox" disabled checked> a\rb</label></li></ul>',
   );
 });
 
@@ -212,5 +233,7 @@ test("a long line of openers renders without running away", () => {
     const line = s.repeat(200_000 / s.length);
     renderMarkdown(`${line}\n<div data-emoji="x" data-type="callout">${line}</div>`, () => null);
   }
+  renderMarkdown(`[a](x${" ".repeat(400_000)}y)`, () => null);
+  renderMarkdown(Array.from({ length: 1400 }, (_, n) => "`".repeat(n + 1)).join(" "), () => null);
   expect(performance.now() - start).toBeLessThan(4_000);
 });

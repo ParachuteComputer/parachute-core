@@ -86,7 +86,7 @@ const HEADING = /^(#{1,6})\s+(.+)/;
 const isListItem = (trimmed: string) => trimmed.startsWith("- ") || trimmed.startsWith("* ");
 
 function listItem(item: string, inline: (text: string) => string): string {
-  const task = item.match(/^\[([ xX])\]\s+(.+)/);
+  const task = item.match(/^\[([ xX])\]\s+(.+)/s);
   if (!task) return `<li>${inline(item)}</li>`;
   const checked = task[1] === " " ? "" : " checked";
   return `<li class="task"><label><input type="checkbox" disabled${checked}> ${inline(task[2]!)}</label></li>`;
@@ -110,7 +110,7 @@ function tableCells(row: string): string[] {
 
 /** Each column's alignment style when `next` is the separator line of a table headed by `header`, else null. */
 function tableAligns(header: string, next: string | undefined): string[] | null {
-  if (!next?.includes("-")) return null;
+  if (!next?.includes("|")) return null; // a bare `---` is a rule
   const marks = tableCells(next.trim());
   if (!marks.every((m) => /^:?-+:?$/.test(m)) || marks.length !== tableCells(header).length) return null;
   return marks.map((m) => (!m.endsWith(":") ? "" : ` style="text-align:${m.startsWith(":") ? "center" : "right"}"`));
@@ -163,13 +163,13 @@ function calloutBody(html: string): string {
 
 /**
  * One pass over the raw text, leftmost first, so what one mark takes no other can reach into: code, `[[wikilink]]`,
- * `[label](address)` (no brackets in a label, one level of parentheses in an address), `**strong**`, `*em*`.
+ * `[label](address)` (one level of brackets in a label, of parentheses in an address), `**strong**`, `*em*`.
  */
 const INLINE = new RegExp(
   [
-    /(?<!`)(?<ticks>`+)(?!`)(?<code>.+?)(?<!`)\k<ticks>(?!`)/,
+    /(?<!`)(?<ticks>`{1,32})(?!`)(?<code>.+?)(?<!`)\k<ticks>(?!`)/,
     /(?<wiki>!?\[\[[^\[\]]+\]\])/,
-    /\[(?<label>[^\[\]]+)\]\((?<url>(?:[^()]|\([^()]*\))+)\)/,
+    /\[(?<label>(?:[^\[\]]|\[[^\[\]]*\](?!\())+)\]\((?<url>(?:[^()]|\([^()]*\))+)\)/,
     /\*\*(?!\*\*)(?<strong>.+?)\*\*(?!\*)/,
     /\*(?<em>(?:\*\*[^*]+\*\*|[^*])+?)\*(?!\*)/,
   ].map((r) => r.source).join("|"),
@@ -202,7 +202,7 @@ function wikilink(raw: string, wikilinkHref: WikilinkHref): string {
 
 /** A link's address when it is http, https, mailto or relative, else null. Its `"title"` is dropped. */
 function safeAddress(url: string): string | null {
-  const address = url.trim().replace(/\s+"[^"]*"$/, "");
+  const address = url.trim().replace(/(?<!\s)\s+"[^"]*"$/, "");
   // Any colon before the first `/`, `?` or `#` counts as a scheme, so one spelled oddly (`java\tscript:`) is refused too.
   return /^(https?|mailto):/i.test(address) || !/^[^/?#]*:/.test(address) ? address : null;
 }
