@@ -339,6 +339,36 @@ describe("links.point", () => {
     expect(plan.unpointed).toMatchObject([{ reason: "words_not_found" }]);
   });
 
+  test("a code span inside a link's words or part is kept, and `[[#Heading]]` is no link", async () => {
+    await store.createNote("t", { path: "Target", ...own });
+    const src = await store.createNote("[[w#The `foo` one]] [[Use `foo`]] [[Use `bar`]] [[#Heading]]", { ...own });
+    await edit(src.id, { point: [{ words: "w", target: "Target" }, { words: "Use `foo`", target: "Target" }, { words: "#Heading", target: "Target" }] });
+    expect(await body(src.id)).toBe("[[Target#The `foo` one|w]] [[Target|Use `foo`]] [[Use `bar`]] [[#Heading]]");
+    const gone = await store.createNote("[[Target#The `foo` one]] [[Target `foo`]]", { ...own });
+    await edit(gone.id, { remove: [{ target: "Target" }] });
+    expect(await body(gone.id)).toBe("Target#The `foo` one Target `foo`");
+  });
+
+  test("the link goes to the record given even where the body has those words for another, or a key that can't see it", async () => {
+    await store.createNote("a", { path: "People/Ada", ...own });
+    const src = await store.createNote("[[Ada]] [[Ada|her]]", { ...own });
+    const ada = await store.createNote("b", { path: "Ada", ...own });
+    await edit(src.id, { point: [{ words: "Ada", target: ada.id }] });
+    expect(await body(src.id)).toBe("[[Ada.md|Ada]] [[Ada|her]]");
+    expect(links(src.id).find((r) => r.written === "Ada.md")!.target_id).toBe(ada.id);
+    const theirs = await store.createNote("[[Hidden]] [[w]]", { tags: ["mine"], ...narrow });
+    const hidden = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
+    await edit(theirs.id, { point: [{ words: "w", target: hidden.id }] });
+    expect(links(theirs.id).filter((r) => r.target_id === hidden.id).map((r) => [r.written, r.scope])).toEqual([["Hidden.md", null]]);
+  });
+
+  test("removing and pointing at one record in one write leaves the pointed link its row", async () => {
+    const src = await store.createNote("[[Things/Target]] and [[w]]", { ...own });
+    await edit(src.id, { remove: [{ target: "Things/Target" }], point: [{ words: "w", target: "Things/Target" }] });
+    expect(await body(src.id)).toBe("Things/Target and [[Things/Target|w]]");
+    expect(links(src.id).map((r) => r.target_id)).toEqual([target]);
+  });
+
   test("the name written finds the record: its extension when two share a path, its title when it has no path", async () => {
     await store.createNote("d", { path: "D", ...own });
     const csv = await store.createNote("a,b", { path: "D", extension: "csv", ...own });

@@ -43,7 +43,7 @@ export interface LinkEditPlan {
   rows: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">[];
   /**
    * Words `links.point` couldn't place: not in the body as `[[words]]`, the target isn't one record the writer sees, or
-   * it has no name a link can hold.
+   * it has no name a link here can go to it by.
    */
   unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" | "target_not_writable" }[];
 }
@@ -51,6 +51,8 @@ export interface LinkEditPlan {
 /** A body link as written: `[[target#part|label]]`. */
 interface WrittenLink {
   embed: string;
+  /** The words as the parser keys them (a code span in them reads as spaces), and as the body has them. */
+  words: string;
   target: string;
   /** The `#part`, with its `#`; empty when it has none. */
   part: string;
@@ -69,13 +71,16 @@ function replaceLinks(content: string, to: (link: WrittenLink) => string | null)
     const pipe = linkPipe(inner);
     const head = inner.slice(0, pipe?.end);
     const hash = head.indexOf("#");
+    const words = (hash === -1 ? head : head.slice(0, hash)).trim();
+    if (!words) continue; // `[[#Heading]]` names no record
     const end = m.index + m[0].length;
+    const real = content.slice(end - 2 - inner.length, end - 2);
     const next = to({
       embed: m[1]!,
-      target: (hash === -1 ? head : head.slice(0, hash)).trim(),
-      part: hash === -1 ? "" : head.slice(hash).trimEnd(),
-      // From the body itself: a label may hold a code span.
-      label: pipe ? content.slice(end - 2 - (inner.length - pipe.label), end - 2).trim() : undefined,
+      words,
+      target: real.slice(0, hash === -1 ? head.length : hash).trim(),
+      part: hash === -1 ? "" : real.slice(hash, head.length).trimEnd(),
+      label: pipe ? real.slice(pipe.label).trim() : undefined,
       at: m.index,
     });
     if (next === null) continue;
@@ -88,21 +93,24 @@ function replaceLinks(content: string, to: (link: WrittenLink) => string | null)
 /** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
 function unbracket(content: string, words: string): string {
   const key = linkTextKey(words);
-  return replaceLinks(content, (l) => (linkTextKey(l.target) === key ? l.label || l.target + l.part : null));
+  return replaceLinks(content, (l) => (linkTextKey(l.words) === key ? l.label || l.target + l.part : null));
 }
 
 /**
  * The words that name record `id` in a link the writer makes: its path, its path with its extension (two records may
  * share a path), or its title when it has no path. Null when none of them both reads back whole and finds the record.
  * A path is any text its writer chose: one holding `]]`, `|`, `#` or a backtick would end the link, the cell or the
- * name early, and could write another link.
+ * name early, and could write another link. Words the body (`rows`) already has a link by are no use when that link
+ * goes to another record, or is a key's that may not see this one: the new link would share its row.
  */
-function linkNameOf(db: Database, id: string, visible?: (noteId: string) => boolean): string | null {
+function linkNameOf(db: Database, id: string, rows: LinkRow[], visible?: (noteId: string) => boolean, writerScope?: string | null): string | null {
   const note = db.prepare("SELECT path, extension, content FROM notes WHERE id = ?").get(id) as { path: string | null; extension: string | null; content: string | null } | null;
   if (!note) return null;
   const names = note.path ? [note.path, `${note.path}.${note.extension || "md"}`] : [extractH1Title(note.content ?? "")];
   return names.find((name) => {
     if (!name || name.includes("`")) return false;
+    const has = rows.find((r) => r.via === "body" && r.text_key === linkTextKey(name));
+    if (has && has.target_id !== id && (has.state === "bound" || (has.scope !== null && has.scope !== writerScope))) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
@@ -162,7 +170,7 @@ export function planLinkEdits(
       unpointed.push({ words, target: p.target, reason: "target_not_found" });
       continue;
     }
-    const name = linkNameOf(db, targetId, visible);
+    const name = linkNameOf(db, targetId, rows, visible, writerScope);
     if (name === null) {
       unpointed.push({ words, target: p.target, reason: "target_not_writable" });
       continue;
@@ -171,10 +179,10 @@ export function planLinkEdits(
     const key = linkTextKey(words);
     const before = body;
     const inTableRow = tableRowTest(body);
-    body = replaceLinks(body, ({ embed, target, part, label, at }) => {
+    body = replaceLinks(body, ({ embed, words: read, target, part, label, at }) => {
       if (label !== undefined || part.endsWith("\\")) return null;
       const pipe = inTableRow(at) ? "\\|" : "|";
-      if (linkTextKey(target) === key) return `${embed}[[${name}${part}${pipe}${target}]]`;
+      if (linkTextKey(read) === key || linkTextKey(target) === key) return `${embed}[[${name}${part}${pipe}${target}]]`;
       // The words may name the part too: `[[words#part]]` shown whole.
       return linkTextKey(target + part) === key ? `${embed}[[${name}${pipe}${target}${part}]]` : null;
     });
@@ -204,10 +212,12 @@ export function planLinkEdits(
     return changed ? out : undefined;
   };
 
+  // Words the final body still links by (a `point` wrote them) keep their row.
+  const still = new Set(parseWikilinks(body).map((l) => linkTextKey(l.target)));
   return {
     content: body !== content ? body : undefined,
     editMetadata,
-    rows: gone.map((r) => ({ source_id: r.source_id, via: r.via, relationship: r.relationship, text_key: r.text_key })),
+    rows: gone.filter((r) => r.via !== "body" || r.state === "external" || !still.has(r.text_key)).map((r) => ({ source_id: r.source_id, via: r.via, relationship: r.relationship, text_key: r.text_key })),
     unpointed,
   };
 }
@@ -298,7 +308,7 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
       : u.reason === "target_not_writable"
-      ? `links.point: "${u.target}" has no name a [[link]] can hold (no path, or one with [ ] | # or a backtick), so [[${u.words}]] was left as it was. Give that record another path first.`
+      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by (no path, one another record has too, or one with [ ] | # or a backtick), so [[${u.words}]] was left as it was. Give that record another path first.`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;
