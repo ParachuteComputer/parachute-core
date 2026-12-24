@@ -155,11 +155,21 @@ describe("the brief and hidden types", () => {
     expect(brief(buildVaultProjection(db, { brief: true }))).not.toContain("Hidden:");
     await create("t", "AI Chats/1", ["ai-chat"]);
     db.prepare("DELETE FROM notes WHERE path = 'Notes/1'").run();
-    await store.upsertTagRecord("ai-chat", { fields: { sent: { type: "string", indexed: true } } });
     const md = brief(buildVaultProjection(db, { brief: true }));
     expect(line(md, "- Kept here:")).toBeUndefined();
-    expect(md).not.toContain("No indexed metadata fields");
     expect(line(md, "- Hidden:")).toBe("- Hidden: ai-chat (1), ask by type.");
+  });
+
+  test("it says there are no indexed fields only when there are none, hidden types' own included", async () => {
+    const none = "- No indexed metadata fields.";
+    await store.upsertTagRecord("ai-chat", { kind: "type", hidden: true });
+    await create("t", "AI Chats/1", ["ai-chat"]);
+    expect(brief(buildVaultProjection(db, { brief: true }))).toContain(none);
+    await store.upsertTagRecord("diary", { kind: "type", hidden: true, fields: { felt: { type: "string", indexed: true } } });
+    const scoped = (tag: string) => brief(buildVaultProjection(db, { brief: true, countScope: { tagFilter: [tag] } }));
+    expect(brief(buildVaultProjection(db, { brief: true }))).not.toContain(none);
+    expect(scoped("diary")).not.toContain(none);
+    expect(scoped("ai-chat")).toContain(none);
   });
 
   test("a scoped connection's count is of the records it can see, and a hidden type outside its tags isn't named", async () => {
@@ -182,7 +192,7 @@ describe("the brief and hidden types", () => {
     const names = Array.from({ length: 12 }, (_, i) => `kind-${i}`);
     const projection = {
       tags: names.map((name) => ({ name, description: "x", parents: [], effective_parents: [], fields: null, effective_fields: {}, relationships: null })),
-      indexed_fields: [{ name: "due", type: "date", tags: ["kind-0"] }],
+      indexed_fields: [],
       query_hints: [],
       map: { total_notes: 9, tags: names.map((name) => ({ name, count: 9, kind: "type" as const })), path_buckets: [], unfiled_notes: 0 },
     } as VaultProjection;

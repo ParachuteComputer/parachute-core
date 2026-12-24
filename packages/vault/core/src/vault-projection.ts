@@ -109,6 +109,8 @@ export interface VaultProjection {
    * what "Kept here" is drawn from, and the hidden types this caller may see (`noteOps.getBriefMap`).
    */
   brief?: { hidden: VaultMapEntry[]; map: VaultMap };
+  /** For the brief too: a hidden type's indexed field isn't in `indexed_fields`, so an empty list doesn't mean none. */
+  fields_left_out?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,10 +257,13 @@ export function buildVaultProjection(
   const brief = opts?.brief ? noteOps.getBriefMap(db, opts.countScope) : null;
   // The brief names a type the person hides once, in its `Hidden:` line: not as a field's owner too.
   const unnamed = opts?.brief ? personHiddenTypeNames(db) : new Set<string>();
+  const seen = (t: string) => opts?.countScope?.tagFilter?.includes(t) ?? true;
+  let fieldsLeftOut = false; // by that, a field this caller may know of
   const indexedRows = listIndexedFields(db);
   const indexed_fields: ProjectionIndexedField[] = indexedRows.flatMap((row) => {
     const declarers = [...row.declarerTags].sort();
     const named = declarers.filter((t) => !unnamed.has(t));
+    if (declarers.some(seen) && !named.some(seen)) fieldsLeftOut = true;
     if (named.length === 0) return [];
     // Recover the user-facing type from the first declarer's spec. Falls
     // back to a sqlite-derived label if the declarer's row is gone (race;
@@ -282,6 +287,7 @@ export function buildVaultProjection(
     query_hints: [...QUERY_HINTS],
     map: opts?.countScope ? noteOps.getVaultMap(db, opts.countScope) : noteOps.getVaultMap(db),
   };
+  if (fieldsLeftOut) projection.fields_left_out = true;
   if (brief) projection.brief = brief;
 
   // T-476: point any connected AI at the live docs (never a seeded note, which
@@ -852,7 +858,7 @@ function renderBrief(args: BriefArgs, fit: number, hidden: string | null = null)
       const moreFields = projection.indexed_fields.length - shownFields.length;
       if (moreFields > 0) lines.push(`  - and ${moreFields} more (vault-info lists them all)`);
     }
-  } else if (!projection.brief?.hidden.length) { // a hidden type's own were left out: "none" could be untrue
+  } else if (!projection.fields_left_out) {
     lines.push(w(`- No indexed metadata fields.`));
   }
 

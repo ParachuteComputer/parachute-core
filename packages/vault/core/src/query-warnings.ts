@@ -495,7 +495,8 @@ function embeddingsPendingWarning(pending: number, totalCandidates: number): Que
  * What a search by meaning (or a hybrid one's meaning arm) says about the records it couldn't rank: those still waiting
  * for their vectors, and those that get none because the person hides their type. An empty page would read as "nothing
  * like that is here". Both counts are over the records the caller can see. A type is named only when the caller named it and
- * `mayName` admits it: this never says which type outside a scoped caller's tags is hidden.
+ * `mayName` admits it, so a scoped caller is told no name outside its tags (over REST one it guesses it can still confirm,
+ * here as in the list: ws-subscribe.test.ts).
  */
 export function meaningWarnings(
   db: Database,
