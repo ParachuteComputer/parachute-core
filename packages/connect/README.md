@@ -149,7 +149,7 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   works undescribed. `ensure` returns the report and asks only when there is something to add, so for these after it, read
   `plan(report, declaration).left_out`. A type you use in two folders is made once, with both uses' fields.
 - **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
-  moved, or a type to make is there already. A type that is there is only ever sent fields. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
+  moved, or a type to make is there already. A type that is there is only ever sent the fields it lacks. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
   limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. `done` is what was
   added before that. It throws only when it is stopped before writing anything.
 
@@ -198,10 +198,9 @@ and, if you pass your manifest's `access` rows along, a use or a personal type t
 
 **Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was
 reading, what is still missing of what they agreed to is added, without asking again (but for a parent that changed,
-above). A type to make is sent with `?if_exists=error`, so one the other app made a moment before is kept as it is; a
-vault up to 0.9.1 doesn't know that word, and there the later write goes over the earlier. If both add the *same* field
-in two shapes to a type that is there within the same few milliseconds, the last one stays and the other app's report
-says `differs`.
+above). A type to make is sent with `?if_exists=error` and fields to add with `?if_field_exists=error`, so a type or a field
+the other app made a moment before is kept as it is, and the report says how it differs from yours. A vault up to 0.9.1
+doesn't know these words, and there the later write goes over the earlier.
 
 **`session.reach()`**, in the core, says what the sign-in may do, from the granted scope and the access token:
 `{ level, types, owner, applets }`. What nothing says is `"unknown"` or `null`. It is for your words; the vault decides.

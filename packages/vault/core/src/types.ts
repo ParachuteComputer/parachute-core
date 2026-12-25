@@ -855,8 +855,9 @@ export interface Store {
       max_versions?: number | null;
       kind?: "type" | "tag";
     },
-    /** `onlyNew`: write only if the name is free, else throw `TypeExistsError`. */
-    opts?: { onlyNew?: boolean },
+    /** `onlyNew`: write only if the name is free. `newFields`: only if the type is there and has none of these, of its own
+     *  or from a parent. Else throw `TypeConditionError`. */
+    opts?: { onlyNew?: boolean; newFields?: readonly string[] },
   ): Promise<TagRecord & { /** With `max_versions` in the patch: what is over it now. */ over_limit?: { records: number; versions: number } }>;
 
   /**

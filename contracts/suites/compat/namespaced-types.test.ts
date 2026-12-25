@@ -57,6 +57,21 @@ describe("a type under an authority is a type like any other", () => {
     expect((await key.post("/records", { path: `${R}/Scope/made`, types: [THING], body: "x" })).status).toBe(201);
   });
 
+  test("a conformance check by such a key counts and shows only the records it can see, not those of a subtype outside its reach", async () => {
+    const app = `dev.example.soup${R}`; // no key is held to it yet, so a type may go under it unasked
+    const [soup, broth, serves] = [`${app}/soup`, `broth-${R}`, F("serves")];
+    ok(await op.put(`/types/${enc(soup)}`, { description: "x" }), "soup");
+    ok(await op.put(`/types/${enc(broth)}`, { parent_names: [soup] }), "a personal type under it");
+    const mine = ok(await op.post("/records", { path: `${R}/Soup/mine`, types: [soup], body: "x" }), "mine");
+    ok(await op.post("/records", { path: `${R}/Soup/hidden`, types: [broth], body: "x" }), "hidden");
+    const check = async (tags?: string[]) =>
+      ok(await rest(s.vaultViaHub, await pass({ level: "read", ...(tags && { tags }) })).post(`/types/${enc(soup)}/conformance`, { fields: { [serves]: { type: "integer", required: true } } }), "the check");
+    const seen = await check([app]);
+    expect(seen).toMatchObject({ total_notes: 1, violating_notes: 1 });
+    expect(seen.sample.map((x: any) => x.id)).toEqual([mine.id]);
+    expect(await check()).toMatchObject({ total_notes: 2, violating_notes: 2 });
+  });
+
   test("an applet may open one: a record of it there carries the link", async () => {
     const c = await mcp(`${s.vaultViaHub}/mcp`, await pass({ level: "admin" }));
     try {
@@ -104,10 +119,13 @@ describe("a type under an authority is a type like any other", () => {
 });
 
 /** The refusals, over both doors. `name` is what may not be touched. */
-async function refusedBothWays(path: ["PUT" | "POST" | "DELETE", string, unknown?], tool: Record<string, unknown>) {
+async function refusedBothWays(path: ["PUT" | "POST" | "DELETE", string, unknown?], tool: Record<string, unknown>, forGrant = false) {
   const token = await pass({ level: "write" });
   const [method, at, body] = path;
   const r = await rest(s.vaultViaHub, token).call(method, at, body);
+  // A read key hears the same scope, not that a write key would do.
+  const reads = await rest(s.vaultViaHub, await pass({ level: "read" })).call(method, at, body);
+  if (!forGrant) expect([at, reads.status, reads.body?.required_scope]).toEqual([at, 403, "vault:admin"]);
   expect([at, r.status, r.body?.error_type]).toEqual([at, 403, "insufficient_scope"]);
   const c = await mcp(`${s.vaultViaHub}/mcp`, token);
   try {
@@ -188,9 +206,9 @@ describe("a type a grant in force names", () => {
     const grant = `grant-${R}`;
     ok(await op.put(`/grants/${grant}`, { grantee: `key:${grant}`, types: { [recipe]: ["read"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() }), "the grant");
     const under = { parent_names: [recipe] };
-    await refusedBothWays(["PUT", `/types/${enc(diary)}`, under], { action: "update", name: diary, ...under });
-    await refusedBothWays(["POST", "/types/merge", { sources: [diary], target: recipe }], { action: "merge", sources: [diary], target: recipe });
-    await refusedBothWays(["POST", `/types/${enc(diary)}/rename`, { new_name: `${recipe}/diary` }], { action: "rename", old_name: diary, new_name: `${recipe}/diary` });
+    await refusedBothWays(["PUT", `/types/${enc(diary)}`, under], { action: "update", name: diary, ...under }, true);
+    await refusedBothWays(["POST", "/types/merge", { sources: [diary], target: recipe }], { action: "merge", sources: [diary], target: recipe }, true);
+    await refusedBothWays(["POST", `/types/${enc(diary)}/rename`, { new_name: `${recipe}/diary` }], { action: "rename", old_name: diary, new_name: `${recipe}/diary` }, true);
     expect((await op.put(`/types/${enc(diary)}`, under)).status).toBe(409); // the owner is asked to say so twice
     expect(ok(await op.get(`/types/${enc(diary)}`), "diary").parent_names).toBeNull();
     ok(await op.del(`/grants/${grant}`), "the grant ends");

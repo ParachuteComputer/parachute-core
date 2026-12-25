@@ -65,8 +65,10 @@ the wire-level detail.
 - **`@openparachute/connect/schema`**: `suggested_parent` offers to put a new type under one you have, or on its own; a
   field whose name another type uses for something else is left out and said, where before the whole type was refused;
   `unique` and defaults are reported. A type two apps make at the same moment keeps what the first one said
-  (`PUT /api/types/:name?if_exists=error`), adding fields never touches a type's parent or description, and a new type
+  (`PUT /api/types/:name?if_exists=error`), and so does a field (`?if_field_exists=error`); adding fields never touches a type's parent or description, and a new type
   leaves to its parent the fields the same plan adds there.
+- **Fixed: a key limited to some types could learn of records outside them** through the check of a type's records against
+  new rules (`POST /api/types/:name/conformance`): how many there are, their ids and paths. It now sees only its own.
 
 ## Unreleased: backups can be encrypted with one setting (no schema change)
 

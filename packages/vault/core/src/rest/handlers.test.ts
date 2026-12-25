@@ -12,6 +12,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../store.js";
 import { BuiltinRecordError } from "../builtin-types.js";
+import { listIndexedFields } from "../indexed-fields.js";
 import { SCHEMA_VERSION } from "../schema.js";
 import { recordsRoute } from "../rest-records.js";
 import {
@@ -875,5 +876,86 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(await store.getTagRecord("other")).toBeNull();
     expect((await put("person", "?if_exists=update", { description: "New" })).status).toBe(200);
     expect(await store.getTagRecord("person")).toMatchObject({ ...mine, description: "New" });
+  });
+
+  test("PUT /types/:name?if_field_exists=error only adds fields to a type that is there: one it has, of its own or from a parent, stays as it is", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const put = async (name: string, query: string, body: unknown, writeCtx: RestContext["writeCtx"] = NO_WRITE_CTX) => {
+      const req = new Request(`http://localhost/api/types/${name}${query}`, { method: "PUT", body: JSON.stringify(body) });
+      TYPES_SPACE_REQUESTS.add(req);
+      const res = await handleTags(req, `/${name}`, makeCtx(store, { writeCtx }));
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const text = { type: "string" } as const;
+    const only = "?if_field_exists=error";
+    await store.upsertTagRecord("being", { kind: "type", fields: { born: { ...text, unique: true } } as any });
+    await store.upsertTagRecord("person", { kind: "type", parent_names: ["being"], fields: { email: { ...text, default: "x" } } as any });
+    const before = await store.getTagRecord("person");
+
+    // A write key hears the same: not that changing the field needs admin.
+    for (const ctx of [NO_WRITE_CTX, { ...NO_WRITE_CTX, typeWriteOnly: true }]) {
+      expect(await put("person", only, { fields: { email: text, nick: text } }, ctx)).toMatchObject({ status: 409, body: { error_type: "field_exists", type: "person", fields: ["email"] } });
+      expect(await put("person", only, { fields: { born: text } }, ctx)).toMatchObject({ status: 409, body: { error_type: "field_exists", fields: ["born"] } });
+    }
+    expect(await store.getTagRecord("person")).toEqual(before);
+    // The way on that a refusal names shows the field in the way, a parent's too.
+    const { hint } = (await put("person", only, { fields: { born: text } })).body;
+    const sub = /GET \/api\/types\/person(\/\w+)?/.exec(hint)![1] ?? "";
+    const look = new Request(`http://localhost/api/types/person${sub}`);
+    TYPES_SPACE_REQUESTS.add(look);
+    expect(JSON.stringify(await (await handleTags(look, `/person${sub}`, makeCtx(store))).json())).toContain("born");
+
+    // The store looks again in the write's own transaction.
+    await expect(store.upsertTagRecord("person", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "field_exists" });
+    await expect(store.upsertTagRecord("gone", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "tag_not_found" });
+
+    // Nor does it write back what it read before: a field someone else added since, index and all, stays.
+    await store.upsertTagRecord("busy", { kind: "type", fields: { due: { type: "date", indexed: true } } as any });
+    await store.upsertTagRecord("busy", { fields: { nick: text, rank: { type: "integer", indexed: true } } }, { newFields: ["nick", "rank"] });
+    expect((await store.getTagRecord("busy"))!.fields).toEqual({ due: { type: "date", indexed: true }, nick: text, rank: { type: "integer", indexed: true } } as any);
+    expect(listIndexedFields(store.db).filter((f) => f.declarerTags.includes("busy")).map((f) => f.field).sort()).toEqual(["due", "rank"]);
+
+    // A type that is gone isn't made again; a word it doesn't know is refused; a new field goes in, and without the condition all is as before.
+    expect(await put("gone", only, { fields: { email: text } })).toMatchObject({ status: 404, body: { error_type: "tag_not_found" } });
+    expect(await store.getTagRecord("gone")).toBeNull();
+    // A plain tag isn't a type yet: what the refusal suggests works with the write key that heard it.
+    await store.createNote("x", { tags: ["my label"] });
+    const write = { ...NO_WRITE_CTX, typeWriteOnly: true };
+    const refused = await put("my%20label", only, { fields: { nick: text } }, write);
+    const promote = new Request(`http://localhost${/POST (\/api\/types\/\S+\/promote)/.exec(refused.body.hint)?.[1]}`, { method: "POST" });
+    TYPES_SPACE_REQUESTS.add(promote);
+    expect((await handleTags(promote, new URL(promote.url).pathname.replace("/api/types", ""), makeCtx(store, { writeCtx: write }))).status).toBe(200);
+    expect((await put("my%20label", only, { fields: { nick: text } }, write)).status).toBe(200);
+    expect(await put("person", "?if_field_exists=skip", { fields: { nick: text } })).toMatchObject({ status: 400, body: { field: "if_field_exists" } });
+    // It adds fields and nothing else: what would clear them, replace them or change the type otherwise is refused.
+    for (const body of [{ fields: null }, {}, { fields: { nick: text }, replace_fields: true }, { kind: "tag" }, { fields: { nick: text }, description: "x" }, { fields: { nick: text }, parent_names: [] }])
+      expect([body, await put("person", only, body)]).toMatchObject([body, { status: 400, body: { error_type: "invalid_request" } }]);
+    expect(await store.getTagRecord("person")).toEqual(before);
+    expect((await put("person", only, { fields: { nick: text } })).status).toBe(200);
+    expect((await store.getTagRecord("person"))!.fields).toEqual({ ...before!.fields, nick: text } as any);
+    expect((await put("person", "", { fields: { email: text } })).status).toBe(200);
+    expect((await store.getTagRecord("person"))!.fields!.email).toEqual(text);
+  });
+
+  test("a conformance check counts and shows a limited key only the records it can see: none of a subtype outside its scope, nor a private tag's", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("recipe/soup", { kind: "type" });
+    await store.upsertTagRecord("broth", { kind: "type", parent_names: ["recipe/soup"] });
+    await store.createNote("a", { path: "Mine", tags: ["recipe/soup"] });
+    await store.createNote("b", { path: "Hidden/broth", tags: ["broth"] });
+    await store.createNote("c", { path: "Hidden/private", tags: ["recipe/soup", "secret"] });
+    const host = makeMemoryHost({ privateTags: () => ({ state: "ok", tags: ["secret"] }) });
+    const check = async (scoped: string[] | null, fields: unknown) => {
+      const tagScope = scoped ? { allowed: await expandTokenTagScope(store, scoped, host), raw: scoped } : NO_TAG_SCOPE;
+      const req = new Request("http://localhost/api/types/recipe%2Fsoup/conformance", { method: "POST", body: JSON.stringify({ fields }) });
+      TYPES_SPACE_REQUESTS.add(req);
+      return (await (await handleTags(req, "/recipe%2Fsoup/conformance", makeCtx(store, { host, tagScope }))).json()) as any;
+    };
+    const need = { serves: { type: "integer", required: true } };
+    const seen = await check(["recipe"], need);
+    expect(seen).toMatchObject({ total_notes: 1, violating_notes: 1, sample: [{ path: "Mine" }] });
+    expect(JSON.stringify(seen)).not.toContain("Hidden");
+    expect((await check(["recipe"], {})).total_notes).toBe(1);
+    expect(await check(null, need)).toMatchObject({ total_notes: 3, violating_notes: 3 });
   });
 });
