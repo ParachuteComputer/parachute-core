@@ -2727,6 +2727,8 @@ export class BunSqliteStore implements Store {
       max_versions?: number | null;
       kind?: "type" | "tag";
     },
+    /** `onlyNew`: write only if the name is free, else throw `TypeExistsError`. Checked in the write's transaction. */
+    opts?: { onlyNew?: boolean },
   ) {
     // Canonical-bare-tag guard (vault#XXX) for the SCHEMA path. Strip leading
     // `#` from the tag NAME being upserted and from every `parent_names` entry,
@@ -2833,6 +2835,7 @@ export class BunSqliteStore implements Store {
     let result: tagSchemaOps.TagRecord;
     try {
       result = this.transaction(() => {
+        if (opts?.onlyNew) tagSchemaOps.assertNameFree(this.db, tag);
         const record = tagSchemaOps.upsertTagRecord(this.db, tag, patch);
 
         if (patch.fields !== undefined && !isBuiltinType(tag)) {

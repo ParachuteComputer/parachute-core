@@ -353,18 +353,22 @@ function part(s: Step, keep: (field: string) => unknown): Step[] {
 /** From inspect's report on this same declaration: the smallest additions that would make the vault's types say what the
  *  app knows. Sends nothing. A type of the person's own is only ever added when missing; `describeFields` also offers
  *  the fields it doesn't list. `setup` is the person's choice for a missing type with a suggested parent, by its name;
- *  without one, the report's own. Under the parent, the fields the parent has are left to it. */
+ *  without one, the report's own. Under the parent, the fields the parent has, or gets by this plan, are left to it. */
 export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; setup?: Record<string, Setup> }): Plan {
   const left_out: Plan["left_out"] = [];
   /** What the steps so far say each field is: the vault has none of it yet, and would refuse the later type whole. */
   const told: Record<string, { type: string; as: FieldSpec }[]> = Object.create(null);
   const steps: Step[] = [];
   const declared = wanted(d);
-  declared.forEach(({ type, fields, description, own }, i) => {
+  const rows = declared.map((w, i) => {
     const t = r.types[i];
     const missing = t?.state === "missing";
+    return { ...w, t, missing, up: missing && (its(o?.setup, w.type) ?? t.parent?.setup) === "inherit" ? t.parent : undefined };
+  });
+  // Parents first: a type made under one then has what the plan adds there.
+  const isUp = (type: string) => +rows.some((w) => w.up?.type === type);
+  rows.sort((a, b) => isUp(b.type) - isUp(a.type)).forEach(({ type, fields, description, own, t, missing, up }) => {
     if (missing ? declared.every((w) => w.type !== type || w.optional) : !own && !o?.describeFields) return;
-    const up = missing && (its(o?.setup, type) ?? t.parent?.setup) === "inherit" ? t.parent : undefined;
     const undeclared = (of: { fields: FieldFinding[] } | undefined, k: string) => of?.fields.find((f) => f.field === k && f.kind === "undeclared");
     const step: Step = missing ? { kind: "define", type, description: declared.find((w) => w.type === type && !w.optional)!.description, ...(up && { parent_names: [up.type] }), fields } : { kind: "add-fields", type, fields };
     const lacks = (k: string) => (missing ? !up || undeclared(up, k) : undeclared(t, k));
@@ -376,14 +380,16 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
       if (!lacks(k)) return false;
       const as = fields[k]!;
       const said = (told[k] ??= []);
-      const mine = said.find((x) => x.type === type);
+      // Said already of the type itself, or of the parent whose fields it gets.
+      const had = said.find((x) => x.type === type || x.type === up?.type);
+      const mine = had?.type === type;
       // The type's first use to name a field has the say, and here that left it out.
       if (!mine && left_out.some((x) => x.type === type && x.field === k)) return false;
-      const other = mine ? !alike(mine.as, as) && mine : said.find((x) => x.as.type !== as.type);
-      const clash = (!mine && undeclared(t, k)?.clash) || (other && { type: other.type, vault: words(other.as) });
+      const other = had ? !alike(had.as, as) && had : said.find((x) => x.as.type !== as.type);
+      const clash = (!had && undeclared(t, k)?.clash) || (other && { type: other.type, vault: words(other.as) });
       if (clash) left_out.push({ type, field: k, message: `${mine ? `${type} lists ${k} as ${clash.vault}, and ${description} has it as` : `${type} won't list ${k}: ${clash.type} has it as ${clash.vault}, and here it is`} ${words(as)}. It works anyway.` });
-      else if (!mine) said.push({ type, as });
-      return !clash && !mine;
+      else if (!had) said.push({ type, as });
+      return !clash && !had;
     });
     // A type is made once: another use of it, in another folder, only adds its fields.
     const made = missing && steps.find((x) => x.type === type);
@@ -394,7 +400,8 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
 }
 
 /** Do exactly this plan. Each type is looked at just before it is written, and again after. A type that is there is only
- *  ever given fields. It throws when access has ended or the vault won't be read, unless something may have been written
+ *  ever given fields, whatever else its step holds; one to make is sent with `if_exists=error`, so a vault after 0.9.1
+ *  keeps one that someone else makes in between. It throws when access has ended or the vault won't be read, unless something may have been written
  *  by then: that is in what it returns. */
 export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): Promise<Applied> {
   for (const { type, fields } of p.steps) checkFields(type, fields);
@@ -405,16 +412,20 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
   const final = (e: any) => /^(ended|refused)$/.test(e.code);
   let sent = false;
   for (const step of p.steps) {
-    const { type, fields, parent_names } = step as Step & { parent_names?: string[] };
+    const { type, fields } = step;
     const define = step.kind === "define";
+    const { description, parent_names } = define ? step : ({} as { description?: string; parent_names?: string[] });
     const clash = (now: Awaited<ReturnType<typeof look>>, lacking: boolean) => Object.keys(fields).some((k) => (its(now?.fields, k) ? !alike(now!.fields[k]!, fields[k]!) : lacking));
     try {
+      // The plan left to the parent what it was to add there.
+      if (out.refused.some((x) => parent_names?.includes(x.step.type))) throw moved;
       const before = await look(s, type);
       const parents = await Promise.all((parent_names ?? []).map((p) => look(s, p)));
       if (JSON.stringify(before) !== seen[type] || (define && before) || clash(before, false) || parents.some((p, i) => !p || JSON.stringify(p) !== seen[parent_names![i]!])) throw moved;
       sent = true;
-      // Only a new type gets a description; undefined isn't sent.
-      const lost = await call(s, "PUT", typePath(type), { description: (step as { description?: string }).description, parent_names, fields }).then(() => moved, (e) => e);
+      // Only a new type gets a description and a parent; undefined isn't sent.
+      const lost = await call(s, "PUT", typePath(type) + (define ? "?if_exists=error" : ""), { description, parent_names, fields }).then(() => moved, (e) => e);
+      if (lost.body?.error_type === "type_exists") throw moved;
       if (final(lost)) throw lost;
       // Written, or the answer was lost: look, don't repeat. A type someone else made meanwhile may have the fields and
       // not the parent.

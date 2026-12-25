@@ -855,6 +855,8 @@ export interface Store {
       max_versions?: number | null;
       kind?: "type" | "tag";
     },
+    /** `onlyNew`: write only if the name is free, else throw `TypeExistsError`. */
+    opts?: { onlyNew?: boolean },
   ): Promise<TagRecord & { /** With `max_versions` in the patch: what is over it now. */ over_limit?: { records: number; versions: number } }>;
 
   /**

@@ -36,6 +36,7 @@ function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: 
       const t = types[type];
       if (method === "PUT") {
         if (Array.isArray(reach.types) || reach.owner === false) return { status: 403, body: { error: "Forbidden", message: "needs admin" } };
+        if (t && url.searchParams.get("if_exists") === "error") return { status: 409, body: { error_type: "type_exists", message: "there already" } };
         const violations = Object.entries(types).flatMap(([other, x]) => (other === type || x.origin === "builtin" ? [] : Object.entries(body.fields ?? {}).flatMap(([k, f]: [string, any]) => (Object.hasOwn(x.fields ?? {}, k) && (x.fields![k].type !== f.type || x.fields![k].indexed) ? [{ message: `${k}: ${other}` }] : []))));
         if (violations.length) return { status: 422, body: { error_type: "tag_field_conflict", violations } };
         types[type] = { ...t, ...(body.parent_names && { parent_names: body.parent_names }), ...(body.description !== undefined && { description: body.description }), fields: { ...t?.fields, ...body.fields } };
@@ -357,7 +358,7 @@ describe("a missing type with a suggested parent", () => {
   test("ensure: one PUT, with the parent and only what it lacks; the answer may be the choice", async () => {
     const under = vault(person({ email: text }));
     expect((await ensure(under.session, d, yes)).types[0]).toMatchObject({ state: "fits", fields: [{ kind: "same" }, { kind: "same" }] });
-    expect(under.writes()).toEqual([{ method: "PUT", path: "/api/types/contact", body: { description: "Contacts", parent_names: ["person"], fields: { phones: texts } } }]);
+    expect(under.writes()).toEqual([{ method: "PUT", path: "/api/types/contact?if_exists=error", body: { description: "Contacts", parent_names: ["person"], fields: { phones: texts } } }]);
     const alone = vault(person({ email: text }));
     await ensure(alone.session, d, async () => ({ contact: "standalone" }));
     expect(alone.writes().map((w) => w.body)).toEqual([{ description: "Contacts", fields: { email: text, phones: texts } }]);
@@ -427,6 +428,26 @@ describe("a missing type with a suggested parent", () => {
     const { seen } = plan(await inspect(v.session, { uses: [use({}), use({}, { type: "company" }), use({}, { type: "contact" })], types: [] }), { uses: [], types: [] });
     expect(await apply(v.session, { steps: [step("person", "One"), step("company", "Two")], seen })).toMatchObject({ done: [{ description: "One" }], refused: [{ why: "changed" }] });
     expect(v.types.contact).toMatchObject({ description: "One", parent_names: ["person"] });
+  });
+
+  test("another app makes the type between the last look and the write: theirs is kept whole, and the step is refused as changed", async () => {
+    for (const setup of ["inherit", "standalone"] as const) {
+      const v = vault(person({ email: text }));
+      const p = plan(await inspect(v.session, d), d, { setup: { contact: setup } });
+      const theirs = { description: "Theirs", parent_names: ["company"], fields: { phones: { ...text, description: "theirs" } } };
+      v.hooks.before = (m) => void (m === "PUT" && (v.types.contact = structuredClone(theirs)));
+      expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ step: { type: "contact" }, why: "changed" }] });
+      expect(v.types.contact).toEqual(theirs);
+    }
+  });
+
+  test("a step that adds fields sends only fields, whatever else was put in it: a type's parents and description stay", async () => {
+    const v = vault({ types: { person: { fields: { email: text } }, contact: { description: "Mine", parent_names: ["person"], fields: {} } } });
+    const p = plan(await inspect(v.session, d), d, { describeFields: true });
+    for (const parent_names of [[], ["company"]]) Object.assign(p.steps[0]!, { parent_names, description: "Theirs" });
+    expect(await apply(v.session, p)).toMatchObject({ done: [{ type: "contact" }], refused: [] });
+    expect(v.writes().map((w) => w.body)).toEqual([{ fields: { phones: texts } }]);
+    expect(v.types.contact).toEqual({ description: "Mine", parent_names: ["person"], fields: { phones: texts } });
   });
 
   test("the answer is lost, and another app made the type on its own meanwhile: not called done, whatever fields the parent has", async () => {
@@ -566,6 +587,32 @@ describe("a missing type with a suggested parent", () => {
     // Alone, the plan's own change to the parent is no news.
     const w = vault(person({ email: text }));
     expect((await apply(w.session, plan(await inspect(w.session, both), both, { describeFields: true }))).refused).toEqual([]);
+  });
+
+  test("a field the same plan adds to the parent is left to the parent, whichever is declared first; one said another way is told", async () => {
+    const up = use({ phones: texts, nick: text });
+    const kid = use({ phones: text, nick: text, vat: text }, { type: "contact", label: "Contacts", suggested_parent: "person" });
+    for (const both of [[up, kid], [kid, up]]) {
+      const d: Declaration = { uses: both, types: [] };
+      const v = vault(person({}));
+      const p = plan(await inspect(v.session, d), d, { describeFields: true });
+      expect(p.steps).toMatchObject([{ kind: "add-fields", type: "person", fields: { phones: texts, nick: text } }, { kind: "define", type: "contact", parent_names: ["person"] }]);
+      expect(p.steps[1]!.fields).toEqual({ vat: text });
+      expect(p.left_out).toEqual([{ type: "contact", field: "phones", message: "contact won't list phones: person has it as list of text, and here it is text. It works anyway." }]);
+      expect((await apply(v.session, p)).refused).toEqual([]);
+      expect(v.types.contact!.fields).toEqual({ vat: text });
+      // On its own it has no parent to leave them to.
+      expect(plan(await inspect(vault(person({})).session, d), d, { describeFields: true, setup: { contact: "standalone" } }).steps.find((s) => s.type === "contact")!.fields).toEqual({ phones: text, nick: text, vat: text });
+    }
+  });
+
+  test("the parent's own step fails: the type that leaves a field to it isn't made without that field", async () => {
+    const both: Declaration = { uses: [use({ nick: text }), use({ nick: text, vat: text }, { type: "contact", suggested_parent: "person" })], types: [] };
+    const v = vault(person({}));
+    const p = plan(await inspect(v.session, both), both, { describeFields: true });
+    v.hooks.before = (m, path) => (m === "PUT" && path === "/api/types/person" ? { status: 503, body: {} } : undefined);
+    expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ step: { type: "person" }, why: "offline" }, { step: { type: "contact" }, why: "changed" }] });
+    expect(v.types.contact).toBeUndefined();
   });
 
   test("a use that can do without the type adds its fields when another use makes it", async () => {

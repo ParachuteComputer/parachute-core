@@ -380,6 +380,39 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect(a.writes().map((w) => w.body)).toEqual([{ description: "One chart.", fields: first }, { fields: { [F("house")]: { type: "integer" } } }]);
   });
 
+  test("another app makes the type just before this one's write arrives: theirs is as they made it, and what was agreed and is lacking is added", async () => {
+    const op = operator();
+    const [up, type, one, two] = [`base7-${RUN}`, `race-${RUN}`, F("race_one"), F("race_two")];
+    ok(await op.put(`/types/${enc(up)}`, { description: "x" }));
+    const a = await app(await pass({ level: "write" }));
+    const theirs = { description: "Theirs", fields: { [one]: { type: "string", description: "theirs" } } };
+    let first = true;
+    const raced = {
+      reach: () => a.session.reach(),
+      api: async (method: string, path: string, body?: unknown) => {
+        if (method === "PUT" && first) (first = false), ok(await op.put(`/types/${enc(type)}`, theirs));
+        return a.session.api(method, path, body);
+      },
+    };
+    const d: Declaration = { uses: [{ type, suggested_parent: up, label: "Mine", why: "x", fields: { [one]: { type: "string" }, [two]: { type: "string" } } }], types: [] };
+    const report = await ensure(raced, d, async () => true);
+    expect(await typeNow(type)).toMatchObject({ description: "Theirs", parent_names: null, fields: { ...theirs.fields, [two]: { type: "string" } } });
+    expect(report.types[0]!.state).toBe("fits");
+  });
+
+  test("a step that adds fields can't take a type's parent away, whatever is put in it", async () => {
+    const op = operator();
+    const [up, type, more] = [`base8-${RUN}`, `kept-${RUN}`, F("more8")];
+    ok(await op.put(`/types/${enc(up)}`, { description: "x" }));
+    ok(await op.put(`/types/${enc(type)}`, { description: "Mine", parent_names: [up] }));
+    const a = await app(await pass({ level: "admin" }));
+    const d = declares({ [more]: { type: "string" } }, type);
+    const p = plan(await inspect(a.session, d), d, { describeFields: true });
+    Object.assign(p.steps[0]!, { parent_names: [], description: "Theirs" });
+    expect(await apply(a.session, p)).toMatchObject({ done: [{ type }], refused: [] });
+    expect(await typeNow(type)).toMatchObject({ description: "Mine", parent_names: [up], fields: { [more]: { type: "string" } } });
+  });
+
   // Both have looked, both were told yes, and then both write: nobody has seen the other's fields.
   test("two apps ensure different fields at the same moment: both sets are there after", async () => {
     const [one, two] = [await app(await pass({ level: "write" })), await app(await pass({ level: "write" }))];
