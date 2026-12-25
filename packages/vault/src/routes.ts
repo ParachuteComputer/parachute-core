@@ -281,8 +281,8 @@ export async function handleDoctor(
  * Where the `[[wikilinks]]` in `note` lead on its page: the records the vault itself linked them to, and only those
  * `canSee` admits. A hidden record and a missing one look the same.
  *
- * In a table a label's pipe is written `\|`, and the vault reads `[[Garden/Tools\|Spade]]` as a link to `Garden/Tools\`,
- * which is missing. So those names are looked up here, by path, else last part, among what `canSee` admits: in one
+ * In a table a label's pipe is written `\|`, and the vault used to read `[[Garden/Tools\|Spade]]` as a link to
+ * `Garden/Tools\`, which is missing; a record not saved since still has that row. So those names are looked up here, by path, else last part, among what `canSee` admits: in one
  * pass over the paths however many there are, since anyone may ask for the page.
  */
 function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean): WikilinkHref {
