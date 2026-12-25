@@ -693,14 +693,21 @@ describe("a rename keeps each link's writer", () => {
       }
     });
 
-    test("links.point writes no words that an old row for both spellings is about to take", async () => {
+    test("links.point writes no words that an old row is about to take from the writer, and the plain ones otherwise", async () => {
       const t = await store.createNote("t", { path: "Hidden", tags: ["mine"], ...own });
-      const text = "[[Hidden\\]] [[Hidden\\|x]] [[that page]]";
-      const id = await bare(text);
-      put(id, "Hidden\\", "key-a");
-      const plan = planLinkEdits(db, { id }, { point: [{ words: "that page", target: "Hidden" }] }, text, views["key-a"], "key-a");
-      await store.updateNote(id, { content: plan.content!, ...as("key-a") });
-      expect(links(id).filter((l) => l.state === "bound")).toMatchObject([{ target_id: t.id, scope: "key-a" }]);
+      for (const [text, rows, name] of [
+        ["[[Hidden\\]] [[Hidden\\|x]]", { "Hidden\\": "key-a" }, "Hidden.md"],
+        ["[[Hidden\\|x]]", { "Hidden\\": "key-a" }, "Hidden"],
+        ["[[Hidden]] [[Hidden\\|x]]", { Hidden: "key-a", "Hidden\\": "key-b" }, "Hidden.md"],
+        ["[[Hidden]] [[Hidden\\|x]]", { Hidden: "key-a", "Hidden\\": "key-a" }, "Hidden"],
+      ] as [string, Record<string, string>, string][]) {
+        const id = await bare(`${text} [[that page]]`);
+        for (const [words, scope] of Object.entries(rows)) put(id, words, scope, words === "Hidden" ? t.id : null);
+        const plan = planLinkEdits(db, { id }, { point: [{ words: "that page", target: "Hidden" }] }, `${text} [[that page]]`, views["key-a"], "key-a");
+        expect(plan.content).toBe(`${text} [[${name}|that page]]`);
+        await store.updateNote(id, { content: plan.content!, ...as("key-a") });
+        expect(links(id).filter((l) => l.state === "bound")).toMatchObject([{ written: name, target_id: t.id, scope: "key-a" }]);
+      }
     });
 
     test("an old row for both spellings of the record's own name makes no link", async () => {

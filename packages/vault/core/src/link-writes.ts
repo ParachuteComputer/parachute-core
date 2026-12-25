@@ -109,6 +109,8 @@ function linkNameOf(
   db: Database,
   id: string,
   body: LinkRow[],
+  /** The words of the links in the body as saved, by key. */
+  saved: Set<string>,
   gone: LinkRow[],
   visible?: (noteId: string) => boolean,
   writerScope: string | null = null,
@@ -122,8 +124,11 @@ function linkNameOf(
     const has = body.find((r) => r.text_key === key);
     if (has && has.state === "bound" && has.target_id !== id) return false;
     if (has && has.scope !== writerScope && (has.target_id !== id || gone.includes(has))) return false;
-    // A row under the old reading of `[[name\|x]]` takes the words at the save, maybe for good (link-rewrites.ts).
-    if (!has && body.some((r) => newReading(r.text_key) === key && r.scope !== null)) return false;
+    // A row under the old reading of `[[name\|x]]` comes to these words at the save (link-rewrites.ts): another key's
+    // brings its scope, and one the text also has the old words for leaves a row that never binds.
+    const beside = (r: LinkRow) => saved.has(r.text_key);
+    if ((!has || has.scope !== null) && body.some((r) => newReading(r.text_key) === key && r.scope !== null &&
+      (has ? r.scope !== has.scope && !beside(r) : r.scope !== writerScope || beside(r)))) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
@@ -176,6 +181,11 @@ export function planLinkEdits(
   for (const r of gone) if (r.via === "body") body = unbracket(body, r.written);
 
   const unpointed: LinkEditPlan["unpointed"] = [];
+  const saved = new Set<string>();
+  if (edits.point?.length && rows.some((r) => r.via === "body" && newReading(r.text_key) !== null)) {
+    const was = db.prepare("SELECT content FROM notes WHERE id = ?").get(note.id) as { content: string | null } | null;
+    for (const l of parseWikilinks(was?.content ?? "")) saved.add(linkTextKey(l.target));
+  }
   for (const p of edits.point ?? []) {
     const words = p.words.trim();
     const targetId = resolveTargetForWriter(db, p.target.trim(), visible);
@@ -183,7 +193,7 @@ export function planLinkEdits(
       unpointed.push({ words, target: p.target, reason: "target_not_found" });
       continue;
     }
-    const name = linkNameOf(db, targetId, rows.filter((r) => r.via === "body"), gone, visible, writerScope ?? null);
+    const name = linkNameOf(db, targetId, rows.filter((r) => r.via === "body"), saved, gone, visible, writerScope ?? null);
     if (name === null) {
       unpointed.push({ words, target: p.target, reason: "target_not_writable" });
       continue;
@@ -321,7 +331,7 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
       : u.reason === "target_not_writable"
-      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by, so [[${u.words}]] was left as it was. Its path (or, with no path, its title) is missing, is another record's too or has [ ] | # or a backtick in it; or this body has a link by that name to another record, or someone else's (one this same write removes too: then point again in a second write).`
+      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by, so [[${u.words}]] was left as it was. Its path (or, with no path, its title) is missing, is another record's too or has [ ] | # or a backtick in it; or this body has a link by that name to another record, or one that is or may be someone else's (one this same write removes too: then point again in a second write).`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;
