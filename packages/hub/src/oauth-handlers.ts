@@ -2616,7 +2616,7 @@ export async function handleAuthorizePost(
     // One Allow at a time for a person and an app: a vault made or a grant filed takes a while, and what another page
     // gives meanwhile must count as given after, not before. A second press then finds the first one's answer.
     const session = findActiveSession(db, req, deps.now ?? (() => new Date()));
-    return session ? await inTurn(`allow ${session.userId} ${form.get("client_id")}`, submit) : await submit();
+    return session && form.get("approve") === "yes" ? await inTurn(`allow ${session.userId} ${form.get("client_id")}`, submit) : await submit();
   }
   return htmlError("Invalid form submission", "Unknown form action.", 400);
 }
@@ -2845,8 +2845,9 @@ async function handleConsentSubmit(
   };
   const answered = (res: Response): Response => {
     const location = res.headers.get("location");
-    const code = location && new URL(location).searchParams.get("code");
-    if (answer && code) answer.given = { code, location };
+    const sent = location ? new URL(location).searchParams : undefined;
+    const code = sent?.has("error") ? null : sent?.get("code"); // the app's own address may have a `code` in it
+    if (answer && location && code) answer.given = { code, location };
     return res;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it

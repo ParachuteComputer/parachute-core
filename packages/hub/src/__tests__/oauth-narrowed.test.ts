@@ -545,7 +545,7 @@ describe("a vault of the app's own, made at Allow", () => {
       await saysAgain(await allow(asks(id, { types: "task" }), [...NEW("fresh"), ...extra]), "vault_taken");
   });
 
-  test("only one page's Allow pressed again gets the vault it made: not the same address opened again, more ticked, or much later", async () => {
+  test("only one page's Allow pressed again gets the vault it made: not the same address opened again, nor more ticked", async () => {
     const id = app();
     const ask = asks(id, { types: "task diary" });
     const first = pageId(await get(ask).text());
