@@ -653,6 +653,24 @@ describe("a rename keeps each link's writer", () => {
       }
     });
 
+    test("a link out whose address ends as an old reading does keeps its row", async () => {
+      const n = await store.createNote("[[https://ex.com/b\\|x]] <https://ex.com/b\\>", own);
+      const out = () => links(n.id).find((l) => l.state === "external");
+      expect(out()).toMatchObject({ written: "https://ex.com/b\\" });
+      db.prepare("UPDATE links SET created_at = '2020' WHERE state = 'external'").run();
+      await store.updateNote(n.id, { append: " more", ...own });
+      expect(out()).toMatchObject({ created_at: "2020" });
+    });
+
+    test("two old rows for the same words, one of them for both spellings: the link waits for good", async () => {
+      await store.createNote("t", { path: "Hidden", tags: ["theirs"], ...own });
+      const id = await bare("[[Hidden\\]] [[Hidden\\|x]] [[Hidden \\| y]]");
+      put(id, "Hidden\\", "key-a");
+      put(id, "Hidden \\", "key-b");
+      await store.updateNote(id, { append: " more", ...own });
+      expect(hidden(id)).toMatchObject({ state: "missing", scope: UNKNOWN });
+    });
+
     test("an old row for both spellings of the record's own name makes no link", async () => {
       const id = await bare("# Hidden\n[[Hidden\\]] [[Hidden\\|x]]");
       put(id, "Hidden\\", "key-a");

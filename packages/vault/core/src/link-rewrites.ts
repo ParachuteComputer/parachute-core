@@ -136,21 +136,21 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
   const moves: [string, string][] = [];
   const unknown: [string, string][] = [];
   const drop = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
-  for (const { text_key: from, scope } of readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP)) {
+  for (const { text_key: from, scope, state } of readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP)) {
     const key = newReading(from);
     const target = key === null ? undefined : escaped.get(key);
-    if (key === null || !wasEscaped.has(key)) continue;
+    if (key === null || state === "external" || !wasEscaped.has(key)) continue;
     const carries = target !== undefined && scope !== null && resolveWikilink(db, reword(target)) !== sourceId;
     if (wasPlain.has(from)) {
       if (carries) unknown.push([key, target]);
     } else if (carries) moves.push([from, target]);
     else drop.run(sourceId, WIKILINK_RELATIONSHIP, from);
   }
-  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves);
   for (const [key, target] of unknown) {
     const at = { source_id: sourceId, via: "body" as const, relationship: WIKILINK_RELATIONSHIP, text_key: key };
     if (!readOne(db, at)) insertRow(db, { ...at, written: target, state: "missing", target_id: null, scope: UNKNOWN_SCOPE, bound_at: null, metadata: "{}", created_at: new Date().toISOString() });
   }
+  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves);
 }
 
 /**
