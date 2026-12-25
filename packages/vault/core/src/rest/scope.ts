@@ -154,7 +154,7 @@ export async function expandTokenTagScope(
 ): Promise<TagScopeSet | null> {
   if (!foldersFit(scoped_tags, scoped_paths)) return null;
   const priv = resolvePrivInput(hostOrPrivateTags);
-  if (priv === null) return deniedScope();
+  if (priv === null) return deniedScope(scoped_paths);
   const ownType = (name: string) => store.db.prepare("SELECT 1 FROM types WHERE name = ?").get(name) != null;
   const aliasedScoped = expandLegacyScopeAliases(scoped_tags, { ownType });
   const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
@@ -176,7 +176,7 @@ export function expandTokenTagScopeNow(
 ): TagScopeSet | null {
   if (!foldersFit(scoped_tags, scoped_paths)) return null;
   const priv = resolvePrivInput(hostOrPrivateTags);
-  if (priv === null) return deniedScope();
+  if (priv === null) return deniedScope(scoped_paths);
   const ownType = (name: string) => store.db.prepare("SELECT 1 FROM types WHERE name = ?").get(name) != null;
   const aliasedScoped = expandLegacyScopeAliases(scoped_tags, { ownType });
   const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
@@ -202,8 +202,9 @@ function foldersFit(scoped_tags: string[] | null, scoped_paths: readonly string[
   return tagged;
 }
 
-function deniedScope(): TagScopeSet {
+function deniedScope(paths: readonly string[] | null): TagScopeSet {
   const denied = new TagScopeSet();
+  denied.paths = paths ? [...paths] : null; // still its folders, for a subscription that goes on after this
   denied.denyAll = true;
   return denied;
 }

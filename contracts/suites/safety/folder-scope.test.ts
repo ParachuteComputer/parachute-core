@@ -290,6 +290,18 @@ describe("a key held to tasks in one folder writes", () => {
     const r = await ai.patch(`/notes/${enc(p)}`, { content: "x", tags: { add: [TASK] }, if_missing: "create", force: true });
     expect(r.status).toBeGreaterThanOrEqual(400);
     expect((await op.get(`/notes/${enc(p)}`)).status).toBe(404);
+    // asked for by a path outside, taken or free, with the body naming no path, one outside, or an empty one: one answer
+    for (const [what, more] of [["no path", {}], ["a path outside", { path: `${R} Work/other` }], ["an empty path", { path: "" }]] as const) {
+      const said: string[] = [];
+      for (const path of [`${R} Work/plan`, p]) {
+        const e = await ai.patch(`/notes/${enc(path)}`, { content: "x", tags: { add: [TASK] }, if_missing: "create", force: true, ...more });
+        if (what !== "an empty path") expect([e.status, e.body.error_type], what).toEqual([403, "not_granted"]);
+        else if (e.status < 300) expect((await op.get(`/notes/${e.body.id}`)).body.path, what).toStartWith(FOLDER);
+        said.push(`${e.status} ${e.status < 300 ? "made" : JSON.stringify(e.body).replaceAll(path, "<path>")}`);
+      }
+      expect(said[1], what).toBe(said[0]!);
+    }
+    expect((await op.get(`/notes/${enc(p)}`)).status).toBe(404);
     for (const mode of ["ignore", "update", "replace"]) {
       const e = await ai.post("/notes", { path: `${R} Work/plan`, tags: [TASK], content: "taken over", if_exists: mode });
       expect([e.status, e.body.error_type], mode).toEqual([403, "not_granted"]);

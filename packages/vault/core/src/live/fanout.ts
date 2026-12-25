@@ -25,6 +25,7 @@ import type { PrivateTagsHost } from "../rest/host.js";
 import {
   expandTokenTagScopeNow,
   noteVisibleWithSkillsPin,
+  scopeFolders,
   scrubNoteTagsByScope,
 } from "../rest/scope.js";
 import type { Note, NoteIndex, Store } from "../types.js";
@@ -90,7 +91,7 @@ export function decideNoteEvent(
       Boolean(held?.has(ref.id)) ||
       noteVisibleWithSkillsPin(
         db,
-        { id: ref.id, path: ref.path ?? undefined, tags: ref.tags ?? [] } as Note,
+        { id: ref.id, path: ref.path ?? null, tags: ref.tags ?? [] } as unknown as Note, // no path: none, never read from a row made since
         sub.tagScopeAllowed,
         sub.tagScopeRaw,
         sub.skillsPin,
@@ -326,8 +327,9 @@ export class LiveHub {
         }
       }
       if (sub.tagScopeRaw !== null) {
-        // a grant's folders are read from its own row, with its state: a subscription can't miss them
-        const folders = sub.grant === null ? null : (grants.get(sub.grant)?.paths ?? null);
+        // a grant's folders are read from its own row, with its state: a subscription can't miss them. With no grant to
+        // read, it keeps those it was opened with
+        const folders = sub.grant === null ? scopeFolders(sub.tagScopeAllowed) : (grants.get(sub.grant)?.paths ?? null);
         const key = JSON.stringify([sub.tagScopeRaw, folders]);
         if (!scopes.has(key)) {
           scopes.set(key, expandTokenTagScopeNow(store, sub.tagScopeRaw, folders, ctx.privateTags));

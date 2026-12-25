@@ -194,6 +194,7 @@ async function ticketNoteInScope(store: Store, ticket: AttachmentTicket, noteId:
     if (!g || grantState(g) !== "in_force") return false;
     folders = g.paths;
   }
+  if (folders && !ticket.scopedTags) return false; // folders go with types: without them this isn't that grant's ticket
   if (!ticket.scopedTags && !ticket.skillsPin) return true;
   const note = await store.getNote(noteId);
   if (!note) return false;

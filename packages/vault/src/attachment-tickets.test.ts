@@ -224,13 +224,16 @@ describe("attachment tickets — upload lifecycle", () => {
     const store = getVaultStore(vaultName);
     const note = await store.createNote("# T\n", { path: "t", tags: ["task"] });
     fileDoorGrant(store.db, "g1", { grantee: "key:g1", types: { task: ["read", "create", "update", "delete"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
-    const spend = async () => {
+    const spend = async (scopedTags: string[] | null = ["task"]) => {
       const id = generateTicketId();
-      await getSharedAttachmentTicketProvider().put({ id, kind: "upload", vaultName, createdAt: Date.now(), expiresAt: Date.now() + 60_000, noteId: note.id, filename: "x.bin", mimeType: "application/octet-stream", sizeBytes: 1, scopedTags: ["task"], grant: "g1" });
+      await getSharedAttachmentTicketProvider().put({ id, kind: "upload", vaultName, createdAt: Date.now(), expiresAt: Date.now() + 60_000, noteId: note.id, filename: "x.bin", mimeType: "application/octet-stream", sizeBytes: 1, ...(scopedTags ? { scopedTags } : {}), grant: "g1" });
       return (await routeReq(new Request(`http://localhost:1940/vault/${vaultName}/tickets/${id}`, { method: "PUT", body: new Uint8Array([1]) }))).status;
     };
     expect(await spend()).toBeLessThan(300);
-    store.db.exec("UPDATE grants SET types = '{}'");
+    // folders go with types: a ticket that carries only the folders' grant opens nothing
+    store.db.exec(`UPDATE grants SET paths = '["Todo/"]'`);
+    expect(await spend(null)).toBe(404);
+    store.db.exec("UPDATE grants SET types = '{}', paths = NULL");
     expect(await spend()).toBe(404);
   });
 
