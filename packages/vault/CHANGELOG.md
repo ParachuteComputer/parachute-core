@@ -32,6 +32,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   answers with the `link_not_pointed` warning. Before, the path was written as it was and could write another link. `path.ext` is
   written where the plain path wouldn't do (another record shares it, or the body has a link by it that goes elsewhere, or
   another key's that is still waiting or that this write removes), and a record with no path is written by its title (before, by its id, which finds nothing).
+- `renameTag` follows into `[[_tags/old |label]]` and `[[_tags/old \|label]]` too, with a space before the pipe.
+- `links.remove` by the old words (`Target\`) takes `[[Target\|label]]` out of the text along with the row kept for it. Before, the
+  row went and the link stayed. Restoring a record with an old saved link to itself makes no broken link of it.
 - `links.remove` and `links.point` find links as the parser reads them: with spaces around the words, with an empty label,
   and never across another link's brackets.
 - `links.remove` and `links.point` skip code. One scanner (`core/src/markdown-ranges.ts`) now says what is code for them,

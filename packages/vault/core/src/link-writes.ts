@@ -58,6 +58,8 @@ interface WrittenLink {
   /** The `#part`, with its `#`; empty when it has none. */
   part: string;
   label?: string;
+  /** Written `[[Target\|label]]`: `Target\`, the words it was once read by (link-rewrites.ts `newReading`). */
+  old?: string;
   at: number;
 }
 
@@ -82,6 +84,7 @@ function replaceLinks(content: string, to: (link: WrittenLink) => string | null)
       target: real.slice(0, hash === -1 ? head.length : hash).trim(),
       part: hash === -1 ? "" : real.slice(hash, head.length).trimEnd(),
       label: pipe ? real.slice(pipe.label).trim() : undefined,
+      old: pipe?.escaped && hash === -1 ? inner.slice(0, pipe.end + 1).trim() : undefined,
       at: m.index,
     });
     if (next === null) continue;
@@ -91,10 +94,15 @@ function replaceLinks(content: string, to: (link: WrittenLink) => string | null)
   return out + content.slice(last);
 }
 
-/** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
+/**
+ * `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. A row kept under
+ * the old reading, `Target\`, is the table link's (`[[Target\|shown]]`) when no link in the text has those words now.
+ */
 function unbracket(content: string, words: string): string {
   const key = linkTextKey(words);
-  return replaceLinks(content, (l) => (linkTextKey(l.words) === key ? l.label || l.target + l.part : null));
+  const old = newReading(words) !== null && !parseWikilinks(content).some((l) => linkTextKey(l.target) === key);
+  const hit = (l: WrittenLink) => linkTextKey(l.words) === key || (old && l.old !== undefined && linkTextKey(l.old) === key);
+  return replaceLinks(content, (l) => (hit(l) ? l.label || l.target + l.part : null));
 }
 
 /**

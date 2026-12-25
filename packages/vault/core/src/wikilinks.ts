@@ -1667,7 +1667,9 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       target = back.id;
     } else if (own !== null) {
       const d = decide(db, s.via, s.written, own || writer?.visible ? (id) => (!own || own(id)) && sees(id) : undefined);
-      if (d.state === "bound" && !(s.via === "body" && d.target === sourceId)) { state = "bound"; target = d.target; }
+      // Words that name the record itself are no link in its text (the sync made no row for them).
+      if (d.state === "bound" && s.via === "body" && d.target === sourceId) continue;
+      if (d.state === "bound") { state = "bound"; target = d.target; }
       else if (d.state === "ambiguous") state = "ambiguous";
     }
     insertRow(db, {
