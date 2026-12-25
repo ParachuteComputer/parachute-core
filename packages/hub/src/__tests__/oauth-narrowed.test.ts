@@ -848,14 +848,14 @@ describe("Allow, while something else happens", () => {
     return { allow: () => allow(ask, all), deny: () => allow(ask, all, "no") };
   };
   /** The vault stops at the next `method` until `go`, and then does it. */
-  const hold = (method: string) => {
+  const hold = (method: string, vault = "") => {
     const forward = deps.forward!;
     let go = () => {};
     let at = () => {};
     const reached = new Promise<void>((r) => (at = r));
     const held = new Promise<void>((r) => (go = r));
     deps.forward = async (req) => {
-      if (req.method !== method) return forward(req);
+      if (req.method !== method || !req.url.includes(`/vault/${vault}`)) return forward(req);
       at();
       await held;
       return forward(req);
@@ -949,6 +949,31 @@ describe("Allow, while something else happens", () => {
       expect((await allow(asks(id), [["vault_pick", "work"]])).status).toBe(302);
       db.exec("DELETE FROM auth_codes");
     }
+  });
+
+  test("a sign-in that starts and is ended while an Allow is at the vault stops it too", async () => {
+    const id = app();
+    const code = await allow(asks(id, TYPED), WORK);
+    const vault = hold("PUT");
+    const wider = allow(asks(id, TYPED), [...WORK, ["granted_type", "diary"]]);
+    await vault.reached;
+    const got = await redeem(id, code);
+    await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+    vault.go();
+    await saysAgain(await wider, "grant_failed");
+    expect(grants.size).toBe(0);
+  });
+
+  test("holding one registration of an app to types doesn't stop an Allow of another that is waiting", async () => {
+    const [a, b] = [app("Claude"), app("Claude")];
+    await redeem(b, await allow(asks(b), [["vault_pick", "work"]]));
+    const vault = hold("PUT", "default");
+    const waiting = allow(asks(b, TYPED), [["vault_pick", "default"], ["granted_type", "task"]]);
+    await vault.reached;
+    expect((await allow(asks(a, TYPED), WORK)).status).toBe(302); // ends b's remembered consent on that vault too
+    expect(findGrant(db, userId, b)).toBeNull();
+    vault.go();
+    expect((await waiting).status).toBe(302);
   });
 
   test("access taken back while a new vault is being made isn't given again", async () => {

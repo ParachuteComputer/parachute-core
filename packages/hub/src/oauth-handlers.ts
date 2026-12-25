@@ -1909,6 +1909,8 @@ async function inTurn<T>(key: string, run: () => Promise<T>): Promise<T> {
 
 /** An Allow being answered, or waiting its turn. */
 interface Pending {
+  userId: string;
+  clientId: string;
   /** Its page (`pageOf`); null when it has none of the hub's. */
   page: string | null;
   /** What the app held as this was pressed. */
@@ -1916,33 +1918,31 @@ interface Pending {
   /** Why it may give nothing any more: its page was denied, or the person took access of the app's back since. */
   stopped?: CardError;
 }
-/** The Allows not answered yet, by person and app. */
-const pendingOf = new Map<string, Set<Pending>>();
-const appOf = (userId: string, clientId: string) => `${userId} ${clientId}`;
+/** The Allows not answered yet. */
+const pendingAllows = new Set<Pending>();
 
-/** What an app holds of a person's that can be taken back: its remembered consent and its sign-ins. */
+/** What of a person's can be taken back from an app: its remembered consent, and its sign-ins, told by those ended so far. */
 interface Held {
   scopes: string[];
-  signIns: string[];
+  ended: string[];
 }
 function heldBy(db: Database, userId: string, clientId: string): Held {
   const rows = db
-    .query<{ family: string }, [string, string]>("SELECT DISTINCT coalesce(family_id, jti) AS family FROM tokens WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL")
+    .query<{ family: string }, [string, string]>("SELECT coalesce(family_id, jti) AS family FROM tokens WHERE user_id = ? AND client_id = ? GROUP BY family HAVING count(*) = count(revoked_at)")
     .all(userId, clientId);
-  return { scopes: findGrant(db, userId, clientId)?.scopes ?? [], signIns: rows.map((r) => r.family) };
+  return { scopes: findGrant(db, userId, clientId)?.scopes ?? [], ended: rows.map((r) => r.family) };
 }
 /** Read from what is stored, so it counts wherever it was done: on any page, by the app, or from the command line. */
-function stopIfTakenBack(db: Database, userId: string, clientId: string, p: Pending): void {
-  const now = heldBy(db, userId, clientId);
-  if (!p.held.scopes.every((s) => now.scopes.includes(s)) || !p.held.signIns.every((f) => now.signIns.includes(f))) p.stopped ??= "grant_failed";
+function stopIfTakenBack(db: Database, p: Pending): void {
+  const now = heldBy(db, p.userId, p.clientId);
+  if (!p.held.scopes.every((s) => now.scopes.includes(s)) || !now.ended.every((f) => p.held.ended.includes(f))) p.stopped ??= "grant_failed";
 }
-/** Give (or end) access, in one step. What that itself ends is no reason to stop the Allows still waiting. */
-function giving<T>(db: Database, userId: string, clientId: string, give: () => T): T {
-  const waiting = [...(pendingOf.get(appOf(userId, clientId)) ?? [])];
-  for (const p of waiting) stopIfTakenBack(db, userId, clientId, p);
+/** Give (or end) access, in one step. What that itself ends is no reason to stop this person's Allows still waiting. */
+function giving<T>(db: Database, userId: string, give: () => T): T {
+  const waiting = [...pendingAllows].filter((p) => p.userId === userId);
+  for (const p of waiting) stopIfTakenBack(db, p);
   const out = give();
-  const held = heldBy(db, userId, clientId);
-  for (const p of waiting) p.held = held;
+  for (const p of waiting) p.held = heldBy(db, p.userId, p.clientId);
   return out;
 }
 
@@ -2569,7 +2569,7 @@ function giveCode(
   // The choice, the grant write and the new code (stamped with the generation) are one synchronous transaction.
   const perVaultChoice = dedupedScopes.some((s) => parsePerVaultScope(s) !== null);
   const grantNow = deps.now?.() ?? new Date();
-  const code = db.transaction(() => {
+  const give = db.transaction(() => {
     if (perVaultChoice) applyAccountDoorChoice(db, userId, params.clientId, dedupedScopes, grantNow);
     const replaces = (scope: string) =>
       (perVaultChoice && isAccountDoorChoiceScope(scope)) ||
@@ -2587,8 +2587,9 @@ function giveCode(
       codeChallengeMethod: params.codeChallengeMethod,
       now: deps.now,
     });
-  })();
-  return { res: codeRedirect(params, code.code), code: code.code, scopes: dedupedScopes };
+  });
+  const { code } = giving(db, userId, give);
+  return { res: codeRedirect(params, code), code, scopes: dedupedScopes };
 }
 /** `giveCode` where nobody is asked: the answer alone. */
 const issueAuthCodeRedirect = (...args: Parameters<typeof giveCode>): Response => giveCode(...args).res;
@@ -2637,7 +2638,7 @@ async function allowHeldToTypes(
       });
       return [was, issued.code];
     });
-    [ended, code] = giving(db, userId, client.clientId, give);
+    [ended, code] = giving(db, userId, give);
   } catch (err) {
     await endAppGrants(db, deps, [{ vault, id: filed.id }]);
     if (err instanceof GrantChangedError) return { error: "grant_failed" };
@@ -2690,15 +2691,12 @@ export async function handleAuthorizePost(
     const session = findActiveSession(db, req, deps.now ?? (() => new Date()));
     if (!session || form.get("approve") !== "yes") return await handleConsentSubmit(db, req, form, deps, csrfToken);
     const clientId = String(form.get("client_id") ?? "");
-    const app = appOf(session.userId, clientId);
-    const pending: Pending = { page: pageOf(form, session.id), held: heldBy(db, session.userId, clientId) };
-    const waiting = pendingOf.get(app) ?? new Set();
-    pendingOf.set(app, waiting.add(pending));
+    const pending: Pending = { userId: session.userId, clientId, page: pageOf(form, session.id), held: heldBy(db, session.userId, clientId) };
+    pendingAllows.add(pending);
     try {
-      return await inTurn(`allow ${app}`, () => handleConsentSubmit(db, req, form, deps, csrfToken, pending));
+      return await inTurn(`allow ${session.userId} ${clientId}`, () => handleConsentSubmit(db, req, form, deps, csrfToken, pending));
     } finally {
-      waiting.delete(pending);
-      if (waiting.size === 0) pendingOf.delete(app);
+      pendingAllows.delete(pending);
     }
   }
   return htmlError("Invalid form submission", "Unknown form action.", 400);
@@ -2907,7 +2905,7 @@ async function handleConsentSubmit(
     if (page !== null) {
       const now = (deps.now?.() ?? new Date()).getTime();
       answers(db, now).denied.set(page, { at: now });
-      for (const p of pendingOf.get(appOf(session.userId, client.clientId)) ?? []) if (p.page === page) p.stopped = "page_used";
+      for (const p of pendingAllows) if (p.page === page) p.stopped = "page_used";
     }
     return oauthErrorRedirect(
       params.redirectUri,
@@ -2922,7 +2920,7 @@ async function handleConsentSubmit(
   let answer: Answer | undefined;
   /** Why this Allow may give nothing any more, if so. */
   const stopped = (): CardError | undefined => {
-    if (pending) stopIfTakenBack(db, session.userId, client.clientId, pending);
+    if (pending) stopIfTakenBack(db, pending);
     return pending?.stopped;
   };
   /** `name` when it is a vault made for this app that no app was ever given: left behind by an Allow that failed. */
@@ -3357,7 +3355,7 @@ async function handleConsentSubmit(
         applyAccountDoorChoice(db, userId, params.clientId, [], noneAt);
         if (findGrant(db, userId, params.clientId)) recordGrant(db, userId, params.clientId, [], noneAt, isAccountDoorChoiceScope);
       });
-      giving(db, userId, params.clientId, end);
+      giving(db, userId, end);
       return oauthErrorRedirect(
         params.redirectUri,
         "access_denied",
@@ -3386,7 +3384,7 @@ async function handleConsentSubmit(
     const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types, stopped: () => stopped() !== undefined });
     return "error" in allowed ? cardAgain(pending?.stopped ?? allowed.error) : answered(allowed);
   }
-  return answered(giving(db, session.userId, client.clientId, () => giveCode(db, params, scopes, session.userId, deps, askedHere)));
+  return answered(giveCode(db, params, scopes, session.userId, deps, askedHere));
 }
 
 /**
