@@ -46,10 +46,10 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   vault made. It never makes or gives anything more, and is
   spent once the app is given that vault on another page. One app's Allows by one person are handled one at a time.
   The consent page is no longer kept in the browser's cache.
-- A consent page is good for one answer, on a vault that is there too: Allow pressed twice with the same choices gives one code and
-  one grant,  where the second used to end the first's. Deny is heard at once: an Allow of the same page that is still waiting
-  gives nothing, and the page is spent. An Allow under way when the app's consent or a sign-in of it is
-  taken back gives nothing either.
+- A consent page is good for one answer, on a vault that is there too: Allow pressed twice with the same choices gives
+  one code and one grant, where the second used to end the first's. Deny is heard at once: an Allow of the same page
+  that is still waiting gives nothing, and the page is spent. An Allow under way when the app's consent or a sign-in of
+  it is taken back gives nothing either.
 - An Allow gives up on a vault that hasn't answered in full in 15 seconds, as if it couldn't be reached, and on making a
   vault after 90. The call that files a grant goes on for up to two minutes, and a grant the vault took late is ended.
   A vault made late is named on the page that asked for it, or the next that asks for one of that name.
