@@ -784,6 +784,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `skill_needs_admin` | 403 (REST) / -32600 (MCP) | `message`, `hint` | A key without admin, or a member of a shared vault at any level, tried to make, change or unmake a skill (a record of type `skill`, any case). A skill is instructions every connected AI may follow, so only an admin key, or a pack installed with `add-pack`, adds or changes one (T-476). Reading skills needs no admin; deleting one stays at write, as for any record. |
 | `applet_needs_admin` | 403 (REST) / structured refusal (MCP) | `message`, `hint` | A key without admin, or a member of a shared vault at any level, tried to create, edit, retype into, untype, or remove an applet (a record of type `parachute/applet`, any case). An applet is executable code that runs inside the Parachute app, so only an unscoped admin key, or a pack/import below the door, may write one (T-685). Reading and running applets (and `POST /api/applets/check`) need no admin. |
 | `type_exists` | 409 | `type`, `message`, `hint` | `PUT /api/types/{name}?if_exists=error`, and the name is already a type or a plain tag. Nothing was written. |
+| `field_exists` | 409 | `type`, `fields`, `message`, `hint` | `PUT /api/types/{name}?if_field_exists=error`, and the type already has `fields`, of its own or from a parent. Nothing was written. `GET /api/types/{name}/effective` lists them all; `GET /api/types/{name}` only its own. |
 | `skill_relabel` | 409 (REST) / -32600 (MCP) | `message`, `hint`, `tag`, `records` | A type change would turn records that already exist into skills: a parent that is `skill` or a type under it (`PUT /api/types/:name`, `PUT /api/tags/:name`, `manage-types`), or a rename or merge into one. Admin doesn't lift it: it would make skills of records nobody passed through the skill rule, whoever wrote them. Make the type a kind of skill while it has no records, or add the skill type to each record (T-476). |
 | `internal_error` | 500 | — | An invariant the server expected to hold didn't (e.g. a just-created note not found on immediate re-read). Rare; file an issue if seen. |
 
@@ -1100,7 +1101,9 @@ A person's own field names are never renamed (a field called `content` stays `co
   with `fields`, or a read of a type's name, answers `422 use_types_endpoint` with the `/api/types/{name}` fix.
 - **`PUT /api/types/{name}?if_exists=error`** makes a type and never changes one: `409 type_exists` when the name is
   already a type or a plain tag, checked in the same transaction as the write. `if_exists=update` is the default.
-  A vault up to 0.9.1 ignores it.
+  **`?if_field_exists=error`** adds fields and changes nothing else (any key but `fields` is a `400`): `409 field_exists` with `fields` when the type has one
+  of those sent, of its own or from a parent, and `404 tag_not_found` when there is no such type. `update` is the default.
+  A vault up to 0.9.1 ignores both.
 - **A type you hide** (`PUT /api/types/{name}` with `{"hidden": true}`) stays out of a query that doesn't ask for it by
   type, tag or path (or `include_hidden=true`), and is one line in the brief an AI gets on connecting (`Hidden: ai-chat
   (812), ask by type.`). Its records have no vectors: hiding the type drops them, showing it again makes them anew. Asked
@@ -2859,7 +2862,8 @@ declared `type` does NOT retroactively revalidate existing notes (no
 migration, no data rewrite) — only the field's NEXT write is checked
 against the new type. `POST /vault/{name}/api/tags/{name}/conformance`
 (admin-SPA-internal, undocumented above) counts how many existing notes
-would fail the tightened type before you commit the schema edit.
+would fail the tightened type before you commit the schema edit; a key
+limited to some types counts and is shown only the notes it can see.
 
 **Nearest existing name (0.9.2).** A PUT that makes a new type one letter
 from an existing type, or declares a new field one letter from a field

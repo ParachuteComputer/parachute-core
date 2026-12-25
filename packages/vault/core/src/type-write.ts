@@ -413,12 +413,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (hasDottedRoot(name)) return needs(`Making or changing "${name}", ${APPS_OWN},`);
   if (Array.isArray(change.parent_names)) {
     const under = new Set(getTypeRecord(db, name)?.parent_names ?? []);
+    const skills = skillTypeNames(db);
     for (const rawParent of change.parent_names) {
       if (typeof rawParent !== "string") return malformed("parent_names must be an array of tag name strings.");
       const p = stripTagHash(rawParent);
       if (!p) continue;
       if (p === DEFAULT_TAG_NAME || p.startsWith("_")) return needs(`Setting "${p}" as a parent`);
-      if (hasSkillType([p]) || isSkillTypeName(db, p)) return needs(`Setting "${p}", a skill type, as a parent`);
+      if (skills.has(p.toLowerCase())) return needs(`Setting "${p}", a skill type, as a parent`);
       if (reservedName(p)) return needs(`Setting "${p}", a name the vault keeps for itself, as a parent`);
       if (hasDottedRoot(p) && !under.has(p)) return needs(`Setting "${p}", ${APPS_OWN}, as a parent`);
     }
@@ -658,12 +659,13 @@ export function writeMergeProblem(
   if (writer?.member === true) return { message: MEMBER_MAY, needsAdmin: true, member: true };
   if (scoped) return needs("Merging types with a tag-scoped key");
   if (!Array.isArray(sources) || sources.length === 0 || typeof target !== "string" || !target) return null; // let core return invalid_request
+  const skills = skillTypeNames(db);
   for (const raw of [...sources, target]) {
     if (typeof raw !== "string") continue;
     const n = stripTagHash(raw);
     if (!n) continue;
     if (n === DEFAULT_TAG_NAME || n.startsWith("_")) return needs(`Merging "${n}"`);
-    if (hasSkillType([n]) || isSkillTypeName(db, n)) return needs(`Merging a skill type ("${n}")`);
+    if (skills.has(n.toLowerCase())) return needs(`Merging a skill type ("${n}")`);
     if (reservedName(n)) return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
   // As mergeTags does it: with a type on either side, the target is one from then on.
@@ -708,6 +710,22 @@ export function writeMergeProblem(
   const falls = capFalls(db, { gone: (sources as unknown[]).filter((s): s is string => typeof s === "string" && s !== to) });
   if (falls) return needs(`Merging these types (${falls.why})`);
   return null;
+}
+
+/**
+ * Would a write key be refused this change too, for want of admin? For a door that must name the scope a key without
+ * write lacks. Judged as for a key that made nothing here. `body` is the request's, as sent.
+ */
+export function writeKeyNeedsAdmin(db: Database, action: "update" | "delete" | "rename" | "migrate" | "promote" | "merge", name: string, body: Record<string, unknown>): boolean {
+  const problem = {
+    update: () => writeTypeProblem(db, name, body, null, false),
+    delete: () => writeDeleteProblem(db, name, null, false),
+    rename: () => writeRenameProblem(db, name, body.new_name, null, false),
+    migrate: () => writeMigrateProblem(db, name, body, null, false),
+    promote: () => writePromoteProblem(name, false),
+    merge: () => writeMergeProblem(db, body.sources, body.target, null, false),
+  }[action]();
+  return problem?.needsAdmin === true;
 }
 
 /**

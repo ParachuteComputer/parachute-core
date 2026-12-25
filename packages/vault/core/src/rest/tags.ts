@@ -12,13 +12,13 @@ import { findRetypeConflicts, retypeHint, type RetypeConflict } from "../conform
 import { IndexedFieldError, IndexedFieldLimitError } from "../indexed-fields.js";
 import * as linkOps from "../links.js";
 import { MigrateRequestError, runMigrateRequest } from "../migrate-tag-field.js";
-import { loadSchemaConfig } from "../schema-defaults.js";
+import { assertFieldsNew, loadSchemaConfig } from "../schema-defaults.js";
 import { skillRelabel } from "../skills.js";
 import { forceFlag, parentsChange, tagChangeGuard as guardTagChange, type TagChange } from "../tag-change-guard.js";
 import { stripTagHash, suggestSimilarTag } from "../tag-hierarchy.js";
 import { nearSchemaWarnings } from "../tag-kind.js";
 import * as tagSchemaOps from "../tag-schemas.js";
-import { InvalidFieldDefaultError, InvalidFieldTypeError, ParentCycleError, TypeExistsError } from "../tag-schemas.js";
+import { InvalidFieldDefaultError, InvalidFieldTypeError, ParentCycleError, TypeConditionError } from "../tag-schemas.js";
 import {
   MEMBER_HINT,
   stampTypeCreator,
@@ -55,6 +55,7 @@ import {
   unknownBodyKeysRefusal,
 } from "./params.js";
 import {
+  buildNoteVisibility,
   scrubIndexedFieldConflictError,
   scrubParentCycleError,
   scrubReferencingTagsByScope,
@@ -140,8 +141,15 @@ function retypeConflictResponse(tag: string, conflicts: RetypeConflict[], scoped
   );
 }
 
-const typeExistsResponse = (err: TypeExistsError): Response =>
-  json({ error: err.error_type, error_type: err.error_type, type: err.type, message: err.message, hint: "read the type (GET), then send what it lacks without if_exists" }, 409);
+/** A `PUT /types/:name` whose `if_exists` or `if_field_exists` didn't hold: nothing was written. */
+const typeConditionResponse = (err: TypeConditionError): Response => {
+  // The type's own answer leaves out a field its parent gives it; /effective has both.
+  const path = `/api/types/${encodeURIComponent(err.type)}`;
+  const hint = err.error_type === "tag_not_found"
+    ? `make the type first: PUT ${path}?if_exists=error, or POST ${path}/promote if the name is a plain tag (a name that starts with a domain needs an admin key)`
+    : `read every field the type has, its parents' too (GET ${path}/effective), then send what it lacks`;
+  return json({ error: err.error_type, error_type: err.error_type, type: err.type, ...(err.fields && { fields: err.fields }), message: err.message, hint }, err.error_type === "tag_not_found" ? 404 : 409);
+};
 
 export async function handleTags(
   req: Request,
@@ -555,7 +563,7 @@ export async function handleTags(
         }
       }
     }
-    const report = await store.countTagConformance(cTag, proposed);
+    const report = await store.countTagConformance(cTag, proposed, { visible: buildNoteVisibility(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin) });
     return json(report);
   }
 
@@ -796,13 +804,38 @@ export async function handleTags(
       );
     }
     const onlyNew = ifExists === "error";
-    if (onlyNew) {
-      try {
-        tagSchemaOps.assertNameFree(store.db, putTagName);
-      } catch (err) {
-        if (err instanceof TypeExistsError) return typeExistsResponse(err);
-        throw err;
-      }
+    // `?if_field_exists=error`: add these fields to a type that is there, or change nothing. Looked at twice, as above.
+    const ifFieldExists = url.searchParams.get("if_field_exists");
+    if (ifFieldExists !== null && ifFieldExists !== "error" && ifFieldExists !== "update") {
+      return json(
+        {
+          error: `if_field_exists takes error or update; got ${JSON.stringify(ifFieldExists)}. Nothing was written.`,
+          error_type: "invalid_request",
+          field: "if_field_exists",
+          hint: "if_field_exists: update (the default: change a field that is there) or error (409 when the type has one of these fields, 404 when there is no such type)",
+        },
+        400,
+      );
+    }
+    const beside = Object.keys(body).find((k) => k !== "fields");
+    if (ifFieldExists === "error" && (!body.fields || beside)) {
+      return json(
+        {
+          error: `if_field_exists=error only adds fields: send \`fields\`${beside ? `, without \`${beside}\`` : ""}. Nothing was written.`,
+          error_type: "invalid_request",
+          field: beside ?? "fields",
+          hint: 'pass only {"fields": {"<field>": {"type": "string"}}}',
+        },
+        400,
+      );
+    }
+    const newFields = ifFieldExists === "error" ? Object.keys(body.fields ?? {}) : undefined;
+    try {
+      if (onlyNew) tagSchemaOps.assertNameFree(store.db, putTagName);
+      if (newFields) assertFieldsNew(store.db, putTagName, newFields);
+    } catch (err) {
+      if (err instanceof TypeConditionError) return typeConditionResponse(err);
+      throw err;
     }
     const replaceFields = body.replace_fields === true;
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write
@@ -987,12 +1020,12 @@ export async function handleTags(
           : isTypesSpace ? { kind: "type" as const } : {}),
         ...(typeof body.hidden === "boolean" ? { hidden: body.hidden } : {}),
         ...(body.max_versions !== undefined ? { max_versions: body.max_versions } : {}),
-      }, { onlyNew });
+      }, { onlyNew, newFields });
       // The counts take in records a tag-scoped key can't see.
       if (tagScope.allowed) delete result.over_limit;
       stampTypeCreator(store.db, putTagName, typeWriter, typeWasUndefined);
     } catch (err) {
-      if (err instanceof TypeExistsError) return typeExistsResponse(err);
+      if (err instanceof TypeConditionError) return typeConditionResponse(err);
       const locked = conflictResponse(err);
       if (locked) return locked;
       // A name the type space refuses (core tag-kind.ts kindError): `reserved_namespace` (a `parachute/…` name that is
