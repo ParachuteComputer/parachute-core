@@ -449,3 +449,13 @@ describe("core coherence: applet brief wording and type(s) with fields (T-591/T-
     expect(md).not.toContain("tag with schemas");
   });
 });
+
+test("a key held to folders is told them at connect, and how to write in them; a long list is cut", () => {
+  expect(connectionReach("write", ["task"], ["Todo/", "Work/Todo/"])).toBe(
+    "This connection can read only the records tagged `task` (subtags included) in `Todo/` or `Work/Todo/`; other records are hidden from it. It can also create, change and delete records. New records go in those folders: start their paths with one of them.",
+  );
+  expect(connectionReach("read", ["task"], ["Todo/"])).not.toContain("New records");
+  const many = connectionReach("write", ["task"], Array.from({ length: 16 }, (_, i) => `F${i}/`));
+  expect(many).toContain("`F3/` or 12 more folders");
+  expect(many).not.toContain("F4/");
+});

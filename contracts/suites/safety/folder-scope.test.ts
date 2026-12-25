@@ -122,13 +122,13 @@ describe("a key held to tasks in one folder reads", () => {
   });
 
   test("the list of links to nothing doesn't say which of them are to a hidden record", async () => {
-    const both = await make(`${FOLDER}links`, [TASK], `[[${R} Work/plan]] and [[${R} Work/nowhere]]`);
+    const both = await make(`${FOLDER}links`, [TASK], `[[${R} Work/Zowhere]] and [[${R} Work/plan]]`);
     try {
       const r = await ai.get("/unresolved-wikilinks");
       expect(r.status).toBe(200);
       const rows = r.body.unresolved.filter((u: any) => u.source_id === both).map((u: any) => JSON.stringify(u));
       expect(rows.length).toBe(2);
-      expect(rows[0].replace("nowhere", "plan")).toBe(rows[1]);
+      expect(rows[0]).toBe(rows[1].replace("Zowhere", "plan")); // in the order the vault gives any two, whatever case
     } finally {
       await op.del(`/notes/${both}`);
     }

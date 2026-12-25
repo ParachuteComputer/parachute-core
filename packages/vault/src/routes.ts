@@ -209,7 +209,7 @@ export function handleUnresolvedWikilinks(
     return note !== null && noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   };
   const filtered = result.unresolved.filter(inScope);
-  const sortKey = (r: { source_id: string; relationship: string; target_path: string }) => `${r.source_id}\u0000${r.relationship}\u0000${r.target_path}`;
+  const sortKey = (r: { source_id: string; relationship: string; target_path: string }) => `${r.source_id}\u0000${r.relationship}\u0000${r.target_path.toLowerCase()}\u0000${r.target_path}`;
 
   // vault#239: a reference whose only candidates are OUT OF SCOPE is broken
   // in this reader's sub-vault, but its row stays `ambiguous`

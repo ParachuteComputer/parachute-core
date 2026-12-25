@@ -402,8 +402,10 @@ export function connectionReach(level: "read" | "write" | "admin", tags: readonl
     const named = names.map((t) => `\`${t}\``);
     return named.length === 1 ? named[0] : `${named.slice(0, -1).join(", ")} or ${named[named.length - 1]}`;
   };
-  const where = folders ? ` in ${anyOf(folders)}` : "";
-  return `This connection can read only the records tagged ${anyOf(tags)} (subtags included)${where}; other records are hidden from it.${can.scoped}${folders && level !== "read" ? ` Paths must start with ${anyOf(folders)}.` : ""}`;
+  // Named up to four, so a long list doesn't fill the brief; GET /api/vault has them all.
+  const more = (folders?.length ?? 0) - 4;
+  const where = !folders ? "" : more > 0 ? `, in ${folders.slice(0, 4).map((f) => `\`${f}\``).join(", ")} or ${more} more folders (\`grant.paths\` in \`GET /api/vault\`)` : ` in ${anyOf(folders)}`;
+  return `This connection can read only the records tagged ${anyOf(tags)} (subtags included)${where}; other records are hidden from it.${can.scoped}${folders && level !== "read" ? ` New records go in ${folders.length === 1 ? "that folder" : "those folders"}: start their paths with ${folders.length === 1 ? "it" : "one of them"}.` : ""}`;
 }
 
 /**
