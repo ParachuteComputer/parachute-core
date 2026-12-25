@@ -42,7 +42,8 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   A failed ask for a new vault never comes back with a vault the app already has picked, and an app deleted while its
   vault was being made gets a page that names the vault.
   A new vault's name is taken once it is made, for the same app too; only a second press of the same page, with the
-  same choices, gets the same vault: the answer the first press got, until the app uses it or the access is taken back.
+  same choices, gets the same vault: the answer the first press got, while its code can still be used. If the first press
+  made the vault and then failed, the same page may be pressed again for 15 minutes.
   The consent page is no longer kept in the browser's cache.
 - Five nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
   `vault_owners.made_for_client`, `vault_owners.made_by_press`, `vault_owners.given_at`. Older releases ignore them.
