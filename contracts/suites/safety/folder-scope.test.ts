@@ -118,7 +118,7 @@ describe("a key held to tasks in one folder reads", () => {
     expect(JSON.stringify(r.body)).not.toContain(at.outside);
     expect(JSON.stringify(r.body)).not.toContain(HIDDEN);
     expect(r.body.linkCount).toBe(0);
-    expect(idsOf(await ai.get(`/notes?limit=100&near=${at.inside}&depth=2`)).filter((id) => id !== at.inside)).toEqual([]);
+    expect(idsOf(await ai.get(`/notes?limit=100&near[note_id]=${at.inside}&near[depth]=2`)).filter((id) => id !== at.inside)).toEqual([]);
   });
 
   test("counts, types and the vault's own figures count only what it can read", async () => {
@@ -133,6 +133,10 @@ describe("a key held to tasks in one folder reads", () => {
     const mine = types.body.find((t: any) => t.name === TASK);
     expect(mine.count).toBe(3);
     expect(JSON.stringify(types.body)).not.toContain(DIARY);
+    // what a stricter type would break: a count and examples of its own records only
+    const strict = await ai.post(`/types/${enc(TASK)}/conformance`, { fields: { note: { type: "string", required: true } } });
+    expect([strict.status, strict.body.total_notes]).toEqual([200, 3]);
+    for (const [what, id] of hidden) expect(JSON.stringify(strict.body), what).not.toContain(id);
     const rolled = await ai.get(`/notes?aggregate=${enc(JSON.stringify({ group_by: "tag", op: "count" }))}`);
     if (rolled.status === 200) expect(JSON.stringify(rolled.body)).not.toMatch(/"(count|value)":(4|5|6|7|8)\b/);
   });
@@ -190,6 +194,11 @@ describe("a key held to tasks in one folder writes", () => {
       const r = await ai.post("/notes", { path, tags: [TASK], content: "not here" });
       answers.push({ status: r.status, text: JSON.stringify(r.body).replaceAll(path, "<path>") });
       expect(r.body.error_type, path).toBe("not_granted");
+      // and before it looks at an id, or for a record to update instead
+      for (const more of [{ if_exists: "ignore" }, { if_exists: "update" }, { id: at.outside }]) {
+        const again = await ai.post("/notes", { path, tags: [TASK], content: "not here", ...more });
+        expect([again.status, JSON.stringify(again.body).replaceAll(path, "<path>")], `${path} ${JSON.stringify(more)}`).toEqual([403, answers[0]!.text]);
+      }
       const m = await ai.patch(`/notes/${at.inside}`, { path, force: true });
       expect([m.status, m.body.error_type], `move to ${path}`).toEqual([403, "not_granted"]);
       if (free) expect((await op.get(`/notes/${enc(path)}`)).status).toBe(404);

@@ -6,6 +6,19 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: hold a key or an app to some folders (no vault schema change)
+
+- **A key held to types can be held to folders too.** `POST /account/keys` takes `paths: ["Todo/"]` beside `types`: the
+  key then reaches only records of those types in those folders, over HTTP, MCP and live updates. It can't create or
+  move a record outside them. A record it makes with no path goes in the first folder.
+- **An app can ask for folders** with `paths` beside `types` when it signs someone in. The consent page shows each
+  folder, and you may untick some.
+- `GET /api/vault` tells a key or app its folders in `grant.paths`; `parachute keys list` shows a key's types and folders.
+- **Fixed: a key held to types or tags could count records it can't see** with `POST /api/types/<name>/conformance`,
+  and got samples of them. It now covers only what the key can see.
+- **Going back to 0.9.1:** keys and apps held to folders stop working (`401`) until you come forward again. They never
+  get more than they had.
+
 ## Unreleased: backups can be encrypted with one setting (no schema change)
 
 - **`backup.encrypt_to: <age public key>`** (env `PARACHUTE_BACKUP_ENCRYPT_TO`) encrypts every backup from then on:

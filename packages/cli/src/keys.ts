@@ -200,7 +200,11 @@ function show(keys: KeyView[], users: Map<string, string>): string[] {
     k.name,
     `${k.owner_kind}${k.owner ? ` ${users.get(k.owner) ?? k.owner}` : ""}`,
     Object.entries(k.levels).map(([v, l]) => `${v}:${l}`).join(" ") || k.scopes.join(" "),
-    k.allow_tags ? `only #${k.allow_tags.join(" #")}` : "",
+    [
+      k.allow_tags ? `only #${k.allow_tags.join(" #")}` : "",
+      k.types ? `only types ${k.types.join(", ")}` : "",
+      k.paths ? `in ${k.paths.join(", ")}` : "",
+    ].filter(Boolean).join("; "),
     k.status === "active" ? (k.expires_at ? `until ${k.expires_at.slice(0, 10)}` : "") : k.status,
     k.last_used_at ? k.last_used_at.slice(0, 16).replace("T", " ") : "never",
   ]);
