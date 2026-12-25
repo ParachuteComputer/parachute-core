@@ -1590,6 +1590,8 @@ export interface SavedLink {
   metadata: Record<string, unknown>;
   scope: string | null;
   external?: true;
+  /** It had lost `target` and waited for it. */
+  waits?: true;
 }
 
 /** The outgoing links `sourceId` wrote, as {@link SavedLink}s (read just before its delete). */
@@ -1602,6 +1604,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
     metadata: parseMeta(r.metadata),
     scope: r.scope,
     ...(r.state === "external" ? { external: true as const } : {}),
+    ...(r.was_id && !r.target_id ? { waits: true as const } : {}),
   }));
 }
 
@@ -1642,7 +1645,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       // Rebuilt from the text or a field in the restorer's view: the writer's view counts too.
       const scope = sharedScope(have.scope, s.scope);
       if (scope && scope !== have.scope && have.state !== "external" && s.via !== "direct") {
-        if (s.scope && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
+        if (s.scope && !s.waits && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
         else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope);
       }
       continue;
@@ -1659,7 +1662,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     let state: LinkState = "missing";
     let target: string | null = null;
     const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
-    if (back && (own ? own(back.id) : !s.scope || mayStay(db, s.scope, back.id)) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
+    if (back && (own ? own(back.id) : !s.scope || (!s.waits && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
       state = "bound";
       target = back.id;
     } else if (own !== null) {

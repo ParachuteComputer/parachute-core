@@ -682,6 +682,18 @@ describe("a rename keeps each link's writer", () => {
       }
     });
 
+    test("a gone key's link that lost its record waits on, when the record and then the note come back", async () => {
+      const t = await store.createNote("t", { path: "Hidden", tags: ["shared"], ...own });
+      const id = await bare("[[Hidden]]");
+      put(id, "Hidden", "key-gone", t.id);
+      const text = snapshotLinks(db, id)[0]!;
+      restoreSavedLinks(db, id, [{ ...text, via: "direct", relationship: "about" }]);
+      db.prepare("UPDATE links SET state = 'orphaned', was_id = target_id, target_id = NULL, bound_at = NULL").run();
+      const back = await store.createNote("[[Hidden]]", own);
+      restoreSavedLinks(db, back.id, snapshotLinks(db, id));
+      expect(links(back.id).map((l) => [l.via, l.state])).toEqual([["body", "missing"], ["direct", "missing"]]);
+    });
+
     test("a key removes by its words a link it shares, though it can't see the record any more", async () => {
       const t = await store.createNote("t", { path: "Hidden", tags: ["theirs"], ...own });
       for (const [scope, mine] of [["key-a", true], [both("key-a", "key-b"), true], ["key-b", false], [UNKNOWN, false]] as const) {
@@ -700,13 +712,14 @@ describe("a rename keeps each link's writer", () => {
         ["[[Hidden\\|x]]", { "Hidden\\": "key-a" }, "Hidden"],
         ["[[Hidden]] [[Hidden\\|x]]", { Hidden: "key-a", "Hidden\\": "key-b" }, "Hidden.md"],
         ["[[Hidden]] [[Hidden\\|x]]", { Hidden: "key-a", "Hidden\\": "key-a" }, "Hidden"],
+        ["[[Hidden]] [[Hidden\\|x]]", { Hidden: both("key-a", "key-b"), "Hidden\\": "key-a" }, "Hidden"],
       ] as [string, Record<string, string>, string][]) {
         const id = await bare(`${text} [[that page]]`);
         for (const [words, scope] of Object.entries(rows)) put(id, words, scope, words === "Hidden" ? t.id : null);
         const plan = planLinkEdits(db, { id }, { point: [{ words: "that page", target: "Hidden" }] }, `${text} [[that page]]`, views["key-a"], "key-a");
         expect(plan.content).toBe(`${text} [[${name}|that page]]`);
         await store.updateNote(id, { content: plan.content!, ...as("key-a") });
-        expect(links(id).filter((l) => l.state === "bound")).toMatchObject([{ written: name, target_id: t.id, scope: "key-a" }]);
+        expect(links(id).filter((l) => l.state === "bound")).toMatchObject([{ written: name, target_id: t.id, scope: rows[name] ?? "key-a" }]);
       }
     });
 

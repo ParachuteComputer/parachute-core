@@ -16,7 +16,7 @@ import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import { extractH1Title } from "./notes.js";
 import { newReading } from "./link-rewrites.js";
-import { isScopeOf, parseWikilinks, readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
+import { isScopeOf, parseWikilinks, readRows, resolveTargetForWriter, sharedScope, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { blankCode, linkPipe, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
@@ -128,7 +128,7 @@ function linkNameOf(
     // brings its scope, and one the text also has the old words for leaves a row that never binds.
     const beside = (r: LinkRow) => saved.has(r.text_key);
     if ((!has || has.scope !== null) && body.some((r) => newReading(r.text_key) === key && r.scope !== null &&
-      (has ? r.scope !== has.scope && !beside(r) : r.scope !== writerScope || beside(r)))) return false;
+      (has ? sharedScope(has.scope, r.scope) !== has.scope && !beside(r) : r.scope !== writerScope || beside(r)))) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
