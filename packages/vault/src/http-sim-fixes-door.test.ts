@@ -251,7 +251,7 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
     const odd = await call(read, "PUT", at("h4-odd"), { fields: { h4s: { type: "string", enum: [{ toString: 1, valueOf: 1 }] } } });
     expect([odd.status, odd.body.error_type]).toEqual([403, "insufficient_scope"]);
     // A key that can't read the vault, or that skills are withheld from, learns nothing of a type's records from the scope
-    // it is told. What only admin may do whatever the vault holds still says admin, by the names and the change alone.
+    // it is told. What needs admin by the names and the change alone still says admin.
     for (const key of [await mintJwt([`vault:${VAULT}:migrate`]), await mintJwt([`vault:${VAULT}:read`], { skills_pin: "none" })]) {
       const told = async (type: string) => { const r = await call(key, "DELETE", at(type)); return [r.status, r.body.required_scope]; };
       expect(await told("h4-odd")).toEqual([403, "vault:write"]);

@@ -355,7 +355,7 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
   });
 }
 
-/** A vault with nothing in it, never written to: what is refused here is refused whatever a vault holds. */
+/** A vault with nothing in it, never written to. */
 let blank: Store["db"] | undefined;
 const blankVault = (): Store["db"] => {
   if (!blank) {
@@ -368,8 +368,8 @@ const blankVault = (): Store["db"] => {
 
 /** Would a write key be refused this change to the vault's types as well (`/tags…` is the twin of `/types…`)? Reads the
  *  body, so only for a request that is refused anyway. `seesAll` false: judged as on a blank vault, by the names and the
- *  change alone, so the answer tells nothing of this one. Where that leaves it open (a name that starts with a domain,
- *  which may be a plain tag's) it says admin, which does either way. */
+ *  change alone, so the answer tells nothing of this one. So it may say admin where a write key would do: a domain in the
+ *  name of a plain tag or of a parent the type has already, a plain field for a `view` or `guide` that is defined. */
 async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"], seesAll: boolean): Promise<boolean> {
   const [, , segment, sub] = subpath.split("/");
   let name: string;
