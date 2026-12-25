@@ -417,6 +417,8 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
     const { description, parent_names } = define ? step : ({} as { description?: string; parent_names?: string[] });
     const clash = (now: Awaited<ReturnType<typeof look>>, lacking: boolean) => Object.keys(fields).some((k) => (its(now?.fields, k) ? !alike(now!.fields[k]!, fields[k]!) : lacking));
     try {
+      // The plan left to the parent what it was to add there.
+      if (out.refused.some((x) => parent_names?.includes(x.step.type))) throw moved;
       const before = await look(s, type);
       const parents = await Promise.all((parent_names ?? []).map((p) => look(s, p)));
       if (JSON.stringify(before) !== seen[type] || (define && before) || clash(before, false) || parents.some((p, i) => !p || JSON.stringify(p) !== seen[parent_names![i]!])) throw moved;

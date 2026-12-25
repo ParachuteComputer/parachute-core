@@ -606,6 +606,15 @@ describe("a missing type with a suggested parent", () => {
     }
   });
 
+  test("the parent's own step fails: the type that leaves a field to it isn't made without that field", async () => {
+    const both: Declaration = { uses: [use({ nick: text }), use({ nick: text, vat: text }, { type: "contact", suggested_parent: "person" })], types: [] };
+    const v = vault(person({}));
+    const p = plan(await inspect(v.session, both), both, { describeFields: true });
+    v.hooks.before = (m, path) => (m === "PUT" && path === "/api/types/person" ? { status: 503, body: {} } : undefined);
+    expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ step: { type: "person" }, why: "offline" }, { step: { type: "contact" }, why: "changed" }] });
+    expect(v.types.contact).toBeUndefined();
+  });
+
   test("a use that can do without the type adds its fields when another use makes it", async () => {
     const two: Declaration = { uses: [use({ vat: text }, { type: "contact", folder: "Clients/", label: "Clients", optional: true }), use({ email: text }, { type: "contact" })], types: [] };
     expect(plan(await inspect(vault().session, two), two).steps).toMatchObject([{ description: "People", fields: { vat: text, email: text } }]);
