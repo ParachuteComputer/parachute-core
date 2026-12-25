@@ -193,6 +193,13 @@ export function restoreLinkScopes(
 /** Written `[[Target\|label]]`, which used to be read as `Target\`. (`[[Target#part\|label]]` was read as `Target`.) */
 const readOtherwise = (l: ParsedWikilink) => l.anchor === undefined && l.blockRef === undefined && !!linkPipe(l.raw)?.escaped;
 
+/** The keys of the links in `content` written `[[Target\|label]]` and in no other way. */
+export function onlyEscaped(content: string): string[] {
+  const links = parseWikilinks(content);
+  const plain = new Set(links.filter((l) => !readOtherwise(l)).map((l) => linkTextKey(l.target)));
+  return [...escapedTargets(links).keys()].filter((key) => !plain.has(key));
+}
+
 /** The words of the links written `[[Target\|label]]`, by key. */
 function escapedTargets(links: ParsedWikilink[]): Map<string, string> {
   return new Map(links.filter(readOtherwise).map((l) => [linkTextKey(l.target), l.target]));

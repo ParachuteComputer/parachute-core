@@ -27,6 +27,7 @@ import {
   readRows,
 } from "../core/src/wikilinks.ts";
 import { linkTextKey, WIKILINK_RELATIONSHIP } from "../core/src/link-schema.ts";
+import { onlyEscaped } from "../core/src/link-rewrites.ts";
 import { getNote } from "../core/src/notes.ts";
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
@@ -281,9 +282,10 @@ export async function handleDoctor(
  * Where the `[[wikilinks]]` in `note` lead on its page: the records the vault itself linked them to, and only those
  * `canSee` admits. A hidden record and a missing one look the same.
  *
- * In a table a label's pipe is written `\|`, and the vault used to read `[[Garden/Tools\|Spade]]` as a link to
- * `Garden/Tools\`, which is missing; a record not saved since still has that row. So those names are looked up here, by path, else last part, among what `canSee` admits: in one
- * pass over the paths however many there are, since anyone may ask for the page.
+ * A name written only with a table's pipe, `[[Garden/Tools\|Spade]]`, that leads nowhere this way is looked up here, by
+ * path, else last part, among what `canSee` admits: a record not saved since such links were read has no row for it, and
+ * one the vault finds ambiguous may be one record to this reader. In one pass over the paths however many there are,
+ * since anyone may ask for the page.
  */
 function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean): WikilinkHref {
   const vault = getVaultNameForStore(store);
@@ -295,10 +297,7 @@ function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean
     const rows = readRows(store.db, note.id, "body", WIKILINK_RELATIONSHIP);
     const targets = new Map(rows.map((row) => [row.text_key, row.target_id ? hrefOf(row.target_id) : null]));
     const escaped = new Map<string, { exact: string[]; lastPart: string[] }>();
-    for (const { text_key: key } of rows) {
-      const name = key.slice(0, -1).trim();
-      if (key.endsWith("\\") && !targets.has(name)) escaped.set(name, { exact: [], lastPart: [] });
-    }
+    for (const name of onlyEscaped(note.content)) if (!targets.get(name)) escaped.set(name, { exact: [], lastPart: [] });
     if (escaped.size === 0) return targets;
     for (const { id, path } of store.db.prepare("SELECT id, path FROM notes WHERE path IS NOT NULL").all() as { id: string; path: string }[]) {
       const name = path.toLowerCase();
