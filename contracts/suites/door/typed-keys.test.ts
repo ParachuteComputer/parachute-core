@@ -844,13 +844,17 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
       // a name in Parachute's own namespace that is no type of Parachute's: only the vault knows, once it is there
       const page = await consentPage({ clientId, scope: "vault:read vault:write", types: "parachute/no-such-type" });
       expect(page.status).toBe(200);
-      const r = await post(page, { new_vault: name, granted_type: "parachute/no-such-type" });
-      expect(r.status).toBe(400);
-      expect(r.headers.get("location")).toBeNull();
-      const again = await r.text();
-      expect(await vaults()).toEqual([...before, name].sort());
-      expect(/<p[^>]*role="alert">(.*?)<\/p>/s.exec(again)?.[1]).toContain(name);
-      expect(again).toMatch(new RegExp(`<input[^>]*name="vault_pick"[^>]*value="${name}"[^>]*checked`));
+      const fields = { ...Object.fromEntries(asDrawn(page.html)), new_vault: name, granted_type: "parachute/no-such-type", vault_pick: ":new:" };
+      // pressed twice, the page says the same twice
+      for (const press of [1, 2]) {
+        const r = await post(page, fields);
+        expect(r.status, `press ${press}`).toBe(400);
+        expect(r.headers.get("location")).toBeNull();
+        const again = await r.text();
+        expect(await vaults()).toEqual([...before, name].sort());
+        expect(/<p[^>]*role="alert">(.*?)<\/p>/s.exec(again)?.[1], `press ${press}`).toContain(name);
+        expect(again).toMatch(new RegExp(`<input[^>]*name="vault_pick"[^>]*value="${name}"[^>]*checked`));
+      }
       const left = await account("GET", `/account/vaults/${enc(name)}/statements`);
       expect(left.status).toBe(200);
       // nobody reaches it: no row for this app, held to types or not

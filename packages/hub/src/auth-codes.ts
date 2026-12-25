@@ -126,23 +126,17 @@ export interface IssueAuthCodeOpts {
   codeChallengeMethod: string;
   /** An app held to types: what its tokens will carry, and the types. The code then gets `NARROWED_PKCE`. */
   narrowed?: { permissions: string; types: readonly string[] };
-  /** The press of Allow it answers, when that made the vault (oauth-handlers.ts `pressOf`). */
-  press?: string | null;
   now?: () => Date;
 }
 
-/**
- * The code this app was given at that moment, while it can still be redeemed and the consent behind it stands: what a
- * second press of the same Allow is answered with. An app held to types has no consent; ending its grant drops the code.
- */
-export function codeStillOut(db: Database, given: { userId: string; clientId: string; at: string; now: Date }): string | null {
+/** Whether a code just given can still be redeemed and the consent behind it stands. An app held to types has no consent; ending its grant drops the code. */
+export function codeStillOut(db: Database, code: string, now: Date): boolean {
   const row = db
-    .query<{ code: string; scopes: string; permissions: string | null }, [string, string, string, string]>(
-      "SELECT code, scopes, permissions FROM auth_codes WHERE user_id = ? AND client_id = ? AND created_at = ? AND used_at IS NULL AND expires_at > ?",
+    .query<Pick<Row, "user_id" | "client_id" | "scopes" | "permissions">, [string, string]>(
+      "SELECT user_id, client_id, scopes, permissions FROM auth_codes WHERE code = ? AND used_at IS NULL AND expires_at > ?",
     )
-    .get(given.userId, given.clientId, given.at, given.now.toISOString());
-  if (!row) return null;
-  return row.permissions !== null || isCoveredByGrant(db, given.userId, given.clientId, row.scopes.split(" ")) ? row.code : null;
+    .get(code, now.toISOString());
+  return row !== null && (row.permissions !== null || isCoveredByGrant(db, row.user_id, row.client_id, row.scopes.split(" ")));
 }
 
 export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
@@ -174,7 +168,7 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     permissions,
     grantTypes ? JSON.stringify(grantTypes) : null,
   );
-  recordVaultsGiven(db, { clientId: opts.clientId, userId: opts.userId, scopes: opts.scopes, at: createdAt, press: opts.press });
+  recordVaultsGiven(db, { clientId: opts.clientId, userId: opts.userId, scopes: opts.scopes, at: createdAt });
   return {
     code,
     clientId: opts.clientId,

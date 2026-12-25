@@ -243,6 +243,7 @@ export const CARD_ERRORS = {
   types_refused: "The vault can't hold an app to one of these types, so nothing was granted.",
   vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
   vault_taken: "That vault name is in use, so nothing was granted. Choose another name, or pick that vault if it is listed.",
+  page_used: "This page was answered already, so nothing more was granted. To give this app access again, choose below and Approve.",
   vault_failed: "The vault couldn't be made, so nothing was granted. Try again.",
   grant_failed: "The vault didn't take this, so nothing was granted. Try again in a few minutes.",
 } as const;
