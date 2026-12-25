@@ -1590,8 +1590,8 @@ export interface SavedLink {
   metadata: Record<string, unknown>;
   scope: string | null;
   external?: true;
-  /** It had lost `target` and waited for it. */
-  waits?: true;
+  /** It was bound to `target`, not waiting for it to come back. (Not said by versions before this one.) */
+  bound?: true;
 }
 
 /** The outgoing links `sourceId` wrote, as {@link SavedLink}s (read just before its delete). */
@@ -1604,7 +1604,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
     metadata: parseMeta(r.metadata),
     scope: r.scope,
     ...(r.state === "external" ? { external: true as const } : {}),
-    ...(r.was_id && !r.target_id ? { waits: true as const } : {}),
+    ...(r.state === "bound" ? { bound: true as const } : {}),
   }));
 }
 
@@ -1613,7 +1613,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  * values get their saved metadata and scope; the rest (direct links, and field links whose type the restored record
  * no longer carries) are written again. A row the sync made as the restoring key is that key's and the writer's now
  * (`sharedScope`). A link stays bound to the record it pointed at if that is back and both can see it; when the
- * writer can't be placed any more, if everyone else can. Otherwise its words decide, in the view of both.
+ * writer can't be placed any more, if it was bound and everyone else can. Otherwise its words decide, in the view of both.
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
@@ -1635,7 +1635,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     // Saved under both readings: they share a row now, which stays the owner's where the plain one was.
     const plain = s.written !== was.written && plainOf.get(linkTextKey(s.written));
     if (plain && !plain.scope) s.scope = null;
-    if (plain && plain.scope === s.scope) s.target = plain.target;
+    if (plain && plain.scope === s.scope) Object.assign(s, { target: plain.target, bound: plain.bound });
     const external = s.external === true;
     const key = linkTextKey(s.written, external);
     const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });
@@ -1645,7 +1645,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       // Rebuilt from the text or a field in the restorer's view: the writer's view counts too.
       const scope = sharedScope(have.scope, s.scope);
       if (scope && scope !== have.scope && have.state !== "external" && s.via !== "direct") {
-        if (s.scope && !s.waits && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
+        if (s.scope && s.bound && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
         else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope);
       }
       continue;
@@ -1662,7 +1662,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     let state: LinkState = "missing";
     let target: string | null = null;
     const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
-    if (back && (own ? own(back.id) : !s.scope || (!s.waits && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
+    if (back && (own ? own(back.id) : !s.scope || (s.bound && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
       state = "bound";
       target = back.id;
     } else if (own !== null) {

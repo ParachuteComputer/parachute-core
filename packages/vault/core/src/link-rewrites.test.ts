@@ -689,9 +689,13 @@ describe("a rename keeps each link's writer", () => {
       const text = snapshotLinks(db, id)[0]!;
       restoreSavedLinks(db, id, [{ ...text, via: "direct", relationship: "about" }]);
       db.prepare("UPDATE links SET state = 'orphaned', was_id = target_id, target_id = NULL, bound_at = NULL").run();
-      const back = await store.createNote("[[Hidden]]", own);
-      restoreSavedLinks(db, back.id, snapshotLinks(db, id));
-      expect(links(back.id).map((l) => [l.via, l.state])).toEqual([["body", "missing"], ["direct", "missing"]]);
+      const now = snapshotLinks(db, id);
+      // An older version's saved links don't say which were bound.
+      for (const saved of [now, now.map(({ bound: _, ...l }) => l)]) {
+        const back = await store.createNote("[[Hidden]]", own);
+        restoreSavedLinks(db, back.id, saved);
+        expect(links(back.id).map((l) => [l.via, l.state])).toEqual([["body", "missing"], ["direct", "missing"]]);
+      }
     });
 
     test("a key removes by its words a link it shares, though it can't see the record any more", async () => {
