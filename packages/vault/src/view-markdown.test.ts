@@ -173,6 +173,14 @@ describe("tables on /view", () => {
     expect([...html.matchAll(/<td>(.*?)<\/td>/g)].map((m) => m[1])).toEqual([link, link.replace(tools, far), "Spade", "Spade", "Spade", link.replace(tools, once)]);
   });
 
+  test("the same for a record last saved when the backslash was read as the target's", async () => {
+    const store = getVaultStore(V);
+    const note = await store.createNote("| a |\n|---|\n| [[Garden/Tools\\|Spade]] |", { tags: ["publish"] });
+    store.db.prepare("UPDATE links SET written = 'Garden/Tools\\', text_key = 'garden/tools\\', state = 'missing', target_id = NULL, bound_at = NULL WHERE source_id = ?").run(note.id);
+    const req = new Request(`http://localhost:1940/vault/${V}/view/${note.id}`);
+    expect(await (await route(req, new URL(req.url).pathname)).text()).toContain(`<td><a href="/vault/${V}/view/${tools}">Spade</a></td>`);
+  });
+
   test("lines with pipes but no separator of the same width stay text", async () => {
     expect(await body("a | b\nc | d")).toBe("<p>a | b</p>\n<p>c | d</p>");
     expect(tagsIn(await body("a | b\n---|---|---"))).not.toContain("table");
