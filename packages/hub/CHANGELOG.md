@@ -50,8 +50,8 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   where the second used to end the first's. Deny is heard at once: an Allow of the same page that is still waiting
   gives nothing, and the page is spent. So does an Allow under way when the app's consent or a sign-in of it is taken back.
 - An Allow gives up on a vault that hasn't answered in full in 15 seconds, as if it couldn't be reached, and on making a
-  vault after 90; a grant the vault took after that is ended. Ending an app's grant (an Allow, `POST /oauth/revoke`) is
-  waited for 15 seconds, and goes on for up to two minutes.
+  vault after 90. The call itself goes on for up to two minutes, and a grant the vault took late is ended.
+  `POST /oauth/revoke` waits as long for the vault to end a grant; an Allow is answered without waiting for that.
 - Four nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
   `vault_owners.made_for_client`, `vault_owners.given_at`. Older releases ignore them.
 

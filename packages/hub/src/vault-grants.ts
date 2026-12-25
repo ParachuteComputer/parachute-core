@@ -47,9 +47,9 @@ export interface VaultGrantsDeps {
   knownIssuers?: readonly string[];
   /** Send a request to the vault through the hub's own vault proxy (its path is already the vault's). */
   forward?: (req: Request) => Promise<Response | undefined>;
-  /** Give a call up when the vault hasn't answered in full by then; absent: wait for it. */
+  /** Wait this long for the vault's whole answer (the call itself goes on for `CALL_WAITS` times that); absent: until it comes. */
   vaultAnswersMs?: number;
-  /** A call given up was answered after all, with this status. */
+  /** A call nobody waited for any more was answered after all, with this status. */
   late?: (status: number) => void;
   now?: () => Date;
 }
@@ -263,6 +263,9 @@ export async function within<T>(ms: number, work: Promise<T>): Promise<{ done: T
   }
 }
 
+/** Two minutes, for an Allow's 15 seconds. Not cut off sooner: a slow vault may still do it, and then we hear of it. */
+const CALL_WAITS = 8;
+
 /** The same for any of the vault's `/api/<path>`, as its admin. */
 export async function callVault(deps: VaultGrantsDeps, sub: string, vault: string, method: "GET" | "PUT" | "DELETE", path: string, body?: unknown): Promise<Response | null> {
   if (!deps.forward) return null;
@@ -271,7 +274,7 @@ export async function callVault(deps: VaultGrantsDeps, sub: string, vault: strin
     method,
     headers: { authorization: `Bearer ${await vaultAdminBearer(deps, sub, vault)}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    ...(deps.vaultAnswersMs ? { signal: AbortSignal.timeout(deps.vaultAnswersMs) } : {}),
+    ...(deps.vaultAnswersMs ? { signal: AbortSignal.timeout(deps.vaultAnswersMs * CALL_WAITS) } : {}),
   });
   try {
     if (!deps.vaultAnswersMs) return (await deps.forward(req)) ?? null;
@@ -282,11 +285,10 @@ export async function callVault(deps: VaultGrantsDeps, sub: string, vault: strin
       const read = await res.arrayBuffer(); // it has answered once all of it is here
       return new Response(read.byteLength > 0 ? read : null, { status, headers: res.headers });
     });
-    // our own clock: a call given up may not notice
     const got = await within(deps.vaultAnswersMs, whole);
-    if (got && !req.signal.aborted) return got.done;
+    if (got) return got.done;
     const late = () => status !== 0 && deps.late?.(status);
-    void whole.then(late, late); // the hub's proxy says 499 for a call given up
+    void whole.then(late, late);
     return null;
   } catch {
     return null;

@@ -1989,7 +1989,15 @@ function answers(db: Database, now: number) {
 const VAULT_MADE_MS = 90_000;
 
 /** Make the vault the person named for this app. A vault that is there already, this app's own too, is not a new one. */
-async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string): Promise<CardError | null> {
+async function makeVaultFor(
+  db: Database,
+  deps: OAuthDeps,
+  name: string,
+  userId: string,
+  clientId: string,
+  /** `stopped`: it isn't wanted any more. `made`: it is there, in time or after this gave up. */
+  press: { stopped: () => boolean; made: () => void },
+): Promise<CardError | null> {
   const create = deps.createVault;
   if (!create) return "vault_failed";
   if (!validateVaultName(name).ok) return "vault_name";
@@ -1997,14 +2005,17 @@ async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId:
     let gaveUp = false;
     // one that is made after all is noted too: the app's next page starts on it
     const work = inTurn(`vault ${name}`, async () => {
-      const made = gaveUp ? null : await create(name, userId);
-      if (made?.ok && made.created) recordVaultMadeFor(db, name, clientId);
+      const made = gaveUp || press.stopped() ? null : await create(name, userId);
+      if (made?.ok && made.created) {
+        recordVaultMadeFor(db, name, clientId);
+        press.made();
+      }
       return made;
     });
     const made = (await within(deps.vaultMadeMs ?? VAULT_MADE_MS, work))?.done;
     if (!made) {
       gaveUp = true;
-      console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} wasn't made in time`);
+      console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} wasn't made: stopped, or not in time`);
       return "vault_failed";
     }
     if (!made.ok) {
@@ -2644,13 +2655,8 @@ async function allowHeldToTypes(
     if (err instanceof GrantChangedError) return { error: "grant_failed" };
     throw err;
   }
-  await endAppGrants(db, deps, ended);
-  // stopped while those ended: nobody has the code yet
-  if (ask.stopped()) {
-    db.prepare("DELETE FROM auth_codes WHERE code = ?").run(code);
-    await endAppGrants(db, deps, [{ vault, id: filed.id }]);
-    return { error: "grant_failed" };
-  }
+  // not waited for: their tokens are dead at the hub, and nothing may come between this Allow and its answer
+  void endAppGrants(db, deps, ended);
   return { res: codeRedirect(params, code), code, scopes };
 }
 
@@ -3169,10 +3175,14 @@ async function handleConsentSubmit(
       // page comes back and nothing is.
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
       const name = String(form.get("new_vault") ?? "").trim();
-      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
-      if (problem) return cardAgain(problem);
+      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, {
+        stopped: () => stopped() !== undefined,
+        made: () => {
+          if (answer) Object.assign(answer, { made: name, reached: { all: false, named: new Set([name]) }, failed: "grant_failed" });
+        },
+      });
+      if (problem) return cardAgain(pending?.stopped ?? problem);
       madeNow = name;
-      if (answer) Object.assign(answer, { made: name, reached: { all: false, named: new Set([name]) } });
       // making it took a while: the app may have been unapproved meanwhile
       const gone = noLongerApproved();
       if (gone) return gone;

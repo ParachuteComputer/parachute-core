@@ -864,6 +864,10 @@ describe("Allow, while something else happens", () => {
   };
   const denied = (res: Response) => expect(back(res).searchParams.get("error")).toBe("access_denied");
   const later = (ms = 0) => Bun.sleep(ms);
+  const until = async (is: () => boolean) => {
+    for (let i = 0; i < 200 && !is(); i++) await later(25);
+    expect(is()).toBe(true);
+  };
 
   test("Deny on the same page stops an Allow that is still at the vault, or waiting its turn, and the page is spent", async () => {
     const id = app();
@@ -885,18 +889,46 @@ describe("Allow, while something else happens", () => {
     nothingKept(id);
   });
 
-  test("Deny while an Allow still ends what the app had before: its code never leaves", async () => {
+  test("an Allow is answered without waiting for what the app had before to end at the vault, which goes on", async () => {
     const id = app();
     await redeem(id, await allow(asks(id, TYPED), [["vault_pick", "work"], ["granted_type", "diary"]]));
-    const p = await page(id, TYPED, WORK);
     const vault = hold("DELETE");
-    const first = p.allow();
-    await vault.reached;
-    denied(await p.deny());
+    const res = await allow(asks(id, TYPED), WORK);
+    expect(res.status).toBe(302);
+    expect(grants.size).toBe(2);
     vault.go();
-    await saysAgain(await first, "page_used");
-    expect(db.prepare("SELECT count(*) AS n FROM auth_codes WHERE used_at IS NULL").get()).toEqual({ n: 0 });
-    expect(grants.size).toBe(0);
+    await until(() => grants.size === 1);
+    expect((await redeem(id, res)).status).toBe(200);
+  });
+
+  test("a new vault isn't made for an Allow that was stopped while it waited, for its turn or for the name", async () => {
+    const id = app();
+    await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+    const vault = hold("PUT");
+    const first = allow(asks(id, TYPED), [["vault_pick", "default"], ["granted_type", "task"]]);
+    await vault.reached;
+    const next = allow(asks(id), NEW("fresh"));
+    await later(10); // in the queue
+    revokeGrant(db, userId, id);
+    vault.go();
+    await saysAgain(await first, "grant_failed");
+    await saysAgain(await next, "grant_failed");
+
+    // another app is making a vault of that name, and that fails
+    let fail = () => {};
+    const made = create;
+    create = () => new Promise((_, no) => (fail = () => no(new Error("no"))));
+    const other = allow(asks(app("Other")), NEW("fresh"));
+    await later(10);
+    create = made;
+    const p = await page(app(), {}, NEW("fresh"));
+    const waiting = p.allow();
+    await later(10);
+    denied(await p.deny());
+    fail();
+    await saysAgain(await other, "vault_failed");
+    await saysAgain(await waiting, "page_used");
+    expect(created).toEqual([]);
   });
 
   test("Deny while the new vault is being made: nothing is granted, and the page names the vault", async () => {
@@ -1021,6 +1053,7 @@ describe("Allow, while something else happens", () => {
       putStatus = 201;
       expect((await allow(asks(id, TYPED), WORK)).status).toBe(302);
       await saysAgain(await wide.allow(), "page_used");
+      await until(() => grants.size === 1); // the wider one ends just after
       expect([...grants.values()].map((g) => Object.keys(g.types))).toEqual([["task"]]);
       grants.clear();
     }
@@ -1035,10 +1068,6 @@ describe("Allow, while something else happens", () => {
 
   test("a vault, or the making of one, that never answers and can't be stopped: the Allow is given up all the same", async () => {
     const forward = deps.forward!;
-    const until = async (is: () => boolean) => {
-      for (let i = 0; i < 200 && !is(); i++) await later(25);
-      expect(is()).toBe(true);
-    };
     deps.vaultAnswersMs = 500;
     deps.vaultMadeMs = 500;
     const id = app();
@@ -1048,7 +1077,7 @@ describe("Allow, while something else happens", () => {
       const res = await forward(req);
       expect(grants.size).toBe(1);
       r(res);
-    }))) : forward(req));
+    })) : forward(req));
     await saysAgain(await allow(asks(id, TYPED), WORK), "grant_failed");
     // it took the grant after all: ended again, for nobody holds it
     await answers();
@@ -1065,7 +1094,8 @@ describe("Allow, while something else happens", () => {
     const made = create;
     let finish = () => {};
     create = (name) => new Promise((r) => (finish = () => r(made(name))));
-    await saysAgain(await allow(asks(id), NEW("fresh")), "vault_failed");
+    const late = await page(id, {}, NEW("fresh"));
+    await saysAgain(await late.allow(), "vault_failed");
     // one waiting for that name isn't made once its own Allow was given up
     let asked = 0;
     const slow = create;
@@ -1076,7 +1106,8 @@ describe("Allow, while something else happens", () => {
     await later(50);
     expect(asked).toBe(0);
     nothingKept(id);
-    // made after all: the app's next page starts on it
+    // made after all: its page names it now, and the app's next one starts on it
+    expect(await saysAgain(await late.allow(), "grant_failed")).toContain("The vault <code>fresh</code> was made for this app");
     expect(created).toEqual(["fresh"]);
     expect(vaultsMadeFor(db, userId, id)).toEqual([{ name: "fresh", given: false }]);
     expect((await allow(asks(id), [["vault_pick", "work"]])).status).toBe(302);

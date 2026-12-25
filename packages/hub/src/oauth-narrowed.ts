@@ -22,7 +22,7 @@ import type { AuthCode } from "./auth-codes.ts";
 import { redirectHome } from "./clients.ts";
 import { revokeFamily } from "./jwt-sign.ts";
 import { scopedBuiltinProblem } from "./permissions-claim.ts";
-import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, type VaultGrantsDeps, callVault, callVaultGrants, endFiledGrant, within } from "./vault-grants.ts";
+import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, type VaultGrantsDeps, callVault, callVaultGrants, endFiledGrant } from "./vault-grants.ts";
 
 /** A type an app may be held to: printable ASCII with no space, not `*` (vault core grants.ts holds the same rule). */
 const TYPE_NAME_RE = /^[!-~]{1,128}$/;
@@ -72,8 +72,6 @@ export interface NarrowedDeps {
 }
 /** An Allow waits for the vault, and the app's next Allow waits for that one. Well under the minute a code lasts. */
 const VAULT_ANSWERS_MS = 15_000;
-/** The ending of a grant goes on after the wait for it, this many times as long: two minutes. */
-const ENDING_WAITS = 8;
 const vaultDeps = (db: Database, deps: NarrowedDeps): VaultGrantsDeps => ({ db, issuer: deps.issuer, vaultAnswersMs: deps.vaultAnswersMs ?? VAULT_ANSWERS_MS, ...(deps.forward ? { forward: deps.forward } : {}) });
 
 /** The stored `permissions` as the claim to sign, whole and unread; null when it isn't an object (nothing is minted). */
@@ -109,7 +107,7 @@ export async function fileAppGrant(
   const id = newGrantId(ask.clientName);
   const verbs = ask.scopes.includes(`vault:${ask.vault}:write`) ? [...GRANT_VERBS_WRITE] : [...GRANT_VERBS_READ];
   // a vault name just freed by a rename is still reserved, and signing for it throws
-  // given up, and taken after all: nobody holds it
+  // no answer in time, and taken after all: nobody holds it
   const late = (status: number) => void ((status === 200 || status === 201) && endAppGrants(db, deps, [{ vault: ask.vault, id }]));
   const filed = await callVaultGrants({ ...vaultDeps(db, deps), late }, FILED_BY, ask.vault, "PUT", id, {
     grantee: `key:${id}`,
@@ -182,14 +180,10 @@ export interface AppGrant {
 }
 /** End grants at their vaults. Their tokens are already dead at the hub, so a vault that can't be reached is only logged. */
 export async function endAppGrants(db: Database, deps: NarrowedDeps, grants: readonly AppGrant[]): Promise<void> {
-  if (grants.length === 0) return;
-  // at once, and waited for one time; a slow vault still gets the calls, so no grant is left there for that
-  const wait = deps.vaultAnswersMs ?? VAULT_ANSWERS_MS;
-  const to = { ...vaultDeps(db, deps), vaultAnswersMs: wait * ENDING_WAITS };
-  const ended = Promise.all(
-    grants.map((g) => endFiledGrant(to, FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
+  // at once: a vault that doesn't answer is waited for one time, not once for each
+  await Promise.all(
+    grants.map((g) => endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
   );
-  await within(wait, ended);
 }
 
 const list = (scopes: string): string[] => scopes.split(" ").filter(Boolean);
