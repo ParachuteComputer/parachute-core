@@ -143,7 +143,7 @@ experiences, two vocabularies.
 
 ## 3. One scoping model: types and folders
 
-### 3.1 The rule **[lean, decision 1]**
+### 3.1 The rule **[decision 1, confirmed by Aaron 2026-12-25]**
 
 > **A row matches a record when its type matches and, if the row names a folder, the record's path is inside it.
 > A record is in the grant when any row matches it and it carries no denied tag.**
