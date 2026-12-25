@@ -22,8 +22,11 @@ export type GrantState = "in_force" | "expired" | "revoked";
 
 /** A grant's id: the door gives it (a key's name), 1 to 80 of `[A-Za-z0-9._-]`, never reused. */
 export const GRANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
-/** A type a grant may name: printable ASCII with no space, not `*` (every record is a later slice). */
-const TYPE_NAME_RE = /^[!-~]{1,128}$/;
+/**
+ * A type a grant may name: printable ASCII with no space, not `*` (every record is a later slice), and not `__proto__`,
+ * the one name a plain object loses when it is set as a key.
+ */
+const TYPE_NAME_RE = /^(?!__proto__$)[!-~]{1,128}$/;
 /** At most this many types on one grant (spec §2.1: 1 to 64 rows). */
 export const GRANT_MAX_TYPES = 64;
 
@@ -143,13 +146,20 @@ function rowPaths(r: Row): string[] | null {
   return paths as string[];
 }
 
-/** `paths` given: a row for the list or to end, whose folders may be unreadable here (a later version's). */
-const fromRow = (r: Row, paths: string[] | null = rowPaths(r)): DoorGrant => ({
+/** A row's types. None, or what isn't types, throws: further on an empty list of types reads as the whole vault. */
+function rowTypes(r: Row): DoorGrant["types"] {
+  const types = JSON.parse(r.types) as unknown;
+  if (!types || typeof types !== "object" || Array.isArray(types) || Object.keys(types).length === 0) throw new Error(`grant ${r.id}: its types can't be read`);
+  return types as DoorGrant["types"];
+}
+
+/** `types` and `paths` given: a row for the list or to end, which may be unreadable here (a later version's). */
+const fromRow = (r: Row, types: DoorGrant["types"] = rowTypes(r), paths: string[] | null = rowPaths(r)): DoorGrant => ({
   id: r.id,
   origin: r.origin,
   grantee: r.grantee,
   by: r.by_kind,
-  types: JSON.parse(r.types),
+  types,
   paths,
   deny: JSON.parse(r.deny),
   expires_at: r.expires_at,
@@ -157,13 +167,16 @@ const fromRow = (r: Row, paths: string[] | null = rowPaths(r)): DoorGrant => ({
   created_at: r.created_at,
 });
 
-/** A row to show or to end, never to serve: folders this engine can't read are none at all, so the row says it reaches nothing. */
+/** A row to show or to end, never to serve: types or folders this engine can't read are none at all, so the row says it reaches nothing. */
 const shown = (r: Row): DoorGrant => {
-  try {
-    return fromRow(r);
-  } catch {
-    return fromRow(r, []);
-  }
+  const or = <T>(read: () => T, none: T): T => {
+    try {
+      return read();
+    } catch {
+      return none;
+    }
+  };
+  return fromRow(r, or(() => rowTypes(r), {}), or(() => rowPaths(r), []));
 };
 
 /** One grant by id, to show or to end: also one `getGrant` can't read. */
@@ -198,8 +211,7 @@ export function grantState(g: DoorGrant, now: Date = new Date()): GrantState {
  */
 export function fileDoorGrant(db: Database, id: string, g: DoorGrantInput, now: Date = new Date()): "filed" | "same" | "taken" {
   ensureGrantsTable(db);
-  const types: Record<string, GrantVerb[]> = {};
-  for (const name of Object.keys(g.types).sort()) types[name] = GRANT_VERBS.filter((v) => g.types[name]!.includes(v));
+  const types = Object.fromEntries(Object.keys(g.types).sort().map((name) => [name, GRANT_VERBS.filter((v) => g.types[name]!.includes(v))]));
   const was = showGrant(db, id);
   if (was) {
     const same = was.grantee === g.grantee && JSON.stringify(was.types) === JSON.stringify(types) && JSON.stringify(was.paths) === JSON.stringify(g.paths ?? null) && was.expires_at === g.expires_at;

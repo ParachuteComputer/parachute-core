@@ -28,6 +28,22 @@ describe("a door grant", () => {
     expect(listGrants(db)[0]!.revoked_at).toBe(now.toISOString());
   });
 
+  it("with no types is never served: an empty list of types reads as no limit further on", () => {
+    fileDoorGrant(db, "claude", { ...recipes, paths: ["Todo/"] }, now);
+    for (const bad of ["{}", "[]", "null", '"recipe"']) {
+      db.prepare("UPDATE grants SET types = ? WHERE id = 'claude'").run(bad);
+      expect(() => getGrant(db, "claude"), bad).toThrow("can't be read");
+      expect(listGrants(db).map((g) => [g.id, g.types]), bad).toEqual([["claude", {}]]);
+    }
+    expect(endGrant(db, "claude", now)?.revoked_at).toBe(now.toISOString());
+  });
+
+  it("keeps every type it was given, whatever a plain object makes of the name", () => {
+    const types = { ["__proto__"]: ["read"], constructor: ["read"], toString: ["read"] } as Record<string, string[]>;
+    fileDoorGrant(db, "claude", { ...recipes, types }, now);
+    expect(grantReach(getGrant(db, "claude")!).types.sort()).toEqual(["__proto__", "constructor", "toString"]);
+  });
+
   it("is in force when filed, ends by revoke for good, and by its date", () => {
     expect(fileDoorGrant(db, "claude", recipes, now)).toBe("filed");
     expect(grantState(getGrant(db, "claude")!, now)).toBe("in_force");
@@ -109,6 +125,7 @@ describe("what a vault refuses to file", () => {
     expect(problem("claude", { ...recipes, types: { recipe: ["read"], journal: ["read", "create", "update", "delete"] } })).toContain("same verbs");
     expect(problem("claude", { ...recipes, types: { "*": ["read"] } })).toContain("can't be granted");
     expect(problem("claude", { ...recipes, types: {} })).toContain("types");
+    expect(problem("claude", { ...recipes, types: { ["__proto__"]: ["read"] }, paths: ["Todo/"] })).toContain("can't be granted");
   });
   it("refuses a date past, or more than 366 days out, and a bad id", () => {
     expect(problem("claude", { ...recipes, expires_at: later(-1) })).toContain("future");

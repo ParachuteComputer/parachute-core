@@ -91,7 +91,7 @@ describe("a key for some types in some folders", () => {
     const w = await theWorld();
     const many = Array.from({ length: 17 }, (_, i) => `f${i}/`);
     const bad: [string, unknown][] = [
-      ["none", []], ["not a list", w.F], ["not text", [1]], ["too many", many], ["twice", ["a/", "a/"]], ["twice, in other letters", ["Ab/", "aB/"]],
+      ["none", []], ["not a list", w.F], ["not text", [1]], ["too many", many], ["twice", ["a/", "a/"]], ["twice, in other letters", ["Ab/", "aB/"]], ["one inside another", ["a/", "a/b/"]], ["one inside another, in other letters, inner first", ["A/b/c/", "a/"]],
       ["no slash at the end", ["Todo"]], ["only a slash", ["/"]], ["from the root", ["/Todo/"]], ["an empty part", ["a//b/"]], ["up", ["../a/"]], ["up inside", ["a/../b/"]], ["here", ["./"]],
       ["a backslash", ["a\\b/"]], ["a percent", ["a%2Fb/"]], ["other letters", ["Tâches/"]], ["a line break", ["a\nb/"]], ["a space at a part's edge", ["a/ b/"]], ["too long", [`${"x".repeat(300)}/`]],
       ["hidden", [".git/"]], ["hidden inside", ["a/.b/"]], ["Parachute's", ["Parachute/"]], ["Parachute's, any case", ["parachute/Approvals/"]], ["settings", ["Parachute/Settings/x/"]], ["applets", ["Applets/"]], ["components", ["components/x/"]],
@@ -104,6 +104,12 @@ describe("a key for some types in some folders", () => {
       expect(v.status, `the vault, ${what}: ${JSON.stringify(v.body).slice(0, 120)}`).toBe(400);
       expect((await rest("admin").get(`/grants/${enc(name)}`)).status, what).toBe(404);
     }
+    // a type a plain object would lose: read back with no types, the grant would hold its key to nothing it says
+    const name = `bad-${runId("k")}`;
+    const lost = { ["__proto__"]: ["read"] };
+    expect((await account("POST", "/account/keys", { name, vault: door().vault, can: "read", types: ["__proto__"], paths: [w.F] })).status).toBe(400);
+    expect((await rest("admin").put(`/grants/${enc(name)}`, { grantee: `key:${name}`, types: lost, paths: [w.F], expires_at: new Date(Date.now() + 3_600_000).toISOString() })).status).toBe(400);
+    expect((await rest("admin").get(`/grants/${enc(name)}`)).status).toBe(404);
     for (const body of [{ can: "read", paths: [w.F] }, { can: "export", paths: [w.F] }]) {
       expect((await account("POST", "/account/keys", { name: `bad-${runId("k")}`, vault: door().vault, ...body })).status, "folders with no types").toBe(400);
     }
@@ -269,6 +275,8 @@ describe.skipIf(lacks("oauth-approval"))("an app that asks for some types in som
       ["up", { types: w.T, paths: "../x/" }],
       ["Parachute's own", { types: w.T, paths: "Parachute/" }],
       ["the same twice", { types: w.T, paths: `${w.F} ${w.F}` }],
+      ["one inside another", { types: w.T, paths: `${w.F} ${w.F}2026/` }],
+      ["a type no grant can hold", { types: "__proto__", paths: w.F }],
       ["no types", { paths: w.F }],
     ] as const) {
       const r = await page({ clientId, ...ask });

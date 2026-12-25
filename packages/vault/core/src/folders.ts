@@ -19,15 +19,18 @@ const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCa
 /** Why this can't be a grant's folders, in words; null when it can. The applet manifest's own rules, and plain ASCII. */
 export function foldersProblem(raw: unknown): string | null {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_FOLDERS) return `1 to ${MAX_FOLDERS} folders; leave it out for anywhere in the vault`;
-  const seen = new Set<string>();
+  const seen: string[] = [];
   for (const f of raw) {
     if (!isFolder(f) || !/^[ -~]+$/.test(f) || /(^|\/) | \//.test(f)) {
       return `${JSON.stringify(f)?.slice(0, 80)} isn't a folder that can be granted: a path like "Todo/" that ends in "/", in plain letters, with no empty, "." or ".." part, no "\\" or "%", and no space at the start or end of a part`;
     }
     if (accessPathIssue(f)) return `"${f}" can't be granted: hidden folders, and Parachute/, Applets/ and Components/, are the owner's`;
-    if (seen.has(asciiLower(f))) return `"${f}" is there twice`;
-    seen.add(asciiLower(f));
+    if (seen.includes(asciiLower(f))) return `"${f}" is there twice`;
+    seen.push(asciiLower(f));
   }
+  // a folder holds the folders inside it, so leaving the inner one out of the list would take nothing away
+  const inner = seen.findIndex((f) => seen.some((o) => o !== f && f.startsWith(o)));
+  if (inner !== -1) return `"${raw[inner]}" is inside another of these folders, which holds it already; name one of the two`;
   return null;
 }
 

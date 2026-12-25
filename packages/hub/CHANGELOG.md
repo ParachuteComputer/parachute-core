@@ -12,6 +12,11 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside
   `types`. The consent page says the folder, or shows several with a tick each; at least one must stay. The grant filed at the vault holds
   them and the token carries `permissions.needs: ["paths"]`. Lists of keys and of who reaches a vault show `paths`.
+  No folder of one ask may be inside another. Picking types for an app held to folders before keeps them, by name, unless the
+  person ticks "Anywhere in this vault instead".
+- The consent page leads with what each scope lets the app do, in words, and names the vault. The scopes themselves are
+  under "Technical details".
+- A type named `__proto__` can't be granted.
 - hub.db gains two nullable columns, `keys.paths` and `auth_codes.grant_paths`; 0.9.1 ignores them.
 
 ### Security (every new Nostr key link asks for more than a browser session)

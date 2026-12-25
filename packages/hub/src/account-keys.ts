@@ -52,6 +52,7 @@ import {
   signAccessToken,
 } from "./jwt-sign.ts";
 import { KEY_NAME_RE, onBehalfNameProblem } from "./keys.ts";
+import { TYPE_NAME_RE } from "./oauth-narrowed.ts";
 import { getUserById } from "./users.ts";
 import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, callVaultGrants, endFiledGrant, grantPermissions, ownerOrVaultAdmin } from "./vault-grants.ts";
 import { VAULT_NAME_CHARSET_RE } from "./vault-name.ts";
@@ -68,8 +69,6 @@ export const APP_KEY_MIN_TTL_SECONDS = 60;
 const LEVELS = { read: ["read"], write: ["read", "write"], export: ["export"] } as const;
 type Can = keyof typeof LEVELS;
 const BODY_FIELDS = new Set(["name", "vault", "can", "vaults", "expires_in", "on_behalf_of", "types", "paths", "kind"]);
-/** A type a key may be limited to: printable ASCII with no space, not `*` (vault core grants.ts holds the same rule). */
-const TYPE_NAME_RE = /^[!-~]{1,128}$/;
 const MAX_TYPES = 64;
 /** A multi-vault key covers at most this many vaults (the 10-vault power user, with room). */
 export const APP_KEY_MAX_VAULTS = 50;

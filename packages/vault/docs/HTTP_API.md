@@ -219,7 +219,7 @@ one (docs/SPEC-1.0-grants.md, "Settled by the first slice").
 **Held to folders too.** With `paths: ["Todo/", "Work/Todo/"]` beside `types`, the key reaches only records of those
 types that are in one of those folders. Everything above holds for both together: a record of the type in another
 folder, or with no path, is as absent as one of another type. A folder ends in `/`, is printable ASCII and at most
-300 characters; 1 to 16 of them; not a hidden folder, `Parachute/`, `Applets/` or `Components/`. ASCII case doesn't count.
+300 characters; 1 to 16 of them, none inside another; not a hidden folder, `Parachute/`, `Applets/` or `Components/`. ASCII case doesn't count.
 
 - **A create or a move outside the folders** answers `403` `{"error_type": "not_granted", "error", "path", "folders",
   "hint"}`, the same whether or not something is there. A `409 path_conflict` is only ever about a path in the key's folders.

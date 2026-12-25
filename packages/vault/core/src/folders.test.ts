@@ -11,11 +11,11 @@ import type { Note } from "./types.ts";
 
 describe("what can be granted", () => {
   test("folders that can", () => {
-    for (const ok of [["Todo/"], ["Todo/2026/", "Work Notes/"], ["Todo/", "Todo/2026/"], ["_x/"], Array.from({ length: MAX_FOLDERS }, (_, i) => `f${i}/`)]) expect(foldersProblem(ok), JSON.stringify(ok)).toBeNull();
+    for (const ok of [["Todo/"], ["Todo/2026/", "Work Notes/"], ["Todo/", "Todo-2026/"], ["_x/"], Array.from({ length: MAX_FOLDERS }, (_, i) => `f${i}/`)]) expect(foldersProblem(ok), JSON.stringify(ok)).toBeNull();
   });
   test("anything else is refused, in words", () => {
     const bad: unknown[] = [undefined, null, "Todo/", {}, [], [1], [null], [""], ["/"], ["Todo"], ["/Todo/"], ["Todo//x/"], ["./"], ["../"], ["Todo/../"], ["Todo/./"], ["To\\do/"], ["100%/"], ["Todo/\n"], ["Tödo/"], [" Todo/"], ["Todo /"], ["Todo/ x/"],
-      [".hidden/"], ["Todo/.x/"], ["Parachute/"], ["parachute/x/"], ["Applets/"], ["Components/"], ["Todo/", "todo/"], [`${"x".repeat(300)}/`], Array.from({ length: MAX_FOLDERS + 1 }, (_, i) => `f${i}/`)];
+      [".hidden/"], ["Todo/.x/"], ["Parachute/"], ["parachute/x/"], ["Applets/"], ["Components/"], ["Todo/", "todo/"], ["Todo/", "Todo/2026/"], ["todo/2026/may/", "x/", "Todo/"], [`${"x".repeat(300)}/`], Array.from({ length: MAX_FOLDERS + 1 }, (_, i) => `f${i}/`)];
     for (const b of bad) expect(foldersProblem(b), JSON.stringify(b)).toBeString();
   });
 });

@@ -8,7 +8,7 @@ const many = (n: number) => Array.from({ length: n }, (_, i) => `f${i}/`);
 const ASKS: unknown[] = [
   ["Todo/"], ["Todo/", "Work Notes/2026/"], ["a/b/c/"], ["_x/"], ["Parachute-notes/"], [`${"x".repeat(299)}/`], many(MAX_FOLDERS),
   undefined, null, "Todo/", {}, [], [1], [null], [""], ["/"], ["Todo"], ["/Todo/"], ["Todo//x/"], ["./"], ["../"], ["Todo/../"], ["Todo/./x/"], ["To\\do/"], ["100%/"], ["Todo/\n"], ["To\tdo/"], ["Tödo/"], [" Todo/"], ["Todo /"], ["Todo/ x/"], [" /"],
-  [".hidden/"], ["Todo/.x/"], ["Parachute/"], ["parachute/Keys/"], ["PARACHUTE/x/"], ["Applets/"], ["Components/x/"], ["Todo/", "todo/"], [`${"x".repeat(300)}/`], many(MAX_FOLDERS + 1),
+  [".hidden/"], ["Todo/.x/"], ["Parachute/"], ["parachute/Keys/"], ["PARACHUTE/x/"], ["Applets/"], ["Components/x/"], ["Todo/", "todo/"], ["Todo/", "Todo/2026/"], ["todo/2026/may/", "x/", "Todo/"], ["Todo/", "Todo-2026/"], [`${"x".repeat(300)}/`], many(MAX_FOLDERS + 1),
 ];
 
 describe("folders a grant can hold", () => {
@@ -20,7 +20,7 @@ describe("folders a grant can hold", () => {
       expect(foldersProblem(ask), JSON.stringify(ask)).toBe(vault.foldersProblem(ask));
       if (foldersProblem(ask) === null) held++;
     }
-    expect(held).toBe(7);
+    expect(held).toBe(8);
   });
 
   test("a folder is within another by its whole name, in either case", () => {

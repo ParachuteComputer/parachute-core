@@ -26,8 +26,8 @@ import { revokeFamily } from "./jwt-sign.ts";
 import { scopedBuiltinProblem } from "./permissions-claim.ts";
 import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, type VaultGrantsDeps, callVault, callVaultGrants, endFiledGrant } from "./vault-grants.ts";
 
-/** A type an app may be held to: printable ASCII with no space, not `*` (vault core grants.ts holds the same rule). */
-const TYPE_NAME_RE = /^[!-~]{1,128}$/;
+/** A type an app may be held to: printable ASCII with no space, not `*` or `__proto__` (vault core grants.ts holds the same rule). */
+export const TYPE_NAME_RE = /^(?!__proto__$)[!-~]{1,128}$/;
 export const MAX_TYPES = 64;
 /** A narrowed app is asked again after a year (the vault holds a grant 366 days at most). */
 const GRANT_MS = 365 * 86_400_000;
