@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { Database } from "bun:sqlite";
 import { fileDoorGrant, endGrant } from "../core/src/grants.ts";
 
 const testDir = join(
@@ -40,6 +41,7 @@ const { route } = await import("./routing.ts");
 const { writeVaultConfig } = await import("./config.ts");
 const { clearVaultStoreCache, getVaultStore } = await import("./vault-store.ts");
 const { resetJwksCache, resetRevocationCache } = await import("./hub-jwt.ts");
+const { liveGrantHolders } = await import("./tag-change-guard.ts");
 const { generateScopedMcpTools } = await import("./mcp-tools.ts");
 import type { AuthResult } from "./auth.ts";
 
@@ -209,6 +211,18 @@ describe("G1 (residual): /view/ refuses credentials that lack vault read scope",
 // ---------------------------------------------------------------------------
 describe("G6 (residual): tag/type change guard protects live DoorGrant rows", () => {
   const V = "grantsg6";
+
+  test("a live grant whose types can't be read is said to be unreadable, not to hold nothing", () => {
+    const db = new Database(":memory:");
+    fileDoorGrant(db, "g1", { grantee: "key:ai", types: { recipe: ["read"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+    expect(liveGrantHolders(db)).toEqual([{ name: "ai", tags: ["recipe"] }]);
+    for (const bad of ["null", "{", "{}"]) {
+      db.prepare("UPDATE grants SET types = ?").run(bad);
+      expect(liveGrantHolders(db), bad).toHaveProperty("unreadable");
+    }
+    endGrant(db, "g1");
+    expect(liveGrantHolders(db)).toEqual([]);
+  });
 
   test("REST & MCP refuse rename, merge, delete, and reparent of a granted type without force", async () => {
     createVault(V);

@@ -151,6 +151,14 @@ describe("renderConsent", () => {
       expect(details).toContain("vault:work:read");
     });
 
+    test("it says to untick only where something is ticked, and a level the person can't give is in the same words", () => {
+      expect(words(held({ pickIn: { vault: "work", unnamable: 0 } }))).not.toContain("Untick anything");
+      expect(words(renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:admin"] }))).not.toContain("Untick anything");
+      const html = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:read", "vault:work:write"], ungrantableScopes: { "vault:work:write": "You can only read." }, types: { names: ["task"], until: new Date() } });
+      expect(words(html)).not.toContain("whole vault");
+      expect(words(html)).toContain("Read, create, change and delete your task records. Unavailable You can only read.");
+    });
+
     test("the folder is named beside its limit, on the page an app asks with and the one a person picks on", () => {
       for (const pickIn of [undefined, { vault: "work", unnamable: 0 }]) expect(words(held({ paths: ["Todo/"], ...(pickIn ? { pickIn } : {}) }))).toContain("in Todo/ and the folders inside");
     });

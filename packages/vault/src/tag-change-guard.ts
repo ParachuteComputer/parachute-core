@@ -63,8 +63,10 @@ export function liveGrantHolders(db: Database, now: Date = new Date()): TagHolde
     for (const g of listGrants(db)) {
       if (grantState(g, now) !== "in_force") continue;
       const tags = grantReach(g).types;
+      // a grant in force always has types: none means its row can't be read here (core grants.ts `shown`)
+      if (tags.length === 0) throw new Error(`grant ${g.id}: its types can't be read`);
       // Named by its grantee key (`key:<name>`), as hub keys are named, never by the grant id.
-      if (tags.length > 0) out.push({ name: g.grantee.replace(/^key:/, ""), tags });
+      out.push({ name: g.grantee.replace(/^key:/, ""), tags });
     }
     return out;
   } catch (err) {

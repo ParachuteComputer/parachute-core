@@ -44,6 +44,7 @@ const {
   stopAttachmentTicketSweep,
 } = await import("./attachment-tickets.ts");
 const { generateTicketId } = await import("../core/src/attachment/tickets.ts");
+const { fileDoorGrant } = await import("../core/src/grants.ts");
 import type { AttachmentTicket } from "../core/src/attachment/tickets.ts";
 const { attachmentsInstructionBlock } = await import("../core/src/vault-projection.ts");
 
@@ -216,6 +217,21 @@ describe("attachment tickets — upload lifecycle", () => {
     const res = await routeReq(new Request(`http://localhost:1940/vault/${vaultName}/tickets/${id}`, { method: "PUT", body: new Uint8Array([1]) }));
     expect(res.status).toBe(413);
     expect(((await res.json()) as any).limit).toBe(0);
+  });
+
+  test("a ticket whose grant can't be read any more is an unknown ticket", async () => {
+    const vaultName = freshVault("tickets-grant");
+    const store = getVaultStore(vaultName);
+    const note = await store.createNote("# T\n", { path: "t", tags: ["task"] });
+    fileDoorGrant(store.db, "g1", { grantee: "key:g1", types: { task: ["read", "create", "update", "delete"] }, expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+    const spend = async () => {
+      const id = generateTicketId();
+      await getSharedAttachmentTicketProvider().put({ id, kind: "upload", vaultName, createdAt: Date.now(), expiresAt: Date.now() + 60_000, noteId: note.id, filename: "x.bin", mimeType: "application/octet-stream", sizeBytes: 1, scopedTags: ["task"], grant: "g1" });
+      return (await routeReq(new Request(`http://localhost:1940/vault/${vaultName}/tickets/${id}`, { method: "PUT", body: new Uint8Array([1]) }))).status;
+    };
+    expect(await spend()).toBeLessThan(300);
+    store.db.exec("UPDATE grants SET types = '{}'");
+    expect(await spend()).toBe(404);
   });
 
   test("a mismatched Content-Length header alone is rejected 413 before the body is even read", async () => {

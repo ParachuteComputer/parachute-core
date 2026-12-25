@@ -523,7 +523,7 @@ export function renderConsent(props: ConsentViewProps): string {
             const displayed = displayedScopes[i] ?? wire;
             const ungrantableReason = reasonForUngrantable(displayed);
             if (ungrantableReason !== undefined) {
-              return renderUngrantableScopeRow(displayed, ungrantableReason);
+              return renderUngrantableScopeRow(displayed, ungrantableReason, types);
             }
             return levelsDecide(wire)
               ? `${renderScopeRow(wire, displayed, false, { types })}<input type="hidden" name="granted_scope" value="${escapeHtml(wire)}" />`
@@ -680,7 +680,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below: Approve here to try again with it.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
-          ${grantableIndices.length > 0 && !vaultLevels ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
+          ${grantableIndices.length > 0 && !vaultLevels && !drawnUnticked && !types?.pickIn ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
           <ul class="scope-list">${scopeRows}</ul>
           ${readsVault ? `<p class="scope-vendor-note">What this app reads from your vault goes to the company that runs it.</p>` : ""}
         </section>
@@ -1386,10 +1386,20 @@ function reachLine(displayScope: string): string {
 }
 
 /**
+ * What a scope lets the app do, as HTML. An app held to types reads and changes those, never "the whole vault" the scope
+ * alone says. One it asked for by name is named; it can't be unticked without the whole ask.
+ */
+function scopeWords(explanation: ScopeExplanation, types?: ConsentViewProps["types"]): string {
+  if (!types) return escapeHtml(explanation.label);
+  const only = !types.pickIn && types.names.length === 1 ? types.names[0]! : null;
+  return `${explanation.level === "write" ? "Read, create, change and delete" : "Read"} ${only !== null ? `your <code>${escapeHtml(only)}</code> records.` : "records of the types below."}`;
+}
+
+/**
  * Render a requested scope that the signed-in user's role cannot grant (NEW-5).
  * No checkbox is emitted so it can never appear pre-checked or be posted as granted.
  */
-function renderUngrantableScopeRow(displayScope: string, reason: string): string {
+function renderUngrantableScopeRow(displayScope: string, reason: string, types?: ConsentViewProps["types"]): string {
   const tbdMatch = displayScope.match(/^vault:<TBD>:(read|write|admin)$/);
   const lookup = tbdMatch ? `vault:${tbdMatch[1]}` : displayScope;
   const explanation = explainScope(lookup);
@@ -1397,7 +1407,7 @@ function renderUngrantableScopeRow(displayScope: string, reason: string): string
       <div class="scope-choice scope-read-only">
         <span class="scope-choice-body">
           <span class="scope-head">
-            ${explanation ? `<span class="scope-plain">${escapeHtml(explanation.label)}</span>` : `<code class="scope-name">${escapeHtml(displayScope)}</code>`}
+            ${explanation ? `<span class="scope-plain">${scopeWords(explanation, types)}</span>` : `<code class="scope-name">${escapeHtml(displayScope)}</code>`}
             <span class="badge badge-unavailable">Unavailable</span>
           </span>
           <span class="scope-unavailable-reason">${escapeHtml(reason)}</span>
@@ -1455,12 +1465,7 @@ function renderScopeRow(
       ${name}
     </li>`;
   }
-  // An app held to types reads and changes those, never "the whole vault" the scope alone says.
-  // One it asked for by name is named here; it can't be unticked without the whole ask.
-  const only = types && !types.pickIn && types.names.length === 1 ? types.names[0]! : null;
-  const label = !types
-    ? escapeHtml(explanation.label)
-    : `${explanation.level === "write" ? "Read, create, change and delete" : "Read"} ${only !== null ? `your <code>${escapeHtml(only)}</code> records.` : "records of the types below."}`;
+  const label = scopeWords(explanation, types);
   const risk = riskForExplanation(explanation);
   // Two classes: `scope-<level>` keeps every existing style working, and
   // `risk-<tier>` carries the colour. They're separate because a scope's verb
@@ -1964,13 +1969,13 @@ const STYLES = `
     border-color: ${PALETTE.caution};
     background: ${PALETTE.cautionSoft};
   }
-  .scope-admin .scope-name { color: ${PALETTE.caution}; }
+  .scope-admin .scope-name, .scope-admin .scope-plain { color: ${PALETTE.caution}; }
 
   .risk-elevated {
     border-color: ${PALETTE.caution};
     background: ${PALETTE.cautionSoft};
   }
-  .risk-elevated .scope-name { color: ${PALETTE.caution}; }
+  .risk-elevated .scope-name, .risk-elevated .scope-plain { color: ${PALETTE.caution}; }
 
   /* Account-wide: red, a heavier border, and a spelled-out consequence. */
   .risk-high {
@@ -1978,7 +1983,7 @@ const STYLES = `
     border-left-width: 4px;
     background: ${PALETTE.dangerSoft};
   }
-  .risk-high .scope-name { color: ${PALETTE.danger}; }
+  .risk-high .scope-name, .risk-high .scope-plain { color: ${PALETTE.danger}; }
   .scope-choice {
     display: flex;
     gap: 0.6rem;
@@ -2056,7 +2061,7 @@ const STYLES = `
     cursor: pointer;
   }
   .extra-scope-label input { margin-top: 0.3rem; flex: none; }
-  .extra-scope-body { display: block; }
+  .extra-scope-body { display: block; flex: 1; min-width: 0; }
 
   .scope-risk-note {
     display: block;
@@ -2368,8 +2373,8 @@ const STYLES = `
     .scope-unavailable { background: #2b2721; border-color: #857f75; }
     .scope-unavailable-reason { color: #f0ece4; }
     .scope-name, .scope-title, .scope-plain, .approve-meta-value-plain { color: #f0ece4; }
-    .scope-admin .scope-name, .risk-elevated .scope-name, .scope-risk-admin { color: #e6b85c; }
-    .risk-high .scope-name, .scope-risk-note, .error-title, .error-banner, .stale-assignment-banner { color: #f09080; }
+    .scope-admin .scope-name, .scope-admin .scope-plain, .risk-elevated .scope-name, .risk-elevated .scope-plain, .scope-risk-admin { color: #e6b85c; }
+    .risk-high .scope-name, .risk-high .scope-plain, .scope-risk-note, .error-title, .error-banner, .stale-assignment-banner { color: #f09080; }
     .role-cap-banner { background: #1f1c18; border-color: #857f75; color: #f0ece4; }
     .technical-details-list code, .approve-meta-value, .approve-redirect-list li code,
     .approve-share-link, .picker-help code, .scope-wildcard-note code { background: #1f1c18; color: #f0ece4; border-color: #4a453c; }

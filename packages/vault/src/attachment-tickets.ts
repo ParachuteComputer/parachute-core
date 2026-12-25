@@ -184,7 +184,12 @@ async function ticketNoteInScope(store: Store, ticket: AttachmentTicket, noteId:
   let folders: string[] | null = null;
   if (ticket.grant) {
     const db = (store as { db?: Parameters<typeof getGrant>[0] }).db;
-    const g = db ? getGrant(db, ticket.grant) : null;
+    let g: ReturnType<typeof getGrant> = null;
+    try {
+      g = db ? getGrant(db, ticket.grant) : null;
+    } catch {
+      // a row that can't be read is served to nobody
+    }
     if (!g || grantState(g) !== "in_force") return false;
     folders = g.paths;
   }
