@@ -271,7 +271,7 @@ describe.skipIf(lacks("oauth-approval"))("an app that asks for some types in som
 
     const no = await page(ask);
     expect((await no.press((f) => f.map(([k, v]) => [k, k === "approve" ? "no" : v]))).location).toContain("error=access_denied");
-    expect((await no.press(same)).location).not.toContain("code=");
+    expect((await no.press(same)).status).toBe(400);
     expect(await atVault()).toEqual([]);
 
     const wide = await page(ask);
@@ -281,7 +281,7 @@ describe.skipIf(lacks("oauth-approval"))("an app that asks for some types in som
     expect(await atVault()).toEqual([[w.F, G]]);
     const less = await (await page(ask)).press((f) => f.filter(([k, v]) => k !== "granted_path" || v === w.F));
     expect(less.location).toContain("code=");
-    expect((await wide.press(same)).location).not.toContain("code=");
+    expect((await wide.press(same)).status).toBe(400);
     for (let i = 0; i < 50 && (await atVault()).length > 1; i++) await Bun.sleep(100); // the wider one ends just after
     expect(await atVault()).toEqual([[w.F]]);
     expect(await inForce()).toEqual([]); // nobody came for the code
