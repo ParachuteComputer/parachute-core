@@ -498,10 +498,20 @@ function scopeKeys(scope: string): string[] {
   return [UNKNOWN_SCOPE];
 }
 
+/** What each key `scope` names can see; null for one that can't be placed. */
+function keyViews(db: Database, scope: string): (((noteId: string) => boolean) | null)[] {
+  const resolver = SCOPE_RESOLVERS.get(db);
+  return scopeKeys(scope).map((key) => (key === UNKNOWN_SCOPE ? null : resolver?.(key) ?? null));
+}
+
+/** Whether every key of `scope` that isn't gone can see `noteId`: a link bound to it may stay so. */
+function mayStay(db: Database, scope: string, noteId: string): boolean {
+  return keyViews(db, scope).every((sees) => !sees || sees(noteId));
+}
+
 /** What every key `scope` names can see; null when one of them can't be placed. */
 function placeScope(db: Database, scope: string): ((noteId: string) => boolean) | null {
-  const resolver = SCOPE_RESOLVERS.get(db);
-  const views = scopeKeys(scope).map((key) => (key === UNKNOWN_SCOPE ? null : resolver?.(key) ?? null));
+  const views = keyViews(db, scope);
   return views.every((v) => v !== null) ? (id) => views.every((sees) => sees(id)) : null;
 }
 
@@ -1597,7 +1607,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  * values get their saved metadata and scope; the rest (direct links, and field links whose type the restored record
  * no longer carries) are written again. A row the sync made as the restoring key is that key's and the writer's now
  * (`sharedScope`). A link stays bound to the record it pointed at if that is back and both can see it; when the
- * writer can't be placed any more, if the restoring key can. Otherwise its words decide, in the view of both.
+ * writer can't be placed any more, if everyone else can. Otherwise its words decide, in the view of both.
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
@@ -1629,7 +1639,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       // Rebuilt from the text or a field in the restorer's view: the writer's view counts too.
       const scope = sharedScope(have.scope, s.scope);
       if (scope && scope !== have.scope && have.state !== "external" && s.via !== "direct") {
-        if (s.target && s.target === have.target_id && isScopeFrozen(db, s.scope)) setScope(db, have, scope);
+        if (s.scope && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
         else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope);
       }
       continue;
@@ -1646,7 +1656,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     let state: LinkState = "missing";
     let target: string | null = null;
     const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
-    if (back && (!own || own(back.id)) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
+    if (back && (own ? own(back.id) : !s.scope || mayStay(db, s.scope, back.id)) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
       state = "bound";
       target = back.id;
     } else if (own !== null) {

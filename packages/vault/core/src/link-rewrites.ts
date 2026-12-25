@@ -122,11 +122,12 @@ export const newReading = (words: string): string | null => (words.endsWith("\\"
  * `[[Target\|label]]` used to be read as a link to `Target\`. A row kept under those words moves to `Target` with its
  * scope if `before`, the body it was kept for, has that link and no `[[Target\]]`. Where it has both, they shared the
  * row, and whose the first was isn't known: it gets a row of its own that never heals (`UNKNOWN_SCOPE`), so no later
- * save takes it for the saver's. Otherwise the link is new words, the saver's. A row with no scope never carries over,
- * nor does one for words that name the record itself. `reword`: a rewrite's new words, by which records already go.
+ * save takes it for the saver's. Otherwise the link is new words, the saver's; so is a `[[Target\]]` that `before`
+ * didn't have. A row with no scope never carries over, nor does one for words that name the record itself. `reword`: a
+ * rewrite's new words, by which records already go.
  */
 export function carryEscapedPipeRows(db: Database, sourceId: string, content: string, before = content, reword = (words: string) => words): void {
-  if (!content.includes("\\|")) return;
+  if (!before.includes("\\|")) return;
   const links = parseWikilinks(content);
   const escaped = escapedTargets(links);
   const was = before === content ? links : parseWikilinks(before);
@@ -134,15 +135,18 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
   const wasPlain = new Set(was.map((l) => linkTextKey(l.target)));
   const moves: [string, string][] = [];
   const unknown: [string, string][] = [];
+  const drop = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
   for (const { text_key: from, scope } of readRows(db, sourceId, "body", WIKILINK_RELATIONSHIP)) {
     const key = newReading(from);
     const target = key === null ? undefined : escaped.get(key);
-    if (key === null || target === undefined || scope === null || !wasEscaped.has(key)) continue;
-    if (resolveWikilink(db, reword(target)) === sourceId) continue;
-    if (wasPlain.has(from)) unknown.push([key, target]);
-    else moves.push([from, target]);
+    if (key === null || !wasEscaped.has(key)) continue;
+    const carries = target !== undefined && scope !== null && resolveWikilink(db, reword(target)) !== sourceId;
+    if (wasPlain.has(from)) {
+      if (carries) unknown.push([key, target]);
+    } else if (carries) moves.push([from, target]);
+    else drop.run(sourceId, WIKILINK_RELATIONSHIP, from);
   }
-  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, links.map((l) => l.target));
+  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves);
   for (const [key, target] of unknown) {
     const at = { source_id: sourceId, via: "body" as const, relationship: WIKILINK_RELATIONSHIP, text_key: key };
     if (!readOne(db, at)) insertRow(db, { ...at, written: target, state: "missing", target_id: null, scope: UNKNOWN_SCOPE, bound_at: null, metadata: "{}", created_at: new Date().toISOString() });
@@ -152,7 +156,8 @@ export function carryEscapedPipeRows(db: Database, sourceId: string, content: st
 /**
  * Give a record's links the scopes an export saved for them (`content` is the body they were saved with). An entry
  * under the old reading, `Target\`, is `Target`'s now, unless `content` also has a plain `[[Target]]` of the owner's
- * (no entry): then the row stays the owner's. A row has one key, so only the first entry for it counts.
+ * (no entry): then the row stays the owner's. Beside a real `[[Target\]]` the entry is that link's, and whose the other
+ * was isn't known (`UNKNOWN_SCOPE`). A row has one key, so only the first entry for it counts.
  */
 export function restoreLinkScopes(
   db: Database,
@@ -177,9 +182,9 @@ export function restoreLinkScopes(
     if (now === null || read.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope);
     if (now === null) continue;
     const key = linkTextKey(now);
-    // Beside a real `[[Target\]]` the two shared a row. The export doesn't say if they still did, so it gets the scope too.
-    const free = body.has(key) ? !read.has(linkTextKey(words)) : !plain.has(key);
-    if (escaped.has(key) && free) giveScope(db, given, sourceId, via, relationship, now, scope);
+    const beside = read.has(linkTextKey(words));
+    const free = body.has(key) ? !beside : !plain.has(key);
+    if (escaped.has(key) && free) giveScope(db, given, sourceId, via, relationship, now, beside ? UNKNOWN_SCOPE : scope);
   }
 }
 
