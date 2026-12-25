@@ -467,6 +467,11 @@ describe("a rename keeps each link's writer", () => {
     const back = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide });
     restoreSavedLinks(db, back.id, snapshotLinks(db, gone.id), { visible: seesAll, scope: "key-wide" });
     expect(hidden(back.id)).toMatchObject([{ state: "bound", scope: "key-wide" }]);
+    // One that waited, because that key couldn't see the record, still waits.
+    const waited = await store.createNote("[[Hidden]]", { tags: ["mine"], ...narrow, linkScope: "key-gone" });
+    const again = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide });
+    restoreSavedLinks(db, again.id, snapshotLinks(db, waited.id), { visible: seesAll, scope: "key-wide" });
+    expect(hidden(again.id)).toMatchObject([{ state: "missing", target_id: null, scope: "key-gone" }]);
   });
 
   test("the record itself is renamed: one old row for both links gives neither a wider view", async () => {
