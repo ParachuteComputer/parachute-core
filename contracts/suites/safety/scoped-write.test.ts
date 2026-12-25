@@ -182,12 +182,16 @@ describe("a scoped writer can't escape its scope through how tags are spelled or
     const r = await writer.patch(`/notes/${id}`, { tags: { add: [DEF], remove: [DEF] }, if_updated_at: await current(id) });
     let after = (await op.get(`/notes/${id}`)).body;
     must(!JSON.stringify(after.metadata ?? {}).includes(MARK), `REST: adding and removing ${DEF} wrote its schema default into the note (status ${r.status})`);
+    // A type the same write takes off gives no defaults, so the refusal itself is what shows the scope was checked.
+    must(r.status === 403, `REST: adding and removing ${DEF} in one write answered ${r.status}, not 403`);
     expect(after.tags).toEqual([MINE]);
     const c = await mcp(`${s.vaultViaHub}/mcp`, writerPass);
     try {
-      const said = await c.call("update-note", { id, tags: { add: [DEF], remove: [DEF] }, if_updated_at: await current(id) }).then((x) => JSON.stringify(x).slice(0, 200), (e) => (e as Error).message.slice(0, 200));
+      let refused = false;
+      const said = await c.call("update-note", { id, tags: { add: [DEF], remove: [DEF] }, if_updated_at: await current(id) }).then((x) => JSON.stringify(x).slice(0, 200), (e) => { refused = true; return (e as Error).message.slice(0, 200); });
       after = (await op.get(`/notes/${id}`)).body;
       must(!JSON.stringify(after.metadata ?? {}).includes(MARK), `MCP: adding and removing ${DEF} wrote its schema default into the note (${said})`);
+      must(refused, `MCP: adding and removing ${DEF} in one write wasn't refused (${said})`);
       expect(after.tags).toEqual([MINE]);
     } finally {
       await c.close();
