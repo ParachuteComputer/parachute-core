@@ -60,8 +60,8 @@ describe("core/src/rest/scope.ts host callback", () => {
     for (const name of ["dev.example.app/thing", "dev.example.apple/thing", "dev.example.app/secret"]) await store.upsertTagRecord(name, { kind: "type" });
     const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
     for (const allowed of [
-      await expandTokenTagScope(store, ["dev.example.app"], host),
-      expandTokenTagScopeNow(store, ["dev.example.app"], host),
+      await expandTokenTagScope(store, ["dev.example.app"], null, host),
+      expandTokenTagScopeNow(store, ["dev.example.app"], null, host),
     ]) {
       expect([...allowed!].sort()).toEqual(["dev.example.app", "dev.example.app/secret", "dev.example.app/thing"]);
     }
@@ -73,7 +73,7 @@ describe("core/src/rest/scope.ts host callback", () => {
       await store.upsertTagRecord(name!, { kind: "type", ...(parent && { parent_names: [parent] }) });
     }
     const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
-    expect([...(await expandTokenTagScope(store, ["recipe"], host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
+    expect([...(await expandTokenTagScope(store, ["recipe"], null, host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
   });
 
   test("a count leaves out records of a subtype the key can't reach", async () => {
@@ -83,7 +83,7 @@ describe("core/src/rest/scope.ts host callback", () => {
     await store.createNote("a", { tags: ["recipe/soup"] });
     await store.createNote("b", { tags: ["broth"] });
     await store.createNote("c", { tags: ["broth", "recipe/stew"] }); // reached by its other name
-    const allowed = await expandTokenTagScope(store, ["recipe"], { vaultName: "demo", privateTags: () => ({ state: "none" }) });
+    const allowed = await expandTokenTagScope(store, ["recipe"], null, { vaultName: "demo", privateTags: () => ({ state: "none" }) });
     const listed = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
     expect(listed).toMatchObject([{ count: 1, expanded_count: 3 }]);
     expect(await scrubTagCountsForPrivateTags(store, listed, allowed)).toMatchObject([{ count: 1, expanded_count: 2 }]);
