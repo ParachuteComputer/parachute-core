@@ -138,7 +138,7 @@ describe("renderConsent", () => {
     });
 
     test("the folder is named beside its limit, on the page an app asks with and the one a person picks on", () => {
-      for (const pickIn of [undefined, { vault: "work", unnamable: 0 }]) expect(words(held({ paths: ["Todo/"], ...(pickIn ? { pickIn } : {}) }))).toContain("Only in Todo/ and the folders inside");
+      for (const pickIn of [undefined, { vault: "work", unnamable: 0 }]) expect(words(held({ paths: ["Todo/"], ...(pickIn ? { pickIn } : {}) }))).toContain("in Todo/ and the folders inside");
     });
 
     test("two folders that differ only in their spaces look different: every folder is drawn with its spaces kept, and wraps", () => {

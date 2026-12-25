@@ -751,7 +751,7 @@ const folderName = (f: string): string => `<code class="folder-name">${escapeHtm
  */
 function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewProps["types"]>, ticked: { types: readonly string[]; paths: readonly string[]; anyFolder?: boolean } = { types: names, paths: paths ?? [] }): string {
   // said on each type's own line, so no type is read without its place; the list a person picks from says it once, above
-  const where = !paths ? "anywhere in this vault" : paths.length === 1 ? `in ${folderName(paths[0]!)}` : "in the folders below";
+  const where = !paths ? "anywhere in this vault" : paths.length === 1 ? `in ${folderName(paths[0]!)} and the folders inside` : "in the folders below";
   const lastTime = pickIn ? ", as last time" : "";
   const rows = names
     .map(
@@ -778,9 +778,9 @@ function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewPro
           <p class="picker-help">Only records of these types and the types under them${pickIn && !paths ? ", anywhere in this vault" : ""}.</p>
           <div class="vault-options">${rows}
           </div>
-          ${!paths ? "" : `<div class="reaches-folders">
-          ${paths.length === 1 ? `<p class="picker-help">Only in ${folderName(paths[0]!)} and the folders inside${lastTime}.</p>
-          <input type="hidden" name="granted_path" value="${escapeHtml(paths[0]!)}" />` : `<p class="picker-help">Only in these folders and the folders inside${lastTime}.</p>
+          ${paths?.length === 1 ? `<input type="hidden" name="granted_path" value="${escapeHtml(paths[0]!)}" />` : ""}
+          ${!paths || (paths.length === 1 && !pickIn) ? "" : `<div class="reaches-folders">
+          ${paths.length === 1 ? `<p class="picker-help">Only in ${folderName(paths[0]!)} and the folders inside${lastTime}.</p>` : `<p class="picker-help">Only in these folders and the folders inside${lastTime}.</p>
           <div class="vault-options">${folders}
           </div>`}
           ${pickIn ? `<label class="vault-option">
@@ -1934,7 +1934,7 @@ const STYLES = `
     font-weight: 600;
     color: ${PALETTE.fg};
   }
-  .scope-plain { flex: 1 1 12rem; min-width: 0; font-size: 0.92rem; font-weight: 500; overflow-wrap: anywhere; }
+  .scope-plain { flex: 1; min-width: 0; font-size: 0.92rem; font-weight: 500; overflow-wrap: anywhere; }
   .scope-plain code, .scope-label code { font-family: ${FONT_MONO}; font-size: 0.92em; }
   .scope-label {
     font-size: 0.88rem;
@@ -1983,7 +1983,8 @@ const STYLES = `
   }
   .scope-choice input { margin-top: 0.3rem; flex: none; }
   .scope-choice.scope-read-only { cursor: default; }
-  .scope-choice-body { display: block; }
+  .scope-choice-body { display: block; flex: 1; min-width: 0; }
+  .scope-head:has(.scope-plain) { flex-wrap: nowrap; align-items: flex-start; }
 
   .extras {
     margin: 0.9rem 0 0;
