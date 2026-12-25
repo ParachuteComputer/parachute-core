@@ -11,6 +11,7 @@ import {
   MAX_JSON_BODY_BYTES,
   expandTokenTagScope,
   expandTokenTagScopeNow,
+  scrubTagCountsForPrivateTags,
   jsonWithWarnings,
   noteWithinTagScope,
   parseJsonBody,
@@ -52,6 +53,40 @@ describe("core/src/rest/scope.ts host callback", () => {
       expect(noteWithinTagScope({ id: "1", content: "", createdAt: "", tags: ["project"] }, allowed, ["project"])).toBe(true);
       expect(noteWithinTagScope({ id: "2", content: "", createdAt: "", tags: ["project", "capture"] }, allowed, ["project"])).toBe(false);
     }
+  });
+
+  test("a root names every tag and type under it by `/`", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (const name of ["dev.example.app/thing", "dev.example.apple/thing", "dev.example.app/secret"]) await store.upsertTagRecord(name, { kind: "type" });
+    const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
+    for (const allowed of [
+      await expandTokenTagScope(store, ["dev.example.app"], host),
+      expandTokenTagScopeNow(store, ["dev.example.app"], host),
+    ]) {
+      expect([...allowed!].sort()).toEqual(["dev.example.app", "dev.example.app/secret", "dev.example.app/thing"]);
+    }
+  });
+
+  test("a name under a root whose parent, at any depth, is outside the key's reach stays out: reading it would name that parent", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (const [name, parent] of [["journal"], ["recipe"], ["recipe/base"], ["recipe/soup", "recipe/base"], ["recipe/diary", "journal"], ["recipe/diary/old", "recipe/diary"]] as const) {
+      await store.upsertTagRecord(name!, { kind: "type", ...(parent && { parent_names: [parent] }) });
+    }
+    const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
+    expect([...(await expandTokenTagScope(store, ["recipe"], host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
+  });
+
+  test("a count leaves out records of a subtype the key can't reach", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("recipe/soup", { kind: "type" });
+    await store.upsertTagRecord("broth", { kind: "type", parent_names: ["recipe/soup"] });
+    await store.createNote("a", { tags: ["recipe/soup"] });
+    await store.createNote("b", { tags: ["broth"] });
+    await store.createNote("c", { tags: ["broth", "recipe/stew"] }); // reached by its other name
+    const allowed = await expandTokenTagScope(store, ["recipe"], { vaultName: "demo", privateTags: () => ({ state: "none" }) });
+    const listed = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
+    expect(listed).toMatchObject([{ count: 1, expanded_count: 3 }]);
+    expect(await scrubTagCountsForPrivateTags(store, listed, allowed)).toMatchObject([{ count: 1, expanded_count: 2 }]);
   });
 
   test("state: invalid fails closed for both async and sync expansion", async () => {

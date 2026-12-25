@@ -12,6 +12,7 @@ import { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import * as noteOps from "./notes.js";
 import { resolveWikilink } from "./wikilinks.js";
+import { codeRanges, linkPipe } from "./markdown-ranges.js";
 
 export type ExpandMode = "full" | "summary";
 
@@ -110,20 +111,6 @@ export function expandContent(
   });
 }
 
-function codeRanges(content: string): [number, number][] {
-  const ranges: [number, number][] = [];
-  const fenced = /```[\s\S]*?```/g;
-  let m: RegExpExecArray | null;
-  while ((m = fenced.exec(content)) !== null) {
-    ranges.push([m.index, m.index + m[0].length]);
-  }
-  const inline = /`[^`\n]+`/g;
-  while ((m = inline.exec(content)) !== null) {
-    ranges.push([m.index, m.index + m[0].length]);
-  }
-  return ranges;
-}
-
 function inCodeRange(pos: number, ranges: [number, number][]): boolean {
   for (const [start, end] of ranges) {
     if (pos >= start && pos < end) return true;
@@ -133,8 +120,8 @@ function inCodeRange(pos: number, ranges: [number, number][]): boolean {
 
 function parseTarget(inner: string): string | null {
   // Strip display alias: "target|display" → "target"
-  const pipeIdx = inner.indexOf("|");
-  let targetPart = pipeIdx === -1 ? inner : inner.slice(0, pipeIdx);
+  const pipe = linkPipe(inner);
+  let targetPart = pipe ? inner.slice(0, pipe.end) : inner;
   // Strip anchor/block-ref: "target#heading" → "target"
   const hashIdx = targetPart.indexOf("#");
   if (hashIdx !== -1) targetPart = targetPart.slice(0, hashIdx);

@@ -75,9 +75,9 @@ describe("fields from a type's records", () => {
 
 // T-576: the vault's own names (`guide` and under it, `applet`, `parachute…`) never take fields from records.
 describe("a name the vault keeps declares nothing from records", () => {
-  it("guide, guide/x, applet/x, parachute-x stay as they are; a person's bare type declares", async () => {
+  it("guide, guide/x, applet/x, parachute-x and an app's own type stay as they are; a person's bare type declares", async () => {
     const store = new SqliteStore(new Database(":memory:"));
-    for (const name of ["guide", "guide/howto", "GUIDE/x", "applet/x", "book"]) {
+    for (const name of ["guide", "guide/howto", "GUIDE/x", "applet/x", "dev.example.app/thing", "v1.2", "book"]) {
       await store.upsertTagRecord(name, { kind: "type" });
       expect(declaresFromRecords(store.db, name), name).toBe(name === "book");
     }

@@ -5769,7 +5769,7 @@ describe("MCP tools", async () => {
       expect(healed[0]!.targetId).toBe(alice.id);
     });
 
-    it("NIT 3: dropping an array element keeps the others' links as they are (D2: a since-renamed target's link stays bound), and an aliased-same-target edge survives", async () => {
+    it("NIT 3: dropping an array element keeps the others' links as they are (a since-renamed target's too), and an aliased-same-target edge survives", async () => {
       const dave = await store.createNote("Dave", { path: "People/Dave" });
       const erin = await store.createNote("Erin", { path: "People/Erin" });
       await store.upsertTagSchema("task", {
@@ -5780,9 +5780,8 @@ describe("MCP tools", async () => {
       const updateNote = tools.find((t) => t.name === "update-note")!;
 
       // --- Corner (a): a still-present element whose target is renamed after
-      // linking; then a DIFFERENT element is dropped. The renamed target's
-      // stale edge must be reconciled away (the old re-resolve-removed-value
-      // approach left it forever).
+      // linking; then a DIFFERENT element is dropped. The rename rewrites the
+      // value to the new path and its row with it.
       const note = await createNote.execute({
         content: "Ship it",
         tags: ["task"],
@@ -5791,20 +5790,21 @@ describe("MCP tools", async () => {
       expect((await store.getLinks(note.id, { direction: "outbound" }))
         .filter((l) => l.relationship === "collaborators")).toHaveLength(2);
 
-      // Rename Dave's target note — the raw value "People/Dave" no longer resolves.
+      // Rename Dave's target note: the stored value becomes "People/David".
       await updateNote.execute({ id: dave.id, path: "People/David", force: true });
 
-      // Drop Erin (a different element); keep the now-stale "People/Dave".
+      expect((await store.getNote(note.id))!.metadata!.collaborators).toEqual(["People/David", "People/Erin"]);
+
+      // Drop Erin (a different element).
       await updateNote.execute({
         id: note.id,
-        metadata: { collaborators: ["People/Dave"] },
+        metadata: { collaborators: ["People/David"] },
         force: true,
       });
 
       const afterA = (await store.getLinks(note.id, { direction: "outbound" }))
         .filter((l) => l.relationship === "collaborators");
-      // Erin dropped. Schema 35 (D2): "People/Dave" is unchanged words, so its link keeps its binding to Dave
-      // after his rename rather than being dropped because the words no longer resolve.
+      // Erin dropped; "People/David" is unchanged words, so its link keeps its binding (D2).
       expect(afterA.some((l) => l.targetId === erin.id)).toBe(false);
       expect(afterA.some((l) => l.targetId === dave.id)).toBe(true);
 

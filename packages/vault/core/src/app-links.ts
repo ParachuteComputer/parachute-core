@@ -60,12 +60,20 @@ export interface LinkedRecord extends AppletRecordLike {
   path?: string | null;
 }
 
-/** The app's claim rule: the record carries the type (or a tag beneath it) and sits strictly inside the folder
- *  (its extension is no part of its path here: a record's `path` has none). */
-function claim(opens: readonly Opens[], r: LinkedRecord): Opens | null {
+/** A type and its subtypes, at any depth (tag-hierarchy.ts `getTagDescendants`). */
+export type SubtypesOf = (type: string) => ReadonlySet<string>;
+const itself: SubtypesOf = (type) => new Set([type]);
+
+/** The claim rule: the record carries the type, a subtype of it, or a tag beneath it, and sits strictly inside the
+ *  folder (its extension is no part of its path here: a record's `path` has none). */
+function claim(opens: readonly Opens[], r: LinkedRecord, subtypesOf: SubtypesOf): Opens | null {
   const path = r.path ?? "";
   const plain = !!path && !/[\u0000-\u001f\\]/.test(path) && !path.split("/").some((p) => p === "." || p === ".." || p === "");
-  return opens.find((o) => plain && path.startsWith(o.path) && path.length > o.path.length && (r.tags ?? []).some((t) => t === o.type || t.startsWith(`${o.type}/`))) ?? null;
+  return opens.find((o) => {
+    if (!plain || !path.startsWith(o.path) || path.length <= o.path.length) return false;
+    const kinds = subtypesOf(o.type);
+    return (r.tags ?? []).some((t) => kinds.has(t) || t.startsWith(`${o.type}/`));
+  }) ?? null;
 }
 
 const isApplet = (r: AppletRecordLike) => (r.tags ?? []).some((t) => t === APPLET_TAG);
@@ -103,15 +111,16 @@ export const MAX_OPEN_IN = 3;
 
 /**
  * The links a write's reply carries for `record`. `applets` are the vault's applets the caller may see
- * ({@link openingApplets}); one is named only when its `opens` claims the record.
+ * ({@link openingApplets}); one is named only when its `opens` claims the record. `subtypesOf` is the vault's type
+ * hierarchy; without it a type claims only itself.
  */
-export function linksFor(a: AppAddress, record: LinkedRecord, applets: readonly OpeningApplet[] = []): RecordLinks {
+export function linksFor(a: AppAddress, record: LinkedRecord, applets: readonly OpeningApplet[] = [], subtypesOf: SubtypesOf = itself): RecordLinks {
   if (isApplet(record)) return { link: appletLink(a, record.id) };
   const open_in: { applet: string; link: string }[] = [];
   for (const applet of applets) {
     if (open_in.length >= MAX_OPEN_IN) break;
     if (applet.id === record.id) continue;
-    const c = claim(applet.opens, record);
+    const c = claim(applet.opens, record, subtypesOf);
     if (c) open_in.push({ applet: applet.name, link: recordInAppletLink(a, applet.id, record.id, c.screen) });
   }
   return { link: recordLink(a, record.id), ...(open_in.length ? { open_in } : {}) };

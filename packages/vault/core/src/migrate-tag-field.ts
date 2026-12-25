@@ -539,7 +539,7 @@ function makeFieldValidator(
       metadata: { [field]: v },
     });
     if (!status) return true;
-    // Only the rules of the type that decides the field (first in the walk)
+    // Only the rules of the type that decides the field (schema-defaults.ts)
     // say "invalid": since 0.9.2 the record's other types are checked too,
     // advisory, and a value they alone dislike isn't one to overwrite.
     const decider = resolveNoteSchemas(loadSchemaConfig(store.db), { tags: [tag] }).mergedFields.get(field)?.sourceTag;

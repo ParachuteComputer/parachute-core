@@ -23,7 +23,9 @@ import {
 import {
   listUnresolvedWikilinks,
   listUnresolvedFor,
+  readRows,
 } from "../core/src/wikilinks.ts";
+import { linkTextKey, WIKILINK_RELATIONSHIP } from "../core/src/link-schema.ts";
 import { getNote } from "../core/src/notes.ts";
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
@@ -76,6 +78,8 @@ import { createBoxDoorHost, type VaultConfigLike } from "./box-door-host.ts";
 import { applyTranscriptWriteback, markersFor } from "./transcript-segments.ts";
 import { transcriptPathFor } from "./transcript-note.ts";
 import { NoRoomToTidyError, tidyVault, VaultBusyError } from "./tidy.ts";
+import { getVaultNameForStore } from "./vault-store.ts";
+import { escapeHtml, renderMarkdown, type WikilinkHref } from "./view-markdown.ts";
 
 // Re-export portable REST primitives and helpers moved to `core/src/rest/`
 // (T-700 Pass 2 K-1a / K-1b) so existing box callers and tests stay untouched.
@@ -234,87 +238,48 @@ export async function handleDoctor(
 // Published notes — public, no-auth HTML rendering
 // ---------------------------------------------------------------------------
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function renderMarkdown(md: string): string {
-  const lines = md.split("\n");
-  const out: string[] = [];
-  let inCodeBlock = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-
-    if (line.trimStart().startsWith("```")) {
-      if (inCodeBlock) {
-        out.push("</code></pre>");
-        inCodeBlock = false;
-      } else {
-        out.push("<pre><code>");
-        inCodeBlock = true;
+/**
+ * Where the `[[wikilinks]]` in `note` lead on its page: the records the vault itself linked them to, and only those
+ * `canSee` admits. A hidden record and a missing one look the same.
+ *
+ * In a table a label's pipe is written `\|`, and the vault reads `[[Garden/Tools\|Spade]]` as a link to `Garden/Tools\`,
+ * which is missing. So those names are looked up here, by path, else last part, among what `canSee` admits: in one
+ * pass over the paths however many there are, since anyone may ask for the page.
+ */
+function viewWikilinks(store: Store, note: Note, canSee: (note: Note) => boolean): WikilinkHref {
+  const vault = getVaultNameForStore(store);
+  const hrefOf = (id: string) => {
+    const linked = getNote(store.db, id);
+    return linked && canSee(linked) ? `/vault/${vault}/view/${encodeURIComponent(id)}` : null;
+  };
+  const read = () => {
+    const rows = readRows(store.db, note.id, "body", WIKILINK_RELATIONSHIP);
+    const targets = new Map(rows.map((row) => [row.text_key, row.target_id ? hrefOf(row.target_id) : null]));
+    const escaped = new Map<string, { exact: string[]; lastPart: string[] }>();
+    for (const { text_key: key } of rows) {
+      const name = key.slice(0, -1).trim();
+      if (key.endsWith("\\") && !targets.has(name)) escaped.set(name, { exact: [], lastPart: [] });
+    }
+    if (escaped.size === 0) return targets;
+    for (const { id, path } of store.db.prepare("SELECT id, path FROM notes WHERE path IS NOT NULL").all() as { id: string; path: string }[]) {
+      const name = path.toLowerCase();
+      for (let at = 0; ; ) {
+        const found = escaped.get(name.slice(at))?.[at === 0 ? "exact" : "lastPart"];
+        const href = found && found.length < 2 ? hrefOf(id) : null; // two is already ambiguous
+        if (href) found!.push(href);
+        const slash = name.indexOf("/", at);
+        if (slash === -1) break;
+        at = slash + 1;
       }
-      continue;
     }
-    if (inCodeBlock) {
-      out.push(escapeHtml(line));
-      continue;
+    for (const [key, { exact, lastPart }] of escaped) {
+      const hits = exact.length > 0 ? exact : lastPart;
+      targets.set(key, hits.length === 1 ? hits[0]! : null);
     }
-
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      out.push("");
-      continue;
-    }
-
-    const headerMatch = trimmed.match(/^(#{1,6})\s+(.+)/);
-    if (headerMatch) {
-      const level = headerMatch[1]!.length;
-      out.push(`<h${level}>${inlineMarkdown(escapeHtml(headerMatch[2]!))}</h${level}>`);
-      continue;
-    }
-
-    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-      const items: string[] = [trimmed.slice(2)];
-      while (i + 1 < lines.length) {
-        const next = lines[i + 1]!.trim();
-        if (next.startsWith("- ") || next.startsWith("* ")) {
-          items.push(next.slice(2));
-          i++;
-        } else break;
-      }
-      out.push("<ul>");
-      for (const item of items) {
-        out.push(`<li>${inlineMarkdown(escapeHtml(item))}</li>`);
-      }
-      out.push("</ul>");
-      continue;
-    }
-
-    out.push(`<p>${inlineMarkdown(escapeHtml(trimmed))}</p>`);
-  }
-
-  if (inCodeBlock) out.push("</code></pre>");
-  return out.join("\n");
-}
-
-function inlineMarkdown(html: string): string {
-  html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\*(.+?)\*/g, "<em>$1</em>");
-  html = html.replace(/`(.+?)`/g, "<code>$1</code>");
-  html = html.replace(/\[(.+?)\]\((.+?)\)/g, (_match, text, url) => {
-    const decoded = url.replace(/&amp;/g, "&");
-    if (/^(https?:|mailto:|#|\/)/i.test(decoded)) {
-      return `<a href="${url}">${text}</a>`;
-    }
-    return text;
-  });
-  return html;
+    return targets;
+  };
+  let targets: ReturnType<typeof read> | undefined;
+  return (target) => (vault ? (targets ??= read()).get(linkTextKey(target)) ?? null : null);
 }
 
 function isNotePublished(note: { tags?: string[]; metadata?: unknown }, publishedTag: string = "publish"): boolean {
@@ -334,11 +299,12 @@ export async function handleViewNote(
   options: { authenticated?: boolean; publishedTag?: string; visible?: (note: Note) => boolean } = {},
 ): Promise<Response> {
   const { publishedTag = "publish", visible } = options;
+  const canSee = (n: Note) => isNotePublished(n, publishedTag) || ((options.authenticated ?? false) && (!visible || visible(n)));
   let note: Note | null;
   try {
     // Ambiguity resolves among the notes this reader may see (published, or
     // readable by its pass), so a hidden note's id never appears in a 409.
-    note = await resolveNote(store, idOrPath, (n) => isNotePublished(n, publishedTag) || ((options.authenticated ?? false) && (!visible || visible(n))));
+    note = await resolveNote(store, idOrPath, canSee);
   } catch (e: any) {
     // vault#331 N1 — surface AmbiguousPathError as 409. The HTML view
     // route doesn't otherwise return JSON, but the structured body is
@@ -359,7 +325,7 @@ export async function handleViewNote(
   }
 
   const title = note.path?.split("/").pop()?.replace(/\.[^.]+$/, "") ?? note.id;
-  const rendered = renderMarkdown(note.content);
+  const rendered = renderMarkdown(note.content, viewWikilinks(store, note, canSee));
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -394,10 +360,26 @@ export async function handleViewNote(
   a { color: #0066cc; }
   h1, h2, h3, h4, h5, h6 { margin-top: 1.5em; margin-bottom: 0.5em; }
   ul { padding-left: 1.5em; }
+  li.task { list-style: none; margin-left: -1.5em; }
+  li.task input {
+    appearance: none; display: inline-grid; place-content: center; width: 1em; height: 1em; margin: 0 0.25em 0.2em 0;
+    vertical-align: text-bottom; border: 1.5px solid; border-radius: 3px; color: inherit; font-size: 1em;
+  }
+  li.task input:checked { background: currentColor; }
+  li.task input:checked::before { content: "\\2713"; color: #fff; font: bold 0.8em/1 sans-serif; }
+  .table { overflow-x: auto; margin: 1em 0; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #767676; padding: 0.35em 0.75em; text-align: left; vertical-align: top; }
+  th { background: #f5f5f5; }
+  .callout { display: flex; gap: 0.75em; margin: 1em 0; padding: 0.75em 1em; border-left: 4px solid #767676; border-radius: 4px; background: #f5f5f5; }
+  .callout div { min-width: 0; overflow-wrap: anywhere; }
+  .callout p { margin: 0 0 0.5em; }
+  .callout p:last-child { margin-bottom: 0; }
   @media (prefers-color-scheme: dark) {
     body { background: #1a1a1a; color: #e0e0e0; }
-    pre, code { background: #2a2a2a; }
+    pre, code, th, .callout { background: #2a2a2a; }
     a { color: #66b3ff; }
+    li.task input:checked::before { color: #1a1a1a; }
   }
 </style>
 </head>

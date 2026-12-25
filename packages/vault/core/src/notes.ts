@@ -33,6 +33,7 @@ import { assertNoAggregateScan, MAX_LIST_LIMIT } from "./query-warnings.js";
 import { computeExpandedTagCounts, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { chunkForInClause, IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
 import { getLinkCounts } from "./links.js";
+import { resyncRewrittenBody } from "./link-rewrites.js";
 import {
   buildLiteralSearchQuery,
   extractLiteralBoostTerms,
@@ -3540,7 +3541,8 @@ export function renameTag(
   newName: string,
   attr?: { actor?: string | null; via?: string | null },
   policy: HistoryPolicy = DEFAULT_HISTORY_POLICY,
-  opts?: { space?: "type" | "tag" },
+  /** `renamed` runs once the tags have their new names, before links are resolved in a key's view of them. */
+  opts?: { space?: "type" | "tag"; renamed?: () => void },
 ): RenameTagResult {
   newName = stripTagHash(newName);
   if (isBuiltinType(oldName) || isBuiltinType(newName)) {
@@ -3725,6 +3727,7 @@ export function renameTag(
     const policyFor = (id: string) => historyPolicyFor(db, id, policy, (caps ??= loadSchemaConfig(db).historyCaps));
 
     let notesRewritten = 0;
+    const rewrittenBodies: { id: string; before: string; after: string }[] = [];
     {
       const candidates = db
         .prepare(
@@ -3741,6 +3744,7 @@ export function renameTag(
         if (prior) captureVersion(db, prior, { actor: attr?.actor ?? null, via: attr?.via ?? null, op: "tag-rename", policy: policyFor(row.id) });
         updateStmt.run(next, now, nowMs, row.id);
         refreshCompactState(db, row.id);
+        rewrittenBodies.push({ id: row.id, before: row.content, after: next });
         notesRewritten++;
       }
     }
@@ -3763,6 +3767,9 @@ export function renameTag(
         pathsRenamed++;
       }
     }
+    // The links follow the text, once the `_tags/` records they name have their new paths too.
+    opts?.renamed?.();
+    for (const b of rewrittenBodies) resyncRewrittenBody(db, b.id, b.before, b.after, (w) => rewriteNoteBody(`[[${w}]]`, renames).slice(2, -2));
 
     return {
       renamed: renamedMemberships,
@@ -3844,9 +3851,9 @@ function rewriteNoteBody(content: string, renames: { from: string; to: string }[
       "g",
     );
     out = out.replace(tagRe, `$1#${to}`);
-    // `[[_tags/oldname]]` and `[[_tags/oldname#...]]` wikilink targets.
+    // `[[_tags/oldname]]` and `[[_tags/oldname#...]]` wikilink targets, with or without a space before what follows.
     const wikiRe = new RegExp(
-      `\\[\\[_tags/${escapeRegex(from)}(?=[\\]|#])`,
+      `\\[\\[_tags/${escapeRegex(from)}(?=[ \\t]*(?:[\\]|#]|\\\\\\|))`,
       "g",
     );
     out = out.replace(wikiRe, `[[_tags/${to}`);

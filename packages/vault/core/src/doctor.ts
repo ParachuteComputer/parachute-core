@@ -49,6 +49,11 @@
  *     one edit apart (case aside). Advice only (`info`): `meeting` and
  *     `meetings` may both be meant.
  *
+ *   - `dotted_type_name`        — a type whose first part has a dot (`v1.2`,
+ *     `dev.example.app/thing`): such names are an app's own or shared types
+ *     now, so only admin may change one. One from before the rule stays the
+ *     owner's.
+ *
  *   - `indexed_field_limit`     — (0.9.2, unscoped only) the vault holds
  *     INDEXED_FIELD_LIMIT (88) indexed fields or more: `info` at the limit,
  *     `warning` over it. The report also carries `indexed_fields:
@@ -80,6 +85,7 @@ import { loadTagHierarchy, findHierarchyCycles, nearName } from "./tag-hierarchy
 import { loadSchemaConfig, resolveNoteSchemas, validateNote, type ResolvedSchemas } from "./schema-defaults.js";
 import { listIndexedFields, findUnusedIndexedFields, pruneOrphanedIndexedFields, INDEXED_FIELD_LIMIT, type IndexedField } from "./indexed-fields.js";
 import { tagKinds, typeKindReport } from "./tag-kind.js";
+import { hasDottedRoot, isNamespacedType } from "./type-names.js";
 import { pathTitle } from "./paths.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
@@ -152,6 +158,7 @@ export type DoctorFindingType =
   | "mixed_type_field"
   | "declared_reference_gap"
   | "near_names"
+  | "dotted_type_name"
   | "indexed_field_limit"
   | "record_fails_type"
   | "frozen_links"
@@ -451,6 +458,7 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
   const findings: DoctorFinding[] = [
     ...scanDanglingParentNames(db, allowedTags),
     ...scanParentNamesCycles(db, allowedTags),
+    ...buildDottedTypeFindings(tags.allowedTypeNames),
     ...buildMixedTypeIndexedFindings(db, noteScan.indexedTrackers, allowedTags),
     ...scanOrphanedIndexedFieldDeclarers(db, allowedTags),
     ...buildDeadTagMetadataFindings(noteScan.deadMeta),
@@ -552,6 +560,18 @@ function scanDanglingParentNames(db: Database, allowedTags: Set<string> | null):
     }
   }
   return findings;
+}
+
+/** Types an app or a domain now owns by their name (type-names.ts). It can't tell one an app brought from one the owner
+ *  named that way before the rule, so it lists both. */
+function buildDottedTypeFindings(types: Iterable<string>): DoctorFinding[] {
+  return [...types].filter(hasDottedRoot).map((name) => ({
+    type: "dotted_type_name",
+    severity: "warning",
+    subject: name,
+    detail: `"${name}" has a dot in its first part. ${isNamespacedType(name) ? "That is how an app's own type or a shared one is named (a domain reversed, then a name)" : "Such names are kept for apps' own and shared types (a domain reversed, then a name: dev.example.app/thing), and this isn't one"}. It is still yours, and its records read and write as before; only an admin key may change the type.`,
+    remedy: `if an app brought it, nothing to do. If you named it yourself, give it a name without the dot: manage-types {action: "rename", old_name: "${name}", new_name: "..."}. That ${NEEDS_ADMIN}.`,
+  }));
 }
 
 /** §2.5 & §4.2: report `parachute/held` records and any built-in records failing their type schema, counted per type. */
@@ -1584,8 +1604,8 @@ function scanFrozenLinks(db: Database): DoctorFinding[] {
     type: "frozen_links",
     severity: "info",
     subject: `${plural(frozen, "link")} that can't heal`,
-    detail: `${plural(frozen, "link")} written by a narrow key wait for a record, but the vault can no longer tell what that key could see (its types are gone), so they won't bind on their own.`,
-    remedy: "Read them with query-notes {has_broken_links: true, include_broken_links: true}; add each again from a key that can see its record (links.add), or remove it (links.remove).",
+    detail: `${plural(frozen, "link")} written by a narrow key wait for a record, but the vault can no longer tell what that key could see (its types are gone) or which of two keys wrote the link, so they won't bind on their own.`,
+    remedy: "Read them with query-notes {has_broken_links: true, include_broken_links: true}; add each again from a key that can see its record (links.add), or remove it (links.remove). For a [[link]] in the text or a field's value, take it out, save, and write it again.",
   }];
 }
 

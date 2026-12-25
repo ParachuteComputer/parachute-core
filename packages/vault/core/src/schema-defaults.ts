@@ -1,7 +1,7 @@
 /**
  * Schema validation: walk the tags carried by a note (plus their ancestors via
  * `parent_names`), look up each ancestor's `fields` declaration, merge them
- * (first-in-walk wins on conflict), and validate the note's metadata against
+ * (a subtype overrides its ancestors, then first-in-walk wins), and validate the note's metadata against
  * the merged field map. Writes are never blocked — schemas are guidance. The
  * MCP/REST layer surfaces a `validation_status` block on create/update
  * responses with any warnings the agent can act on (type mismatch, enum
@@ -23,7 +23,8 @@
  *   exists in the tags table, it's appended to every note's effective ancestor
  *   set (including untagged notes). The `tags.parent_names` column is never
  *   auto-mutated — the magic lives at resolve time only.
- * - Conflict resolution: first-in-walk wins. The walk visits each note tag
+ * - Conflict resolution: a type's declaration overrides its ancestors', however
+ *   the walk reaches them; of the rest first-in-walk wins. The walk visits each note tag
  *   in order, then DFS through its `parent_names` array in declaration order,
  *   so "first-in-`parent_names`-array wins" is the operator-controlled
  *   precedence. Conflicts surface as advisory `schema_conflict` warnings; no
@@ -43,7 +44,7 @@
 import { Database } from "bun:sqlite";
 import { timestampToMs } from "./cursor.js";
 import { nearestName } from "./tag-hierarchy.js";
-import { builtinOf, validateStructuredFieldValue, type StructuredFieldSpec } from "./builtin-types.js";
+import { builtinOf, isBuiltinType, validateStructuredFieldValue, type StructuredFieldSpec } from "./builtin-types.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -72,6 +73,7 @@ export interface SchemaField {
   open?: boolean;
   key?: string[];
   unique?: boolean;
+  default?: unknown;
   target_types?: string[];
   target_tags?: string[];
 }
@@ -108,7 +110,9 @@ export interface ValidationWarning {
    * `cardinality_mismatch` — value's shape (scalar vs array) contradicts the
    *   declared `cardinality` (vault#299).
    * `schema_conflict` — two ancestors declared the same field with
-   * different specs; first-in-walk wins, the loser surfaces here so the
+   * different specs, or the one that wins leaves out a rule of the other
+   * (strict, required, unique, cardinality); a subtype overrides its ancestors, then
+   * first-in-walk wins, and the loser surfaces here so the
    * operator can resolve the disagreement.
    */
   reason:
@@ -178,6 +182,7 @@ function parseFieldObject(parsed: Record<string, unknown>, depth = 0): Record<st
       if (keys.length > 0) field.key = keys;
     }
     if (f.unique === true) field.unique = true;
+    if (f.default !== undefined) field.default = f.default;
     if (depth < 3 && f.fields && typeof f.fields === "object" && !Array.isArray(f.fields)) {
       field.fields = parseFieldObject(f.fields as Record<string, unknown>, depth + 1);
     }
@@ -301,22 +306,61 @@ export function walkAncestors(
   }
 }
 
+/**
+ * The types whose records share one set of values for `field`, declared `unique` on `type`: the type and its subtypes,
+ * except one that declares the field again without `unique` (it overrides the rule) and what lies only beneath it.
+ */
+export function uniqueAcross(resolved: ResolvedSchemas, childrenOf: ReadonlyMap<string, ReadonlySet<string>>, type: string, field: string): Set<string> {
+  const out = new Set([type]);
+  for (const t of out) {
+    for (const child of childrenOf.get(t) ?? []) {
+      const own = resolved.tagToFields.get(child)?.[field];
+      if (!own || own.unique) out.add(child);
+    }
+  }
+  return out;
+}
+
+/** Is a record with these types held to `field`'s `unique` on `type`? {@link uniqueAcross}, asked from the record's side. */
+function uniqueReaches(resolved: ResolvedSchemas, tags: readonly string[], type: string, field: string): boolean {
+  const above = new Set(tags);
+  for (const t of above) {
+    if (t === type) return true;
+    const own = resolved.tagToFields.get(t)?.[field];
+    if (!own || own.unique) for (const p of resolved.tagToParents.get(t) ?? []) above.add(p);
+  }
+  return false;
+}
+
 interface MergedField {
   spec: SchemaField;
   sourceTag: string;
   /**
    * The other types on the note that declare this field with a different
-   * spec, in walk order (0.9.2). Their rules don't decide the write (the
-   * first in the walk still wins, and a `schema_conflict` names them), but
+   * spec, in walk order (0.9.2). Their rules don't decide the write
+   * (`sourceTag`'s do, and a `schema_conflict` names them), but
    * `validateNote` checks the value against each and warns, advisory only.
    */
   others?: { spec: SchemaField; sourceTag: string }[];
+  /** Every declaration no subtype on the note overrides, the deciding one first, in walk order. */
+  standing: { spec: SchemaField; sourceTag: string }[];
+  /** Do the note's types hold the field `unique`, whichever type decides its other rules ({@link uniqueAcross})? */
+  unique: boolean;
+}
+
+/**
+ * The default a record is filled with: the deciding declaration's, or when it has none, the next that no subtype
+ * overrides. None for a `unique` field, and none from `_default` or Parachute's own types (mcp.ts `schemaDefaultsFor`).
+ */
+export function filledDefault({ standing, unique }: MergedField): unknown {
+  if (unique) return undefined;
+  return standing.find((d) => d.sourceTag !== "_default" && !isBuiltinType(d.sourceTag) && d.spec.default !== undefined)?.spec.default;
 }
 
 interface NoteResolution {
   /** Walk-order tag list whose `fields` contributed at least one entry. */
   effectiveTags: string[];
-  /** Field name → winning spec + source tag. First-in-walk wins. */
+  /** Field name → winning spec + source tag. A subtype on the note overrides its ancestors; then first-in-walk wins. */
   mergedFields: Map<string, MergedField>;
   /** Conflict warnings — same field declared by ≥2 ancestors with diverging specs. */
   conflicts: ValidationWarning[];
@@ -325,8 +369,8 @@ interface NoteResolution {
 /**
  * Resolve the effective schema for a note. Walks each note tag through its
  * `parent_names` chain (cycle-safe), implicitly appends `_default` when the
- * tag exists, and merges all encountered `fields` declarations with
- * first-in-walk precedence. A note with no tags still picks up `_default`'s
+ * tag exists, and merges all encountered `fields` declarations: a subtype's
+ * over its ancestors', then first-in-walk. A note with no tags still picks up `_default`'s
  * schema when one is declared.
  *
  * Internal — exported for tests. The public entry point is `validateNote`.
@@ -338,15 +382,6 @@ export function resolveNoteSchemas(
   const visited = new Set<string>();
   const order: string[] = [];
 
-  for (const tag of note.tags ?? []) {
-    walkAncestors(tag, resolved, visited, order);
-  }
-  if (resolved.allTags.has("_default")) {
-    walkAncestors("_default", resolved, visited, order);
-  }
-
-  const mergedFields = new Map<string, MergedField>();
-  const conflicts: ValidationWarning[] = [];
   const ancestorCache = new Map<string, Set<string>>();
   const ancestorsOf = (tag: string): Set<string> => {
     let set = ancestorCache.get(tag);
@@ -359,29 +394,59 @@ export function resolveNoteSchemas(
     return set;
   };
 
+  for (const tag of note.tags ?? []) {
+    walkAncestors(tag, resolved, visited, order);
+  }
+  if (resolved.allTags.has("_default")) {
+    walkAncestors("_default", resolved, visited, order);
+  }
+
+  const declaring = new Map<string, string[]>();
   for (const tagName of order) {
-    const fields = resolved.tagToFields.get(tagName);
-    if (!fields) continue;
-    for (const [fieldName, spec] of Object.entries(fields)) {
-      const existing = mergedFields.get(fieldName);
-      if (!existing) {
-        mergedFields.set(fieldName, { spec, sourceTag: tagName });
-        continue;
-      }
-      if (fieldSpecsEqual(existing.spec, spec)) continue;
-      // A type that redefines a field its ancestor (or `_default`) declares
-      // overrides it on purpose (vault#270): the ancestor's rules aren't
-      // checked, whichever type on the note it is overridden by. Any other
-      // type on the note that declares the field differently is.
-      const overridden = [existing.sourceTag, ...(existing.others ?? []).map((o) => o.sourceTag)]
-        .some((t) => ancestorsOf(t).has(tagName));
-      if (!overridden) (existing.others ??= []).push({ spec, sourceTag: tagName });
+    for (const fieldName of Object.keys(resolved.tagToFields.get(tagName) ?? {})) {
+      const types = declaring.get(fieldName);
+      if (types) types.push(tagName);
+      else declaring.set(fieldName, [tagName]);
+    }
+  }
+  // (Two types under each other, from before cycles were refused, override neither way.)
+  const overrides = (type: string, other: string) => ancestorsOf(type).has(other) && !ancestorsOf(other).has(type);
+
+  const mergedFields = new Map<string, MergedField>();
+  const conflicts: ValidationWarning[] = [];
+
+  for (const [fieldName, types] of declaring) {
+    const specOf = (t: string): SchemaField => resolved.tagToFields.get(t)![fieldName]!;
+    // A type that redefines a field its ancestor (or `_default`) declares
+    // overrides it on purpose (vault#270): the ancestor's rules aren't
+    // checked, whichever type on the note it is overridden by, and however
+    // the walk reached the two. Of the rest the first in the walk decides;
+    // any other that declares the field differently is checked, warnings only.
+    const standing = types.length === 1 ? types : types.filter((t) => !types.some((o) => o !== t && overrides(o, t)));
+    const kept = standing[0]!;
+    const spec = specOf(kept);
+    const heldUnique = (t: string) => t !== "_default" && specOf(t).unique === true && uniqueReaches(resolved, note.tags ?? [], t, fieldName);
+    const merged: MergedField = {
+      spec,
+      sourceTag: kept,
+      standing: standing.map((t) => ({ spec: specOf(t), sourceTag: t })),
+      unique: types.some(heldUnique),
+    };
+    mergedFields.set(fieldName, merged);
+    for (const tagName of types) {
+      if (tagName === kept) continue;
+      const other = specOf(tagName);
+      const overridden = !standing.includes(tagName);
+      const dropped = droppedRules(spec, other);
+      if (other.unique && !spec.unique && tagName !== "_default" && !heldUnique(tagName)) dropped.push("unique");
+      if (dropped.length === 0 && fieldSpecsEqual(spec, other)) continue;
+      if (!overridden) (merged.others ??= []).push({ spec: other, sourceTag: tagName });
       conflicts.push({
         field: fieldName,
-        schema: existing.sourceTag,
+        schema: kept,
         loser_schema: tagName,
         reason: "schema_conflict",
-        message: `field '${fieldName}' has conflicting specs in ancestor tags '${existing.sourceTag}' (kept) and '${tagName}' (${overridden ? "overridden" : "checked, warnings only"})`,
+        message: `field '${fieldName}' has conflicting specs in ancestor tags '${kept}' (kept) and '${tagName}' (${overridden ? "overridden" : "checked, warnings only"})${dropped.length ? `; '${kept}' leaves out ${dropped.join(", ")}` : ""}`,
       });
     }
   }
@@ -467,6 +532,13 @@ export function normalizeDateFields(
     copy[fieldName] = canonical;
   }
   return copy ?? metadata;
+}
+
+/** The rules checked on a value that `other` puts on a field and `kept`, which decides it, doesn't (`unique` apart). */
+function droppedRules(kept: SchemaField, other: SchemaField): string[] {
+  const out: string[] = (["strict", "required"] as const).filter((rule) => other[rule] && !kept[rule]);
+  if (other.cardinality && other.cardinality !== kept.cardinality) out.push(`cardinality '${other.cardinality}'`);
+  return out;
 }
 
 function fieldSpecsEqual(a: SchemaField, b: SchemaField): boolean {

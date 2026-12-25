@@ -46,6 +46,7 @@ import {
   type LinkScopeResolver,
   resolveLinkTargetDetailed,
 } from "./wikilinks.js";
+import { moveLinkRows, resyncRewrittenBody } from "./link-rewrites.js";
 import { normalizePath } from "./paths.js";
 import { assertMoveInFolders, assertNewPathInFolders, folderPlace } from "./folders.js";
 import { chunkForInClause } from "./sql-in.js";
@@ -67,6 +68,8 @@ import {
   loadSchemaConfig,
   validateNote as runValidateNote,
   resolveNoteSchemas,
+  walkAncestors,
+  uniqueAcross,
   normalizeDateFields,
   type ResolvedSchemas,
   type ValidationStatus,
@@ -503,7 +506,7 @@ export class BunSqliteStore implements Store {
         const merged = resolution.mergedFields.get(fieldName);
         // The field must actually be `reference` in THIS note's effective
         // schema — a descendant tag can override it to a non-reference type
-        // (first-in-walk wins), in which case this note doesn't get a link.
+        // (a subtype, then first-in-walk), in which case this note doesn't get a link.
         if (!merged || merged.spec.type !== "reference") continue;
         this.backfillOneReferenceField(note.id, fieldName, metadata[fieldName]);
       }
@@ -613,6 +616,13 @@ export class BunSqliteStore implements Store {
     refuseAppletWrite(shape, false);
   }
 
+  /** Was the live record last changed before `at`? A machine write may leave `updated_at` alone, but not the history. */
+  private unchangedSince(noteId: string, at: string): boolean {
+    return !!this.db.prepare(
+      "SELECT 1 FROM notes n WHERE n.id = ?1 AND n.updated_at_ms < ?3 AND NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.note_id = n.id AND v.superseded_at >= ?2)",
+    ).get(noteId, at, Date.parse(at));
+  }
+
   /**
    * Store-level built-in write-class and shape enforcement (§6.2).
    * Runs below every route (REST, MCP, restore, field migration, triggers) so no path can bypass class or shape rules.
@@ -629,6 +639,8 @@ export class BunSqliteStore implements Store {
     nextMetadata?: Record<string, unknown>;
     skillAuthority: SkillAuthority | undefined;
     standing?: BuiltinWriteStanding;
+    /** A deleted record coming back: when it was deleted, and the values it held then. */
+    restoring?: { deletedAt: string; fields: Record<string, unknown> };
   }): void {
     if (params.skillAuthority === "owner-below-door") return;
     const st = params.standing;
@@ -853,7 +865,7 @@ export class BunSqliteStore implements Store {
     }
 
     // Shape Rule 2 (§6.2 & §2.5): Unique scalar fields (`slug`, `subject`, or user-declared `unique: true`)
-    const uniqueFieldsToCheck: { typeName: string; field: string }[] = [];
+    const uniqueFieldsToCheck: { typeName: string; field: string; across?: Set<string> }[] = [];
     if (nextBuiltin) {
       for (const [fname, fspec] of Object.entries(nextBuiltin.fields)) {
         if (fspec.unique) uniqueFieldsToCheck.push({ typeName: nextBuiltin.type, field: fname });
@@ -861,25 +873,36 @@ export class BunSqliteStore implements Store {
     }
     const schemaCfg = this.getSchemaConfig();
     // A user type may arrive in `tags` (the note door folds them); only declared types have fields here, so walking
-    // both lists checks every type the record will carry.
-    for (const t of new Set([...params.nextTypes, ...params.nextPlainTags])) {
+    // both lists checks every type the record will carry, and every type those are subtypes of.
+    const carried = new Set([...params.nextTypes, ...params.nextPlainTags]);
+    const walked = new Set<string>();
+    for (const t of carried) walkAncestors(t, schemaCfg, walked, []);
+    for (const t of walked) {
       if (isBuiltinType(t)) continue;
-      const fields = schemaCfg.tagToFields.get(t);
-      if (!fields) continue;
-      for (const [fname, fspec] of Object.entries(fields)) {
-        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: t, field: fname });
+      for (const [fname, fspec] of Object.entries(schemaCfg.tagToFields.get(t) ?? {})) {
+        if (!fspec.unique) continue;
+        const across = uniqueAcross(schemaCfg, this.getTagHierarchy().childrenOf, t, fname);
+        if ([...carried].some((c) => across.has(c))) uniqueFieldsToCheck.push({ typeName: t, field: fname, across });
       }
     }
-    for (const { typeName, field } of uniqueFieldsToCheck) {
+    for (const { typeName, field, across = new Set([typeName]) } of uniqueFieldsToCheck) {
       const val = finalMeta[field];
       if (val === undefined || val === null || val === "") continue;
+      // A record that already held this value under the rule isn't making a duplicate now: one from before the rule
+      // reached its type (subtypes once weren't compared) must not lock the record. Records of the very type
+      // that declares the rule are always compared, as before.
+      const held = existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t));
+      // Nor does a restore make one with a record nobody changed since the delete: the two shared the value before it.
+      // (Versions don't keep a live record's types, so one changed since can't be told from one that took the value.)
+      const back = !isBuiltinType(typeName) && params.restoring && params.restoring.fields[field] === val ? params.restoring : null;
+      const among = held ? (carried.has(typeName) ? [typeName] : []) : [...across];
+      if (among.length === 0) continue;
       const rows = this.db
         .prepare(
-          `SELECT n.id, n.path, n.extension, n.metadata
-             FROM notes n JOIN record_types rt ON rt.note_id = n.id
-            WHERE rt.type_name = ? AND n.id != ?`,
+          `SELECT n.id, n.path, n.extension, n.metadata FROM notes n
+            WHERE n.id IN (SELECT note_id FROM record_types WHERE type_name IN (SELECT value FROM json_each(?))) AND n.id != ?`,
         )
-        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
+        .all(JSON.stringify(among), params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
       const finalExt = params.nextExtension !== undefined ? params.nextExtension : (params.existing?.extension ?? "md");
       for (const row of rows) {
         if (typeName === "parachute/applet") {
@@ -892,12 +915,14 @@ export class BunSqliteStore implements Store {
         let m: Record<string, unknown> = {};
         try { m = JSON.parse(row.metadata ?? "{}"); } catch {}
         if (m[field] !== val) continue;
+        if (back && this.unchangedSince(row.id, back.deletedAt)) continue;
         if (st?.isVisible) {
           const other = noteOps.getNote(this.db, row.id);
           if (!other || !st.isVisible(other)) continue;
         }
+        // An inherited rule's type isn't named: a scoped key may write the subtype and not know its parent.
         throw new BuiltinRecordError(
-          `Another ${typeName} record already uses ${field}="${String(val)}".`,
+          `Another ${carried.has(typeName) ? `${typeName} ` : ""}record already uses ${field}="${String(val)}".`,
           { error_type: "unique_conflict", status: 409, field },
         );
       }
@@ -1231,8 +1256,10 @@ export class BunSqliteStore implements Store {
         this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
         this.assertAppletAuthorityForNote(id, updates?.skillAuthority, "change an applet", updates?.standing);
       }
+      let before: string | undefined;
       if (willWriteNoteRow(updates)) {
         const prior = readPriorNoteRow(this.db, id);
+        before = prior?.content ?? undefined;
         if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicyFor(id), next: { path: updates.path, extension: updates.extension } });
       }
       const note = noteOps.updateNote(this.db, id, updates);
@@ -1242,12 +1269,12 @@ export class BunSqliteStore implements Store {
       // we don't have the new value pre-write — read it back off the returned
       // note so a `[[Foo]]` introduced via append still creates the link.
       if (updates.content !== undefined || updates.append !== undefined || updates.prepend !== undefined) {
-        syncWikilinks(this.db, id, note.content, linkVisible, linkScope);
+        syncWikilinks(this.db, id, note.content, linkVisible, linkScope, before);
       }
 
       if (updates.path !== undefined && note.path) {
         if (cascadePlan && oldPath && oldPath !== note.path) {
-          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
+          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills, { visible: linkVisible, scope: linkScope });
         }
         if (oldPath && oldPath !== note.path) {
           this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
@@ -1359,10 +1386,11 @@ export class BunSqliteStore implements Store {
    * only when the NEW basename would no longer resolve back to this note —
    * i.e. the move created a fresh collision.
    *
-   * Each rewritten source is re-parsed via `syncWikilinks`, so its `links`
-   * rows and their states stay consistent with the new text.
+   * Each rewritten source's `links` rows move to the new words, keeping the
+   * scope of the key that wrote them, then follow the new text
+   * (`resyncRewrittenBody`).
    */
-  private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
+  private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false, writer?: LinkWriter): void {
     if (plan.size === 0 || !note.path) return;
     const newPath = note.path;
 
@@ -1408,7 +1436,7 @@ export class BunSqliteStore implements Store {
         const prior = readPriorNoteRow(this.db, sourceId);
         if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
         noteOps.updateNote(this.db, sourceId, { content: updated });
-        syncWikilinks(this.db, sourceId, updated);
+        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, writer);
         refreshCompactState(this.db, sourceId);
         rewritten?.add(sourceId);
       }
@@ -1427,7 +1455,8 @@ export class BunSqliteStore implements Store {
    * store-level index repair with no tag-scope filtering, version-captured
    * (`cascade-rename`), attributed, and bumping `updated_at`. Runs in the
    * caller's transaction; the indexed generated columns recompute from the
-   * metadata JSON on write.
+   * metadata JSON on write. The value's link row moves with it, so it keeps
+   * the scope of the key that wrote it.
    */
   private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (!note.path) return;
@@ -1474,6 +1503,8 @@ export class BunSqliteStore implements Store {
         }
         next ??= { ...source.metadata };
         next[field] = repaired;
+        const old = (Array.isArray(value) ? value : [value]).filter(matches) as string[];
+        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const));
       }
       if (!next) continue;
 
@@ -1558,6 +1589,7 @@ export class BunSqliteStore implements Store {
       nextMetadata: r.fields,
       skillAuthority: opts?.skillAuthority,
       standing: opts?.standing,
+      restoring: { deletedAt: tomb.superseded_at, fields: getVersion(this.db, id, tomb.version_ix)?.metadata ?? {} },
     });
     // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
     const passes = (types: string[]) => {
@@ -2356,7 +2388,12 @@ export class BunSqliteStore implements Store {
   }
 
   async renameTag(oldName: string, newName: string, opts?: { actor?: string; via?: string }): Promise<noteOps.RenameTagResult> {
-    const result = noteOps.renameTag(this.db, oldName, newName, opts, this.historyPolicy);
+    let result: noteOps.RenameTagResult;
+    try {
+      result = noteOps.renameTag(this.db, oldName, newName, opts, this.historyPolicy, { renamed: () => { this._tagHierarchy = null; } });
+    } finally {
+      this._tagHierarchy = null; // also when it rolled back after `renamed`
+    }
     // Vault#240: the cascade rewrites parent_names in OTHER tag rows as
     // part of the same transaction, plus tokens.scoped_tags and
     // indexed_fields.declarer_tags. Both caches are tag-keyed, so they
