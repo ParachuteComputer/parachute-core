@@ -67,6 +67,19 @@ types that single connection created):
    when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
    stays admin (tag removals and schema deletions are outside `note_versions` record history).
 
+**An app's own or a shared type is admin's (Aaron, 2026-12-24).** Its name starts with a domain, reversed:
+`dev.example.app/thing`, `computer.parachute/contact`. The test is one character, a dot before the first `/`
+(`core/src/type-names.ts`). Write may not make, change, promote, rename, merge, migrate or delete such a type, put a
+type under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. Nor may it rename
+or merge away the parent of one, which would change that type's `parent_names` or leave them naming nothing (a delete
+of any type's parent is refused already). The names sent are what counts: a type an admin already put under one is the
+person's own, so it still takes write's other changes and types under it, and write may take that parent off. A plain
+tag with a dot (`node.js`) stays a label like any other. A record may name such a type, made or not, as any type: a
+write puts the type on the record and declares no fields on it. A name like that from before the rule stays the
+owner's; `doctor` lists it (`dotted_type_name`). The same three moves (a type under, a merge into, a rename onto) are
+admin's for a type a grant in force names: that is the tag-change guard's (`tag-scoped-tokens.md`, scope gap 6). Pinned
+by `contracts/suites/compat/namespaced-types.test.ts`.
+
 **Vault description stays admin (T-573).** Setting, replacing, or clearing the vault's description always requires
 unscoped, non-member `vault:admin` (`update-vault` over MCP, `PATCH /api/vault` over REST), or setting it at creation
 time via account-door `create-vault { description }`. `vault-info` is strictly read-only at every level.
@@ -103,7 +116,7 @@ each kind read off the values: text, number, date (`YYYY-MM-DD` or an ISO time) 
 no `enum` (a status list is the AI's or the person's to declare), no required, strict or index, no lists or objects.
 A field whose records disagree (`5` and `"4 stars"`) is left undeclared; where another type already declares the
 field, its kind (and index) is followed if the values fit it, else the field is left out. The `_` names, the skill
-type and the names the app keeps are never declared this way. The MCP reply says what was declared, on each record
+type, the names the app keeps and types named by a domain (`dev.example.app/thing`) are never declared this way. The MCP reply says what was declared, on each record
 carrying the type: a `fields_declared` warning `{type, fields: {name: kind}, message}`. A write never fails for this:
 a declaration the vault refuses is skipped.
 

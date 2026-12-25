@@ -39,6 +39,20 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   nothing. Fences and indented blocks (four spaces) follow CommonMark, in quotes and list items too: a fence closes only
   at a fence in the same quote or item, indented at most three spaces. A link row whose `[[words]]` turn out to be in code goes when that body is next saved.
 
+### Changed (types named by a domain; no schema change)
+- A type with a dot before its first `/` (`core/src/type-names.ts`: `<authority>/<name>`, with `typeToNsid` and `nsidToType` for
+  ATProto's names) is admin's: without admin, `PUT`/`DELETE /api/types/:name`, `rename`, `merge`, `migrate`, `promote` and MCP
+  `manage-types` answer `insufficient_scope` for one, for a new parent that is one, and for a merge or a rename onto one
+  or that takes away the parent of one.
+  Plain tags with a dot are unaffected. A record write that names one declares no fields on it.
+- A tag-scoped key's type and tag lists, `GET /api/types/:name` and `/effective` include names under its roots by `/`
+  (`recipe/soup` for `recipe`), whose records it could already read and write; not one
+  with a parent outside its reach.
+- An applet's `opens` takes a type named by a domain, up to 128 characters. The Parachute app's own check must take it too.
+
+### Added
+- `doctor`: `dotted_type_name` (`warning`), one for each type with a dot in its first part.
+
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,
   not by the sweep, and `embeddings_pending` doesn't count them. Hiding a type deletes its records' `note_vectors`; each

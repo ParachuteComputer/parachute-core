@@ -3194,6 +3194,10 @@ runs only, and only when a typed record has a version.
 - `near_names` (`info`, 0.9.2) — two type names, or two field names, one
   edit apart (case aside). A series (`item1`/`item2`, `phase-a`/`phase-b`)
   is left out; at most 25 pairs, most used first. Advice: both may be meant.
+- `dotted_type_name` (`warning`) — a type whose first part has a dot. Such
+  names (`dev.example.app/thing`: a domain reversed, then a name) are apps' own
+  and shared types, and only admin may change one. A type named that way
+  before the rule is still its owner's, and works as before.
 - `indexed_field_limit` (`info` at the limit, `warning` over it; 0.9.2,
   unscoped runs only) — the vault holds 88 indexed fields or more. At 88 the
   next new indexed field is refused; over 88 (a vault that got there before

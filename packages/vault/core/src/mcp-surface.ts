@@ -44,6 +44,7 @@ import {
   writeDeleteProblem,
   writeMergeProblem,
   writeMigrateProblem,
+  writePromoteProblem,
   writeRenameProblem,
   writeTypeProblem,
   WRITE_MAY,
@@ -520,12 +521,8 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
           } else if (canWrite && action === "promote") {
             // Schema 34 (T-643 §2.2): owner write may promote a plain tag to a type (not a member, not scoped).
-            if (isScoped) {
-              throw Object.assign(
-                new Error(`Forbidden: ${name} {action: "promote"} is vault-wide and cannot be called by a tag-scoped key.`),
-                { error_type: "insufficient_scope" },
-              );
-            }
+            const problem = writePromoteProblem(rest.tag, isScoped);
+            if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
           } else if (canWrite && action === "migrate") {
             const problem = writeMigrateProblem(opts.db, rest.tag, rest, opts.writer ?? null, isScoped);
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });

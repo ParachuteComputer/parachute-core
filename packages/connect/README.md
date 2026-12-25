@@ -103,7 +103,8 @@ Outside a browser (tests, Bun, Node) pass `storage: { session, local }` (Web Sto
 ## Types: `/connect/schema`
 
 **What it never does.** It never writes without a yes. It never changes, removes, renames or moves a field, a type or a
-record; the one thing it sends is `PUT /api/types/<name>` with fields the type lacks. It never uses `force`, and never
+record; the one thing it sends is `PUT /api/types/<name>` with fields the type lacks, and, for a type that isn't there
+yet, the parent the person chose. It never uses `force`, and never
 asks for admin or for the account. It draws no screen: your app shows the plan, in its own words.
 
 ```js
@@ -125,7 +126,7 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
 
 - **`inspect(session, declaration)`** sends `GET` only: the type with the fields its parents give it, how many records
   there are, and the shapes in fifty of them. Each type is `fits`, `notes` (some fields work differently), `missing` or
-  `cannot-write` (a read-only sign-in, or a type this key can't see). Each field is one of:
+  `cannot-write` (a read-only sign-in, or a type this key can't see: with `records: null`, it may be there or not). Each field is one of:
 
   | | |
   |---|---|
@@ -135,30 +136,70 @@ if (report.types.some((t) => t.state === "cannot-write")) showReadOnly();
   | `refuses` | the vault would reject what you write. Don't write that field. In doubt it says this: for a strict link to a type the field doesn't name (even if that type's parent is named), and a strict list with closed values |
   | `needed` | a new record must have it, and you don't know it. Ask for it, even if the type has a `default` for it |
 
+  A field also says `unique: true` when the vault refuses a second record with the same value (`409`: have words for it),
+  and `default` when the vault fills one in. Either makes the type `notes`, not `fits`. `clash` names another type that
+  uses the field's name for something else, so it can't be described here.
+
 - **`plan(report, declaration, { describeFields })`** takes `inspect`'s report on the same declaration, and sends nothing. It
   defines a type that is missing (unless the use is
   `optional`), and adds new fields to types your app brings. For a type that is the person's own it adds fields only with
-  `describeFields`: offer that where someone asked for it, not at sign-in, since undeclared fields work.
+  `describeFields`: offer that where someone asked for it, not at sign-in, since undeclared fields work. A vault wants
+  one meaning per field name and refuses a whole type over one that clashes, so the plan leaves such a field out:
+  `left_out` lists each with a `message` to show (without a `field`, it is a type your app brings). The field
+  works undescribed. `ensure` returns the report and asks only when there is something to add, so for these after it, read
+  `plan(report, declaration).left_out`. A type you use in two folders is made once, with both uses' fields.
 - **`apply(session, plan)`** does exactly that plan. It looks just before it writes and refuses (`changed`) if the type has
-  moved. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
+  moved, or a type to make is there already. It looks again after, so a lost answer is never sent twice. `refused` says why, in words: `needs-admin` for a key
   limited to types or a member of someone else's vault, `offline`, or `refused` with the vault's reason. `done` is what was
-  added before that. It throws only when it is stopped before writing anything. A vault wants one
-  meaning per field name: if another type uses one of the names for something else, nothing of that step is added.
+  added before that. It throws only when it is stopped before writing anything.
 
 `ensure` doesn't ask when there is nothing to add, or when `report.canChangeTypes` is `false`. If the vault refuses
 after the yes, or can't be reached, it throws: `code` is one of `apply`'s reasons and `message` its words. A vault
 that uses the name as a plain tag, not a type, is refused by `inspect` the same way: making it a type is the owner's.
 
+**A type that could go under another.** Ask for a type and its fields, never for a parent: `inspect` compares with what
+the type has in effect, inherited or not, and your app works the same either way. You may suggest a parent, once, for
+when the type is first made:
+
+```js
+uses: [{ type: "contact", suggested_parent: "person", label: "Contacts", why: "…", fields: { email, phones } }]
+```
+
+When the vault has no `contact` but has `person`, the report's `parent` says how your fields sit with `person`'s, how many
+records it has, and which `setup` to offer first: `inherit`, or `standalone` when a rule of `person`'s would refuse what you
+write, or when the parent is named by a domain and you aren't admin. The plan follows it. Under the parent, the one write
+names the parent and only the fields it lacks. For the other one, answer `ask` with the person's choice instead of `true`:
+
+```js
+await ensure(session, declaration, async (plan, found) => {
+  const choice = await showCard(plan, found.types[0].parent);   // "inherit", "standalone", or null for not now
+  return choice && { contact: choice };                         // or plan(found, declaration, { setup: { contact: choice } })
+});
+```
+
+The other choice can leave out other fields: `left_out` of the plan for that `setup` says which, so read it before the
+person decides. Without a `person` in the vault the hint means nothing. Once the type is there it is the person's:
+`parent` isn't reported, and no parent is ever changed. If the parent goes away, or comes to refuse, fill in or hold
+otherwise what you write, while the person is reading, `ask` is called again with what is so now, so let your card be
+shown more than once. It is called five times at most. A vault that keeps changing is left after a few tries, and the
+report then says what is still so: a type `missing`, a field `undeclared`. If a key or an app reaches `person`, only
+admin may put a type under it (`needs-admin`): offer `standalone`.
+
+**Types your app brings** are named `<authority>/<name>`: your domain reversed, then a name in lower case, at most 128
+characters (`natal.unforced.dev` brings `dev.unforced.natal/chart`). Vaults after 0.9.1 let only admin make or change
+one, so with the write access an app has the plan has no step for it, and `left_out` says so. Records may carry the type
+all the same, and its fields work undescribed.
+
 **A declaration is refused** (`bad_declaration`, before any call) when a field sets anything but `type`, `cardinality`,
 `description`, `target_types` and `fields`: `strict`, `required` and `unique` could make another app's write fail,
-`indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So are
-a name with a domain in `uses`, one without in `types`, and, if you pass your manifest's `access` rows along, a use or a
-personal type that only one of the two names.
+`indexed` and `default` bind records that aren't yours, and an `enum` warns about every value you didn't think of. So
+are a name with a domain in `uses`, one without in `types`, a `#` before a name, two suggested parents for one type,
+and, if you pass your manifest's `access` rows along, a use or a personal type that only one of the two names.
 
-**Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was reading,
-what is still missing of what they agreed to is added, without asking again. If both add the *same* field in two shapes
-within the same few milliseconds, the last one stays and the other app's report says `differs`: the vault has no
-conditional write for a type yet.
+**Two apps at once.** Both sets of fields are there afterwards. If the other app got there while the person was
+reading, what is still missing of what they agreed to is added, without asking again (but for a parent that changed,
+above). If both add the *same* field in two shapes within the same few milliseconds, the last one stays and the other
+app's report says `differs`: the vault has no conditional write for a type yet.
 
 **`session.reach()`**, in the core, says what the sign-in may do, from the granted scope and the access token:
 `{ level, types, owner, applets }`. What nothing says is `"unknown"` or `null`. It is for your words; the vault decides.
