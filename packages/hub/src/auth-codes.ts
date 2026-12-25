@@ -46,6 +46,8 @@ export interface AuthCode {
   permissions: string | null;
   /** With `permissions`: the types, for its key. */
   grantTypes: string[] | null;
+  /** The folders beside them (S15), for its key; null: anywhere. */
+  grantPaths: string[] | null;
 }
 
 export class AuthCodeNotFoundError extends Error {
@@ -97,6 +99,7 @@ interface Row {
   grant_generation: number;
   permissions: string | null;
   grant_types: string | null;
+  grant_paths: string | null;
 }
 
 function rowToAuthCode(r: Row): AuthCode {
@@ -114,6 +117,7 @@ function rowToAuthCode(r: Row): AuthCode {
     grantGeneration: r.grant_generation,
     permissions: r.permissions,
     grantTypes: r.grant_types ? (JSON.parse(r.grant_types) as string[]) : null,
+    grantPaths: r.grant_paths ? (JSON.parse(r.grant_paths) as string[]) : null,
   };
 }
 
@@ -125,7 +129,7 @@ export interface IssueAuthCodeOpts {
   codeChallenge: string;
   codeChallengeMethod: string;
   /** An app held to types: what its tokens will carry, and the types. The code then gets `NARROWED_PKCE`. */
-  narrowed?: { permissions: string; types: readonly string[] };
+  narrowed?: { permissions: string; types: readonly string[]; paths: readonly string[] | null };
   now?: () => Date;
 }
 
@@ -150,10 +154,11 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
   const method = opts.narrowed ? NARROWED_PKCE : opts.codeChallengeMethod;
   const permissions = opts.narrowed?.permissions ?? null;
   const grantTypes = opts.narrowed ? [...opts.narrowed.types] : null;
+  const grantPaths = opts.narrowed?.paths ? [...opts.narrowed.paths] : null;
   db.prepare(
     `INSERT INTO auth_codes
-     (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, used_at, created_at, grant_generation, permissions, grant_types)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+     (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, used_at, created_at, grant_generation, permissions, grant_types, grant_paths)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
   ).run(
     code,
     opts.clientId,
@@ -167,6 +172,7 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     grantGeneration,
     permissions,
     grantTypes ? JSON.stringify(grantTypes) : null,
+    grantPaths ? JSON.stringify(grantPaths) : null,
   );
   recordVaultsGiven(db, { clientId: opts.clientId, userId: opts.userId, scopes: opts.scopes, at: createdAt });
   return {
@@ -183,6 +189,7 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     grantGeneration,
     permissions,
     grantTypes,
+    grantPaths,
   };
 }
 

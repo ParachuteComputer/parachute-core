@@ -8,6 +8,12 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Added (folders on keys and consent)
+- `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside
+  `types`. The consent page shows each folder with a tick; at least one must stay. The grant filed at the vault holds
+  them and the token carries `permissions.needs: ["paths"]`. Lists of keys and of who reaches a vault show `paths`.
+- hub.db gains two nullable columns, `keys.paths` and `auth_codes.grant_paths`; 0.9.1 ignores them.
+
 ### Security (every new Nostr key link asks for more than a browser session)
 - `POST /api/account/pubkeys/verify` asked for the account password only when the account had no linked key. On an
   account that had one, a stolen browser session could link another key without the password, and that key kept working

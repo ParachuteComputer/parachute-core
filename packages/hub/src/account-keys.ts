@@ -6,6 +6,9 @@
  *
  *   POST   /account/keys          {name, vault, can: "read"|"write"|"export", expires_in?, on_behalf_of?: true}
  *                                 → 201 {name, vault, can, scopes, token, created_at, expires_at, last_used_at}
+ *   POST   /account/keys          {…, types: [<type>, …], paths?: ["<Folder>/", …]}   a key held to records of these
+ *                                   types, and with `paths` only to those in these folders (docs/SPEC-1.0-grants.md
+ *                                   §7.3, S15). Its token carries only the grant's id; the vault keeps the rules.
  *   POST   /account/keys          {name, vaults: {<vault>: "read"|"write", …}, expires_in?}   (0.9.1, T-446)
  *                                 → 201 {name, vaults, scopes, token, …}: a key for the account door (`/account/mcp`)
  *                                   covering several vaults, each at its own level; it opens no vault directly
@@ -40,6 +43,7 @@ import { listVaultsWithMeta, requireAnyScope } from "./account-api.ts";
 import { type AdminAuthContext, adminAuthErrorResponse } from "./admin-auth.ts";
 import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { SERVICES_MANIFEST_PATH } from "./config.ts";
+import { foldersProblem } from "./folders.ts";
 import {
   KeyNameTakenError,
   TokenMintPrincipalGoneError,
@@ -49,7 +53,7 @@ import {
 } from "./jwt-sign.ts";
 import { KEY_NAME_RE, onBehalfNameProblem } from "./keys.ts";
 import { getUserById } from "./users.ts";
-import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, callVaultGrants, endFiledGrant, ownerOrVaultAdmin } from "./vault-grants.ts";
+import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, callVaultGrants, endFiledGrant, grantPermissions, ownerOrVaultAdmin } from "./vault-grants.ts";
 import { VAULT_NAME_CHARSET_RE } from "./vault-name.ts";
 
 /** client_id on app-key tokens and their registry rows. */
@@ -63,7 +67,7 @@ export const APP_KEY_MIN_TTL_SECONDS = 60;
 // `GET /api/export` and refuses it everywhere else.
 const LEVELS = { read: ["read"], write: ["read", "write"], export: ["export"] } as const;
 type Can = keyof typeof LEVELS;
-const BODY_FIELDS = new Set(["name", "vault", "can", "vaults", "expires_in", "on_behalf_of", "types", "kind"]);
+const BODY_FIELDS = new Set(["name", "vault", "can", "vaults", "expires_in", "on_behalf_of", "types", "paths", "kind"]);
 /** A type a key may be limited to: printable ASCII with no space, not `*` (vault core grants.ts holds the same rule). */
 const TYPE_NAME_RE = /^[!-~]{1,128}$/;
 const MAX_TYPES = 64;
@@ -93,6 +97,7 @@ const err = (status: number, error: string, message: string) => json(status, { e
 interface AppKeyRow {
   name: string;
   types: string | null;
+  paths: string | null;
   owner_kind: string;
   jti: string;
   created_at: string;
@@ -138,6 +143,8 @@ function view(r: AppKeyRow, now: Date) {
     ...(actsFor(r.permissions) !== null ? { on_behalf_of: true } : {}),
     // Present only on a key limited to some types (its grant, kept by the vault): the same for every other key.
     ...(r.types ? { types: JSON.parse(r.types) as string[] } : {}),
+    // and of those, only on one held to some folders
+    ...(r.paths ? { paths: JSON.parse(r.paths) as string[] } : {}),
   };
 }
 
@@ -151,7 +158,7 @@ function actsFor(permissions: string | null): string | null {
   }
 }
 
-const APP_KEYS_SQL = `SELECT k.name, k.types, k.owner_kind, k.jti, k.created_at, k.last_used_at, t.scopes, t.permissions, t.expires_at, t.revoked_at
+const APP_KEYS_SQL = `SELECT k.name, k.types, k.paths, k.owner_kind, k.jti, k.created_at, k.last_used_at, t.scopes, t.permissions, t.expires_at, t.revoked_at
   FROM keys k JOIN tokens t ON t.jti = k.jti
   WHERE t.created_via = 'app_key' AND t.user_id = ?`;
 
@@ -223,7 +230,7 @@ async function mintAppKey(req: Request, deps: AccountKeysDeps): Promise<Response
     return err(
       400,
       "invalid_request",
-      `unknown field(s): ${extra.join(", ")}; an app key takes name, vault, can, types, kind, expires_in and on_behalf_of (or vaults instead of vault and can)`,
+      `unknown field(s): ${extra.join(", ")}; an app key takes name, vault, can, types, paths, kind, expires_in and on_behalf_of (or vaults instead of vault and can)`,
     );
   }
   // The owner mints any key. A whole-vault admin credential for one vault (the app, managing that vault) mints keys
@@ -239,6 +246,7 @@ async function mintAppKey(req: Request, deps: AccountKeysDeps): Promise<Response
   }
   if (body.vaults !== undefined) {
     if (body.types !== undefined) return err(400, "invalid_request", "types: a key for several vaults can't be limited to types yet; make a key for one vault");
+    if (body.paths !== undefined) return err(400, "invalid_request", "paths: a key for several vaults can't be held to folders; make a key for one vault");
     return mintMultiVaultKey(body, ctx, deps, kind);
   }
   const { name, vault, can, expires_in } = body;
@@ -286,6 +294,15 @@ async function mintAppKey(req: Request, deps: AccountKeysDeps): Promise<Response
     if (onBehalf === true) return err(400, "invalid_request", "types: a key that writes on behalf of others can't be limited to types yet");
     types = [...(t as string[])].sort();
   }
+  // Folders beside the types (S15): only records of those types that are in one of these. In the order given: a record
+  // the key makes with no path goes in the first.
+  let paths: string[] | null = null;
+  if (body.paths !== undefined) {
+    if (!types) return err(400, "invalid_request", "paths: folders go with types; name the types of record the key reaches in them");
+    const problem = foldersProblem(body.paths);
+    if (problem) return err(400, "invalid_request", `paths: ${problem}`);
+    paths = body.paths as string[];
+  }
   let ttl = APP_KEY_MAX_TTL_SECONDS;
   if (expires_in !== undefined) {
     if (
@@ -317,7 +334,7 @@ async function mintAppKey(req: Request, deps: AccountKeysDeps): Promise<Response
   }
 
   const scopes = LEVELS[can].map((l) => `vault:${vault}:${l}`);
-  const permissions = onBehalf === true ? { acts_for: name } : types ? { grant: name } : null;
+  const permissions = onBehalf === true ? { acts_for: name } : types ? grantPermissions(name, paths) : null;
   const minted = await signAccessToken(deps.db, {
     sub: user.id,
     scopes,
@@ -339,6 +356,7 @@ async function mintAppKey(req: Request, deps: AccountKeysDeps): Promise<Response
     const filed = await callVaultGrants(deps, user.id, vault, "PUT", name, {
       grantee: `key:${name}`,
       types: Object.fromEntries(types.map((t) => [t, verbs])),
+      ...(paths ? { paths } : {}),
       expires_at: minted.expiresAt,
     });
     if (!filed || (filed.status !== 201 && filed.status !== 200)) {
@@ -383,7 +401,7 @@ async function mintAppKey(req: Request, deps: AccountKeysDeps): Promise<Response
         throw new Error(
           `app key row for ${minted.jti} is named ${key?.name ?? "nothing"}, not ${name}`,
         );
-      if (types) deps.db.prepare("UPDATE keys SET types = ? WHERE name = ?").run(JSON.stringify(types), name);
+      if (types) deps.db.prepare("UPDATE keys SET types = ?, paths = ? WHERE name = ?").run(JSON.stringify(types), paths ? JSON.stringify(paths) : null, name);
       if (kind === "agent") deps.db.prepare("UPDATE keys SET owner_kind = 'agent' WHERE name = ?").run(name);
     })();
   } catch (e) {

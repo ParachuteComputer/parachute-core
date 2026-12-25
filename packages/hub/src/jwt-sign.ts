@@ -244,6 +244,8 @@ export interface SignRefreshTokenOpts {
   permissions?: string;
   /** With `permissions`: the types, for the lists (kept on the family's key; a rotation leaves them as they are). */
   types?: readonly string[];
+  /** With `types`: the folders they are held to, for the lists. */
+  paths?: readonly string[] | null;
   /** With `permissions`: when the grant ends; the refresh token never outlives it. */
   notAfter?: Date;
   now?: () => Date;
@@ -387,7 +389,7 @@ export function signRefreshToken(db: Database, opts: SignRefreshTokenOpts): Sign
       );
     }
     keyForMint(db, opts.jti, familyId, opts.keyName);
-    if (opts.types) db.prepare("UPDATE keys SET types = ? WHERE jti = ?").run(JSON.stringify(opts.types), opts.jti);
+    if (opts.types) db.prepare("UPDATE keys SET types = ?, paths = ? WHERE jti = ?").run(JSON.stringify(opts.types), opts.paths ? JSON.stringify(opts.paths) : null, opts.jti);
   };
   // The check, the row and its key in one step, or nothing (a name another grant took meanwhile → KeyNameTakenError,
   // and the caller signs again under the next name). Inside a caller's transaction (rotation) this is a savepoint;

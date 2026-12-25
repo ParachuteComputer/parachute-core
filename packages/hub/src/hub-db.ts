@@ -1210,6 +1210,8 @@ export function ensureVaultOwners(db: Database): void {
  *
  *   auth_codes.permissions        the `permissions` claim the code's tokens will carry, as text
  *   auth_codes.grant_types        JSON array of the types, for the app's key
+ *   auth_codes.grant_paths        JSON array of the folders beside them, for the same; null for anywhere (S15)
+ *   keys.paths                    JSON array of the folders a key's types are held to; null for anywhere (S15)
  *   vault_owners.made_for_client  the client_id whose Allow made this vault
  *   vault_owners.given_at         when that app was first given access to it; a vault from before this column counts as
  *                                 given, so it is never taken for one an Allow left behind
@@ -1222,6 +1224,8 @@ export function ensureNarrowedApps(db: Database): void {
       [
         ["auth_codes", "permissions"],
         ["auth_codes", "grant_types"],
+        ["auth_codes", "grant_paths"],
+        ["keys", "paths"],
         ["vault_owners", "made_for_client"],
         ["vault_owners", "given_at"],
       ] as const

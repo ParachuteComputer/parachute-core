@@ -14,7 +14,7 @@
  * membership as `revoke-access` does (users.ts removeUserVault): every credential of theirs naming the vault, a key of
  * theirs that also reaches another vault included, and any way back in. Each row is a **door grant** (§7.3), the
  * door's word that the signed-in owner agreed, in §7.1's row shape: `{id, origin: "door", state, signer: null, grantee: null, by: "signer", types,
- * deny: [], expires_at, event: null}`, with what a person needs to know it by: `name`, `kind` (person, agent, app,
+ * paths?, deny: [], expires_at, event: null}`, with what a person needs to know it by: `name`, `kind` (person, agent, app,
  * service), `app` and `client` (the OAuth app's own name and client id, when it was one), `created_at`, `last_used_at`, and `admin`/`export` for
  * the two levels that aren't a grant of types.
  *
@@ -40,6 +40,13 @@ export const GRANT_VERBS_READ = ["read"] as const;
 /** Permission keys that say who a write is for or which key signed, and narrow nothing a credential reaches. */
 const NOT_NARROWING = new Set(["acts_for", "principal_pubkey"]);
 export const GRANT_VERBS_WRITE = ["read", "create", "update", "delete"] as const;
+
+/**
+ * What a token under a grant carries: the grant's id, and the features of it the vault must understand to serve it
+ * (`needs`). The vault refuses a token whose `needs` isn't what its own row uses, and an older vault refuses the word
+ * itself, so folders are never quietly dropped (docs/SPEC-1.0-grants.md S15).
+ */
+export const grantPermissions = (id: string, paths: readonly string[] | null): Record<string, unknown> => ({ grant: id, ...(paths ? { needs: ["paths"] } : {}) });
 
 export interface VaultGrantsDeps {
   db: Database;
@@ -188,6 +195,8 @@ export function vaultGrantRows(db: Database, vault: string, now: Date = new Date
         grantee: null as string | null,
         by: "signer" as "signer" | "self",
         types: grantTypes(k, vault),
+        // the folders those types are held to; absent: anywhere in the vault (S15)
+        ...(k.paths?.length ? { paths: k.paths } : {}),
         deny: k.denies ?? [],
         expires_at: k.expires_at,
         event: null,
