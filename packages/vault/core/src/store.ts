@@ -2709,8 +2709,8 @@ export class BunSqliteStore implements Store {
     }
     // Only the new fields go on from here; the write's transaction puts them beside the ones the type has by then.
     if (opts?.newFields) {
-      const sent = opts.newFields;
-      patch = { ...patch, fields: Object.fromEntries(Object.entries(patch.fields ?? {}).filter(([k]) => sent.includes(k))) };
+      const sent = new Set(opts.newFields);
+      patch = { ...patch, fields: Object.fromEntries(Object.entries(patch.fields ?? {}).filter(([k]) => sent.has(k))) };
     }
     // Snapshot the prior indexed-field set BEFORE the write so the diff below
     // sees what this tag declared going in. Only needed when `fields` changes.

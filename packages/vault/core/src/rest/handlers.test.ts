@@ -898,6 +898,12 @@ describe("core/src/rest portable handlers via DoorHost", () => {
       expect(await put("person", only, { fields: { born: text } }, ctx)).toMatchObject({ status: 409, body: { error_type: "field_exists", fields: ["born"] } });
     }
     expect(await store.getTagRecord("person")).toEqual(before);
+    // The way on that a refusal names shows the field in the way, a parent's too.
+    const { hint } = (await put("person", only, { fields: { born: text } })).body;
+    const sub = /GET \/api\/types\/person(\/\w+)?/.exec(hint)![1] ?? "";
+    const look = new Request(`http://localhost/api/types/person${sub}`);
+    TYPES_SPACE_REQUESTS.add(look);
+    expect(JSON.stringify(await (await handleTags(look, `/person${sub}`, makeCtx(store))).json())).toContain("born");
 
     // The store looks again in the write's own transaction.
     await expect(store.upsertTagRecord("person", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "field_exists" });
