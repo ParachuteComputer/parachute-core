@@ -10,7 +10,7 @@
  *
  * The hub files a key's grant here when it mints the key, and ends it when the key is ended (hub account-keys.ts).
  */
-import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantState, grantView, listGrants, type DoorGrant } from "../core/src/grants.ts";
+import { checkDoorGrant, endGrant, fileDoorGrant, showGrant, grantState, grantView, listGrants, type DoorGrant } from "../core/src/grants.ts";
 import type { AuthResult } from "./auth.ts";
 import { hasScopeForVault, SCOPE_ADMIN } from "./scopes.ts";
 import type { SqliteStore } from "../core/src/store.ts";
@@ -37,7 +37,7 @@ export async function handleGrants(req: Request, store: SqliteStore, sub: string
     return Response.json({ error: "invalid_request", message: "the grant id in the path is not valid percent-encoding" }, { status: 400 });
   }
   if (req.method === "GET") {
-    const g = getGrant(db, id);
+    const g = showGrant(db, id);
     return g ? Response.json(view(g)) : Response.json({ error: "not_found", message: `no grant ${id} here` }, { status: 404 });
   }
   if (req.method === "PUT") {
@@ -46,7 +46,7 @@ export async function handleGrants(req: Request, store: SqliteStore, sub: string
     if ("problem" in checked) return Response.json({ error: "invalid_statement", message: checked.problem }, { status: 400 });
     const r = fileDoorGrant(db, id, checked.grant);
     if (r === "taken") return Response.json({ error: "id_taken", message: `grant ${id} was filed before with other content, or has ended; an id is never reused` }, { status: 409 });
-    return Response.json(view(getGrant(db, id)!), { status: r === "filed" ? 201 : 200 });
+    return Response.json(view(showGrant(db, id)!), { status: r === "filed" ? 201 : 200 });
   }
   if (req.method === "DELETE") {
     const g = endGrant(db, id);

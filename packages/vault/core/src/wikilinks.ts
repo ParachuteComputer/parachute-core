@@ -1178,9 +1178,16 @@ export function listUnresolvedWikilinks(db: Database, limit = 50): { unresolved:
  * alike (vault#239, #714). Only its own records are walked and counted against `limit`: nothing outside its view
  * changes what comes back.
  */
-export function listUnresolvedFor(db: Database, visible: (noteId: string) => boolean, limit = 50): UnresolvedWikilink[] {
+export function listUnresolvedFor(db: Database, canSee: (noteId: string) => boolean, limit = 50): UnresolvedWikilink[] {
   const out: UnresolvedWikilink[] = [];
-  const next = db.prepare("SELECT DISTINCT source_id FROM links WHERE source_id > ? ORDER BY source_id LIMIT 500");
+  // many links go to the same few records: each is asked about once
+  const asked = new Map<string, boolean>();
+  const visible = (id: string): boolean => {
+    let yes = asked.get(id);
+    if (yes === undefined) asked.set(id, (yes = canSee(id)));
+    return yes;
+  };
+  const next = db.prepare("SELECT DISTINCT source_id FROM links WHERE source_id > ? AND state <> 'external' ORDER BY source_id LIMIT 500");
   let after = "";
   while (out.length < limit) {
     const page = (next.all(after) as { source_id: string }[]).map((r) => r.source_id);

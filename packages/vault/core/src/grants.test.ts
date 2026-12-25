@@ -4,7 +4,7 @@
 // it, an id is never reused, and a grant the vault can't hold is refused rather than read around.
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantNeeds, grantReach, grantState, grantView, listGrants } from "./grants.ts";
+import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantNeeds, grantReach, grantState, grantView, listGrants, showGrant } from "./grants.ts";
 
 const now = new Date("2026-11-21T12:00:00Z");
 const later = (days: number) => new Date(now.getTime() + days * 86_400_000).toISOString();
@@ -22,6 +22,8 @@ describe("a door grant", () => {
     db.prepare("UPDATE grants SET paths = '{\"later\":true}' WHERE id = 'claude'").run();
     expect(() => getGrant(db, "claude")).toThrow("can't be read");
     expect(listGrants(db).map((g) => [g.id, g.paths])).toEqual([["claude", []], ["other", null]]);
+    expect(showGrant(db, "claude")?.paths).toEqual([]);
+    expect(fileDoorGrant(db, "claude", recipes, now)).toBe("taken");
     expect(endGrant(db, "claude", now)?.revoked_at).toBe(now.toISOString());
     expect(listGrants(db)[0]!.revoked_at).toBe(now.toISOString());
   });

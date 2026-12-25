@@ -166,6 +166,13 @@ const shown = (r: Row): DoorGrant => {
   }
 };
 
+/** One grant by id, to show or to end: also one `getGrant` can't read. */
+export function showGrant(db: Database, id: string): DoorGrant | null {
+  if (!hasGrantsTable(db)) return null;
+  const r = db.prepare("SELECT * FROM grants WHERE id = ?").get(id) as Row | null;
+  return r ? shown(r) : null;
+}
+
 /** One grant by id, in whatever state; null when the vault never had it. */
 export function getGrant(db: Database, id: string): DoorGrant | null {
   if (!hasGrantsTable(db)) return null;
@@ -193,7 +200,7 @@ export function fileDoorGrant(db: Database, id: string, g: DoorGrantInput, now: 
   ensureGrantsTable(db);
   const types: Record<string, GrantVerb[]> = {};
   for (const name of Object.keys(g.types).sort()) types[name] = GRANT_VERBS.filter((v) => g.types[name]!.includes(v));
-  const was = getGrant(db, id);
+  const was = showGrant(db, id);
   if (was) {
     const same = was.grantee === g.grantee && JSON.stringify(was.types) === JSON.stringify(types) && JSON.stringify(was.paths) === JSON.stringify(g.paths ?? null) && was.expires_at === g.expires_at;
     return same && !was.revoked_at ? "same" : "taken";
@@ -207,8 +214,7 @@ export function fileDoorGrant(db: Database, id: string, g: DoorGrantInput, now: 
 export function endGrant(db: Database, id: string, now: Date = new Date()): DoorGrant | null {
   if (!hasGrantsTable(db)) return null;
   db.prepare("UPDATE grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(now.toISOString(), id);
-  const r = db.prepare("SELECT * FROM grants WHERE id = ?").get(id) as Row | null;
-  return r ? shown(r) : null;
+  return showGrant(db, id);
 }
 
 /**

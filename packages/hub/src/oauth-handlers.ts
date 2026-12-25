@@ -2857,11 +2857,11 @@ async function handleConsentSubmit(
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   const session = sessionId ? findSession(db, sessionId) : null;
   if (!session) {
-    // Session expired between login and consent submit. Send back to login. The types a person was picking from aren't the
-    // app's ask: after the sign-in they start at the first page again, "Only some types" ticked.
+    // Session expired between login and consent submit. Send back to login. The types a person was picking from, and
+    // the folders beside them, aren't the app's ask: after the sign-in they start at the first page again, "Only some types" ticked.
     return htmlResponse(
       renderLogin({
-        params: form.get("types_of") !== null ? { ...params, types: null, onlyTypes: true } : params,
+        params: form.get("types_of") !== null ? { ...params, types: null, paths: null, onlyTypes: true } : params,
         csrfToken,
         errorMessage: "Your session expired — please sign in again.",
       }),
