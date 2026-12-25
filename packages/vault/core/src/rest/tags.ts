@@ -144,9 +144,10 @@ function retypeConflictResponse(tag: string, conflicts: RetypeConflict[], scoped
 /** A `PUT /types/:name` whose `if_exists` or `if_field_exists` didn't hold: nothing was written. */
 const typeConditionResponse = (err: TypeConditionError): Response => {
   // The type's own answer leaves out a field its parent gives it; /effective has both.
+  const path = `/api/types/${encodeURIComponent(err.type)}`;
   const hint = err.error_type === "tag_not_found"
-    ? "make the type first (PUT with ?if_exists=error; a plain tag becomes a type by a PUT without conditions, with an admin key)"
-    : `read every field the type has, its parents' too (GET /api/types/${encodeURIComponent(err.type)}/effective), then send what it lacks`;
+    ? `make the type first: PUT ${path}?if_exists=error, or POST ${path}/promote if the name is a plain tag (a name that starts with a domain needs an admin key)`
+    : `read every field the type has, its parents' too (GET ${path}/effective), then send what it lacks`;
   return json({ error: err.error_type, error_type: err.error_type, type: err.type, ...(err.fields && { fields: err.fields }), message: err.message, hint }, err.error_type === "tag_not_found" ? 404 : 409);
 };
 

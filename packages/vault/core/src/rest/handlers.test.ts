@@ -918,6 +918,14 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     // A type that is gone isn't made again; a word it doesn't know is refused; a new field goes in, and without the condition all is as before.
     expect(await put("gone", only, { fields: { email: text } })).toMatchObject({ status: 404, body: { error_type: "tag_not_found" } });
     expect(await store.getTagRecord("gone")).toBeNull();
+    // A plain tag isn't a type yet: what the refusal suggests works with the write key that heard it.
+    await store.createNote("x", { tags: ["my label"] });
+    const write = { ...NO_WRITE_CTX, typeWriteOnly: true };
+    const refused = await put("my%20label", only, { fields: { nick: text } }, write);
+    const promote = new Request(`http://localhost${/POST (\/api\/types\/\S+\/promote)/.exec(refused.body.hint)?.[1]}`, { method: "POST" });
+    TYPES_SPACE_REQUESTS.add(promote);
+    expect((await handleTags(promote, new URL(promote.url).pathname.replace("/api/types", ""), makeCtx(store, { writeCtx: write }))).status).toBe(200);
+    expect((await put("my%20label", only, { fields: { nick: text } }, write)).status).toBe(200);
     expect(await put("person", "?if_field_exists=skip", { fields: { nick: text } })).toMatchObject({ status: 400, body: { field: "if_field_exists" } });
     // It adds fields and nothing else: what would clear them, replace them or change the type otherwise is refused.
     for (const body of [{ fields: null }, {}, { fields: { nick: text }, replace_fields: true }, { kind: "tag" }, { fields: { nick: text }, description: "x" }, { fields: { nick: text }, parent_names: [] }])
