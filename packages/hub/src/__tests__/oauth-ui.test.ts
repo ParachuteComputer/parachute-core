@@ -157,8 +157,8 @@ describe("renderConsent", () => {
       const html = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:read", "vault:work:write"], ungrantableScopes: { "vault:work:write": "You can only read." }, types: { names: ["task"], until: new Date() } });
       expect(words(html)).not.toContain("whole vault");
       expect(words(html)).toContain("Read, create, change and delete your task records. Unavailable You can only read.");
-      const none = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:write"], ungrantableScopes: { "vault:work:write": "You can only read." }, types: { names: ["task", "note"], until: new Date() } });
-      expect(words(none)).toContain("delete your task , note records."); // the page lists no types then
+      const none = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:write"], ungrantableScopes: { "vault:work:write": "You can only read." }, types: { names: ["task", "note"], paths: ["Todo/"], until: new Date() } });
+      expect(words(none)).toContain("delete your task , note records in Todo/ ."); // the page lists no types then
       const back = (scopes: string[]) => words(renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:admin"], cardError: "grant_failed", ticked: { scopes, extras: [], types: [], paths: [] } }));
       expect(back(["vault:work:admin"])).toContain("Untick anything");
       expect(back([])).not.toContain("Untick anything");

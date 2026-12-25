@@ -57,7 +57,7 @@ export function liveScopedKeys(vaultName: string, now: Date = new Date()): TagHo
 }
 
 /** Live in-force door grants stored in the vault's own `grants` table (G6). */
-export function liveGrantHolders(db: Database, now: Date = new Date()): TagHolderKey[] | { unreadable: string } {
+export function liveGrantHolders(db: Database, now: Date = new Date(), vaultName = ""): TagHolderKey[] | { unreadable: string } {
   try {
     const out: TagHolderKey[] = [];
     for (const g of listGrants(db)) {
@@ -71,7 +71,7 @@ export function liveGrantHolders(db: Database, now: Date = new Date()): TagHolde
     return out;
   } catch (err) {
     const why = (err as Error)?.message ?? String(err);
-    console.warn(`[grants] a type change can't be checked: ${why}`); // the refusal doesn't say which grant
+    console.warn(`[grants] a type change${vaultName ? ` in ${vaultName}` : ""} can't be checked: ${why}`); // the refusal doesn't say which grant
     return { unreadable: why };
   }
 }
@@ -99,7 +99,7 @@ function mergeHolderKeys(
 export function boxTagHolders(vaultName: string, db?: Database, now: Date = new Date()): TagHolders {
   const priv = readPrivateTagsConfig(vaultName);
   const hubKeys = liveScopedKeys(vaultName, now);
-  const grantKeys = db ? liveGrantHolders(db, now) : [];
+  const grantKeys = db ? liveGrantHolders(db, now, vaultName) : [];
   return {
     keys: mergeHolderKeys(hubKeys, grantKeys),
     privateTags: priv.kind === "ok" ? priv.tags : priv.kind === "invalid" ? { unreadable: priv.reason } : [],

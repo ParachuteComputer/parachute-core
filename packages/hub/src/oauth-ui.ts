@@ -681,7 +681,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below: Approve here to try again with it.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
-          ${someTicked && !vaultLevels && (!types?.pickIn || cardError) ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
+          ${someTicked && !vaultLevels && (!types?.pickIn || cardError) && cardError !== "types_none" && cardError !== "paths_none" ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
           <ul class="scope-list">${scopeRows}</ul>
           ${readsVault ? `<p class="scope-vendor-note">What this app reads from your vault goes to the company that runs it.</p>` : ""}
         </section>
@@ -1388,13 +1388,14 @@ function reachLine(displayScope: string): string {
 
 /**
  * What a scope lets the app do, as HTML. An app held to types reads and changes those, never "the whole vault" the scope
- * alone says. One it asked for by name is named; it can't be unticked without the whole ask. `all`: name every one, on a
+ * alone says. One it asked for by name is named; it can't be unticked without the whole ask. `all`: name every one and the folders, on a
  * row the person can't give, since the page may then list none.
  */
 function scopeWords(explanation: ScopeExplanation, types?: ConsentViewProps["types"], all = false): string {
   if (!types) return escapeHtml(explanation.label);
   const named = all || (!types.pickIn && types.names.length === 1) ? types.names.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : null;
-  return `${explanation.level === "write" ? "Read, create, change and delete" : "Read"} ${named !== null ? `your ${named} records.` : "records of the types below."}`;
+  const where = all && types.paths ? ` in ${types.paths.map(folderName).join(", ")}` : "";
+  return `${explanation.level === "write" ? "Read, create, change and delete" : "Read"} ${named !== null ? `your ${named} records${where}.` : "records of the types below."}`;
 }
 
 /**

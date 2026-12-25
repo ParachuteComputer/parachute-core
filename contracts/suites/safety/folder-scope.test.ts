@@ -296,7 +296,8 @@ describe("a key held to tasks in one folder writes", () => {
       for (const path of [`${R} Work/plan`, p]) {
         const e = await ai.patch(`/notes/${enc(path)}`, { content: "x", tags: { add: [TASK] }, if_missing: "create", force: true, ...more });
         if (what !== "an empty path") expect([e.status, e.body.error_type], what).toEqual([403, "not_granted"]);
-        else if (e.status < 300) expect((await op.get(`/notes/${e.body.id}`)).body.path, what).toStartWith(FOLDER);
+        else expect(e.status, what).toBeLessThan(500);
+        if (e.status < 300) expect((await op.get(`/notes/${e.body.id}`)).body.path, what).toStartWith(FOLDER);
         said.push(`${e.status} ${e.status < 300 ? "made" : JSON.stringify(e.body).replaceAll(path, "<path>")}`);
       }
       expect(said[1], what).toBe(said[0]!);
