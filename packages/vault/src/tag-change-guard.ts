@@ -70,7 +70,9 @@ export function liveGrantHolders(db: Database, now: Date = new Date()): TagHolde
     }
     return out;
   } catch (err) {
-    return { unreadable: (err as Error)?.message ?? String(err) };
+    const why = (err as Error)?.message ?? String(err);
+    console.warn(`[grants] a type change can't be checked: ${why}`); // the refusal doesn't say which grant
+    return { unreadable: why };
   }
 }
 

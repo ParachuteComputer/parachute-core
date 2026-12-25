@@ -187,8 +187,9 @@ async function ticketNoteInScope(store: Store, ticket: AttachmentTicket, noteId:
     let g: ReturnType<typeof getGrant> = null;
     try {
       g = db ? getGrant(db, ticket.grant) : null;
-    } catch {
+    } catch (err) {
       // a row that can't be read is served to nobody
+      console.warn(`[tickets] grant ${ticket.grant} could not be read in ${ticket.vaultName}: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!g || grantState(g) !== "in_force") return false;
     folders = g.paths;
