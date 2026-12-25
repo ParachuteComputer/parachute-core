@@ -64,7 +64,7 @@ export interface ProjectionTag {
    */
   fields: Record<string, TagFieldSchema> | null;
   /**
-   * Merged field map = own ∪ inherited (first-in-walk wins, matching
+   * Merged field map = own ∪ inherited (a subtype's, then first-in-walk, matching
    * `resolveNoteSchemas`). Uses the `SchemaField` view returned by the
    * resolver (narrower `type` enum). Empty when no ancestor — including
    * the tag itself — declared anything.
@@ -126,7 +126,7 @@ export interface VaultProjection {
  *   - `effective_parents`: walk-order ancestor list with the tag itself
  *     excluded. Includes `_default` when a `_default` row exists, regardless
  *     of whether the tag declares it (universal-parent semantics).
- *   - `effective_fields`: merged field map (first-in-walk wins). When no
+ *   - `effective_fields`: merged field map (a subtype's, then first-in-walk). When no
  *     ancestor contributes, this equals the tag's own `fields`.
  */
 export function resolveTagInheritance(

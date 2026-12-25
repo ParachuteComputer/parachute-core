@@ -597,7 +597,7 @@ if_updated_at: "<its updatedAt as you read it>" }\` to change one value (\`field
 \`null\` removes a key).
 
 A later \`manage-types\` call **merges** \`fields\` (new keys added). With write
-access you may add a field to any type (required, strict, a default or a new
+access you may add a field to any type (required, strict, unique, a default or a new
 index only where every record of the type is yours) and add values to a field's
 \`enum\` (send the field's whole definition, every old value kept); on a type you
 made, a text field may get its first list; changing or removing a field or its kind,

@@ -2,7 +2,9 @@
 
 Uni, 2026-12-19. A design for after the 0.9.1 beta. Slice 0 (§6) is built (`packages/connect` and its
 `today` contract), and so is slice 1 (types at consent, `grant` on `GET /api/vault`, a vault made at Allow:
-`docs/SPEC-1.0-grants.md` S11 to S14). Slices 2 to 8 are not. §2 says what was true before slice 1 (B6 is closed, and B1 for types; folders and verbs per type are not). Read against core `next` at `45f11bf7`.
+`docs/SPEC-1.0-grants.md` S11 to S14). Of slice 5, the naming rule is built (decision 3, ratified by Aaron 2026-12-24;
+§4.1 and §4.2 rules 4 and 6: `core/type-names.ts`, `core/type-write.ts`), and its install at the card isn't. The rest of
+slices 2 to 8 is not. §2 says what was true before slice 1 (B6 is closed, and B1 for types; folders and verbs per type are not). Read against core `next` at `45f11bf7`.
 
 **What is judged here.** Three proposals and the order to build them in: (1) one permission model, types *and*
 folders, for OAuth consent and applet approval alike; (2) a naming rule for types so an app's schema never collides

@@ -3,7 +3,7 @@
  *
  * An owner caller with `write` and not `admin`, and no tag scope (`!member`, `!scoped`), may perform all lossless
  * schema evolution across any type in the vault (not limited to types that single connection created):
- *   - create and update types, edit descriptions, add fields, set/update `parent_names` (cycle-checked), and promote
+ *   - create and update types, edit descriptions, add fields, add or re-order `parent_names` (cycle-checked), and promote
  *     plain tags to types (never `_default`, `_`-prefixed names, `skill`/skill subtypes, or `published`/`_` fields);
  *   - add values to a field's `enum`, or drop `enum` values currently used by 0 records of that type;
  *   - convert a field's type (e.g. `string` → `reference`, `integer`, `number`, `boolean`, `date`) when every existing
@@ -14,11 +14,15 @@
  *
  * Admin stays for destructive / non-history-recoverable or security actions: deleting a non-empty type/tag (tag
  * removals and schema deletions are outside `note_versions`), dropping/narrowing a field or converting a field's type
- * when existing values would lose data or fail to resolve, adding binding constraints (`required`, `strict`, `default`,
+ * when existing values would lose data or fail to resolve, taking a parent off a type, adding binding constraints (`required`, `strict`, `unique`, `default`,
  * new `indexed`) on types with others' records or subtypes, `force: true` past key tag-scopes / `private_tags` /
  * `published`, `prune`, `relationships`, `kind: "tag"`, `_default` / `_` / `skill` / `published`, keys/grants/sharing,
  * a type's history cap (`max_versions`, which deletes old versions; so a record's types can't be changed to lower the
  * cap it follows either: store.ts `assertTypeChangeKeepsHistory`), vault delete, and `erase_history`.
+ *
+ * So does an app's or a shared type, any name with a dot in its first part (`dev.example.app/thing`, type-names.ts):
+ * making, changing, renaming, merging or deleting one, and putting a type under one (Aaron, 2026-12-24). The same for
+ * a type a grant in force names is the tag-change guard's (tag-change-guard.ts), which knows who holds what.
  *
  * One rule for both doors: MCP `manage-types` (mcp-surface.ts) and REST `/api/types/*`, the record door's
  * (src/routing.ts, src/routes.ts). REST's `/api/tags/*` stays admin (Prism's compat suite pins it).
@@ -31,11 +35,12 @@ import { getPlainTag, getTagRecord, getTypeRecord, listTagSchemas, VALID_FIELD_T
 import { DEFAULT_TAG_NAME, getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { hasSkillType, isSkillTypeName, skillTypeNames } from "./skills.js";
 import { reservedType } from "./app-links.js";
+import { hasDottedRoot } from "./type-names.js";
 import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-types.js";
 import { chunkForInClause } from "./sql-in.js";
 import { historyCapOf } from "./history.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
-import { inheritHistoryCaps, loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
+import { filledDefault, inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
@@ -63,7 +68,7 @@ export type TypeRefusal = { message: string; needsAdmin: boolean; /** refused be
 
 /** What write access may do with types, for the refusal's words. */
 export const WRITE_MAY =
-  "With write access you can create and update types, edit descriptions, add fields, set parent_names, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
+  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields and parents, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
 
 /** What a member is told when a change to the vault's shape is refused. */
 export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
@@ -313,9 +318,20 @@ function reservedName(name: string): boolean {
   return isBuiltinType(stripTagHash(name)) || isReservedParachuteName(name) || reservedType(n) || n === "guide" || n.startsWith("guide/");
 }
 
+const APPS_OWN = "an app's or a shared type (its name starts with a domain)";
+const isType = (db: Database, name: string): boolean => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(name);
+/** A type whose first part has a dot. A plain tag with such a name (`node.js`) is a label like any other. */
+const dottedType = (db: Database, name: string): boolean => hasDottedRoot(name) && isType(db, name);
+/** Such a type that names one of `names` as its parent, if any: a rename rewrites that parent, and a merge or a delete
+ *  leaves it naming nothing, so either changes a type that is admin's. */
+const dottedTypeUnder = (db: Database, names: Iterable<string>): string | undefined =>
+  (db
+    .prepare("SELECT DISTINCT t.name FROM types t, json_each(CASE WHEN json_valid(t.parents) THEN t.parents ELSE '[]' END) p WHERE p.value IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify([...names])) as { name: string }[]).find((t) => hasDottedRoot(t.name))?.name;
+
 /**
- * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict
- * or has a default, or a history cap (it deletes their old versions, and only admin sets one). Walks `parent_names` as
+ * The first thing that binds records on any of `names` or their ancestors, in words: a field that is required, strict,
+ * unique or has a default, or a history cap (it deletes their old versions, and only admin sets one). Walks `parent_names` as
  * schema-defaults.ts does when a record inherits fields. An inherited index refuses and fills nothing, and adds no
  * index room (the parent's column exists), so it isn't counted.
  */
@@ -330,10 +346,44 @@ function bindingUp(db: Database, names: readonly string[]): { tag: string; why: 
     const t = getTagRecord(db, p);
     for (const [field, spec] of Object.entries((t?.fields ?? {}) as Record<string, unknown>)) {
       const sp = (spec ?? {}) as Record<string, unknown>;
-      if (sp.required === true || sp.strict === true || sp.default !== undefined) return { tag: p, why: `the field "${field}" of "${p}" is required, strict or has a default` };
+      if (sp.required === true || sp.strict === true || sp.unique === true || sp.default !== undefined) return { tag: p, why: `the field "${field}" of "${p}" is required, strict, unique or has a default` };
     }
     if (t?.max_versions !== undefined) return { tag: p, why: `"${p}" keeps only ${t.max_versions} past version${t.max_versions === 1 ? "" : "s"} of each record` };
     for (const gp of (t?.parent_names ?? []) as string[]) queue.push(stripTagHash(gp));
+  }
+  return null;
+}
+
+/** What `strict` holds a value to. */
+const enforced = ({ type, enum: values, cardinality, target_types, fields, open, key }: SchemaField) => ({ type, values: values && [...values].sort(), cardinality: cardinality ?? "one", target_types: target_types && [...target_types].sort(), fields, open, key });
+
+/**
+ * The first inherited rule this change takes off a field by letting another declaration decide it, on `name` or a type
+ * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
+ * a strict one, with other values allowed). Taking a parent off is refused before this.
+ */
+function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
+  if (!change.fields && change.parent_names === undefined) return null;
+  const now = loadSchemaConfig(db);
+  const then = { ...now, tagToFields: new Map(now.tagToFields), tagToParents: new Map(now.tagToParents) };
+  // A field the type already has is checked on its own, prop by prop.
+  if (change.fields) then.tagToFields.set(name, { ...parseFieldsJson(JSON.stringify(change.fields)), ...now.tagToFields.get(name) });
+  if (change.parent_names !== undefined) {
+    const parents = ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean);
+    then.tagToParents.set(name, parents);
+  }
+  for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
+    const after = resolveNoteSchemas(then, { tags: [type] }).mergedFields;
+    for (const [field, was] of resolveNoteSchemas(now, { tags: [type] }).mergedFields) {
+      const is = after.get(field);
+      if (!is) continue;
+      const lost: string[] = (["strict", "required", "indexed"] as const).filter((rule) => was.spec[rule] && !is.spec[rule]);
+      if (was.unique && !is.unique) lost.push("unique");
+      const filled = filledDefault(was);
+      if (filled !== undefined && stable(filled) !== stable(filledDefault(is))) lost.push("default");
+      if (was.spec.strict && is.spec.strict && stable(enforced(was.spec)) !== stable(enforced(is.spec))) lost.push("what strict allows");
+      if (lost.length > 0) return { type, field, lost, by: is.sourceTag };
+    }
   }
   return null;
 }
@@ -394,7 +444,9 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   // below, which would otherwise let write define one, binding fields and all. A defined one takes a plain new field
   // (below), as the contract says.
   if (reservedName(name) && typeIsUndefined(db, name)) return needs(`Defining "${name}", a type the vault keeps for itself,`);
+  if (hasDottedRoot(name)) return needs(`Making or changing "${name}", ${APPS_OWN},`);
   if (Array.isArray(change.parent_names)) {
+    const under = new Set(getTypeRecord(db, name)?.parent_names ?? []);
     for (const rawParent of change.parent_names) {
       if (typeof rawParent !== "string") return malformed("parent_names must be an array of tag name strings.");
       const p = stripTagHash(rawParent);
@@ -402,7 +454,14 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
       if (p === DEFAULT_TAG_NAME || p.startsWith("_")) return needs(`Setting "${p}" as a parent`);
       if (hasSkillType([p]) || isSkillTypeName(db, p)) return needs(`Setting "${p}", a skill type, as a parent`);
       if (reservedName(p)) return needs(`Setting "${p}", a name the vault keeps for itself, as a parent`);
+      if (hasDottedRoot(p) && !under.has(p)) return needs(`Setting "${p}", ${APPS_OWN}, as a parent`);
     }
+  }
+  // A parent's rules go with it, so taking one off is admin's, on any type and whatever it passed down (Aaron, 2026-12-25).
+  if (change.parent_names !== undefined) {
+    const next = new Set(((change.parent_names ?? []) as string[]).map(stripTagHash));
+    const off = ((getTypeRecord(db, name)?.parent_names ?? []) as string[]).map(stripTagHash).find((p) => p && !next.has(p));
+    if (off) return needs(`Taking the parent "${off}" off "${name}"`, ` \`parent_names\` replaces the whole list: send the parents it has too. ${WRITE_MAY}`);
   }
   // Fields write may never declare: `published` (a default of true would publish the person's later records) and `_`
   // names (the vault's own).
@@ -428,7 +487,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   const creator = typeCreator(db, name);
   const own = creator !== null && writer !== null && writer.by !== null && writer.via !== null &&
     creator.by === writer.by && (creator.via === writer.via || madeBeforeKeysWereNamed(creator.via, writer.via));
-  // A field binds when it can refuse or fill records already there or to come: required, strict, a default, a new
+  // A field binds when it can refuse or fill records already there or to come: required, strict, unique, a default, a new
   // index. Write may bind only a type it made (or one nobody defined) whose records are all its own, and that no other
   // type names as a parent. Else a promoted tag, or a type the person's records carry, would take the person's records.
   // Never on a type the vault keeps for itself: its records are the app's (T-576).
@@ -437,13 +496,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     if (mayBind) return null;
     for (const [field, spec] of Object.entries(fields)) {
       const sp = (spec ?? {}) as Record<string, unknown>;
-      if (sp.required === true || sp.strict === true || sp.default !== undefined || (sp.indexed === true && !indexedElsewhere(db, name, field))) {
-        return needs(`Adding "${field}" to "${name}" as required, strict, indexed or with a default`, ` That would bind records that aren't all yours (or another type's): add the field without them.`);
+      if (sp.required === true || sp.strict === true || sp.unique === true || sp.default !== undefined || (sp.indexed === true && !indexedElsewhere(db, name, field))) {
+        return needs(`Adding "${field}" to "${name}" as required, strict, unique, indexed or with a default`, ` That would bind records that aren't all yours (or another type's): add the field without them.`);
       }
     }
     return null;
   };
-  // A new parent passes its fields down (schema-defaults.ts): a parent whose field is required, strict or has a
+  // A new parent passes its fields down (schema-defaults.ts): a parent whose field is required, strict, unique or has a
   // default binds this type's records as if the field were added here, so the same rule holds (T-581 review: define a
   // fresh `base` with a strict field, then name it as the parent of a type the person's records carry).
   if (Array.isArray(change.parent_names) && !mayBind) {
@@ -461,6 +520,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     const next = ((change.parent_names ?? []) as string[]).map((p) => stripTagHash(p)).filter(Boolean);
     const falls = capFalls(db, { parents: [name, next] }, mayBind);
     if (falls) return needs(`Changing the parents of "${name}" (${falls.why})`);
+  }
+  const loosened = mayBind ? null : loosens(db, name, change);
+  if (loosened) {
+    return needs(
+      `Having "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost)`,
+      ` That would take inherited rules off records that aren't all yours (or another type's).`,
+    );
   }
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   // A plain tag: owner write may promote it to a type (across any non-reserved tag), optionally adding non-binding
@@ -558,6 +624,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   return bindingProblem(Object.fromEntries(Object.entries(incoming).filter(([f]) => !Object.hasOwn(existing, f))));
 }
 
+/** Why a write-only caller may not promote the plain tag `rawName` to a type, or null when it may (Schema 34 §2.2). */
+export function writePromoteProblem(rawName: unknown, scoped: boolean): TypeRefusal | null {
+  if (scoped) return { message: "Promoting a tag to a type is vault-wide: a tag-scoped key can't.", needsAdmin: true };
+  if (typeof rawName !== "string" || !hasDottedRoot(rawName)) return null;
+  return { message: `Making "${stripTagHash(rawName)}", ${APPS_OWN}, needs admin. ${WRITE_MAY}`, needsAdmin: true };
+}
+
 /**
  * Why a write-only caller may not rename `oldName` → `newName`, or null when it may (T-581).
  * Note: scope/private/published fence checks run in the door's tag-change guard (never bypassed by `force` for write).
@@ -585,16 +658,21 @@ export function writeRenameProblem(
   if (reservedName(from) || reservedName(to)) return needs(`Renaming "${from}" to "${to}" (a name the vault keeps for itself)`);
   // A type that lists a new name as its parent inherits whatever the renamed type brings (T-581 review rounds 2-3).
   // The rename moves `from` and every `from/…` sub-type (notes.ts renameTag: the source as given, its sub-types by
-  // case-insensitive prefix), so each one is checked under the name it lands on.
+  // case-insensitive prefix), so each one is checked under the name it lands on. A plain tag's rename moves plain tags
+  // only, so a type beneath its name stays put.
+  const table = !isType(db, oldName) && (getPlainTag(db, oldName) ?? getPlainTag(db, from)) ? "tags" : "types";
   const moves: { src: string; dst: string }[] = [];
   for (const base of new Set([oldName, from])) {
     moves.push({ src: base, dst: to });
     const subRows = db
-      .prepare("SELECT name FROM types WHERE instr(lower(name), lower(?)) = 1")
+      .prepare(`SELECT name FROM ${table} WHERE instr(lower(name), lower(?)) = 1`)
       .all(`${base}/`) as { name: string }[];
     for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
   }
+  const under = dottedTypeUnder(db, moves.map((m) => m.src));
+  if (under !== undefined) return needs(`Renaming "${from}", which changes the parent of "${under}", ${APPS_OWN},`);
   for (const { src, dst } of moves) {
+    if (isType(db, src) && (hasDottedRoot(src) || hasDottedRoot(dst))) return needs(`Renaming "${src}" to "${dst}" (${APPS_OWN})`);
     if (!namedAsParent(db, dst)) continue;
     const binds = bindingUp(db, [src]);
     if (binds) {
@@ -635,6 +713,12 @@ export function writeMergeProblem(
     if (hasSkillType([n]) || isSkillTypeName(db, n)) return needs(`Merging a skill type ("${n}")`);
     if (reservedName(n)) return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
+  // As mergeTags does it: with a type on either side, the target is one from then on.
+  const named = sources.filter((s): s is string => typeof s === "string").flatMap((s) => [s, stripTagHash(s)]);
+  const apps = named.find((n) => dottedType(db, n)) ?? (hasDottedRoot(target) && [target, stripTagHash(target), ...named].some((n) => isType(db, n)) ? target : undefined);
+  if (apps !== undefined) return needs(`Merging "${stripTagHash(apps)}", ${APPS_OWN},`);
+  const under = dottedTypeUnder(db, named.filter((n) => n !== stripTagHash(target)));
+  if (under !== undefined) return needs(`Merging away the parent of "${under}", ${APPS_OWN},`);
   // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
   const binds = bindingUp(db, [target, stripTagHash(target)]);
   if (binds) {
@@ -696,6 +780,7 @@ export function writeDeleteProblem(
   if (hasSkillType([name]) || isSkillTypeName(db, name)) return needs(`Deleting "${name}", a skill type,`);
   if (reservedName(name) || (rawTag !== name && reservedName(rawTag))) return needs(`Deleting "${name}", a type the vault keeps for itself,`);
   const namesToCheck = rawTag === name ? [name] : [name, rawTag];
+  if (namesToCheck.some((n) => dottedType(db, n))) return needs(`Deleting "${name}", ${APPS_OWN},`);
   const placeholders = namesToCheck.map(() => "?").join(", ");
   const recordCount = (
     db.prepare(`SELECT COUNT(DISTINCT note_id) as c FROM record_names WHERE name IN (${placeholders})`).get(...namesToCheck) as { c: number }
@@ -735,6 +820,7 @@ export function writeMigrateProblem(
   const skills = skillTypeNames(db);
   if (hasSkillType([name]) || skills.has(name.toLowerCase())) return needs(`Migrating fields on "${name}", a skill type,`);
   if (reservedName(name)) return needs(`Migrating fields on "${name}", a type the vault keeps for itself,`);
+  if (dottedType(db, name)) return needs(`Migrating fields on "${name}", ${APPS_OWN},`);
   const descendants = Array.from(getTagDescendants(loadTagHierarchy(db), name));
   if (descendants.some((d) => skills.has(d.toLowerCase()))) return needs(`Migrating fields on "${name}", which has a skill subtype,`);
   // Never let write mutate a record carrying a skill tag via migrate (skills are owner instructions), nor one the app

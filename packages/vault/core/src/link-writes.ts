@@ -5,7 +5,8 @@
  * A link lives in one of three places: the body (`[[words]]`), a field (a reference value or a URI), or the record's
  * own link list (a direct link). `links.remove` works wherever it lives: a body link loses its brackets, a field link
  * loses its value, a direct link its row. `links.point` (D4) says which record a body link's words mean, by writing
- * `[[path|words]]`, so the text a person reads stays as written. `links.add` naming a field is refused (D6): the
+ * `[[path|words]]` (`[[path\|words]]` in a table row, where a bare pipe would end the cell), so the text a person
+ * reads stays as written. Neither touches a sample link in code. `links.add` naming a field is refused (D6): the
  * field is where that link lives, and the refusal gives the call that writes it.
  *
  * Every lookup is in the writer's view (D1): a record a narrow key can't see is no record here, so a remove or point
@@ -13,8 +14,11 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
-import { readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
+import { extractH1Title } from "./notes.js";
+import { newReading } from "./link-rewrites.js";
+import { isScopeOf, parseWikilinks, readRows, resolveTargetForWriter, sharedScope, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
+import { blankCode, linkPipe, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
 import { NOTIFICATION_TYPE } from "./notifications.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
@@ -38,17 +42,106 @@ export interface LinkEditPlan {
   editMetadata: (metadata: Record<string, unknown> | null | undefined) => Record<string, unknown> | undefined;
   /** Rows to delete once the record's own update has landed (direct rows; body and field rows go with their text). */
   rows: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">[];
-  /** Words `links.point` couldn't place: not in the body as `[[words]]`, or the target isn't one record the writer sees. */
-  unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" }[];
+  /**
+   * Words `links.point` couldn't place: not in the body as `[[words]]`, the target isn't one record the writer sees, or
+   * it has no name a link here can go to it by.
+   */
+  unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" | "target_not_writable" }[];
 }
 
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** A body link as written: `[[target#part|label]]`. */
+interface WrittenLink {
+  embed: string;
+  /** The words as the parser keys them (a code span in them reads as spaces), and as the body has them. */
+  words: string;
+  target: string;
+  /** The `#part`, with its `#`; empty when it has none. */
+  part: string;
+  label?: string;
+  /** Written `[[Target\|label]]`: `Target\`, the words it was once read by (link-rewrites.ts `newReading`). */
+  old?: string;
+  at: number;
+}
 
-/** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
+/**
+ * Replace each link in `content` the parser reads (none in code) with what `to` gives for it; null leaves it as it is.
+ */
+function replaceLinks(content: string, to: (link: WrittenLink) => string | null): string {
+  let out = "";
+  let last = 0;
+  for (const m of blankCode(content).matchAll(/(!?)\[\[([^\[\]\n]+?)\]\]/g)) {
+    const inner = m[2]!;
+    const pipe = linkPipe(inner);
+    const head = inner.slice(0, pipe?.end);
+    const hash = head.indexOf("#");
+    const words = (hash === -1 ? head : head.slice(0, hash)).trim();
+    if (!words) continue; // `[[#Heading]]` names no record
+    const end = m.index + m[0].length;
+    const real = content.slice(end - 2 - inner.length, end - 2);
+    const next = to({
+      embed: m[1]!,
+      words,
+      target: real.slice(0, hash === -1 ? head.length : hash).trim(),
+      part: hash === -1 ? "" : real.slice(hash, head.length).trimEnd(),
+      label: pipe ? real.slice(pipe.label).trim() : undefined,
+      old: pipe?.escaped && hash === -1 ? inner.slice(0, pipe.end + 1).trim() : undefined,
+      at: m.index,
+    });
+    if (next === null) continue;
+    out += content.slice(last, m.index) + next;
+    last = end;
+  }
+  return out + content.slice(last);
+}
+
+/**
+ * `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. A row kept under
+ * the old reading, `Target\`, is the table link's (`[[Target\|shown]]`) when no link in the text has those words now.
+ */
 function unbracket(content: string, words: string): string {
-  const w = escapeRe(words);
-  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*)?\\|([^\\]]+)\\]\\]`, "gi"), "$1");
-  return content.replace(new RegExp(`!?\\[\\[(${w}(?:#[^\\]|]*)?)\\]\\]`, "gi"), "$1");
+  const key = linkTextKey(words);
+  const old = newReading(words) !== null && !parseWikilinks(content).some((l) => linkTextKey(l.target) === key);
+  const hit = (l: WrittenLink) => linkTextKey(l.words) === key || (old && l.old !== undefined && linkTextKey(l.old) === key);
+  return replaceLinks(content, (l) => (hit(l) ? l.label || l.target + l.part : null));
+}
+
+/**
+ * The words that name record `id` in a link the writer makes: its path, its path with its extension (two records may
+ * share a path), or its title when it has no path. Null when none of them both reads back whole and finds the record.
+ * A path is any text its writer chose: one holding `]]`, `|`, `#` or a backtick would end the link, the cell or the
+ * name early, and could write another link. Words the body already has a link by are no use when that link
+ * goes to another record, or is another writer's and doesn't go to this one or is being removed (`gone`): the new link
+ * would share its row, and so its scope.
+ */
+function linkNameOf(
+  db: Database,
+  id: string,
+  body: LinkRow[],
+  /** The words of the links in the body as saved, by key. */
+  saved: Set<string>,
+  gone: LinkRow[],
+  visible?: (noteId: string) => boolean,
+  writerScope: string | null = null,
+): string | null {
+  const note = db.prepare("SELECT path, extension, content FROM notes WHERE id = ?").get(id) as { path: string | null; extension: string | null; content: string | null } | null;
+  if (!note) return null;
+  const names = note.path ? [note.path, `${note.path}.${note.extension || "md"}`] : [extractH1Title(note.content ?? "")];
+  return names.find((name) => {
+    if (!name || name.includes("`")) return false;
+    const key = linkTextKey(name);
+    const has = body.find((r) => r.text_key === key);
+    if (has && has.state === "bound" && has.target_id !== id) return false;
+    if (has && has.scope !== writerScope && (has.target_id !== id || gone.includes(has))) return false;
+    // A row under the old reading of `[[name\|x]]` comes to these words at the save (link-rewrites.ts): another key's
+    // brings its scope, and one the text also has the old words for leaves a row that never binds.
+    const beside = (r: LinkRow) => saved.has(r.text_key);
+    if ((!has || has.scope !== null) && body.some((r) => newReading(r.text_key) === key && r.scope !== null &&
+      (has ? sharedScope(has.scope, r.scope) !== has.scope && !beside(r) : r.scope !== writerScope || beside(r)))) return false;
+    const raw = `[[${name}|x]]`;
+    const read = parseWikilinks(raw);
+    return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
+      resolveTargetForWriter(db, name, visible) === id;
+  }) ?? null;
 }
 
 /** A field value's words, as the field sync keyed them: the brackets and display of `[[x|y]]` are not the words. */
@@ -89,25 +182,41 @@ export function planLinkEdits(
     // is no link here (D1), and removing its own says nothing about the record.
     // A body link's words are in text the writer reads, so they're its words too.
     const wordsMay = (r: LinkRow) =>
-      r.via === "body" || r.state !== "bound" || !visible || visible(r.target_id!) || (!!writerScope && r.scope === writerScope);
+      r.via === "body" || r.state !== "bound" || !visible || visible(r.target_id!) || (!!writerScope && isScopeOf(r.scope, writerScope));
     gone.push(...mine.filter((r) => r.state !== "external" && ((targetId !== null && r.target_id === targetId) || (r.text_key === key && wordsMay(r)))));
   }
   let body = content;
   for (const r of gone) if (r.via === "body") body = unbracket(body, r.written);
 
   const unpointed: LinkEditPlan["unpointed"] = [];
+  const saved = new Set<string>();
+  if (edits.point?.length && rows.some((r) => r.via === "body" && newReading(r.text_key) !== null)) {
+    const was = db.prepare("SELECT content FROM notes WHERE id = ?").get(note.id) as { content: string | null } | null;
+    for (const l of parseWikilinks(was?.content ?? "")) saved.add(linkTextKey(l.target));
+  }
   for (const p of edits.point ?? []) {
     const words = p.words.trim();
     const targetId = resolveTargetForWriter(db, p.target.trim(), visible);
-    const path = targetId ? (db.prepare("SELECT path FROM notes WHERE id = ?").get(targetId) as { path: string | null } | null)?.path : null;
     if (!targetId) {
       unpointed.push({ words, target: p.target, reason: "target_not_found" });
       continue;
     }
+    const name = linkNameOf(db, targetId, rows.filter((r) => r.via === "body"), saved, gone, visible, writerScope ?? null);
+    if (name === null) {
+      unpointed.push({ words, target: p.target, reason: "target_not_writable" });
+      continue;
+    }
     // Only plain `[[words]]` (or `[[words#part]]`) is pointed; a link that already says where it goes keeps it.
-    const re = new RegExp(`(!?)\\[\\[(${escapeRe(words)})(#[^\\]|]*)?\\]\\]`, "gi");
+    const key = linkTextKey(words);
     const before = body;
-    body = body.replace(re, (_m, bang: string, w: string, part: string | undefined) => `${bang}[[${path ?? targetId}${part ?? ""}|${w}]]`);
+    const inTableRow = tableRowTest(body);
+    body = replaceLinks(body, ({ embed, words: read, target, part, label, at }) => {
+      if (label !== undefined || part.endsWith("\\")) return null;
+      const pipe = inTableRow(at) ? "\\|" : "|";
+      if (linkTextKey(read) === key || linkTextKey(target) === key) return `${embed}[[${name}${part}${pipe}${target}]]`;
+      // The words may name the part too: `[[words#part]]` shown whole.
+      return linkTextKey(target + part) === key ? `${embed}[[${name}${pipe}${target}${part}]]` : null;
+    });
     if (body === before) unpointed.push({ words, target: p.target, reason: "words_not_found" });
   }
 
@@ -134,10 +243,12 @@ export function planLinkEdits(
     return changed ? out : undefined;
   };
 
+  // Words the final body still links by (a `point` wrote them) keep their row.
+  const still = new Set(parseWikilinks(body).map((l) => linkTextKey(l.target)));
   return {
     content: body !== content ? body : undefined,
     editMetadata,
-    rows: gone.map((r) => ({ source_id: r.source_id, via: r.via, relationship: r.relationship, text_key: r.text_key })),
+    rows: gone.filter((r) => r.via !== "body" || r.state === "external" || !still.has(r.text_key)).map((r) => ({ source_id: r.source_id, via: r.via, relationship: r.relationship, text_key: r.text_key })),
     unpointed,
   };
 }
@@ -227,6 +338,8 @@ export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWar
     code: "link_not_pointed",
     message: u.reason === "words_not_found"
       ? `links.point: no [[${u.words}]] in the body to point.`
+      : u.reason === "target_not_writable"
+      ? `links.point: "${u.target}" has no name a [[link]] here can go to it by, so [[${u.words}]] was left as it was. Its path (or, with no path, its title) is missing, is another record's too or has [ ] | # or a backtick in it; or this body has a link by that name to another record, or one that is or may be someone else's (one this same write removes too: then point again in a second write).`
       : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
     field: "links.point",
   } as QueryWarning;

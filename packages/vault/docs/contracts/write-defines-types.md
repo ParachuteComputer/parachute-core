@@ -29,17 +29,24 @@ shared-vault `member`, may perform all **lossless schema evolution** across any 
 types that single connection created):
 
 1. **Create and update any type**: `manage-types {action: "update"}` (MCP, single via `tag`/`name` or batch via
-   `types: [...]`) and `PUT /api/types/:name` (REST). May set or edit type and field descriptions, add fields, set or
-   update `parent_names` (cycle-checked; never `_default`, `_`-prefixed, or `skill`/skill subtypes), and promote plain
+   `types: [...]`) and `PUT /api/types/:name` (REST). May set or edit type and field descriptions, add fields, add or
+   re-order `parent_names` (cycle-checked; never `_default`, `_`-prefixed, or `skill`/skill subtypes), and promote plain
    tags to types (with or without non-binding fields; never reserved vault/app names `capture`, `guide`, `applet`,
    `view`, `component`, `publish`, `parachute…`, `skill`).
-2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, a `default`,
+2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, `unique`, a `default`,
    or `indexed` where no other type already indexes that field) is allowed only on a type nobody defined yet or the
    caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
-   names as a parent. A parent passes its fields down, so naming a parent (or a parent's parent) with a `required`,
-   `strict` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
+   names as a parent. A parent passes its fields down, their rules, `unique` and `default` included
+   (tag-data-model.md, "Schema inheritance"), so naming a parent (or a parent's parent) with a `required`,
+   `strict`, `unique` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
    `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
-   another type names as its parent. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an
+   another type names as its parent. On a type write may not bind, letting another
+   declaration decide a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed`, without that rule (or, when strict, allowing other values),
+   is admin's too, for the type and every type under it: a field declared again on the type, or a parent placed before the
+   one with the rule. Taking a parent off a type, and with it all it passed down, is admin's too, on any type, the caller's
+   own included (Aaron, 2026-12-25): `parent_names` replaces the list, so write sends the parents the type has and any new
+   ones. Still write's: a field on a
+   type that shares records with the one with the rule but neither is under the other (tag-data-model.md, "Walk semantics"). In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an
    existing field stays admin. The fields `published` and `_` names are never write's to declare.
 3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by
    0 records of that type (and subtypes) is allowed. Dropping an `enum` value carried by ≥ 1 record stays admin (naming
@@ -59,13 +66,26 @@ types that single connection created):
    `schema_validation`); an admin's migrate still writes through a strict field and logs it. It never reaches a record
    that carries a skill or a type the vault keeps for itself. A type the vault keeps for itself (`applet`, `view`, …)
    takes a new field from write, as before, and nothing else: no delete, no rename away, no parents, no new description, no
-   change to a field it has, no field that binds (`required`, `strict`, a `default`, a new index), and it is never anyone's
+   change to a field it has, no field that binds (`required`, `strict`, `unique`, a `default`, a new index), and it is never anyone's
    parent. One nobody has defined yet (no row, or a bare row: no fields, no maker) is not write's to define at all (T-576):
    its records are the ones the app writes later. `theme` is not one of these names: the app keeps a person's look in its
    own settings, and anything the vault keeps for itself starts with `parachute`, so `theme` is a person's own type.
 6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
    when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
    stays admin (tag removals and schema deletions are outside `note_versions` record history).
+
+**An app's own or a shared type is admin's (Aaron, 2026-12-24).** Its name starts with a domain, reversed:
+`dev.example.app/thing`, `computer.parachute/contact`. The test is one character, a dot before the first `/`
+(`core/src/type-names.ts`). Write may not make, change, promote, rename, merge, migrate or delete such a type, put a
+type under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. Nor may it rename
+or merge away the parent of one, which would change that type's `parent_names` or leave them naming nothing (a delete
+of any type's parent is refused already). The names sent are what counts: a type an admin already put under one is the
+person's own, so it still takes write's other changes and types under it; taking that parent off is admin's, as for any type. A plain
+tag with a dot (`node.js`) stays a label like any other. A record may name such a type, made or not, as any type: a
+write puts the type on the record and declares no fields on it. A name like that from before the rule stays the
+owner's; `doctor` lists it (`dotted_type_name`). The same three moves (a type under, a merge into, a rename onto) are
+admin's for a type a grant in force names: that is the tag-change guard's (`tag-scoped-tokens.md`, scope gap 6). Pinned
+by `contracts/suites/compat/namespaced-types.test.ts`.
 
 **Vault description stays admin (T-573).** Setting, replacing, or clearing the vault's description always requires
 unscoped, non-member `vault:admin` (`update-vault` over MCP, `PATCH /api/vault` over REST), or setting it at creation
@@ -102,8 +122,10 @@ When a write names `types` (`create-record`, `update-record`, the old tools with
 each kind read off the values: text, number, date (`YYYY-MM-DD` or an ISO time) or yes/no. Nothing else is guessed:
 no `enum` (a status list is the AI's or the person's to declare), no required, strict or index, no lists or objects.
 A field whose records disagree (`5` and `"4 stars"`) is left undeclared; where another type already declares the
-field, its kind (and index) is followed if the values fit it, else the field is left out. The `_` names, the skill
-type and the names the app keeps are never declared this way. The MCP reply says what was declared, on each record
+field, its kind (and index) is followed if the values fit it, else the field is left out. A field the type inherits
+(from a parent at any depth, or `_default`) is already declared and is left out too: a bare kind on the subtype would
+override the parent's `enum`, `strict` and `required`. The `_` names, the skill
+type, the names the app keeps and types named by a domain (`dev.example.app/thing`) are never declared this way. The MCP reply says what was declared, on each record
 carrying the type: a `fields_declared` warning `{type, fields: {name: kind}, message}`. A write never fails for this:
 a declaration the vault refuses is skipped.
 
@@ -148,7 +170,7 @@ MCP, their account and `mcp`; over REST, their account and `api`; a named key is
 is `operator`. The stamp is a label, never an access grant on its own.
 
 Since 11-30 the stamp decides less: any write caller may add a plain field and values to any type. It still decides
-who may add a binding field (required, strict, indexed) and replace a type's description. What "a type it made" can
+who may add a binding field (required, strict, unique, a default, indexed) and replace a type's description. What "a type it made" can
 tell apart is what the stamp can. Two plain MCP sign-ins by the same person share `by` and `via`, so each may extend a
 type the other made. A named key, a signed grant (1.0) or an applet has its own
 `via`, and is told apart. A type made over REST carries REST's `via` (`api`), so an MCP write session doesn't extend it.
