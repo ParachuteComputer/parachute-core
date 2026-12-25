@@ -811,6 +811,18 @@ export async function handleTags(
         400,
       );
     }
+    const beside = Object.keys(body).find((k) => k !== "fields");
+    if (ifFieldExists === "error" && (!body.fields || beside)) {
+      return json(
+        {
+          error: `if_field_exists=error only adds fields: send \`fields\`${beside ? `, without \`${beside}\`` : ""}. Nothing was written.`,
+          error_type: "invalid_request",
+          field: beside ?? "fields",
+          hint: 'pass only {"fields": {"<field>": {"type": "string"}}}',
+        },
+        400,
+      );
+    }
     const newFields = ifFieldExists === "error" ? Object.keys(body.fields ?? {}) : undefined;
     try {
       if (onlyNew) tagSchemaOps.assertNameFree(store.db, putTagName);

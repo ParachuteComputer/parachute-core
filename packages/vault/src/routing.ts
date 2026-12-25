@@ -364,7 +364,11 @@ async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db
   }
   const parsed = req.method === "DELETE" ? null : await parseJsonBody(req);
   const action = req.method === "DELETE" ? "delete" : req.method === "PUT" ? "update" : sub ? (sub as "rename" | "migrate" | "promote") : "merge";
-  return writeKeyNeedsAdmin(db, action, name, parsed?.ok ? parsed.body : {});
+  try {
+    return writeKeyNeedsAdmin(db, action, name, parsed?.ok ? parsed.body : {});
+  } catch {
+    return false; // a body nothing can be made of: refused all the same
+  }
 }
 
 /**
@@ -1487,7 +1491,8 @@ export async function route(
     // Only for the owner's unscoped key: a member's or a tag-scoped write key may change no type (type-write.ts).
     const typeWriteShort = !!recordsDoor && isTagSchemaMutation && !hasScopeForVault(auth.scopes, vaultName, "write") &&
       auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
-      !(await typeChangeNeedsAdmin(req, apiSubpath, store.db));
+      // The answer tells of the type (has it records?), so only to a key that may read it.
+      !(hasScopeForVault(auth.scopes, vaultName, "read") && (await typeChangeNeedsAdmin(req, apiSubpath, store.db)));
     const requiredApiScope = isReadOnlyPost
       ? SCOPE_READ
       : typeWriteShort

@@ -244,6 +244,15 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
     }
     for (const [, method, path, body] of cases.slice(-4)) expect([path, (await call(write, method, path, body)).status]).toEqual([path, 200]);
     expect((await call(read, "PUT", at("h4-mine"), [1])).body.required_scope).toBe("vault:write");
+    // A body the judgement chokes on is still a plain 403.
+    expect((await call(admin, "PUT", at("h4-odd"), { fields: { h4s: { type: "string" } } })).status).toBe(200);
+    expect((await call(admin, "POST", "/records", { path: "H4/odd", types: ["h4-odd"], fields: { h4s: "v" }, body: "x" })).status).toBe(201);
+    const odd = await call(read, "PUT", at("h4-odd"), { fields: { h4s: { type: "string", enum: [{ toString: 1, valueOf: 1 }] } } });
+    expect([odd.status, odd.body.error_type]).toEqual([403, "insufficient_scope"]);
+    // A key that can't read the vault learns nothing of a type from the scope it is told.
+    const blind = await mintJwt([`vault:${VAULT}:migrate`]);
+    const told = async (type: string) => { const r = await call(blind, "DELETE", at(type)); return [r.status, r.body.required_scope]; };
+    expect(await told("h4-odd")).toEqual(await told("h4-nosuch"));
   });
 
   test("PUT /api/tags/:name stays admin (Prism pins it), and every scope 403 carries a hint without MCP's reconnect words", async () => {

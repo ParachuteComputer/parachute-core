@@ -906,6 +906,10 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(await put("gone", only, { fields: { email: text } })).toMatchObject({ status: 404, body: { error_type: "tag_not_found" } });
     expect(await store.getTagRecord("gone")).toBeNull();
     expect(await put("person", "?if_field_exists=skip", { fields: { nick: text } })).toMatchObject({ status: 400, body: { field: "if_field_exists" } });
+    // It adds fields and nothing else: what would clear them, replace them or change the type otherwise is refused.
+    for (const body of [{ fields: null }, {}, { fields: { nick: text }, replace_fields: true }, { kind: "tag" }, { fields: { nick: text }, description: "x" }, { fields: { nick: text }, parent_names: [] }])
+      expect([body, await put("person", only, body)]).toMatchObject([body, { status: 400, body: { error_type: "invalid_request" } }]);
+    expect(await store.getTagRecord("person")).toEqual(before);
     expect((await put("person", only, { fields: { nick: text } })).status).toBe(200);
     expect((await store.getTagRecord("person"))!.fields).toEqual({ ...before!.fields, nick: text } as any);
     expect((await put("person", "", { fields: { email: text } })).status).toBe(200);

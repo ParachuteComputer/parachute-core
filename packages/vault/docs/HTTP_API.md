@@ -1101,7 +1101,7 @@ A person's own field names are never renamed (a field called `content` stays `co
   with `fields`, or a read of a type's name, answers `422 use_types_endpoint` with the `/api/types/{name}` fix.
 - **`PUT /api/types/{name}?if_exists=error`** makes a type and never changes one: `409 type_exists` when the name is
   already a type or a plain tag, checked in the same transaction as the write. `if_exists=update` is the default.
-  **`?if_field_exists=error`** adds fields and never changes one: `409 field_exists` with `fields` when the type has one
+  **`?if_field_exists=error`** adds fields and changes nothing else (any key but `fields` is a `400`): `409 field_exists` with `fields` when the type has one
   of those sent, of its own or from a parent, and `404 tag_not_found` when there is no such type. `update` is the default.
   A vault up to 0.9.1 ignores both.
 - **A type you hide** (`PUT /api/types/{name}` with `{"hidden": true}`) stays out of a query that doesn't ask for it by
