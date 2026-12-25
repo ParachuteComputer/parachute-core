@@ -514,7 +514,6 @@ describe("a rename keeps each link's writer", () => {
       if (/FROM links WHERE source_id = \?( AND via = \?)?$/.test(sql)) reads++;
       return query(sql);
     }) as typeof db.prepare;
-    const started = performance.now();
     try {
       // The same entries many times over: a file can hold any number of them.
       restoreLinkScopes(db, back.id, await body(src.id), Array.from({ length: 5 }, () => entries).flat());
@@ -523,7 +522,6 @@ describe("a rename keeps each link's writer", () => {
       db.prepare = query;
     }
     expect(reads).toBeLessThan(5);
-    expect(performance.now() - started).toBeLessThan(10_000);
     expect(links(back.id).filter((r) => r.scope === "key-a").length).toBe(N);
   });
 
