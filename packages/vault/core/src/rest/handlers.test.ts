@@ -12,6 +12,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../store.js";
 import { BuiltinRecordError } from "../builtin-types.js";
+import { listIndexedFields } from "../indexed-fields.js";
 import { SCHEMA_VERSION } from "../schema.js";
 import { recordsRoute } from "../rest-records.js";
 import {
@@ -901,6 +902,12 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     // The store looks again in the write's own transaction.
     await expect(store.upsertTagRecord("person", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "field_exists" });
     await expect(store.upsertTagRecord("gone", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "tag_not_found" });
+
+    // Nor does it write back what it read before: a field someone else added since, index and all, stays.
+    await store.upsertTagRecord("busy", { kind: "type", fields: { due: { type: "date", indexed: true } } as any });
+    await store.upsertTagRecord("busy", { fields: { nick: text, rank: { type: "integer", indexed: true } } }, { newFields: ["nick", "rank"] });
+    expect((await store.getTagRecord("busy"))!.fields).toEqual({ due: { type: "date", indexed: true }, nick: text, rank: { type: "integer", indexed: true } } as any);
+    expect(listIndexedFields(store.db).filter((f) => f.declarerTags.includes("busy")).map((f) => f.field).sort()).toEqual(["due", "rank"]);
 
     // A type that is gone isn't made again; a word it doesn't know is refused; a new field goes in, and without the condition all is as before.
     expect(await put("gone", only, { fields: { email: text } })).toMatchObject({ status: 404, body: { error_type: "tag_not_found" } });

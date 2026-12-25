@@ -2707,10 +2707,15 @@ export class BunSqliteStore implements Store {
         parent_names: patch.parent_names.map(stripTagHash).filter((p) => p !== ""),
       };
     }
+    // Only the new fields go on from here; the write's transaction puts them beside the ones the type has by then.
+    if (opts?.newFields) {
+      const sent = opts.newFields;
+      patch = { ...patch, fields: Object.fromEntries(Object.entries(patch.fields ?? {}).filter(([k]) => sent.includes(k))) };
+    }
     // Snapshot the prior indexed-field set BEFORE the write so the diff below
     // sees what this tag declared going in. Only needed when `fields` changes.
     const priorRecord =
-      patch.fields !== undefined ? tagSchemaOps.getTagRecord(this.db, tag) : null;
+      patch.fields !== undefined && !opts?.newFields ? tagSchemaOps.getTagRecord(this.db, tag) : null;
 
     const indexedSet = (fields: Record<string, tagSchemaOps.TagFieldSchema> | null | undefined) =>
       new Set(
@@ -2802,7 +2807,7 @@ export class BunSqliteStore implements Store {
       result = this.transaction(() => {
         if (opts?.onlyNew) tagSchemaOps.assertNameFree(this.db, tag);
         if (opts?.newFields) assertFieldsNew(this.db, tag, opts.newFields);
-        const record = tagSchemaOps.upsertTagRecord(this.db, tag, patch);
+        const record = tagSchemaOps.upsertTagRecord(this.db, tag, opts?.newFields ? { ...patch, fields: { ...tagSchemaOps.getTagRecord(this.db, tag)!.fields, ...patch.fields } } : patch);
 
         if (patch.fields !== undefined && !isBuiltinType(tag)) {
           // Release first (0.9.2 ceiling): a write that swaps one indexed

@@ -20,8 +20,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Fixed
 - `POST /api/types/:name/conformance` counts and samples only the records a tag-scoped key (or one with a skills pin) can
   see. It counted every record of the type and its subtypes, and showed their ids and paths.
-- A read key refused a change to a type is told `required_scope: vault:admin` where a write key would be refused too (a
-  type named by a domain, a type with records to delete), not `vault:write`.
+- A read key refused a change to a type is told `required_scope: vault:admin` where the type rules would refuse a write key
+  too (a type named by a domain, a type with records to delete), not `vault:write`.
 
 ### Added
 - `PUT /api/types/:name?if_exists=error` makes a type or answers `409 type_exists`, writing nothing, when the name is a type or
