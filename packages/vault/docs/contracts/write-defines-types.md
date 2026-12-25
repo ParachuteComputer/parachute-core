@@ -29,8 +29,8 @@ shared-vault `member`, may perform all **lossless schema evolution** across any 
 types that single connection created):
 
 1. **Create and update any type**: `manage-types {action: "update"}` (MCP, single via `tag`/`name` or batch via
-   `types: [...]`) and `PUT /api/types/:name` (REST). May set or edit type and field descriptions, add fields, set or
-   update `parent_names` (cycle-checked; never `_default`, `_`-prefixed, or `skill`/skill subtypes), and promote plain
+   `types: [...]`) and `PUT /api/types/:name` (REST). May set or edit type and field descriptions, add fields, add or
+   re-order `parent_names` (cycle-checked; never `_default`, `_`-prefixed, or `skill`/skill subtypes), and promote plain
    tags to types (with or without non-binding fields; never reserved vault/app names `capture`, `guide`, `applet`,
    `view`, `component`, `publish`, `parachute…`, `skill`).
 2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, `unique`, a `default`,
@@ -43,8 +43,9 @@ types that single connection created):
    another type names as its parent. On a type write may not bind, letting another
    declaration decide a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed`, without that rule (or, when strict, allowing other values),
    is admin's too, for the type and every type under it: a field declared again on the type, or a parent placed before the
-   one with the rule. Taking a parent off, and with it all it passed down, stays write's, as before (a field it held may then be declared
-   in a second call); so does a field on a
+   one with the rule. Taking a parent off a type, and with it all it passed down, is admin's too, on any type, the caller's
+   own included (Aaron, 2026-12-25): `parent_names` replaces the list, so write sends the parents the type has and any new
+   ones. Still write's: a field on a
    type that shares records with the one with the rule but neither is under the other (tag-data-model.md, "Walk semantics"). In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an
    existing field stays admin. The fields `published` and `_` names are never write's to declare.
 3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by
@@ -79,7 +80,7 @@ types that single connection created):
 type under one, merge into one, or rename a type (or one of its `name/…` sub-types) onto such a name. Nor may it rename
 or merge away the parent of one, which would change that type's `parent_names` or leave them naming nothing (a delete
 of any type's parent is refused already). The names sent are what counts: a type an admin already put under one is the
-person's own, so it still takes write's other changes and types under it, and write may take that parent off. A plain
+person's own, so it still takes write's other changes and types under it; taking that parent off is admin's, as for any type. A plain
 tag with a dot (`node.js`) stays a label like any other. A record may name such a type, made or not, as any type: a
 write puts the type on the record and declares no fields on it. A name like that from before the rule stays the
 owner's; `doctor` lists it (`dotted_type_name`). The same three moves (a type under, a merge into, a rename onto) are

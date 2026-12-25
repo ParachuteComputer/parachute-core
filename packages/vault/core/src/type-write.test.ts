@@ -154,9 +154,9 @@ describe("an app's own or a shared type (a dot in the first part) is admin's", (
     expect(refused(typed("book", { parent_names: ["dev.example.app/nobody-made-it"] }))).toEqual(no);
     expect(typed("work/v1.2", { description: "x" })).toBeNull();
   });
-  it("a type the owner put under one still takes write's changes, with that parent sent again or taken off", () => {
+  it("a type the owner put under one still takes write's changes, with that parent sent again; taking it off is admin's", () => {
     expect(typed("kept", { description: "x", parent_names: ["dev.example.app/thing"] })).toBeNull();
-    expect(typed("kept", { parent_names: [] })).toBeNull();
+    expect(typed("kept", { parent_names: [] })?.needsAdmin).toBe(true);
   });
   it("rename onto one, away from one, or with one beneath; merge from or into one; delete; migrate; promote", () => {
     const db = app();

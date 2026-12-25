@@ -6,6 +6,7 @@
 //   - `unique` holds across a type and its subtypes; `default` fills a subtype's record.
 //   - Duplicates across subtypes that were there before the rule stay editable: only a write that makes one is refused.
 //   - So `unique` binds records as `strict` does: write access can't put it on a type that holds others' records.
+//   - Taking a parent off a type takes its rules off too: it needs admin.
 //   - An applet that opens a type opens its subtypes' records.
 //   - On a record carrying a type and its subtype the subtype's field decides, on create and on edit, whatever the
 //     types' names or order.
@@ -184,6 +185,35 @@ describe("compat/type-inheritance: a write key can't bind others' records with u
     expect((await w.put(`/types/${enc(contact)}`, { fields: { [note]: { type: "string", description: "x" }, [field("new")]: { type: "string" } } })).status).toBe(200);
     // and so is a stricter type's field on a type nobody has records of
     expect((await w.put(`/types/${enc(mine)}`, { fields: { [email]: { type: "string" } } })).status).toBe(200);
+  });
+});
+
+describe("compat/type-inheritance: taking a parent off a type needs admin", () => {
+  test("a write key can't, over REST or MCP, alone or in a type sent whole, on its own type too; it may add one", async () => {
+    const write = await pass({ level: "write" });
+    const w = rest(s.vaultViaHub, write);
+    const [person, other, contact] = [runId("person"), runId("other"), runId("contact")];
+    const [email, note] = [field("email"), field("note")];
+    await type(person, { fields: { [email]: { type: "string", strict: true, enum: ["a"] } } });
+    await type(other, { description: "Another" });
+    const whole = { description: "The owner's", fields: { [note]: { type: "string" } } };
+    await type(contact, { ...whole, parent_names: [person] });
+    for (const body of [{ parent_names: [] }, { parent_names: null }, { parent_names: [other] }, { ...whole, parent_names: [] }]) {
+      const r = await w.put(`/types/${enc(contact)}`, body);
+      expect([body, r.status, r.body?.error_type]).toEqual([body, 403, "insufficient_scope"]);
+    }
+    const c = await mcp(`${s.vaultViaHub}/mcp`, write);
+    try {
+      await expect(c.call("manage-types", { action: "update", name: contact, parent_names: [] })).rejects.toThrow("needs admin");
+    } finally {
+      await c.close();
+    }
+    expect((await make([contact], { [email]: "b" })).status).toBe(422); // the rule still holds
+    expect((await w.put(`/types/${enc(contact)}`, { ...whole, parent_names: [person, other] })).status).toBe(200);
+    const mine = runId("mine");
+    expect((await w.put(`/types/${enc(mine)}`, { parent_names: [other] })).status).toBe(200);
+    expect((await w.put(`/types/${enc(mine)}`, { parent_names: [] })).status).toBe(403);
+    expect((await api.put(`/types/${enc(contact)}`, { parent_names: [] })).status).toBe(200);
   });
 });
 

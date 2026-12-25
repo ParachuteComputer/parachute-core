@@ -3,7 +3,7 @@
  *
  * An owner caller with `write` and not `admin`, and no tag scope (`!member`, `!scoped`), may perform all lossless
  * schema evolution across any type in the vault (not limited to types that single connection created):
- *   - create and update types, edit descriptions, add fields, set/update `parent_names` (cycle-checked), and promote
+ *   - create and update types, edit descriptions, add fields, add or re-order `parent_names` (cycle-checked), and promote
  *     plain tags to types (never `_default`, `_`-prefixed names, `skill`/skill subtypes, or `published`/`_` fields);
  *   - add values to a field's `enum`, or drop `enum` values currently used by 0 records of that type;
  *   - convert a field's type (e.g. `string` → `reference`, `integer`, `number`, `boolean`, `date`) when every existing
@@ -14,7 +14,7 @@
  *
  * Admin stays for destructive / non-history-recoverable or security actions: deleting a non-empty type/tag (tag
  * removals and schema deletions are outside `note_versions`), dropping/narrowing a field or converting a field's type
- * when existing values would lose data or fail to resolve, adding binding constraints (`required`, `strict`, `unique`, `default`,
+ * when existing values would lose data or fail to resolve, taking a parent off a type, adding binding constraints (`required`, `strict`, `unique`, `default`,
  * new `indexed`) on types with others' records or subtypes, `force: true` past key tag-scopes / `private_tags` /
  * `published`, `prune`, `relationships`, `kind: "tag"`, `_default` / `_` / `skill` / `published`, keys/grants/sharing,
  * a type's history cap (`max_versions`, which deletes old versions; so a record's types can't be changed to lower the
@@ -68,7 +68,7 @@ export type TypeRefusal = { message: string; needsAdmin: boolean; /** refused be
 
 /** What write access may do with types, for the refusal's words. */
 export const WRITE_MAY =
-  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields, set parent_names, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
+  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields and parents, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
 
 /** What a member is told when a change to the vault's shape is refused. */
 export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
@@ -360,7 +360,7 @@ const enforced = ({ type, enum: values, cardinality, target_types, fields, open,
 /**
  * The first inherited rule this change takes off a field by letting another declaration decide it, on `name` or a type
  * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
- * a strict one, with other values allowed). Only taking parents off isn't counted: that is write's.
+ * a strict one, with other values allowed). Taking a parent off is refused before this.
  */
 function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
   if (!change.fields && change.parent_names === undefined) return null;
@@ -370,9 +370,6 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
   if (change.fields) then.tagToFields.set(name, { ...parseFieldsJson(JSON.stringify(change.fields)), ...now.tagToFields.get(name) });
   if (change.parent_names !== undefined) {
     const parents = ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean);
-    let at = 0;
-    for (const p of now.tagToParents.get(name) ?? []) if (p === parents[at]) at++;
-    if (at === parents.length && !Object.keys(change.fields ?? {}).some((f) => !Object.hasOwn(now.tagToFields.get(name) ?? {}, f))) return null; // the same parents in the same order, less some, and no new field
     then.tagToParents.set(name, parents);
   }
   for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
@@ -459,6 +456,12 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
       if (reservedName(p)) return needs(`Setting "${p}", a name the vault keeps for itself, as a parent`);
       if (hasDottedRoot(p) && !under.has(p)) return needs(`Setting "${p}", ${APPS_OWN}, as a parent`);
     }
+  }
+  // A parent's rules go with it, so taking one off is admin's, on any type and whatever it passed down (Aaron, 2026-12-25).
+  if (change.parent_names !== undefined) {
+    const next = new Set(((change.parent_names ?? []) as string[]).map(stripTagHash));
+    const off = ((getTypeRecord(db, name)?.parent_names ?? []) as string[]).map(stripTagHash).find((p) => p && !next.has(p));
+    if (off) return needs(`Taking the parent "${off}" off "${name}"`, ` \`parent_names\` replaces the whole list: send the parents it has too. ${WRITE_MAY}`);
   }
   // Fields write may never declare: `published` (a default of true would publish the person's later records) and `_`
   // names (the vault's own).

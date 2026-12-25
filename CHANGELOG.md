@@ -15,7 +15,7 @@ the wire-level detail.
   - **`unique` counts them together:** a contact and a person, or two kinds of person, can't share an email. A write that
     would is refused. Records that already share one stay as they are and can still be edited. Adding a
     `unique` field to a type that holds other people's records, or that other types are under, now needs admin,
-    and so does declaring a field again without the rules it inherits. Restoring a deleted record whose value was taken
+    and so does declaring a field again without the rules it inherits, or taking a parent off a type. Restoring a deleted record whose value was taken
     meanwhile leaves its type off and says so.
   - **A `default` fills a new contact's field.** Existing records aren't touched.
 - **If `contact` declares a field again without the parent's rules, it still wins, but each record now says so** in its

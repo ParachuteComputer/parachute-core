@@ -245,13 +245,14 @@ describe("what a write key may do to the rules a type with others' records inher
     expect(refused({ parent_names: ["same", "p", "q"] })).toBe(false);
   });
 
-  it("taking a parent off is write's, also when another parent has the field; not with the field declared in the same call", async () => {
+  it("taking a parent off is admin's, whether or not another parent has the field, and whoever made the type", async () => {
     await store.upsertTagRecord("person", { fields: { email: str({ strict: true }) } });
     await store.upsertTagRecord("loose", { fields: { email: str() } });
     await store.upsertTagRecord("contact", { fields: { note: str() } });
     await contact(["person", "loose"]);
-    expect(refused({ parent_names: ["loose"] })).toBe(false);
-    expect(refused({ parent_names: ["loose"], fields: { note: { type: "string" } } })).toBe(false); // its own, sent again
+    for (const parent_names of [["loose"], ["person"], [], null]) expect([parent_names, refused({ parent_names })]).toEqual([parent_names, true]);
+    expect(refused({ parent_names: ["person", "loose"], fields: { note: { type: "string" } } })).toBe(false); // whole, sent again
+    expect(refused({ parent_names: ["#person", "loose", "new"] })).toBe(false); // one added
     expect(refused({ parent_names: ["loose", "person"] })).toBe(true);
     expect(refused({ parent_names: ["loose"], fields: { email: { type: "string" } } })).toBe(true);
   });

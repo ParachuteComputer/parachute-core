@@ -660,7 +660,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           parent_names: {
             type: "array",
             items: { type: "string" },
-            description: "Tag names this tag is a child of, for the query-time hierarchy. Replaces any prior parent list. Pass [] (empty array) or null to clear. E.g., parent_names: [\"manual\", \"note\"] makes this tag a descendant of both.",
+            description: "Tag names this tag is a child of, for the query-time hierarchy. Replaces any prior parent list. Pass [] (empty array) or null to clear. Taking a parent off a type needs admin. E.g., parent_names: [\"manual\", \"note\"] makes this tag a descendant of both.",
           },
           hidden: {
             type: "boolean",

@@ -19,8 +19,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   field again without `unique` is left out. So `unique` now counts among the fields that bind: with write and not admin,
   adding a `unique` field, or a parent that has one, needs a type whose records are all the caller's (`403`, as `strict`).
 - With write and not admin, declaring an inherited field again on such a type, or placing a parent that does before the one
-  with the rules, is refused too (`403`) when it loses `required`, `strict`, `unique`, `indexed` or a `default`. Taking a
-  parent off is still write's.
+  with the rules, is refused too (`403`) when it loses `required`, `strict`, `unique`, `indexed` or a `default`.
+- **Taking a parent off a type needs admin** (`403 insufficient_scope`), over `PUT /api/types/:name` and `manage-types`, on
+  any type. `parent_names` replaces the list, so a write key sends the parents the type has and any it adds. Before, write
+  could, and with the parent went every rule it passed down.
 - Restoring a deleted record whose `unique` value another record of the family took meanwhile leaves the type off
   (`types_left_off`). Two that already shared it come back as they were, if the other is unchanged since the delete.
 - **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
