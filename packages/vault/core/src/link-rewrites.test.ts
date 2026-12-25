@@ -399,7 +399,7 @@ describe("a rename keeps each link's writer", () => {
     const restored = await store.createNote(text, { tags: ["shared"], ...b });
     expect(hidden(restored.id)).toMatchObject({ target_id: theirs.id, scope: "key-b" });
     restoreSavedLinks(db, restored.id, saved, { visible: seesTheirs, scope: "key-b" });
-    expect(hidden(restored.id)).toMatchObject({ state: "missing", target_id: null, scope: "unknown" });
+    expect(hidden(restored.id)).toMatchObject({ state: "missing", target_id: null, scope: "unknown:two-keys" });
     // A plain [[Hidden]] is known to be key-a's.
     const plain = await store.createNote("[[Hidden]]", { tags: ["shared"], ...a });
     const back = await store.createNote("[[Hidden]]", { tags: ["shared"], ...b });
@@ -407,7 +407,7 @@ describe("a rename keeps each link's writer", () => {
     expect(hidden(back.id)).toMatchObject({ target_id: mine.id, scope: "key-a" });
     // Two keys' rows that come to the same words, by a rename, a save, an import or a restore, in either order: one row
     // that waits for good, whoever saves next.
-    const frozen = [{ words: "Hidden", state: "missing", target: null, scope: "unknown" }];
+    const frozen = [{ words: "Hidden", state: "missing", target: null, scope: "unknown:two-keys" }];
     const stays = async (id: string) => {
       expect(brief(id)).toEqual(frozen);
       for (const as of [b, a, own]) {
@@ -462,6 +462,11 @@ describe("a rename keeps each link's writer", () => {
       expect(hidden(back.id).length).toBe(text.includes("|") ? 2 : 1);
       for (const r of hidden(back.id)) expect(r).toMatchObject(waits);
     }
+    // A scope that can't be placed any more (its tag was renamed) doesn't freeze what the restorer's view binds.
+    const gone = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide, linkScope: "key-gone" });
+    const back = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide });
+    restoreSavedLinks(db, back.id, snapshotLinks(db, gone.id), { visible: seesAll, scope: "key-wide" });
+    expect(hidden(back.id)).toMatchObject([{ state: "bound", scope: "key-wide" }]);
   });
 
   test("the record itself is renamed: one old row for both links gives neither a wider view", async () => {

@@ -490,7 +490,7 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
 }
 
 /** The scope of a link that may be either of two keys', where neither's view is safe: no key's, so it never heals. */
-export const UNKNOWN_SCOPE = "unknown";
+export const UNKNOWN_SCOPE = "unknown:two-keys";
 
 /** The records that `words` name, as the key named `scope` (null: the owner) sees them. */
 export function namedFor(db: Database, via: LinkVia, words: string, scope: string | null): string[] {
@@ -1587,7 +1587,7 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
  * Give a restored record its saved links back (D7). Body and field rows the syncs already rebuilt from its text and
  * values get their saved metadata and scope; the rest (direct links, and field links whose type the restored record
  * no longer carries) are written again. A row the sync made as the restoring key goes back to the key that wrote it,
- * unless the restoring key sees less of what its words name (`narrowerScope`). A link binds to the record it pointed at if that is back and both the
+ * unless that key can't be placed any more or the restoring key sees less of what its words name (`narrowerScope`). A link binds to the record it pointed at if that is back and both the
  * restoring key and the row's own key can see it; otherwise its words decide, in the same view.
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
@@ -1622,6 +1622,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
       if (s.scope && have.state !== "external" && s.via !== "direct") {
         if (have.scope && !given.has(rowKey)) {
+          if (s.scope !== UNKNOWN_SCOPE && isScopeFrozen(db, s.scope)) continue; // no view to go back to
           const keeps = narrowerScope(db, s.via, s.written, s.scope, have.scope);
           if (keeps === have.scope && keeps !== s.scope) given.set(rowKey, keeps);
           // The other link of an old shared row may be the restoring key's own.
