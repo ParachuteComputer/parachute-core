@@ -946,7 +946,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     await store.createNote("c", { path: "Hidden/private", tags: ["recipe/soup", "secret"] });
     const host = makeMemoryHost({ privateTags: () => ({ state: "ok", tags: ["secret"] }) });
     const check = async (scoped: string[] | null, fields: unknown) => {
-      const tagScope = scoped ? { allowed: await expandTokenTagScope(store, scoped, host), raw: scoped } : NO_TAG_SCOPE;
+      const tagScope = scoped ? { allowed: await expandTokenTagScope(store, scoped, null, host), raw: scoped } : NO_TAG_SCOPE;
       const req = new Request("http://localhost/api/types/recipe%2Fsoup/conformance", { method: "POST", body: JSON.stringify({ fields }) });
       TYPES_SPACE_REQUESTS.add(req);
       return (await (await handleTags(req, "/recipe%2Fsoup/conformance", makeCtx(store, { host, tagScope }))).json()) as any;
