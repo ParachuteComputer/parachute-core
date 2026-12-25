@@ -243,7 +243,7 @@ export const CARD_ERRORS = {
   types_refused: "The vault can't hold an app to one of these types, so nothing was granted.",
   vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
   vault_taken: "That vault name is in use, so nothing was granted. Choose another name, or pick that vault if it is listed.",
-  page_used: "This page was answered already, so nothing more was granted. To give this app access again, choose below and Approve.",
+  page_used: "This page was answered already, so nothing more was granted. To give this app access again, pick its vault below or name another, then Approve.",
   vault_failed: "The vault couldn't be made, so nothing was granted. Try again.",
   grant_failed: "The vault didn't take this, so nothing was granted. Try again in a few minutes.",
 } as const;
@@ -674,7 +674,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${drawnUnticked ? `<input type="hidden" name="drawn_unticked" value="1" />` : ""}
         ${nothingTicked ? `<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted. Tick what this app may do, then Approve, or Deny.</p>` : ""}
         ${types?.pickIn && !cardError ? `<p class="pick-types-note" role="status">Tick what this app may reach in <code>${escapeHtml(types.pickIn.vault)}</code>, then Approve.</p>` : ""}
-        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below.` : ""}</p>` : ""}
+        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below: Approve here to try again with it.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
           <ul class="scope-list">${scopeRows}</ul>

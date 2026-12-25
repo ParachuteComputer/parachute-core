@@ -249,6 +249,9 @@ async function vaultAdminBearer(deps: VaultGrantsDeps, sub: string, vault: strin
 export const callVaultGrants = (deps: VaultGrantsDeps, sub: string, vault: string, method: "PUT" | "DELETE", id: string, body?: unknown) =>
   callVault(deps, sub, vault, method, `grants/${encodeURIComponent(id)}`, body);
 
+/** A vault that hasn't answered by then counts as one that can't be reached: an Allow waits on it, and the app's next one waits on that. */
+const VAULT_ANSWERS_MS = 60_000;
+
 /** The same for any of the vault's `/api/<path>`, as its admin. */
 export async function callVault(deps: VaultGrantsDeps, sub: string, vault: string, method: "GET" | "PUT" | "DELETE", path: string, body?: unknown): Promise<Response | null> {
   if (!deps.forward) return null;
@@ -258,10 +261,13 @@ export async function callVault(deps: VaultGrantsDeps, sub: string, vault: strin
     headers: { authorization: `Bearer ${await vaultAdminBearer(deps, sub, vault)}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  let late: Timer | undefined;
   try {
-    return (await deps.forward(req)) ?? null;
+    return (await Promise.race([deps.forward(req), new Promise<undefined>((done) => (late = setTimeout(done, VAULT_ANSWERS_MS)))])) ?? null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(late);
   }
 }
 

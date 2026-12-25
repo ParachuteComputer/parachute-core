@@ -621,6 +621,16 @@ describe("a vault of the app's own, made at Allow", () => {
     expect((await b.again()).headers.get("location")).toBe(b.first.headers.get("location"));
   });
 
+  test("an app whose own address carries `code` and `error` is answered twice alike too", async () => {
+    const at = "https://app.example/cb?code=theirs&error=0";
+    const id = registerClient(db, { redirectUris: [at], clientName: "Odd" }).client.clientId;
+    const ask = asks(id, { redirect_uri: at });
+    const form = [...NEW("fresh"), pageId(await get(ask).text())];
+    const first = await allow(ask, form);
+    expect(first.status).toBe(302);
+    expect((await allow(ask, form)).headers.get("location")).toBe(first.headers.get("location"));
+  });
+
   test("a second press makes nothing: it is answered without asking for the vault again, and not at all once the app is unapproved", async () => {
     const id = app();
     const form = [...NEW("fresh"), pageId(await get(asks(id)).text())];
@@ -738,6 +748,15 @@ describe("a vault of the app's own, made at Allow", () => {
     const back = await pressed(id, "back");
     expect(revokeGrant(db, userId, id)).toBe(true);
     await saysAgain(await back.again(), "page_used");
+    // nor does saying yes again, on a later page, bring the first page back
+    expect((await allow(asks(id), [["vault_pick", "back"]])).status).toBe(302);
+    await saysAgain(await back.again(), "page_used");
+    // less given on a later page, with no types; of another vault, it leaves the page as it was
+    const both = await pressed(id, "both");
+    expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "work"]])).status).toBe(302);
+    expect((await both.again()).status).toBe(302);
+    expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "both"]])).status).toBe(302);
+    await saysAgain(await both.again(), "page_used");
     // fewer types given on a later page: the first code is dead too
     const less = await pressed(id, "less", { types: "task diary" }, [["granted_type", "diary"]]);
     expect((await allow(asks(id, { types: "task" }), [["vault_pick", "less"], ["granted_type", "task"]])).status).toBe(302);

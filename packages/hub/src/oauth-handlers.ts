@@ -1905,8 +1905,13 @@ async function inTurn<T>(key: string, run: () => Promise<T>): Promise<T> {
 /** What an Allow that made a vault was answered with: the code it gave and where it sent the browser, or why it failed. */
 interface Answer {
   at: number;
+  userId: string;
+  clientId: string;
+  vault: string;
   given?: { code: string; location: string };
   failed: CardError;
+  /** That app was given that vault on another page since: this one is spent. */
+  over?: true;
 }
 /** How long the answer to a press is known. A code lasts a minute; a failure is worth naming for longer. */
 const ANSWER_MS = 15 * 60_000;
@@ -2844,10 +2849,13 @@ async function handleConsentSubmit(
     return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps, made) : now.status !== "approved" ? notApproved(made) : null;
   };
   const answered = (res: Response): Response => {
+    const now = deps.now?.() ?? new Date();
     const location = res.headers.get("location");
-    const sent = location ? new URL(location).searchParams : undefined;
-    const code = sent?.has("error") ? null : sent?.get("code"); // the app's own address may have a `code` in it
-    if (answer && location && code) answer.given = { code, location };
+    const code = location && new URL(location).searchParams.get("code");
+    if (!code || !codeStillOut(db, code, now)) return res; // refused; the app's own address may have a `code` in it
+    if (answer) answer.given = { code, location };
+    for (const a of answers(db, now.getTime()).values())
+      if (a !== answer && a.userId === session.userId && a.clientId === client.clientId && scopes.some((s) => !isNamedVaultScope(s) || s.startsWith(`vault:${a.vault}:`))) a.over = true;
     return res;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
@@ -3060,7 +3068,7 @@ async function handleConsentSubmit(
       const known = answers(db, now.getTime());
       const press = pressOf(form, session.id);
       const before = press === null ? undefined : known.get(press);
-      if (before?.given && codeStillOut(db, before.given.code, now)) return redirectResponse(before.given.location);
+      if (before?.given && !before.over && codeStillOut(db, before.given.code, now)) return redirectResponse(before.given.location);
       if (before && !before.given && leftBehind(name)) {
         madeNow = name;
         return cardAgain(before.failed);
@@ -3070,7 +3078,7 @@ async function handleConsentSubmit(
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
       if (problem) return cardAgain(problem);
       madeNow = name;
-      answer = { at: now.getTime(), failed: "grant_failed" };
+      answer = { at: now.getTime(), userId: session.userId, clientId: client.clientId, vault: name, failed: "page_used" };
       if (press !== null) known.set(press, answer);
       // making it took a while: the app may have been unapproved meanwhile
       const gone = noLongerApproved();
