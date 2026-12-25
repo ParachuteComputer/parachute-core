@@ -18,7 +18,7 @@ import { forceFlag, parentsChange, tagChangeGuard as guardTagChange, type TagCha
 import { stripTagHash, suggestSimilarTag } from "../tag-hierarchy.js";
 import { nearSchemaWarnings } from "../tag-kind.js";
 import * as tagSchemaOps from "../tag-schemas.js";
-import { InvalidFieldDefaultError, InvalidFieldTypeError, ParentCycleError } from "../tag-schemas.js";
+import { InvalidFieldDefaultError, InvalidFieldTypeError, ParentCycleError, TypeExistsError } from "../tag-schemas.js";
 import {
   MEMBER_HINT,
   stampTypeCreator,
@@ -139,6 +139,9 @@ function retypeConflictResponse(tag: string, conflicts: RetypeConflict[], scoped
     409,
   );
 }
+
+const typeExistsResponse = (err: TypeExistsError): Response =>
+  json({ error: err.error_type, error_type: err.error_type, type: err.type, message: err.message, hint: "read the type (GET), then send what it lacks without if_exists" }, 409);
 
 export async function handleTags(
   req: Request,
@@ -778,6 +781,29 @@ export async function handleTags(
         );
       }
     }
+    // `?if_exists=error`: make the type, or change nothing (409). Looked at here, before a type someone else just made is
+    // judged as a change to it, and again in the write's own transaction (store.upsertTagRecord).
+    const ifExists = url.searchParams.get("if_exists");
+    if (ifExists !== null && ifExists !== "error" && ifExists !== "update") {
+      return json(
+        {
+          error: `if_exists takes error or update on a type; got ${JSON.stringify(ifExists)}. Nothing was written.`,
+          error_type: "invalid_request",
+          field: "if_exists",
+          hint: "if_exists: update (the default: change the type that is there) or error (409 when the name is taken)",
+        },
+        400,
+      );
+    }
+    const onlyNew = ifExists === "error";
+    if (onlyNew) {
+      try {
+        tagSchemaOps.assertNameFree(store.db, putTagName);
+      } catch (err) {
+        if (err instanceof TypeExistsError) return typeExistsResponse(err);
+        throw err;
+      }
+    }
     const replaceFields = body.replace_fields === true;
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write
     // credential without admin reaches this only on `/api/types/:name` (routing.ts), and may make only what write may:
@@ -961,11 +987,12 @@ export async function handleTags(
           : isTypesSpace ? { kind: "type" as const } : {}),
         ...(typeof body.hidden === "boolean" ? { hidden: body.hidden } : {}),
         ...(body.max_versions !== undefined ? { max_versions: body.max_versions } : {}),
-      });
+      }, { onlyNew });
       // The counts take in records a tag-scoped key can't see.
       if (tagScope.allowed) delete result.over_limit;
       stampTypeCreator(store.db, putTagName, typeWriter, typeWasUndefined);
     } catch (err) {
+      if (err instanceof TypeExistsError) return typeExistsResponse(err);
       const locked = conflictResponse(err);
       if (locked) return locked;
       // A name the type space refuses (core tag-kind.ts kindError): `reserved_namespace` (a `parachute/…` name that is

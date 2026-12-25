@@ -56,6 +56,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - An applet's `opens` takes a type named by a domain, up to 128 characters. The Parachute app's own check must take it too.
 
 ### Added
+- `PUT /api/types/:name?if_exists=error` makes a type or answers `409 type_exists`, writing nothing, when the name is a type or
+  a plain tag; checked in the write's transaction. Without it (or with `update`) a `PUT` changes the type that is there,
+  as before.
 - `doctor`: `dotted_type_name` (`warning`), one for each type with a dot in its first part.
 
 ### Changed (hidden types; no schema change)
