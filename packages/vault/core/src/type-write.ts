@@ -390,8 +390,8 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
 
 /**
  * The first type whose records would keep fewer past versions once `parents` replaces a type's parents, or the `gone`
- * types are removed, in words; or null. Taking a parent away can do it as well as adding one: of two equally near caps
- * the larger holds, and without it the smaller does. Only admin may lower how much history is kept.
+ * types are removed, in words; or null. Losing a parent (merged away) can do it as well as adding one: of two equally
+ * near caps the larger holds, and without it the smaller does. Only admin may lower how much history is kept.
  * `carriedOnly`: only types some record carries count (the caller's own type, which it may shape before its first record).
  */
 function capFalls(db: Database, change: { parents?: [name: string, parents: string[]]; gone?: string[] }, carriedOnly = false): { tag: string; why: string } | null {

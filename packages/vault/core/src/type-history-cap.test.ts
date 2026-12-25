@@ -195,18 +195,18 @@ describe("write access can't bring a cap onto others' records", () => {
     db.exec("UPDATE types SET created_by = NULL, created_via = NULL");
     expect(writeTypeProblem(db, "bare", { fields: { x: { type: "string", strict: true, required: true } } }, me, false)?.needsAdmin).toBe(true);
   });
-  test("not by taking away or merging the parent whose larger cap held", async () => {
+  test("not by merging the parent whose larger cap held; taking any parent away is admin's", async () => {
     await cap("big", 50);
     await cap("small", 2);
     await store.upsertTagRecord("other", { kind: "type" });
     await store.upsertTagRecord("kid", { kind: "type", parent_names: ["big", "small"] });
     await store.upsertTagRecord("grandkid", { kind: "type", parent_names: ["kid"] });
     await record(["grandkid"], 1);
-    expect(writeTypeProblem(db, "kid", { parent_names: ["small"] }, me, false)?.message).toContain("would keep only 2 past versions, not 50");
-    expect(writeMergeProblem(db, ["big"], "other", me, false)?.needsAdmin).toBe(true);
-    // what keeps as much or more is still write's
-    expect(writeTypeProblem(db, "kid", { parent_names: ["big"] }, me, false)).toBeNull();
-    expect(writeTypeProblem(db, "kid", { parent_names: null }, me, false)).toBeNull();
+    for (const parent_names of [["small"], ["big"], null]) {
+      expect(writeTypeProblem(db, "kid", { parent_names }, me, false)?.message).toContain("needs admin");
+    }
+    expect(writeMergeProblem(db, ["big"], "other", me, false)?.message).toContain("would keep only 2 past versions, not 50");
+    // a merge that keeps as much or more is still write's
     expect(writeMergeProblem(db, ["small"], "other", me, false)).toBeNull();
   });
 });
