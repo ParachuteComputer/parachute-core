@@ -295,7 +295,7 @@ describe("MCP record writes: auto-file user types in tags & refuse reserved type
     const info = tools.find((t) => t.name === "vault-info")!;
     info.execute = async () => ({ vault: "v" });
     const privateTags = { privateTags: () => ({ state: "none" as const }) };
-    const getAllowed = () => expandTokenTagScope(store, rawTags, privateTags);
+    const getAllowed = () => expandTokenTagScope(store, rawTags, null, privateTags);
     applyTagScopeWrappers(tools, {
       store,
       scopedTags: rawTags,

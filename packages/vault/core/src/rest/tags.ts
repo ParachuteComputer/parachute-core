@@ -54,6 +54,7 @@ import {
   unknownBodyKeysRefusal,
 } from "./params.js";
 import {
+  buildNoteVisibility,
   scrubIndexedFieldConflictError,
   scrubParentCycleError,
   scrubReferencingTagsByScope,
@@ -547,7 +548,7 @@ export async function handleTags(
         }
       }
     }
-    const report = await store.countTagConformance(cTag, proposed);
+    const report = await store.countTagConformance(cTag, proposed, { visible: buildNoteVisibility(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin) });
     return json(report);
   }
 

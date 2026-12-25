@@ -30,7 +30,7 @@ describe("core/src/rest/scope.ts host callback", () => {
     };
 
     expect(resolvePrivateTags(host)).toEqual({ ok: true, tags: [] });
-    const allowed = await expandTokenTagScope(store, ["project"], host);
+    const allowed = await expandTokenTagScope(store, ["project"], null, host);
     expect(allowed).not.toBeNull();
     expect(scopeDeniesAll(allowed)).toBe(false);
     expect(noteWithinTagScope({ id: "1", content: "", createdAt: "", tags: ["project", "capture"] }, allowed, ["project"])).toBe(true);
@@ -44,8 +44,8 @@ describe("core/src/rest/scope.ts host callback", () => {
     };
 
     for (const allowed of [
-      await expandTokenTagScope(store, ["project"], host),
-      expandTokenTagScopeNow(store, ["project"], host),
+      await expandTokenTagScope(store, ["project"], null, host),
+      expandTokenTagScopeNow(store, ["project"], null, host),
     ]) {
       expect(allowed).not.toBeNull();
       expect(scopeDeniesAll(allowed)).toBe(false);
@@ -63,8 +63,8 @@ describe("core/src/rest/scope.ts host callback", () => {
 
     expect(resolvePrivateTags(host).ok).toBe(false);
     for (const allowed of [
-      await expandTokenTagScope(store, ["project"], host),
-      expandTokenTagScopeNow(store, ["project"], host),
+      await expandTokenTagScope(store, ["project"], null, host),
+      expandTokenTagScopeNow(store, ["project"], null, host),
     ]) {
       expect(scopeDeniesAll(allowed)).toBe(true);
       expect(noteWithinTagScope({ id: "1", content: "", createdAt: "", tags: ["project"] }, allowed, ["project"])).toBe(false);

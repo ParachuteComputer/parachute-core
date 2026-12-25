@@ -5,8 +5,8 @@
  * request, so ending a grant works on the next request and nothing waits for a token to run out.
  *
  * What this slice holds: rows for door grants, filed and ended by the door (the hub) with the vault's admin
- * credential; types with `read`, or `read create update delete` (every type of one grant alike); an end date; an end
- * by revoke. Not yet: signed grants (kind 37440), revokes as events, members, applet grants, `*`, `:own`, denies, and
+ * credential; types with `read`, or `read create update delete` (every type of one grant alike); the folders those
+ * records are in (`paths`; absent: anywhere); an end date; an end by revoke. Not yet: signed grants (kind 37440), revokes as events, members, applet grants, `*`, `:own`, denies, and
  * different verbs on different types. Those are refused when filed, never read around.
  *
  * The table is made the first time a grant is filed, not by `initSchema`: a vault with no grant never has it, an
@@ -14,6 +14,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { scopeableBuiltinProblem } from "./builtin-types.js";
+import { foldersProblem } from "./folders.js";
 
 export const GRANT_VERBS = ["read", "create", "update", "delete"] as const;
 export type GrantVerb = (typeof GRANT_VERBS)[number];
@@ -35,6 +36,8 @@ export interface DoorGrant {
   by: "signer";
   /** `{<type>: [verbs]}`, verbs in GRANT_VERBS order. */
   types: Record<string, GrantVerb[]>;
+  /** The folders its records are in, in the order given (a record made with no path goes in the first); null: anywhere. */
+  paths: string[] | null;
   deny: string[];
   expires_at: string;
   revoked_at: string | null;
@@ -45,6 +48,7 @@ export interface DoorGrant {
 export interface DoorGrantInput {
   grantee: string;
   types: Record<string, string[]>;
+  paths?: string[];
   expires_at: string;
 }
 
@@ -54,9 +58,9 @@ const READ_WRITE: GrantVerb[] = ["read", "create", "update", "delete"];
 /** Check a grant the door wants to file; the reason in words when it can't be held. */
 export function checkDoorGrant(id: string, input: unknown, now: Date = new Date()): { grant: DoorGrantInput } | { problem: string } {
   if (!GRANT_ID_RE.test(id)) return { problem: "id: 1 to 80 of letters, digits, '.', '_' and '-', starting with a letter or digit" };
-  if (!input || typeof input !== "object" || Array.isArray(input)) return { problem: "send {grantee, types, expires_at}" };
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { problem: "send {grantee, types, paths?, expires_at}" };
   const body = input as Record<string, unknown>;
-  const extra = Object.keys(body).filter((k) => !["grantee", "types", "expires_at"].includes(k));
+  const extra = Object.keys(body).filter((k) => !["grantee", "types", "paths", "expires_at"].includes(k));
   // An unknown field may be a limit the door meant: refused, never read around (§2.2 line 4).
   if (extra.length) return { problem: `unknown field(s): ${extra.join(", ")}` };
   if (typeof body.grantee !== "string" || !/^key:[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(body.grantee)) return { problem: "grantee: key:<name>" };
@@ -78,12 +82,16 @@ export function checkDoorGrant(id: string, input: unknown, now: Date = new Date(
     if (shape !== null && s !== shape) return { problem: "types: every type of one grant has the same verbs in this vault" };
     shape = s;
   }
+  if (body.paths !== undefined) {
+    const problem = foldersProblem(body.paths);
+    if (problem) return { problem: `paths: ${problem}` };
+  }
   if (typeof body.expires_at !== "string" || Number.isNaN(Date.parse(body.expires_at))) return { problem: "expires_at: an ISO date" };
   const until = Date.parse(body.expires_at);
   if (until <= now.getTime()) return { problem: "expires_at: in the future" };
   // A grant lasts at most a year and a day (decision D's 366 days).
   if (until > now.getTime() + 366 * 86_400_000) return { problem: "expires_at: at most 366 days ahead" };
-  return { grant: { grantee: body.grantee, types: types as Record<string, string[]>, expires_at: new Date(until).toISOString() } };
+  return { grant: { grantee: body.grantee, types: types as Record<string, string[]>, ...(body.paths === undefined ? {} : { paths: body.paths as string[] }), expires_at: new Date(until).toISOString() } };
 }
 
 // a vault's grants table, once seen, stays (it is never dropped): asked of the catalog until then, not on every request
@@ -105,8 +113,12 @@ function ensureGrantsTable(db: Database): void {
     deny TEXT NOT NULL DEFAULT '[]',
     expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    paths TEXT
   )`);
+  // a table made before folders. An engine that doesn't know the column never serves such a grant: its token says so
+  // (`permissions.needs`, grantNeeds below)
+  if (!(db.query("PRAGMA table_info(grants)").all() as { name: string }[]).some((c) => c.name === "paths")) db.exec("ALTER TABLE grants ADD COLUMN paths TEXT");
 }
 
 interface Row {
@@ -119,6 +131,16 @@ interface Row {
   expires_at: string;
   revoked_at: string | null;
   created_at: string;
+  paths?: string | null;
+}
+
+/** A row's folders. What isn't a list of folders throws: a limit that can't be read is never read as none. */
+function rowPaths(r: Row): string[] | null {
+  if (r.paths === null || r.paths === undefined) return null;
+  const paths = JSON.parse(r.paths) as unknown;
+  const problem = foldersProblem(paths);
+  if (problem) throw new Error(`grant ${r.id}: its folders can't be read (${problem})`);
+  return paths as string[];
 }
 
 const fromRow = (r: Row): DoorGrant => ({
@@ -127,6 +149,7 @@ const fromRow = (r: Row): DoorGrant => ({
   grantee: r.grantee,
   by: r.by_kind,
   types: JSON.parse(r.types),
+  paths: rowPaths(r),
   deny: JSON.parse(r.deny),
   expires_at: r.expires_at,
   revoked_at: r.revoked_at,
@@ -162,11 +185,11 @@ export function fileDoorGrant(db: Database, id: string, g: DoorGrantInput, now: 
   for (const name of Object.keys(g.types).sort()) types[name] = GRANT_VERBS.filter((v) => g.types[name]!.includes(v));
   const was = getGrant(db, id);
   if (was) {
-    const same = was.grantee === g.grantee && JSON.stringify(was.types) === JSON.stringify(types) && was.expires_at === g.expires_at;
+    const same = was.grantee === g.grantee && JSON.stringify(was.types) === JSON.stringify(types) && JSON.stringify(was.paths) === JSON.stringify(g.paths ?? null) && was.expires_at === g.expires_at;
     return same && !was.revoked_at ? "same" : "taken";
   }
-  db.prepare("INSERT INTO grants (id, origin, grantee, by_kind, types, deny, expires_at, revoked_at, created_at) VALUES (?, 'door', ?, 'signer', ?, '[]', ?, NULL, ?)")
-    .run(id, g.grantee, JSON.stringify(types), g.expires_at, now.toISOString());
+  db.prepare("INSERT INTO grants (id, origin, grantee, by_kind, types, deny, expires_at, revoked_at, created_at, paths) VALUES (?, 'door', ?, 'signer', ?, '[]', ?, NULL, ?, ?)")
+    .run(id, g.grantee, JSON.stringify(types), g.expires_at, now.toISOString(), g.paths ? JSON.stringify(g.paths) : null);
   return "filed";
 }
 
@@ -179,11 +202,25 @@ export function endGrant(db: Database, id: string, now: Date = new Date()): Door
 
 /**
  * What a grant in force lets a request do, in the vault's existing checkpoint's terms: the types it may see and
- * change (read through the same narrowing a tag-scoped key has, so search, links, counts, history, files and MCP
- * all pass one place), and whether it may write at all.
+ * change, in which folders (null: anywhere), read through the same narrowing a tag-scoped key has, so search, links,
+ * counts, history, files and MCP all pass one place; and whether it may write at all. Type AND folder: every type of
+ * the grant in every folder of it, and nothing that has only one of the two.
  */
-export function grantReach(g: DoorGrant): { types: string[]; write: boolean } {
+export function grantReach(g: DoorGrant): { types: string[]; paths: string[] | null; write: boolean } {
   const types = Object.keys(g.types);
   const write = types.some((t) => g.types[t]!.some((v) => v !== "read"));
-  return { types, write };
+  return { types, paths: g.paths, write };
+}
+
+/**
+ * The features of a grant a vault must understand to serve it (`permissions.needs` on its token), sorted. The token
+ * repeats them so an older engine, which would read the row and not see the folders, refuses the token instead.
+ */
+export const GRANT_FEATURES = ["paths"] as const;
+export const grantNeeds = (g: Pick<DoorGrant, "paths">): string[] => (g.paths ? ["paths"] : []);
+
+/** The grant as the vault's own list and its holder read it: `paths` only when it has folders. */
+export function grantView(g: DoorGrant): Record<string, unknown> {
+  const { paths, ...rest } = g;
+  return paths ? { ...rest, paths } : rest;
 }

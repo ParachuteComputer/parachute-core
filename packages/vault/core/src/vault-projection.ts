@@ -209,9 +209,9 @@ export function buildVaultProjection(
      * none of `excludeTags` — see `getVaultMap`. The server layer resolves
      * both from the caller's tag scope; core stays scope-unaware.
      */
-    countScope?: { tagFilter?: string[]; excludeTags?: string[] };
+    countScope?: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] };
     /** Same, for `stats` only (see `getVaultStats`'s `tagFilter`/`excludeTags`). */
-    statsScope?: { tagFilter?: string[]; excludeTags?: string[] };
+    statsScope?: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] };
     /**
      * Ignored since T-476 (`getting_started` is a docs URL, never a record a member could write). Kept only so
      * parachute-cloud's caller still typechecks until its pin moves past this; remove it then.

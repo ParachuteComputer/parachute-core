@@ -57,7 +57,7 @@ test("rev105: SQL tag rule == noteWithinTagScope over nasty shapes", async () =>
         const priv = [...new Set(Array.from({ length: Math.floor(r() * 4) }, () => pick(universe)))];
         const variant = r();
         let allowed: Set<string> | null;
-        if (variant < 0.7) allowed = await expandTokenTagScope(store, roots, priv);
+        if (variant < 0.7) allowed = await expandTokenTagScope(store, roots, null, priv);
         else if (variant < 0.8) { const s = new TagScopeSet(); s.denyAll = true; allowed = s; }
         else if (variant < 0.9) allowed = new Set(roots.filter(() => r() < 0.5)); // plain Set: no deny side
         else allowed = null; // MCP holder not yet filled

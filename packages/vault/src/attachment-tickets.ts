@@ -181,15 +181,17 @@ async function takeValidTicket(
  */
 async function ticketNoteInScope(store: Store, ticket: AttachmentTicket, noteId: string): Promise<boolean> {
   // minted under a grant: spent only while it is still in force (ended, or past its date: as an unknown ticket)
+  let folders: string[] | null = null;
   if (ticket.grant) {
     const db = (store as { db?: Parameters<typeof getGrant>[0] }).db;
     const g = db ? getGrant(db, ticket.grant) : null;
     if (!g || grantState(g) !== "in_force") return false;
+    folders = g.paths;
   }
   if (!ticket.scopedTags && !ticket.skillsPin) return true;
   const note = await store.getNote(noteId);
   if (!note) return false;
-  const allowed = ticket.scopedTags ? await expandTokenTagScope(store, ticket.scopedTags) : null;
+  const allowed = ticket.scopedTags ? await expandTokenTagScope(store, ticket.scopedTags, folders) : null;
   return noteVisibleWithSkillsPin(store.db, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null);
 }
 

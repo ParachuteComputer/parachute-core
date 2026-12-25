@@ -4,7 +4,7 @@
 // it, an id is never reused, and a grant the vault can't hold is refused rather than read around.
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantReach, grantState, listGrants } from "./grants.ts";
+import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantNeeds, grantReach, grantState, grantView, listGrants } from "./grants.ts";
 
 const now = new Date("2026-11-21T12:00:00Z");
 const later = (days: number) => new Date(now.getTime() + days * 86_400_000).toISOString();
@@ -38,9 +38,35 @@ describe("a door grant", () => {
 
   it("reaches its types, and writes only when it can", () => {
     fileDoorGrant(db, "reader", { ...recipes, grantee: "key:reader", types: { recipe: ["read"] } }, now);
-    expect(grantReach(getGrant(db, "reader")!)).toEqual({ types: ["recipe"], write: false });
+    expect(grantReach(getGrant(db, "reader")!)).toEqual({ types: ["recipe"], paths: null, write: false });
     fileDoorGrant(db, "claude", recipes, now);
-    expect(grantReach(getGrant(db, "claude")!)).toEqual({ types: ["recipe"], write: true });
+    expect(grantReach(getGrant(db, "claude")!)).toEqual({ types: ["recipe"], paths: null, write: true });
+  });
+
+  it("keeps its folders in their order, says it needs them, and is another grant with others or none", () => {
+    const g = { ...recipes, paths: ["Todo/", "Archive/"] };
+    expect(fileDoorGrant(db, "claude", g, now)).toBe("filed");
+    expect(fileDoorGrant(db, "claude", g, now)).toBe("same");
+    for (const other of [recipes, { ...g, paths: ["Todo/"] }, { ...g, paths: ["Archive/", "Todo/"] }]) expect(fileDoorGrant(db, "claude", other, now)).toBe("taken");
+    const held = getGrant(db, "claude")!;
+    expect(grantReach(held).paths).toEqual(["Todo/", "Archive/"]);
+    expect(grantNeeds(held)).toEqual(["paths"]);
+    expect(grantView(held).paths).toEqual(["Todo/", "Archive/"]);
+    fileDoorGrant(db, "whole", { ...recipes, grantee: "key:whole" }, now);
+    expect(grantNeeds(getGrant(db, "whole")!)).toEqual([]);
+    expect("paths" in grantView(getGrant(db, "whole")!)).toBe(false);
+  });
+
+  it("files into a table made before folders, and never reads folders it can't make out as none", () => {
+    db.exec("CREATE TABLE grants (id TEXT PRIMARY KEY, origin TEXT NOT NULL, grantee TEXT NOT NULL, by_kind TEXT NOT NULL, types TEXT NOT NULL, deny TEXT NOT NULL DEFAULT '[]', expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL)");
+    db.prepare("INSERT INTO grants VALUES ('old', 'door', 'key:old', 'signer', '{\"recipe\":[\"read\"]}', '[]', ?, NULL, ?)").run(later(9), later(-1));
+    expect(getGrant(db, "old")!.paths).toBeNull();
+    expect(fileDoorGrant(db, "claude", { ...recipes, paths: ["Todo/"] }, now)).toBe("filed");
+    expect(getGrant(db, "old")!.paths).toBeNull();
+    for (const bad of ["[]", '"Todo/"', '["Todo"]', "{", '["Parachute/"]']) {
+      db.prepare("UPDATE grants SET paths = ? WHERE id = 'claude'").run(bad);
+      expect(() => getGrant(db, "claude"), bad).toThrow();
+    }
   });
 
   it("is unknown on a vault that never filed one", () => {
@@ -57,6 +83,10 @@ describe("what a vault refuses to file", () => {
   it("takes a grant it can hold", () => {
     expect(problem("claude", recipes)).toBeNull();
     expect(problem("claude", { ...recipes, types: { recipe: ["read"], cook_log: ["read"] } })).toBeNull();
+  });
+  it("refuses folders that can't be held", () => {
+    expect(problem("claude", { ...recipes, paths: ["Todo/"] })).toBeNull();
+    for (const paths of [[], null, "Todo/", ["Todo"], ["Applets/"]]) expect(problem("claude", { ...recipes, paths })).toStartWith("paths: ");
   });
   it("refuses an unknown field, never reading around it", () => {
     expect(problem("claude", { ...recipes, deny: ["private"] })).toContain("unknown field");

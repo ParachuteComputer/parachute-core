@@ -287,7 +287,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
 
     // Scoped to ["work"] cannot hop through "personal" note B
     const host = makeMemoryHost();
-    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const allowed = await expandTokenTagScope(store, ["work"], null, host);
     const scoped = await handleFindPath(
       new Request(`http://localhost/api/find-path?source=${a.id}&target=${c.id}`),
       makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } }),
@@ -513,7 +513,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     const mine = [];
     for (let i = 0; i < 3; i++) mine.push((await store.createNote(`recipe ${i}`, { path: `Recipes/${i}`, tags: ["recipe"] })).id);
     const host = makeMemoryHost();
-    const allowed = await expandTokenTagScope(store, ["recipe"], host);
+    const allowed = await expandTokenTagScope(store, ["recipe"], null, host);
     const ctx = makeCtx(store, { host, tagScope: { allowed, raw: ["recipe"] } });
     const list = async (q: string) => {
       const r = await handleNotes(new Request(`http://localhost/api/notes?${q}`), "", ctx);
@@ -631,7 +631,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     // 6. Tag-scoped key: invisible user type stays blocked with zero leak; visible user type auto-files
     await store.upsertTagRecord("work/note", { fields: { project: { type: "string" } } });
     const host = makeMemoryHost();
-    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const allowed = await expandTokenTagScope(store, ["work"], null, host);
     const scopedCtx = makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } });
 
     const scopedHiddenType = await post({ path: "Scoped/1", body: "x", tags: ["work", "journal"] }, scopedCtx);
@@ -805,7 +805,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
       skillAuthority: "caller-may",
     });
 
-    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const allowed = await expandTokenTagScope(store, ["work"], null, host);
     const scopedCtx = makeCtx(store, {
       host,
       tagScope: { allowed, raw: ["work"] },

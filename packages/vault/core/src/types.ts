@@ -522,7 +522,7 @@ export interface Store {
   // Notes. `actor` / `via` carry write-attribution (vault#298) — the
   // principal + interface stamped onto created_by/created_via (and mirrored
   // into the last_updated_* pair on create). Omitted → attribution NULL.
-  createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; /** Of `tags`, the names this write makes types (tag-kind.ts becomesType). */ newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; /** Bulk import only; see SqliteStore.createNote. */ deferWikilinkSync?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** T-641 K0: required caller standing for skill writes (no default). */ skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
+  createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; /** Of `tags`, the names this write makes types (tag-kind.ts becomesType). */ newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; /** Bulk import only; see SqliteStore.createNote. */ deferWikilinkSync?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** The folders the writer is held to (folders.ts). */ folders?: readonly string[] | null; /** T-641 K0: required caller standing for skill writes (no default). */ skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
   getNote(id: string): Promise<Note | null>;
   /**
    * Look up a note by path. Pass `extension` to disambiguate when
@@ -558,7 +558,7 @@ export interface Store {
       /** T-641 K0: required caller standing for skill writes (no default). Also governs rename cascades into skills. */
       skillAuthority: SkillAuthority;
       standing?: import("./store.js").BuiltinWriteStanding;
-      /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean }): Promise<Note>;
+      /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** The folders the writer is held to (folders.ts). */ folders?: readonly string[] | null }): Promise<Note>;
   /**
    * Set a note's `created_at` and `updated_at` explicitly. Import-only:
    * used by the portable-md round-trip path to restore timestamps from
@@ -615,7 +615,7 @@ export interface Store {
    * without reading note bodies or hydrating `Note` rows. Used to seed held IDs
    * for narrowed `snapshot=none` subscriptions and Durable Object hibernation wakes.
    */
-  listMatchingNoteIds?(opts: QueryOpts, visibility?: { tagFilter?: string[]; excludeTags?: string[] }): Promise<string[]>;
+  listMatchingNoteIds?(opts: QueryOpts, visibility?: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] }): Promise<string[]>;
   /**
    * Cursor-paginated `queryNotes` (vault#313). Returns the same notes plus
    * an opaque `next_cursor` string the caller can pass on the next call
@@ -758,7 +758,7 @@ export interface Store {
   ): Promise<{ merged: Record<string, number>; target: string }>;
 
   // Vault stats (aggregate, read-only)
-  getVaultStats(opts?: { topTagsLimit?: number; tagFilter?: string[]; excludeTags?: string[] }): Promise<VaultStats>;
+  getVaultStats(opts?: { topTagsLimit?: number; tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] }): Promise<VaultStats>;
 
   // Links
   /** T-668: refused on a `parachute/notification` source unless `skillAuthority` is `"owner-below-door"` (import). */
@@ -867,7 +867,7 @@ export interface Store {
   countTagConformance(
     tag: string,
     proposedFields: Record<string, TagFieldSchema>,
-    opts?: { sampleLimit?: number },
+    opts?: { sampleLimit?: number; visible?: (note: Note) => boolean },
   ): Promise<ConformanceReport>;
 
   // Schema validation (post-v17: backed by `tags.fields` only — the

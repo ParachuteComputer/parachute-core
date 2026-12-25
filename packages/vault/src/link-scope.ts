@@ -6,7 +6,9 @@
  * can see, whoever's write makes the record appear. So the row carries its writer's view by name (`links.scope`),
  * and the vault asks the door to turn the name back into a view (core wikilinks.ts `setLinkScopeResolver`).
  *
- * The name *is* the view: the key's scoped tags (as granted, before expansion) and its skills pin, as JSON. The
+ * The name *is* the view: the key's scoped tags (as granted, before expansion), its skills pin and the folders its
+ * grant holds it to, as JSON. A view with folders has its own prefix, so an older box, which would read the tags and
+ * miss the folders, can't place it and leaves its rows as they are. The
  * box rebuilds the view from it at heal time, the way subscriptions rebuild a subscriber's scope
  * (`expandTokenTagScopeNow`), so nothing has to be remembered between requests or across restarts. A name this
  * door can't read (written by another door) can't be placed: its rows stay as they are (doctor `frozen_links`).
@@ -15,34 +17,40 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note, Store } from "../core/src/types.ts";
+import { foldersProblem } from "../core/src/folders.ts";
 import { getNoteTags } from "../core/src/notes.ts";
 import { setLinkScopeResolver } from "../core/src/wikilinks.ts";
 import { expandTokenTagScopeNow, noteVisibleWithSkillsPin } from "./tag-scope.ts";
 
 const PREFIX = "view:";
+const FOLDERS_PREFIX = "view+folders:";
 
 /** The scope name for a narrow writer's view, or null for an unscoped, unpinned writer. */
-export function linkScopeName(rawTags: string[] | null | undefined, skillsPin?: string | null): string | null {
+export function linkScopeName(rawTags: string[] | null | undefined, skillsPin: string | null | undefined, folders: readonly string[] | null): string | null {
   const tags = rawTags && rawTags.length > 0 ? [...new Set(rawTags)].sort() : null;
   if (!tags && !skillsPin) return null;
+  if (folders) return FOLDERS_PREFIX + JSON.stringify({ tags, pin: skillsPin ?? null, folders: [...folders].sort() });
   return PREFIX + JSON.stringify({ tags, pin: skillsPin ?? null });
 }
 
 /** The view a scope name stands for, rebuilt now; null when the name isn't one this door writes. */
 export function linkScopeView(store: Store, db: Database, scope: string): ((noteId: string) => boolean) | null {
-  if (!scope.startsWith(PREFIX)) return null;
-  let parsed: { tags?: unknown; pin?: unknown };
+  const prefix = [PREFIX, FOLDERS_PREFIX].find((p) => scope.startsWith(p));
+  if (!prefix) return null;
+  let parsed: { tags?: unknown; pin?: unknown; folders?: unknown };
   try {
-    parsed = JSON.parse(scope.slice(PREFIX.length));
+    parsed = JSON.parse(scope.slice(prefix.length));
   } catch {
     return null;
   }
   const tags = Array.isArray(parsed.tags) && parsed.tags.every((t) => typeof t === "string") ? (parsed.tags as string[]) : null;
   const pin = typeof parsed.pin === "string" ? parsed.pin : null;
   if (!tags && !pin) return null;
+  const folders = prefix === FOLDERS_PREFIX ? parsed.folders : null;
+  if (prefix === FOLDERS_PREFIX && (!tags || foldersProblem(folders))) return null;
   // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
   if (tags && !tags.some((t) => db.prepare("SELECT 1 FROM tags WHERE name = ? UNION ALL SELECT 1 FROM types WHERE name = ? LIMIT 1").get(t, t))) return null;
-  const allowed = expandTokenTagScopeNow(store, tags);
+  const allowed = expandTokenTagScopeNow(store, tags, folders as string[] | null);
   return (noteId: string) =>
     noteVisibleWithSkillsPin(db, { id: noteId, tags: getNoteTags(db, noteId) } as Note, allowed, tags, pin);
 }

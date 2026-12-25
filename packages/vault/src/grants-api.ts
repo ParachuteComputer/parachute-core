@@ -2,19 +2,21 @@
  * `/api/grants`: the door files and ends the grants this vault keeps (docs/SPEC-1.0-grants.md §7.3, first slice).
  * Admin on every method, and never for a narrowed credential: statements are no grantee's to read or change (§4.4).
  *
- *   GET    /api/grants          → 200 {grants: [{id, origin, state, grantee, by, types, deny, expires_at, revoked_at, created_at}]}
- *   PUT    /api/grants/<id>     {grantee, types, expires_at} → 201 filed | 200 the same grant again | 409 id_taken | 400
+ *   GET    /api/grants          → 200 {grants: [{id, origin, state, grantee, by, types, paths?, deny, expires_at, revoked_at, created_at}]}
+ *   PUT    /api/grants/<id>     {grantee, types, paths?, expires_at} → 201 filed | 200 the same grant again | 409 id_taken | 400
  *   DELETE /api/grants/<id>     → 200 {id, state: "revoked", revoked_at}; final; 404 when never filed
+ *
+ * `paths`: the folders the types are held to ("Todo/"; core folders.ts); absent when the grant is for the whole vault.
  *
  * The hub files a key's grant here when it mints the key, and ends it when the key is ended (hub account-keys.ts).
  */
-import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantState, listGrants, type DoorGrant } from "../core/src/grants.ts";
+import { checkDoorGrant, endGrant, fileDoorGrant, getGrant, grantState, grantView, listGrants, type DoorGrant } from "../core/src/grants.ts";
 import type { AuthResult } from "./auth.ts";
 import { hasScopeForVault, SCOPE_ADMIN } from "./scopes.ts";
 import type { SqliteStore } from "../core/src/store.ts";
 import { subscriptionManager } from "./subscriptions.ts";
 
-const view = (g: DoorGrant, now = new Date()) => ({ ...g, state: grantState(g, now) });
+const view = (g: DoorGrant, now = new Date()) => ({ ...grantView(g), state: grantState(g, now) });
 
 export async function handleGrants(req: Request, store: SqliteStore, sub: string, vaultName: string, auth: AuthResult): Promise<Response> {
   if (!hasScopeForVault(auth.scopes, vaultName, "admin") || auth.scoped_tags !== null || (auth.grant ?? null) !== null) {

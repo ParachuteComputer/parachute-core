@@ -137,6 +137,8 @@ export interface TagScopeContext {
   store: Store;
   /** The key's tag allowlist (`scoped_tags`), or null for a key with none. */
   scopedTags: string[] | null;
+  /** The folders a grant holds the key to, beside its types (S15); null: anywhere. Required, so no door leaves it out. */
+  scopedPaths: readonly string[] | null;
   /** The key's skills pin (T-641 K2), if any: hides the skills it withholds, without the tag-scoped deny. */
   skillsPin?: string | null;
   /** The key is under a 1.0 grant: no version history is visible until versions record their types. */
@@ -196,7 +198,7 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
   const getAllowed = (): Promise<Set<string> | null> => {
     if (!scoped) return Promise.resolve(null);
     if (!allowedPromise) {
-      allowedPromise = expandTokenTagScope(store, scopedTags, ctx.privateTags).then((a) => {
+      allowedPromise = expandTokenTagScope(store, scopedTags, ctx.scopedPaths, ctx.privateTags).then((a) => {
         // Publish the resolved allowlist into the shared holder so the
         // expand-visibility predicate (wired in generateScopedMcpTools and
         // baked into the query-notes expand context) sees the same set.

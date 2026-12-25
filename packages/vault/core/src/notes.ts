@@ -3,6 +3,7 @@ import type { Note, NoteIndex, QueryOpts, QueryNotesPage, Store, VaultStats, Vau
 import { decodeVector, dot } from "./embedding/vector-codec.js";
 import { embeddableClause, hiddenFromMeaningClause, nonBlankContentClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
+import { foldersParam, inFoldersSql } from "./folders.js";
 import { bodyRevision } from "./line-edit.js";
 import { computeDisplayTitle, skipLeadingFrontmatter } from "./display-title.js";
 import { transaction } from "./txn.js";
@@ -1813,6 +1814,8 @@ function resolveQueryOrderBy(db: Database, opts: QueryOpts, cursorMode: boolean)
 export interface NoteIdVisibility {
   tagFilter?: string[];
   excludeTags?: string[];
+  /** When defined, only notes in one of these folders match (folders.ts). */
+  folders?: readonly string[];
 }
 
 /**
@@ -1848,6 +1851,10 @@ export function listMatchingNoteIds(
   if (visibility?.excludeTags && visibility.excludeTags.length > 0) {
     conditions.push(`NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN ${IN_VIA_JSON_EACH})`);
     params.push(jsonEachParam(visibility.excludeTags));
+  }
+  if (visibility?.folders) {
+    conditions.push(inFoldersSql("n.path"));
+    params.push(foldersParam(visibility.folders));
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -2754,11 +2761,13 @@ let visibleSearchSeq = 0;
 /**
  * A visibility predicate that also says, one tag at a time, what the tag does: `admits` (a note carrying it may be
  * seen) and `denies` (a note carrying it is hidden, whatever else it carries). Then the predicate is exactly
- * "has a tag that admits and none that denies" (no tags: not visible), which SQL can state over note_tags.
+ * "has a tag that admits and none that denies" (no tags: not visible), and is in one of `folders` when that says any
+ * (null: anywhere), which SQL can state over note_tags and the path. A predicate that has `byTag` and no `folders` isn't
+ * stated in SQL at all: it is asked note by note, so a builder that forgot them can't widen what is found.
  * `byTag` MUST agree with the function it is attached to; the tag-scope builders attach it
  * (core/src/rest/scope.ts) and a property test compares the two.
  */
-export type NoteVisible = ((note: Note) => boolean) & { byTag?: (tag: string) => { admits: boolean; denies: boolean } };
+export type NoteVisible = ((note: Note) => boolean) & { byTag?: (tag: string) => { admits: boolean; denies: boolean }; folders?: () => readonly string[] | null };
 
 /**
  * The SQL form of a `NoteVisible` over `n` (the notes table), or null when the predicate has no `byTag`. The rule is
@@ -2766,8 +2775,9 @@ export type NoteVisible = ((note: Note) => boolean) & { byTag?: (tag: string) =>
  * name, never re-states the rule.
  */
 function tagRuleSql(db: Database, visible: (note: Note) => boolean): { sql: string; params: string[] } | null {
-  const byTag = (visible as NoteVisible).byTag;
-  if (!byTag) return null;
+  const { byTag, folders: inWhich } = visible as NoteVisible;
+  if (!byTag || !inWhich) return null;
+  const folders = inWhich();
   const admits: string[] = [];
   const denies: string[] = [];
   for (const { tag_name } of db.prepare("SELECT DISTINCT name AS tag_name FROM record_names").all() as { tag_name: string }[]) {
@@ -2778,8 +2788,9 @@ function tagRuleSql(db: Database, visible: (note: Note) => boolean): { sql: stri
   return {
     sql:
       "EXISTS (SELECT 1 FROM record_names vt WHERE vt.note_id = n.id AND vt.name IN (SELECT value FROM json_each(?))) " +
-      "AND NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN (SELECT value FROM json_each(?)))",
-    params: [JSON.stringify(admits), JSON.stringify(denies)],
+      "AND NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN (SELECT value FROM json_each(?)))" +
+      (folders ? ` AND ${inFoldersSql("n.path")}` : ""),
+    params: [JSON.stringify(admits), JSON.stringify(denies), ...(folders ? [foldersParam(folders)] : [])],
   };
 }
 
@@ -2810,17 +2821,17 @@ function searchVisibleOnly(
   // path below (`tagRuleSql` builds it from the predicate's own rule); anything else takes that path.
   const inSql = tagRuleSql(db, visible);
   const matched = db.prepare(`
-    SELECT n.rowid AS rowid, n.id AS id FROM notes n
+    SELECT n.rowid AS rowid, n.id AS id, n.path AS path FROM notes n
     JOIN notes_fts fts ON fts.rowid = n.rowid
     WHERE notes_fts MATCH ?
       ${extraWhere}
       ${inSql ? `AND ${inSql.sql}` : ""}
-  `).all(ftsQuery, ...params, ...(inSql?.params ?? [])) as { rowid: number; id: string }[];
+  `).all(ftsQuery, ...params, ...(inSql?.params ?? [])) as { rowid: number; id: string; path: string | null }[];
   if (matched.length === 0) return [];
   let keep = matched;
   if (!inSql) {
     const tagsById = getNoteTagsForNotes(db, matched.map((r) => r.id));
-    keep = matched.filter((r) => visible({ id: r.id, tags: tagsById.get(r.id) ?? [] } as Note));
+    keep = matched.filter((r) => visible({ id: r.id, path: r.path ?? undefined, tags: tagsById.get(r.id) ?? [] } as Note));
   }
   if (keep.length === 0) return [];
   const ftsSql = (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'notes_fts'").get() as { sql: string } | null)?.sql ?? "";
@@ -4311,15 +4322,15 @@ export function mergeMetadata(
  * `tagCount`/`topTags` then count tags on visible notes (restricted to
  * `tagFilter` when given), `linkCount` only links with BOTH endpoints
  * visible, `attachmentCount` only attachments of visible notes. An empty
- * `tagFilter` yields all zeros.
+ * `tagFilter` yields all zeros. `folders` keeps only notes in one of them (folders.ts).
  */
 export function getVaultStats(
   db: Database,
-  opts?: { topTagsLimit?: number; tagFilter?: string[]; excludeTags?: string[] },
+  opts?: { topTagsLimit?: number; tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] },
 ): VaultStats {
   const topTagsLimit = opts?.topTagsLimit ?? 20;
-  if (opts?.tagFilter !== undefined || (opts?.excludeTags && opts.excludeTags.length > 0)) {
-    return getScopedVaultStats(db, topTagsLimit, opts.tagFilter, opts.excludeTags ?? []);
+  if (opts?.tagFilter !== undefined || (opts?.excludeTags && opts.excludeTags.length > 0) || opts?.folders) {
+    return getScopedVaultStats(db, topTagsLimit, opts.tagFilter, opts.excludeTags ?? [], opts.folders ?? null);
   }
   const totalRow = db.prepare("SELECT COUNT(*) as c FROM notes").get() as { c: number };
   const totalNotes = totalRow.c;
@@ -4389,6 +4400,7 @@ function getScopedVaultStats(
   topTagsLimit: number,
   tagFilter: string[] | undefined,
   excludeTags: string[],
+  folders: readonly string[] | null,
 ): VaultStats {
   if (tagFilter !== undefined && tagFilter.length === 0) {
     return {
@@ -4406,8 +4418,9 @@ function getScopedVaultStats(
   const cte =
     `WITH visible AS (${base}` +
     (excludeTags.length > 0 ? ` AND ${idCol} NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))` : "") +
+    (folders ? ` AND ${idCol} IN (SELECT id FROM notes fn WHERE ${inFoldersSql("fn.path")})` : "") +
     `), vn AS (SELECT n.* FROM notes n JOIN visible v ON v.id = n.id)`;
-  const a = [...tf, ...excludeTags];
+  const a = [...tf, ...excludeTags, ...(folders ? [foldersParam(folders)] : [])];
   const tagClause = tagFilter !== undefined ? `WHERE nt.name IN (${inPh})` : "";
   const one = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).get(...(a as any[]), ...(extra as any[])) as T;
   const all = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).all(...(a as any[]), ...(extra as any[])) as T[];
@@ -4477,12 +4490,14 @@ function pathBucketExpr(pathCol: string): string {
  * `tagFilter`. The server layer resolves the caller's denied tag names; core
  * just subtracts.
  *
+ * `opts.folders` counts only notes in one of those folders (a grant's, folders.ts).
+ *
  * `opts.withoutHidden` leaves out records of the types the person hides, whatever else they carry (the brief's
  * examples, {@link getBriefMap}).
  */
 export function getVaultMap(
   db: Database,
-  opts?: { tagFilter?: string[]; excludeTags?: string[]; withoutHidden?: boolean },
+  opts?: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[]; withoutHidden?: boolean },
 ): VaultMap {
   const hasFilter = opts !== undefined && opts.tagFilter !== undefined;
   const tagFilter = opts?.tagFilter ?? [];
@@ -4492,7 +4507,7 @@ export function getVaultMap(
     return { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 };
   }
 
-  if (hasFilter || excludeTags.length > 0 || opts?.withoutHidden) {
+  if (hasFilter || excludeTags.length > 0 || opts?.folders || opts?.withoutHidden) {
     // One CTE of the note ids that count. Every count reads from it. A scoped caller is told only the names in its own filter.
     const { cte, args } = visibleNotesCte(opts ?? {});
     const totalRow = db.prepare(`${cte} SELECT COUNT(*) as c FROM visible`).get(...args) as { c: number };
@@ -4562,17 +4577,18 @@ export function getVaultMap(
 }
 
 /** `WITH visible AS (…)`: the ids {@link getVaultMap}'s options leave, each once, and the values it binds. */
-function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; withoutHidden?: boolean }): { cte: string; args: string[] } {
+function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[]; withoutHidden?: boolean }): { cte: string; args: string[] } {
   const named = (names: string[]) => `SELECT note_id FROM record_names WHERE name IN (${names.map(() => "?").join(",")})`;
   const excluded = opts.excludeTags ?? [];
   const where = [
     ...(opts.tagFilter ? [`id IN (${named(opts.tagFilter)})`] : []),
     ...(excluded.length > 0 ? [`id NOT IN (${named(excluded)})`] : []),
+    ...(opts.folders ? [inFoldersSql("path")] : []),
     ...(opts.withoutHidden ? [`id NOT IN (SELECT note_id FROM record_types WHERE type_name IN (${PERSON_HIDDEN_TYPES_SQL}))`] : []),
   ];
   return {
     cte: `WITH visible AS (SELECT id FROM notes${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""})`,
-    args: [...(opts.tagFilter ?? []), ...excluded],
+    args: [...(opts.tagFilter ?? []), ...excluded, ...(opts.folders ? [foldersParam(opts.folders)] : [])],
   };
 }
 
@@ -4582,7 +4598,7 @@ function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; w
  * way things are kept here. Null when nothing is hidden: the plain map is the brief's then. A type outside a scoped
  * caller's names is never listed, though a record of one that it sees by another name is still no example.
  */
-export function getBriefMap(db: Database, opts: { tagFilter?: string[]; excludeTags?: string[] } = {}): { hidden: VaultMapEntry[]; map: VaultMap } | null {
+export function getBriefMap(db: Database, opts: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] } = {}): { hidden: VaultMapEntry[]; map: VaultMap } | null {
   const all = [...personHiddenTypeNames(db)];
   if (all.length === 0) return null;
   const names = all.filter((n) => opts.tagFilter === undefined || opts.tagFilter.includes(n));

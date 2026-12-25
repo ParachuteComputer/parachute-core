@@ -42,7 +42,7 @@ import {
 } from "./scopes.ts";
 import { enforceVaultScope } from "@openparachute/scope-guard";
 import { HubJwtError, looksLikeJwt, validateHubJwt } from "./hub-jwt.ts";
-import { GRANT_ID_RE, getGrant, grantReach, grantState, type DoorGrant } from "../core/src/grants.ts";
+import { GRANT_FEATURES, GRANT_ID_RE, getGrant, grantNeeds, grantReach, grantState, type DoorGrant } from "../core/src/grants.ts";
 import { MalformedSkillsPinError, parseSkillsPin } from "../core/src/skills-rev.ts";
 import { getVaultStore } from "./vault-store.ts";
 
@@ -137,6 +137,11 @@ export interface AuthResult {
    */
   scoped_tags: string[] | null;
   /**
+   * The folders the caller's grant holds it to, beside its types (docs/SPEC-1.0-grants.md S15): a record must carry one
+   * of the types and be in one of these. Only `underGrant` sets it. Absent or null: anywhere.
+   */
+  scoped_paths?: string[] | null;
+  /**
    * Per-vault binding (v16). Non-null = token can only authenticate against
    * this vault. authenticateVaultRequest enforces the match before this
    * result returns; callers downstream can read it for additional scoping
@@ -213,6 +218,8 @@ export interface AuthResult {
    * it, or refuses the request when the grant has ended. Null for a credential with no grant.
    */
   grant?: string | null;
+  /** `permissions.needs` beside `grant`, sorted: what the token says its grant uses. `underGrant` holds it to the grant's own row. */
+  grant_needs?: string[] | null;
   /**
    * Shared-vault working-rules pin (`permissions.skills_pin`, T-641 K2): `"none"` (hide all skills) or a 64-char
    * lowercase SHA-256 hex digest (hide all skills unless live `skillsRev` matches). Null/undefined = unpinned.
@@ -452,10 +459,21 @@ function underGrant(auth: AuthResult, vaultName: string): AuthResult | { error: 
       ),
     };
   }
+  // The token names the features of the grant its vault must understand (`permissions.needs`), and an engine that
+  // doesn't know the key refuses the token (ENFORCED_PERMISSION_KEYS). So a grant with folders is served only to a token
+  // that says so: a token without it would be read by an older engine as one for the whole vault.
+  if (JSON.stringify(auth.grant_needs ?? []) !== JSON.stringify(grantNeeds(g))) {
+    return {
+      error: Response.json(
+        { error: "grant_needs_mismatch", message: "This key doesn't say what its grant needs of the vault, so it can't be used. Ask the vault's owner for a new key." },
+        { status: 401 },
+      ),
+    };
+  }
   const reach = grantReach(g);
   const levels = reach.write ? ["read", "write"] : ["read"];
   const scopes = auth.scopes.filter((s) => levels.some((l) => s === `vault:${vaultName}:${l}`));
-  return { ...auth, scopes, permission: reach.write ? auth.permission : "read", scoped_tags: reach.types, shell: false };
+  return { ...auth, scopes, permission: reach.write ? auth.permission : "read", scoped_tags: reach.types, scoped_paths: reach.paths, shell: false };
 }
 
 async function authenticateVaultCredential(
@@ -563,7 +581,7 @@ class MalformedScopedTagsError extends Error {}
  * doors refuse such keys too; this catches tokens minted before that, until
  * they expire.
  */
-const ENFORCED_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "grant", "skills_pin"]);
+const ENFORCED_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "grant", "needs", "skills_pin"]);
 
 class UnknownPermissionKeysError extends Error {
   constructor(readonly keys: string[]) {
@@ -742,6 +760,20 @@ function parseGrantFromPermissions(permissions: Record<string, unknown> | undefi
 }
 
 /**
+ * `permissions.needs`: the features of the token's grant this vault must understand, sorted, never empty. A name this
+ * vault doesn't know, or anything else that can't be read, fails closed (401); so does `needs` with no grant to speak of.
+ */
+function parseNeedsFromPermissions(permissions: Record<string, unknown> | undefined): string[] | null {
+  if (!permissions || !("needs" in permissions)) return null;
+  const raw = permissions.needs;
+  const known: readonly unknown[] = GRANT_FEATURES;
+  if (!("grant" in permissions) || !Array.isArray(raw) || raw.length === 0 || new Set(raw).size !== raw.length || !raw.every((n) => known.includes(n))) {
+    throw new MalformedScopedTagsError("hub JWT permissions.needs is present but names nothing this vault can hold a grant to");
+  }
+  return [...(raw as string[])].sort();
+}
+
+/**
  * Whether a `HubJwtError` represents a transient upstream availability failure
  * (revocation list or JWKS unreachable / timed out / non-200 / malformed from
  * the hub) rather than a credential or authorization failure.
@@ -882,6 +914,7 @@ async function authenticateHubJwt(
     rejectUnknownPermissionKeys(claims.permissions);
     const scoped_tags = parseScopedTagsFromPermissions(claims.permissions);
     const grant = parseGrantFromPermissions(claims.permissions);
+    const grant_needs = parseNeedsFromPermissions(claims.permissions);
     const skills_pin = parseSkillsPin(claims.permissions);
     // A grant brings its own types: a token that also names tags would have two rules to choose between.
     if (grant !== null && scoped_tags !== null) throw new MalformedScopedTagsError("hub JWT carries both permissions.grant and permissions.scoped_tags");
@@ -942,6 +975,7 @@ async function authenticateHubJwt(
       member,
       acts_for: actsFor,
       grant,
+      grant_needs,
       skills_pin,
       shell: shell && scoped_tags === null && grant === null,
       // T-668: the hub's signed `person` claim (write-stamp.ts parsePersonClaim): who a notification is written for.

@@ -23,6 +23,7 @@ export {
   TagScopeSet,
   scopeDeniesAll,
   deniedTagNamesInUse,
+  scopeFolders,
   scopedStatsFilter,
   scopedCountFilter,
   tagDeniedByPrivateTags,
@@ -88,15 +89,17 @@ export function resolvePrivateTags(store: Store): PrivateTagsResolution {
 export async function expandTokenTagScope(
   store: Store,
   scoped_tags: string[] | null,
+  scoped_paths: readonly string[] | null,
   privateTags?: string[] | null,
 ): Promise<TagScopeSet | null> {
-  return expandTokenTagScopeCore(store, scoped_tags, privateTags ?? boxPrivateTagsHost(store));
+  return expandTokenTagScopeCore(store, scoped_tags, scoped_paths, privateTags ?? boxPrivateTagsHost(store));
 }
 
 /** Synchronous twin of {@link expandTokenTagScope} for box stores. */
 export function expandTokenTagScopeNow(
   store: Store,
   scoped_tags: string[] | null,
+  scoped_paths: readonly string[] | null,
 ): TagScopeSet | null {
-  return expandTokenTagScopeNowCore(store, scoped_tags, boxPrivateTagsHost(store));
+  return expandTokenTagScopeNowCore(store, scoped_tags, scoped_paths, boxPrivateTagsHost(store));
 }
