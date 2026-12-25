@@ -87,6 +87,13 @@ describe("core/src/rest/scope.ts host callback", () => {
     const listed = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
     expect(listed).toMatchObject([{ count: 1, expanded_count: 3 }]);
     expect(await scrubTagCountsForPrivateTags(store, listed, allowed)).toMatchObject([{ count: 1, expanded_count: 2 }]);
+    // Held to a folder too, a type reached by its name counts only what is in it.
+    await store.createNote("d", { tags: ["recipe/soup"], path: "Food/d" });
+    await store.createNote("e", { tags: ["broth", "recipe/stew"], path: "Food/e" });
+    await store.createNote("f", { tags: ["broth"], path: "Food/f" });
+    const inFood = await expandTokenTagScope(store, ["recipe"], ["Food/"], { vaultName: "demo", privateTags: () => ({ state: "none" }) });
+    const now = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
+    expect(await scrubTagCountsForPrivateTags(store, now, inFood)).toMatchObject([{ count: 1, expanded_count: 2 }]);
   });
 
   test("state: invalid fails closed for both async and sync expansion", async () => {
