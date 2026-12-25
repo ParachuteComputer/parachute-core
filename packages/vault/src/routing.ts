@@ -74,6 +74,7 @@ import {
   extractApiKey,
   type AuthResult,
 } from "./auth.ts";
+import { hasDottedRoot } from "../core/src/type-names.ts";
 import { writeKeyNeedsAdmin } from "../core/src/type-write.ts";
 import { parseJsonBody } from "../core/src/rest/json.ts";
 import { hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, scopeForMethod, verbForMethod } from "./scopes.ts";
@@ -353,8 +354,8 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
 }
 
 /** Would a write key be refused this change to the vault's types as well (`/tags…` is the twin of `/types…`)? Reads the
- *  body, so only for a request that is refused anyway. */
-async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"]): Promise<boolean> {
+ *  body, so only for a request that is refused anyway. `seesAll` false: judged by the type's name alone. */
+async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"], seesAll: boolean): Promise<boolean> {
   const [, , segment, sub] = subpath.split("/");
   let name: string;
   try {
@@ -362,6 +363,7 @@ async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db
   } catch {
     return false; // a key with the right scope hears what is wrong with the path
   }
+  if (!seesAll) return hasDottedRoot(name);
   const parsed = req.method === "DELETE" ? null : await parseJsonBody(req);
   const action = req.method === "DELETE" ? "delete" : req.method === "PUT" ? "update" : sub ? (sub as "rename" | "migrate" | "promote") : "merge";
   try {
@@ -1491,8 +1493,8 @@ export async function route(
     // Only for the owner's unscoped key: a member's or a tag-scoped write key may change no type (type-write.ts).
     const typeWriteShort = !!recordsDoor && isTagSchemaMutation && !hasScopeForVault(auth.scopes, vaultName, "write") &&
       auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
-      // The answer tells of the type (has it records?), so only to a key that may read it.
-      !(hasScopeForVault(auth.scopes, vaultName, "read") && (await typeChangeNeedsAdmin(req, apiSubpath, store.db)));
+      // The answer tells of the type's records (has it any, what do they hold), so only a key that sees them all gets it.
+      !(await typeChangeNeedsAdmin(req, apiSubpath, store.db, hasScopeForVault(auth.scopes, vaultName, "read") && !auth.skills_pin));
     const requiredApiScope = isReadOnlyPost
       ? SCOPE_READ
       : typeWriteShort

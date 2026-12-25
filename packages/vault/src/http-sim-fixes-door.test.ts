@@ -45,12 +45,13 @@ let signingKey: CryptoKey;
 let hubOrigin = "";
 let vaultOrigin = "";
 
-async function mintJwt(scopes: string[]): Promise<string> {
+async function mintJwt(scopes: string[], permissions?: Record<string, unknown>): Promise<string> {
   return new SignJWT({
     sub: "owner-1",
     aud: `vault.${VAULT}`,
     scope: scopes.join(" "),
     vault_scope: VAULT,
+    ...(permissions && { permissions }),
     jti: `jti-${Math.random().toString(36).slice(2)}`,
   })
     .setProtectedHeader({ alg: "EdDSA", kid: KID })
@@ -249,10 +250,14 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
     expect((await call(admin, "POST", "/records", { path: "H4/odd", types: ["h4-odd"], fields: { h4s: "v" }, body: "x" })).status).toBe(201);
     const odd = await call(read, "PUT", at("h4-odd"), { fields: { h4s: { type: "string", enum: [{ toString: 1, valueOf: 1 }] } } });
     expect([odd.status, odd.body.error_type]).toEqual([403, "insufficient_scope"]);
-    // A key that can't read the vault learns nothing of a type from the scope it is told.
-    const blind = await mintJwt([`vault:${VAULT}:migrate`]);
-    const told = async (type: string) => { const r = await call(blind, "DELETE", at(type)); return [r.status, r.body.required_scope]; };
-    expect(await told("h4-odd")).toEqual(await told("h4-nosuch"));
+    // A key that can't read the vault, or that skills are withheld from, learns nothing of a type's records from the scope
+    // it is told; a domain in the name still says admin.
+    for (const key of [await mintJwt([`vault:${VAULT}:migrate`]), await mintJwt([`vault:${VAULT}:read`], { skills_pin: "none" })]) {
+      const told = async (type: string) => { const r = await call(key, "DELETE", at(type)); return [r.status, r.body.required_scope]; };
+      expect(await told("h4-odd")).toEqual([403, "vault:write"]);
+      expect(await told("h4-nosuch")).toEqual([403, "vault:write"]);
+      expect(await told(app)).toEqual([403, "vault:admin"]);
+    }
   });
 
   test("PUT /api/tags/:name stays admin (Prism pins it), and every scope 403 carries a hint without MCP's reconnect words", async () => {
