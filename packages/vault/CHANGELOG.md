@@ -10,14 +10,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
   next saved, became a new row with no scope, which could heal onto a record the writing key can't see. Words a rename
-  itself introduces take the renamer's view. Where the new words already have another writer's row, that row stays.
-  A row an older version kept for `[[X\]]` and `[[X\|label]]` together gives both links its scope on the next save,
-  restore or import. Where the saving key sees fewer of the records the words name, the second link gets that key's
-  scope. Where each key sees one the other doesn't, or on a rename when the row's key sees the record, it has no row.
-  Two keys' old links that come to the same words follow the same rule; where neither view is safe the row waits for good
-  under the scope `unknown:two-keys`, and doctor counts it in `frozen_links`.
-- A restore by a scoped key gives each link back to the key that wrote it, unless the restoring key sees fewer of the
-  records its words name, or that key is gone and the link is bound as it was. Before, every link took the restoring key's scope.
+  itself introduces take the renamer's view.
+- Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
+  `both:["<key>","<key>"]`, and it binds only onto a record both can see, now and later. If either key is gone it
+  doesn't bind any more. An owner's link that comes to a key's words takes the key's scope; an owner's row already there stays.
+- A row an older version kept for `[[X\]]` and `[[X\|label]]` together stays the first link's. The second gets a row of
+  its own on the next save, rename or restore, which waits for good under the scope `unknown:two-keys`, since who wrote
+  it isn't known. To bind it, take the link out, save, and write it again. Doctor counts both kinds of waiting row in `frozen_links`.
+- A restore by a scoped key gives each link back to the key that wrote it, in the view of both. A link bound as it was
+  whose key is gone stays bound, under that key's scope. Before, every link took the restoring key's scope.
 - Rows already widened aren't swept. A repaired `reference` value's row now has the new path as its words at once, so
   `links.remove` by that path takes the value too, and a (forced) write of the old path back is a new value, which
   names nothing.

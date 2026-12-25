@@ -473,12 +473,43 @@ export function setLinkScopeResolver(db: Database, resolver: LinkScopeResolver |
   else SCOPE_RESOLVERS.delete(db);
 }
 
+/** The scope of a link whose writer isn't known: no key's, so it never heals. */
+export const UNKNOWN_SCOPE = "unknown:two-keys";
+/** Before the JSON list of the keys that share a row. */
+const SHARED = "both:";
+
+/**
+ * The scope of a row that links of two writers share: it heals only onto a record both can see. Which records each
+ * sees today says nothing of the ones to come, so the row keeps both names. (The owner, null, sees everything.)
+ */
+export function sharedScope(a: string | null, b: string | null): string | null {
+  if (!a || !b || a === b) return a || b;
+  if (a === UNKNOWN_SCOPE || b === UNKNOWN_SCOPE) return UNKNOWN_SCOPE;
+  return SHARED + JSON.stringify([...new Set([...scopeKeys(a), ...scopeKeys(b)])].sort());
+}
+
+/** The keys a scope names. */
+function scopeKeys(scope: string): string[] {
+  if (!scope.startsWith(SHARED)) return [scope];
+  try {
+    const keys: unknown = JSON.parse(scope.slice(SHARED.length));
+    if (Array.isArray(keys) && keys.length > 0 && keys.every((k) => typeof k === "string" && !k.startsWith(SHARED))) return keys;
+  } catch { /* no list of ours */ }
+  return [UNKNOWN_SCOPE];
+}
+
+/** What every key `scope` names can see; null when one of them can't be placed. */
+function placeScope(db: Database, scope: string): ((noteId: string) => boolean) | null {
+  const resolver = SCOPE_RESOLVERS.get(db);
+  const views = scopeKeys(scope).map((key) => (key === UNKNOWN_SCOPE ? null : resolver?.(key) ?? null));
+  return views.every((v) => v !== null) ? (id) => views.every((sees) => sees(id)) : null;
+}
+
 /** The view a row heals under: undefined = everything, null = frozen (its key can't be placed). */
 function rowView(db: Database, row: Pick<LinkRow, "scope">, writer?: LinkWriter): ((noteId: string) => boolean) | undefined | null {
   if (!row.scope) return undefined;
   if (writer?.scope && writer.scope === row.scope) return writer.visible ?? undefined;
-  const resolver = SCOPE_RESOLVERS.get(db);
-  return resolver ? resolver(row.scope) : null;
+  return placeScope(db, row.scope);
 }
 
 /**
@@ -486,46 +517,27 @@ function rowView(db: Database, row: Pick<LinkRow, "scope">, writer?: LinkWriter)
  * or nothing visible when the key can't be placed, so its links wait rather than bind outside its view.
  */
 export function scopeView(db: Database, scope: string): (noteId: string) => boolean {
-  return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
-}
-
-/** The scope of a link that may be either of two keys', where neither's view is safe: no key's, so it never heals. */
-export const UNKNOWN_SCOPE = "unknown:two-keys";
-
-/** The records that `words` name, as the key named `scope` (null: the owner) sees them. */
-export function namedFor(db: Database, via: LinkVia, words: string, scope: string | null): string[] {
-  const detail = resolveFor(db, via, words);
-  const ids = detail.resolved ? [detail.note_id!] : detail.candidates.map((c) => c.note_id);
-  return scope === null || ids.length === 0 ? ids : ids.filter(scopeView(db, scope));
+  return placeScope(db, scope) ?? (() => false);
 }
 
 /**
- * Of two keys that may each have written the link `words`, the one that sees no record they name that the other
- * doesn't: the link is safe in its view, whosever it is. `a` when they see the same; null when each sees one the
- * other doesn't.
- */
-export function narrowerScope(db: Database, via: LinkVia, words: string, a: string, b: string): string | null {
-  if (a === b) return a;
-  const seen = namedFor(db, via, words, a);
-  if (seen.length === 0) return a;
-  const other = new Set(namedFor(db, via, words, b));
-  if (seen.every((id) => other.has(id))) return a;
-  return seen.filter((id) => other.has(id)).length === other.size ? b : null;
-}
-
-/**
- * `restoreLinkScope` for each of a record's saved links in turn. Two that now have the same words share a row: the
- * narrower key keeps it, the first when they see the same (`narrowerScope`), and neither when each sees a record the
- * other doesn't (`UNKNOWN_SCOPE`). `given`: the rows' keys so far.
+ * `restoreLinkScope` for each of a record's saved links in turn. Two that now have the same words share a row, and so
+ * both keys' scope (`sharedScope`). `given`: the rows' scopes so far.
  */
 export function giveScope(db: Database, given: Map<string, string>, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
   const now = currentWords(db, sourceId, via, words);
   const row = `${via}\u0000${relationship}\u0000${linkTextKey(now)}`;
   const has = given.get(row);
-  const keeps = has === undefined ? scope : narrowerScope(db, via, now, has, scope) ?? UNKNOWN_SCOPE;
-  if (keeps === has) return;
-  given.set(row, keeps);
-  restoreLinkScope(db, sourceId, via, relationship, now, keeps);
+  const shared = has === undefined ? scope : sharedScope(has, scope)!;
+  if (shared === has) return;
+  given.set(row, shared);
+  restoreLinkScope(db, sourceId, via, relationship, now, shared);
+}
+
+/** Give a row another scope and leave the rest: a link stays bound to what it is bound to. */
+export function setScope(db: Database, row: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">, scope: string | null): void {
+  db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
+    .run(scope, row.source_id, row.via, row.relationship, row.text_key);
 }
 
 /**
@@ -538,8 +550,7 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   ).get(sourceId, via, relationship, linkTextKey(currentWords(db, sourceId, via, words))) as LinkRow | null;
   if (!row || row.state === "external") return;
-  db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
-    .run(scope, row.source_id, row.via, row.relationship, row.text_key);
+  setScope(db, row, scope);
   const view = scopeView(db, scope);
   if (row.state === "bound" && row.target_id && view(row.target_id)) return;
   if (row.state === "orphaned") return;
@@ -556,8 +567,7 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
 /** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
 export function isScopeFrozen(db: Database, scope: string | null): boolean {
   if (!scope) return false;
-  const resolver = SCOPE_RESOLVERS.get(db);
-  return resolver ? resolver(scope) === null : false;
+  return scope === UNKNOWN_SCOPE || (SCOPE_RESOLVERS.has(db) && placeScope(db, scope) === null);
 }
 
 const ROW_COLS = "source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at";
@@ -603,7 +613,7 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function insertRow(db: Database, row: Omit<LinkRow, "was_id"> & { was_id?: string | null }): void {
+export function insertRow(db: Database, row: Omit<LinkRow, "was_id"> & { was_id?: string | null }): void {
   db.prepare(
     `INSERT INTO links (${ROW_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
@@ -772,7 +782,7 @@ function syncRows(
   return { added, removed, rows: out };
 }
 
-function readOne(db: Database, k: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">): LinkRow | null {
+export function readOne(db: Database, k: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">): LinkRow | null {
   return (db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   ).get(k.source_id, k.via, k.relationship, k.text_key) as LinkRow | null) ?? null;
@@ -821,8 +831,7 @@ export function syncWikilinks(
     if (ext.embed) derived.embed = true;
     desired.set(`${WIKILINK_REL}\u0000${linkTextKey(ext.uri, true)}`, { relationship: WIKILINK_REL, written: ext.uri, external: true, derived });
   }
-  // A link that may be either of two keys', each seeing a record the other doesn't, gets no row.
-  for (const key of carryEscapedPipeRows(db, noteId, content, before, visible ? scope ?? undefined : null)) desired.delete(`${WIKILINK_REL}\u0000${key}`);
+  carryEscapedPipeRows(db, noteId, content, before);
   const writer = { visible, scope: visible ? scope ?? null : null };
   const { added, removed, rows } = syncRows(db, noteId, "body", desired, writer, () => true);
   const unresolved: string[] = [];
@@ -1586,50 +1595,42 @@ export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
 /**
  * Give a restored record its saved links back (D7). Body and field rows the syncs already rebuilt from its text and
  * values get their saved metadata and scope; the rest (direct links, and field links whose type the restored record
- * no longer carries) are written again. A row the sync made as the restoring key goes back to the key that wrote it,
- * unless that key can't be placed any more (and the link is bound as it was) or the restoring key sees less of what its words name (`narrowerScope`). A link binds to the record it pointed at if that is back and both the
- * restoring key and the row's own key can see it; otherwise its words decide, in the same view.
+ * no longer carries) are written again. A row the sync made as the restoring key is that key's and the writer's now
+ * (`sharedScope`). A link stays bound to the record it pointed at if that is back and both can see it; when the
+ * writer can't be placed any more, if the restoring key can. Otherwise its words decide, in the view of both.
  */
 export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
   const created = nowIso();
-  const given = new Map<string, string>();
   const plainOf = new Map<string, SavedLink>(); // the saved body links, by their words
   for (const o of saved) {
     if (o?.via !== "body" || o.external || typeof o.written !== "string") continue;
     const key = linkTextKey(o.written);
     if (!plainOf.has(key)) plainOf.set(key, o);
   }
-  // `[[X\]]` and `[[X\|label]]` used to share the row `X\`: its key is the second's too, whose row the sync just made.
+  // `[[X\]]` and `[[X\|label]]` used to share the row `X\`: whose the second was isn't known. The sync just made its row.
   const shared = [...plainOf.values()].flatMap((o): SavedLink[] => {
     const now = newReading(o.written);
     if (!o.scope || now === null || plainOf.has(linkTextKey(now)) || currentWords(db, sourceId, "body", o.written) !== o.written) return [];
-    return readOne(db, { source_id: sourceId, via: "body", relationship: o.relationship, text_key: linkTextKey(now) }) ? [{ ...o, written: now, metadata: {} }] : [];
+    return readOne(db, { source_id: sourceId, via: "body", relationship: o.relationship, text_key: linkTextKey(now) }) ? [{ ...o, written: now, target: null, scope: UNKNOWN_SCOPE, metadata: {} }] : [];
   });
-  const isShared = new Set(shared);
   for (const was of shared.length > 0 ? [...saved, ...shared] : saved) {
     if (!was || typeof was.written !== "string" || !LINK_VIA_SET.has(was.via) || typeof was.relationship !== "string") continue;
     const s = { ...was, written: was.external ? was.written : currentWords(db, sourceId, was.via as LinkVia, was.written) };
-    // Saved under both readings: the plain one says whose link it is.
+    // Saved under both readings: they share a row now, which stays the owner's where the plain one was.
     const plain = s.written !== was.written && plainOf.get(linkTextKey(s.written));
-    if (plain) s.scope = plain.scope;
+    if (plain && !plain.scope) s.scope = null;
+    if (plain && plain.scope === s.scope) s.target = plain.target;
     const external = s.external === true;
     const key = linkTextKey(s.written, external);
-    const rowKey = `${s.via}\u0000${s.relationship}\u0000${key}`;
     const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });
     if (have) {
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
       setMetadata(db, have, merged);
-      // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
-      if (s.scope && have.state !== "external" && s.via !== "direct") {
-        if (have.scope && !given.has(rowKey)) {
-          // Its key's view is gone: a link that is bound as it was stays the restoring key's; one that waited still does.
-          if (s.target && s.target === have.target_id && isScopeFrozen(db, s.scope)) continue;
-          const keeps = narrowerScope(db, s.via, s.written, s.scope, have.scope);
-          if (keeps === have.scope && keeps !== s.scope) given.set(rowKey, keeps);
-          // The other link of an old shared row may be the restoring key's own.
-          else if (keeps === null && isShared.has(was)) given.set(rowKey, have.scope);
-        }
-        giveScope(db, given, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
+      // Rebuilt from the text or a field in the restorer's view: the writer's view counts too.
+      const scope = sharedScope(have.scope, s.scope);
+      if (scope && scope !== have.scope && have.state !== "external" && s.via !== "direct") {
+        if (s.target && s.target === have.target_id && isScopeFrozen(db, s.scope)) setScope(db, have, scope);
+        else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope);
       }
       continue;
     }
@@ -1641,27 +1642,21 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       continue;
     }
     const own = s.scope ? rowView(db, { scope: s.scope }) : undefined;
-    const view = own === null
-      ? null
-      : (own || writer?.visible)
-        ? (id: string) => (!own || own(id)) && (!writer?.visible || writer.visible(id))
-        : undefined;
+    const sees = (id: string) => !writer?.visible || writer.visible(id);
     let state: LinkState = "missing";
     let target: string | null = null;
-    if (view !== null) {
-      const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
-      if (back && (!view || view(back.id)) && !(s.via === "body" && back.id === sourceId)) {
-        state = "bound";
-        target = back.id;
-      } else {
-        const d = decide(db, s.via, s.written, view);
-        if (d.state === "bound" && !(s.via === "body" && d.target === sourceId)) { state = "bound"; target = d.target; }
-        else if (d.state === "ambiguous") state = "ambiguous";
-      }
+    const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
+    if (back && (!own || own(back.id)) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
+      state = "bound";
+      target = back.id;
+    } else if (own !== null) {
+      const d = decide(db, s.via, s.written, own || writer?.visible ? (id) => (!own || own(id)) && sees(id) : undefined);
+      if (d.state === "bound" && !(s.via === "body" && d.target === sourceId)) { state = "bound"; target = d.target; }
+      else if (d.state === "ambiguous") state = "ambiguous";
     }
     insertRow(db, {
       source_id: sourceId, via: s.via, relationship: s.relationship, written: s.written, text_key: key, state,
-      target_id: target, scope: s.scope ?? (writer?.visible ? writer.scope ?? null : null),
+      target_id: target, scope: sharedScope(s.scope, writer?.visible ? writer.scope ?? null : null),
       bound_at: state === "bound" ? created : null, metadata: JSON.stringify(s.metadata ?? {}), created_at: created,
     });
   }

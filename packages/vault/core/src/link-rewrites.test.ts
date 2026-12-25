@@ -16,7 +16,7 @@ import { getNoteTags } from "./notes.ts";
 import { getTagDescendants } from "./tag-hierarchy.ts";
 import { moveLinkRows, restoreLinkScopes } from "./link-rewrites.ts";
 import { planLinkEdits, applyLinkRemovals, type LinkPointItem, type LinkRemoveItem } from "./link-writes.ts";
-import { parseExternalLinks, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets, setLinkScopeResolver, snapshotLinks, type LinkRow } from "./wikilinks.ts";
+import { parseExternalLinks, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets, setLinkScopeResolver, sharedScope, snapshotLinks, type LinkRow } from "./wikilinks.ts";
 
 const own = { skillAuthority: "owner" as const };
 let db: Database;
@@ -34,6 +34,10 @@ beforeEach(() => {
 const links = (id: string): LinkRow[] => db.prepare("SELECT * FROM links WHERE source_id = ? ORDER BY via, relationship, text_key").all(id) as LinkRow[];
 const brief = (id: string) => links(id).map((r) => ({ words: r.written, state: r.state, target: r.target_id, scope: r.scope }));
 const body = async (id: string) => (await store.getNote(id))!.content;
+
+/** The scope of a row two keys share. */
+const both = (...keys: string[]) => sharedScope(keys[0]!, keys[1]!);
+const UNKNOWN = "unknown:two-keys";
 
 /** What both doors do with `links.remove` and `links.point`. */
 async function edit(id: string, edits: { remove?: LinkRemoveItem[]; point?: LinkPointItem[] }) {
@@ -233,7 +237,7 @@ describe("a rename keeps each link's writer", () => {
     expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: "key-a" }]);
   });
 
-  test("words two writers come to share stay with the one who had them", async () => {
+  test("words two keys come to share bind only where both can see; the owner adds nothing to a key's", async () => {
     const seesTheirs = (id: string) => getNoteTags(db, id).some((t) => t === "mine" || t === "theirs");
     setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesTheirs : null));
     const wide = { linkVisible: seesTheirs, linkScope: "key-wide", ...own };
@@ -243,17 +247,17 @@ describe("a rename keeps each link's writer", () => {
       await store.updateNote(src.id, { content: "[[New]] [[Old]]", ...other });
     }
     const seen = await store.createNote("s", { path: "Seen", tags: ["mine"], ...own });
-    const both = await store.createNote("[[Now]]", { path: "Both", tags: ["mine"], ...wide });
-    await store.updateNote(both.id, { content: "[[Now]] [[Seen]]", ...narrow });
+    const now = await store.createNote("[[Now]]", { path: "Both", tags: ["mine"], ...wide });
+    await store.updateNote(now.id, { content: "[[Now]] [[Seen]]", ...narrow });
 
     await store.updateNote(target.id, { path: "New", ...own });
     await store.updateNote(seen.id, { path: "Now", ...own });
 
     // key-a wrote `[[New]]` and can't see the record: it doesn't bind there in the other writer's view.
-    for (const path of ["S0", "S1"]) {
-      expect(brief((await store.getNoteByPath(path))!.id)).toEqual([{ words: "New", state: "missing", target: null, scope: "key-a" }]);
+    for (const [path, scope] of [["S0", both("key-a", "key-wide")], ["S1", "key-a"]] as const) {
+      expect(brief((await store.getNoteByPath(path))!.id)).toEqual([{ words: "New", state: "missing", target: null, scope }]);
     }
-    expect(brief(both.id)).toEqual([{ words: "Now", state: "bound", target: seen.id, scope: "key-wide" }]);
+    expect(brief(now.id)).toEqual([{ words: "Now", state: "bound", target: seen.id, scope: both("key-a", "key-wide") }]);
   });
 
   test("two writers' links that a rename gives the same words: the one that doesn't see the record stays, in either order", async () => {
@@ -270,12 +274,12 @@ describe("a rename keeps each link's writer", () => {
     }
   });
 
-  test("two keys' links that come to share words: the key that can't see the record keeps them", async () => {
+  test("two keys' links that come to share words: it waits for a record both can see", async () => {
     const seesAll = (id: string) => getNoteTags(db, id).some((t) => t === "mine" || t === "theirs");
     setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesAll : null));
     await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
     const insert = db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', ?, lower(?), 'missing', ?, '{}', '')");
-    const waits = [{ words: "Hidden", state: "missing", target: null, scope: "key-a" }];
+    const waits = [{ words: "Hidden", state: "missing", target: null, scope: both("key-a", "key-wide") }];
     for (const [spaced, tight] of [["key-a", "key-wide"], ["key-wide", "key-a"]]) {
       // Both kept under an old reading: saved, imported and restored.
       const text = "[[Hidden \\|x]] [[Hidden\\|y]]";
@@ -301,14 +305,14 @@ describe("a rename keeps each link's writer", () => {
       moveLinkRows(db, moved.id, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
       expect(brief(moved.id)).toEqual(waits);
     }
-    const both = await store.createNote("[[Hidden]]", { path: "Rewritten", tags: ["mine"], linkVisible: seesAll, linkScope: "key-wide", ...own });
+    const again = await store.createNote("[[Hidden]]", { path: "Rewritten", tags: ["mine"], linkVisible: seesAll, linkScope: "key-wide", ...own });
     const dir = mkdtempSync(join(tmpdir(), "link-rewrites-"));
     try {
       await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
       // Merged into a vault where the words are another key's by now: the export's key has them back.
-      db.prepare("UPDATE links SET scope = 'key-a', state = 'missing', target_id = NULL, bound_at = NULL WHERE source_id = ?").run(both.id);
+      db.prepare("UPDATE links SET scope = 'key-a', state = 'missing', target_id = NULL, bound_at = NULL WHERE source_id = ?").run(again.id);
       await importPortableVault(store, { inDir: dir });
-      expect(brief(both.id)).toMatchObject([{ state: "bound", scope: "key-wide" }]);
+      expect(brief(again.id)).toMatchObject([{ state: "bound", scope: "key-wide" }]);
       await importPortableVault(store, { inDir: dir, blowAway: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -330,12 +334,12 @@ describe("a rename keeps each link's writer", () => {
       return n.id;
     };
     const hidden = (id: string) => links(id).find((r) => r.text_key === "hidden");
-    const waits = { state: "missing", target_id: null, scope: "key-a" };
+    const waits = { state: "missing", target_id: null, scope: UNKNOWN };
 
     const appended = await legacy("Appended", narrow);
     await store.updateNote(appended, { append: " more", ...wide });
     expect(hidden(appended)).toMatchObject(waits);
-    expect(links(appended).find((r) => r.text_key === "hidden\\")).toMatchObject(waits);
+    expect(links(appended).find((r) => r.text_key === "hidden\\")).toMatchObject({ ...waits, scope: "key-a" });
 
     // The other way round, the link isn't given the wide key's view by a narrow one's edit.
     const wides = await legacy("Wides", wide);
@@ -361,15 +365,15 @@ describe("a rename keeps each link's writer", () => {
       await store.updateNote(old.id, { path: "New", ...own });
       await store.updateNote(renamed, { append: " more", ...wide });
       expect(hidden(renamed)).toMatchObject(waits);
-      // Whose link it was isn't known at the rename: no row in the wide key's view, and the narrow key's save makes its own.
-      expect(hidden(renamedWides)).toBeUndefined();
+      expect(hidden(renamedWides)).toMatchObject(waits);
       await store.updateNote(renamedWides, { append: " more", ...narrow });
       expect(hidden(renamedWides)).toMatchObject(waits);
       await importPortableVault(store, { inDir: dir, blowAway: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-    expect(hidden((await store.getNoteByPath("Exported"))!.id)).toMatchObject(waits);
+    // The export has the one old row, and doesn't say it was shared.
+    expect(hidden((await store.getNoteByPath("Exported"))!.id)).toMatchObject({ ...waits, scope: "key-a" });
     expect(brief((await store.getNoteByPath("Slashes"))!.id)).toEqual([{ words: "Slash\\\\", state: "missing", target: null, scope: "key-a" }]);
   });
 
@@ -379,7 +383,7 @@ describe("a rename keeps each link's writer", () => {
     setLinkScopeResolver(db, (s) => (s === "key-a" ? seesMine : s === "key-b" ? seesTheirs : null));
     const a = { linkVisible: seesMine, linkScope: "key-a", ...own };
     const b = { linkVisible: seesTheirs, linkScope: "key-b", ...own };
-    const mine = await store.createNote("1", { path: "m/Hidden", tags: ["mine"], ...own });
+    await store.createNote("1", { path: "m/Hidden", tags: ["mine"], ...own });
     const theirs = await store.createNote("2", { path: "t/Hidden", tags: ["theirs"], ...own });
     const text = "[[Hidden\\]] [[Hidden\\|x]]";
     const hidden = (id: string) => links(id).find((r) => r.text_key === "hidden");
@@ -392,27 +396,22 @@ describe("a rename keeps each link's writer", () => {
     const edited = await legacy(a);
     for (let i = 0; i < 2; i++) {
       await store.updateNote(edited, { append: " more", ...b });
-      expect(hidden(edited)).toBeUndefined();
+      expect(hidden(edited)).toMatchObject({ state: "missing", target_id: null, scope: UNKNOWN });
     }
     // A restore by the other key.
     const saved = snapshotLinks(db, await legacy(a));
     const restored = await store.createNote(text, { tags: ["shared"], ...b });
     expect(hidden(restored.id)).toMatchObject({ target_id: theirs.id, scope: "key-b" });
     restoreSavedLinks(db, restored.id, saved, { visible: seesTheirs, scope: "key-b" });
-    expect(hidden(restored.id)).toMatchObject({ state: "missing", target_id: null, scope: "unknown:two-keys" });
-    // A plain [[Hidden]] is known to be key-a's.
-    const plain = await store.createNote("[[Hidden]]", { tags: ["shared"], ...a });
-    const back = await store.createNote("[[Hidden]]", { tags: ["shared"], ...b });
-    restoreSavedLinks(db, back.id, snapshotLinks(db, plain.id), { visible: seesTheirs, scope: "key-b" });
-    expect(hidden(back.id)).toMatchObject({ target_id: mine.id, scope: "key-a" });
+    expect(hidden(restored.id)).toMatchObject({ state: "missing", target_id: null, scope: UNKNOWN });
     // Two keys' rows that come to the same words, by a rename, a save, an import or a restore, in either order: one row
-    // that waits for good, whoever saves next.
-    const frozen = [{ words: "Hidden", state: "missing", target: null, scope: "unknown:two-keys" }];
+    // that waits, whoever saves next.
+    const waits = [{ words: "Hidden", state: "missing", target: null, scope: both("key-a", "key-b") }];
     const stays = async (id: string) => {
-      expect(brief(id)).toEqual(frozen);
+      expect(brief(id)).toEqual(waits);
       for (const as of [b, a, own]) {
         await store.updateNote(id, { append: " more", ...as });
-        expect(brief(id)).toEqual(frozen);
+        expect(brief(id)).toEqual(waits);
       }
     };
     const row = (id: string, words: string, scope: string) => db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', ?, lower(?), 'missing', ?, '{}', '')").run(id, words, words, scope);
@@ -422,36 +421,36 @@ describe("a rename keeps each link's writer", () => {
       row(moved.id, "One", one);
       row(moved.id, "Two", two);
       moveLinkRows(db, moved.id, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
-      expect(brief(moved.id)).toEqual(frozen);
-      // A row that was there under the new words stays its writer's.
+      expect(brief(moved.id)).toEqual(waits);
+      // The same with a row that was there under the new words.
       const had = await store.createNote("[[One]] [[Two]] [[Hidden]]", { ...own });
       db.prepare("DELETE FROM links WHERE source_id = ?").run(had.id);
       for (const [words, scope] of [["One", one], ["Two", two], ["Hidden", one]] as const) row(had.id, words, scope);
       moveLinkRows(db, had.id, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
-      expect(brief(had.id)).toMatchObject([{ words: "Hidden", scope: one }]);
+      expect(brief(had.id)).toEqual(waits);
       const body = "[[Hidden \\|x]] [[Hidden\\|y]]";
       const spelled = await store.createNote(body, { ...own });
       db.prepare("DELETE FROM links WHERE source_id = ?").run(spelled.id);
       row(spelled.id, "Hidden \\", one);
       row(spelled.id, "Hidden\\", two);
-      const both = snapshotLinks(db, spelled.id);
+      const saved = snapshotLinks(db, spelled.id);
       await store.updateNote(spelled.id, { append: " more", ...own });
       await stays(spelled.id);
       const imported = await store.createNote(body, { ...own });
-      restoreLinkScopes(db, imported.id, body, both.map((l) => ({ via: "body", relationship: l.relationship, words: l.written, scope: l.scope! })));
+      restoreLinkScopes(db, imported.id, body, saved.map((l) => ({ via: "body", relationship: l.relationship, words: l.written, scope: l.scope! })));
       await stays(imported.id);
       const again = await store.createNote(body, { ...own });
-      restoreSavedLinks(db, again.id, both);
+      restoreSavedLinks(db, again.id, saved);
       await stays(again.id);
     }
   });
 
-  test("a restore by another key gives each link back to the key that wrote it, unless the restorer sees less", async () => {
+  test("a restore by another key keeps the writer's view beside its own", async () => {
     const seesAll = (id: string) => getNoteTags(db, id).some((t) => t === "mine" || t === "theirs");
     setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesAll : null));
     const wide = { linkVisible: seesAll, linkScope: "key-wide", ...own };
     await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
-    const waits = { state: "missing", target_id: null, scope: "key-a" };
+    const waits = { state: "missing", target_id: null };
     const hidden = (id: string) => links(id).filter((r) => r.text_key.startsWith("hidden"));
     for (const [text, by, to] of [["[[Hidden\\]] [[Hidden\\|x]]", narrow, wide], ["[[Hidden]]", narrow, wide], ["[[Hidden]]", wide, narrow]] as const) {
       const n = await store.createNote(text, { tags: ["mine"], ...by });
@@ -460,18 +459,14 @@ describe("a rename keeps each link's writer", () => {
       const back = await store.createNote(text, { tags: ["mine"], ...to });
       restoreSavedLinks(db, back.id, saved, { visible: to.linkVisible, scope: to.linkScope });
       expect(hidden(back.id).length).toBe(text.includes("|") ? 2 : 1);
-      for (const r of hidden(back.id)) expect(r).toMatchObject(waits);
+      expect(hidden(back.id).at(-1)).toMatchObject({ ...waits, scope: both("key-a", "key-wide") });
+      if (text.includes("|")) expect(hidden(back.id).map((r) => [r.text_key, r.state, r.scope])).toContainEqual(["hidden", "missing", UNKNOWN]);
     }
-    // A scope that can't be placed any more (its tag was renamed) doesn't freeze what the restorer's view binds.
-    const gone = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide, linkScope: "key-gone" });
-    const back = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide });
-    restoreSavedLinks(db, back.id, snapshotLinks(db, gone.id), { visible: seesAll, scope: "key-wide" });
-    expect(hidden(back.id)).toMatchObject([{ state: "bound", scope: "key-wide" }]);
-    // One that waited, because that key couldn't see the record, still waits.
+    // One whose key can't be placed any more, and that waited, still waits.
     const waited = await store.createNote("[[Hidden]]", { tags: ["mine"], ...narrow, linkScope: "key-gone" });
     const again = await store.createNote("[[Hidden]]", { tags: ["mine"], ...wide });
     restoreSavedLinks(db, again.id, snapshotLinks(db, waited.id), { visible: seesAll, scope: "key-wide" });
-    expect(hidden(again.id)).toMatchObject([{ state: "missing", target_id: null, scope: "key-gone" }]);
+    expect(hidden(again.id)).toMatchObject([{ state: "missing", target_id: null, scope: both("key-gone", "key-wide") }]);
   });
 
   test("the record itself is renamed: one old row for both links gives neither a wider view", async () => {
@@ -487,10 +482,8 @@ describe("a rename keeps each link's writer", () => {
       made.push(n.id);
     }
     await store.updateNote(target.id, { path: "dir/New", ...own });
-    const [wide, a] = made.map((id) => links(id).find((r) => r.text_key === "new"));
     expect(await body(made[0]!)).toContain("[[New\\|x]]");
-    expect(wide).toBeUndefined();
-    expect(a).toMatchObject({ state: "missing", scope: "key-a" });
+    for (const id of made) expect(links(id).find((r) => r.text_key === "new")).toMatchObject({ state: "missing", scope: UNKNOWN });
   });
 
   test("a tag rename asks what a key sees with the tags as renamed", async () => {
@@ -504,11 +497,142 @@ describe("a rename keeps each link's writer", () => {
     setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesZone : null));
     const wide = { linkVisible: seesZone, linkScope: "key-wide", ...own };
     await store.createNote("h", { path: "_tags/area", tags: ["child"], ...own });
-    const n = await store.createNote("[[_tags/area\\]] [[_tags/area\\|x]]", { tags: ["mine"], ...wide });
-    db.prepare("DELETE FROM links WHERE source_id = ? AND text_key = '_tags/area'").run(n.id);
+    const n = await store.createNote("[[_tags/area]]", { tags: ["mine"], ...wide });
+    expect(brief(n.id)).toMatchObject([{ state: "missing" }]);
     await store.renameTag("area", "zone");
-    expect(await body(n.id)).toContain("[[_tags/zone\\|x]]");
-    expect(links(n.id).find((r) => r.text_key === "_tags/zone")).toBeUndefined();
+    expect(links(n.id).find((r) => r.text_key === "_tags/zone")).toMatchObject({ state: "bound" });
+  });
+
+  describe("a row two keys share binds only onto what both can see, then and later", () => {
+    const has = (...tags: string[]) => (id: string) => getNoteTags(db, id).some((t) => tags.includes(t));
+    const views: Record<string, (id: string) => boolean> = { "key-a": has("mine", "shared"), "key-b": has("theirs", "shared") };
+    const as = (k: string) => ({ linkVisible: views[k]!, linkScope: k, ...own });
+    const writer = (k: string) => ({ visible: views[k]!, scope: k });
+    const hidden = (id: string) => links(id).find((r) => r.text_key === "hidden");
+    const put = (id: string, words: string, scope: string | null, target: string | null = null) =>
+      db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, bound_at, scope, metadata, created_at) VALUES (?, 'body', 'wikilink', ?, lower(?), ?, ?, ?, ?, '{}', '')")
+        .run(id, words, words, target ? "bound" : "missing", target, target && "2026-01-01T00:00:00.000Z", scope);
+    const bare = async (text: string) => {
+      const n = await store.createNote(text, { ...own });
+      db.prepare("DELETE FROM links WHERE source_id = ?").run(n.id);
+      return n.id;
+    };
+    /** Private records of either key come and go under the name; then one both see. */
+    const onlyShared = async (id: string) => {
+      for (const tag of ["mine", "theirs"]) {
+        const decoy = await store.createNote("x", { path: "Hidden", tags: [tag], ...own });
+        await store.updateNote(id, { append: " more", ...own });
+        expect(hidden(id)).toMatchObject({ state: "missing", target_id: null });
+        await store.deleteNote(decoy.id, own);
+      }
+      const shared = await store.createNote("x", { path: "Hidden", tags: ["shared"], ...own });
+      expect(hidden(id)).toMatchObject({ state: "bound", target_id: shared.id });
+      await store.deleteNote(shared.id, own);
+      const decoy = await store.createNote("x", { path: "Hidden", tags: ["mine"], ...own });
+      expect(hidden(id)).toMatchObject({ target_id: null });
+      await store.deleteNote(decoy.id, own);
+      db.prepare("DELETE FROM notes WHERE id = ?").run(id);
+    };
+    beforeEach(() => setLinkScopeResolver(db, (s) => views[s] ?? null));
+
+    for (const [one, two] of [["key-a", "key-b"], ["key-b", "key-a"]] as const) {
+      test(`merged while no such record exists (${one} first)`, async () => {
+        const moved = await bare("[[Hidden]] [[Hidden]]");
+        put(moved, "One", one);
+        put(moved, "Two", two);
+        moveLinkRows(db, moved, "body", "wikilink", [["One", "Hidden"], ["Two", "Hidden"]]);
+        await onlyShared(moved);
+        const text = "[[Hidden \\|x]] [[Hidden\\|y]]";
+        const old = async () => {
+          const id = await bare(text);
+          put(id, "Hidden \\", one);
+          put(id, "Hidden\\", two);
+          return id;
+        };
+        const edited = await old();
+        await store.updateNote(edited, { append: " more", ...own });
+        await onlyShared(edited);
+        const saved = snapshotLinks(db, await old());
+        const restored = await store.createNote(text, { ...own });
+        restoreSavedLinks(db, restored.id, saved);
+        await onlyShared(restored.id);
+        const imported = await store.createNote(text, { ...own });
+        restoreLinkScopes(db, imported.id, text, saved.map((l) => ({ via: "body", relationship: l.relationship, words: l.written, scope: l.scope! })));
+        await onlyShared(imported.id);
+      });
+
+      test(`${two} restores a note ${one} wrote`, async () => {
+        const n = await store.createNote("[[Hidden]]", as(one));
+        const back = await store.createNote("[[Hidden]]", as(two));
+        restoreSavedLinks(db, back.id, snapshotLinks(db, n.id), writer(two));
+        await onlyShared(back.id);
+      });
+    }
+
+    test("each sees a record of its own at the restore: the link waits", async () => {
+      const mine = await store.createNote("1", { path: "m/Hidden", tags: ["mine"], ...own });
+      await store.createNote("2", { path: "t/Hidden", tags: ["theirs"], ...own });
+      const n = await store.createNote("[[Hidden]]", as("key-a"));
+      expect(hidden(n.id)).toMatchObject({ target_id: mine.id });
+      const back = await store.createNote("[[Hidden]]", as("key-b"));
+      restoreSavedLinks(db, back.id, snapshotLinks(db, n.id), writer("key-b"));
+      expect(hidden(back.id)).toMatchObject({ state: "missing", target_id: null });
+    });
+
+    test("a row the owner wrote and one a key wrote come to the same words: the key's view, bound or not, in either order", async () => {
+      const t = await store.createNote("t", { path: "Hidden", tags: ["shared"], ...own });
+      for (const order of [[0, 1], [1, 0]]) {
+        const id = await bare("[[Hidden]] [[Hidden]]");
+        put(id, "One", null);
+        put(id, "Two", "key-a", t.id);
+        moveLinkRows(db, id, "body", "wikilink", order.map((i) => [["One", "Hidden"], ["Two", "Hidden"]][i] as [string, string]));
+        expect(brief(id)).toEqual([{ words: "Hidden", state: "bound", target: t.id, scope: "key-a" }]);
+      }
+    });
+
+    test("a gone key's bound link stays bound whoever restores it, but never heals onto another record", async () => {
+      for (const by of ["key-b", null]) {
+        const t = await store.createNote("t", { path: "Hidden", tags: ["shared"], ...own });
+        const n = await store.createNote("[[Hidden]]", { linkVisible: views["key-a"]!, linkScope: "key-gone", ...own });
+        db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, bound_at, scope, metadata, created_at) SELECT source_id, 'direct', 'about', written, text_key, state, target_id, bound_at, scope, '{}', '' FROM links WHERE source_id = ?").run(n.id);
+        const back = await store.createNote("[[Hidden]]", by ? as(by) : own);
+        restoreSavedLinks(db, back.id, snapshotLinks(db, n.id), by ? writer(by) : undefined);
+        expect(links(back.id).map((r) => r.target_id)).toEqual([t.id, t.id]);
+        await store.deleteNote(t.id, own);
+        const decoy = await store.createNote("d", { path: "Hidden", tags: ["theirs"], ...own });
+        await store.updateNote(back.id, { append: " more", ...own });
+        expect(links(back.id).map((r) => r.target_id)).toEqual([null, null]);
+        await store.deleteNote(decoy.id, own);
+      }
+    });
+
+    test("one old row for both links: who wrote the second isn't recorded, so it waits for good, whoever saves", async () => {
+      const text = "[[Hidden\\]] [[Hidden\\|x]]";
+      const waits = { state: "missing", target_id: null, scope: UNKNOWN };
+      await store.createNote("1", { path: "m/Hidden", tags: ["mine"], ...own });
+      await store.createNote("2", { path: "t/Hidden", tags: ["theirs"], ...own });
+      for (const first of [own, as("key-a"), as("key-b")]) {
+        const id = await bare(text);
+        put(id, "Hidden\\", "key-a");
+        await store.updateNote(id, { append: " more", ...first });
+        for (const next of [own, as("key-a"), as("key-b")]) {
+          await store.updateNote(id, { append: " more", ...next });
+          expect(hidden(id)).toMatchObject(waits);
+        }
+        const back = await store.createNote(text, as("key-b"));
+        restoreSavedLinks(db, back.id, snapshotLinks(db, id), writer("key-b"));
+        expect(hidden(back.id)).toMatchObject(waits);
+        // The other spelling goes: the link is still the disputed one.
+        await store.updateNote(id, { content: "[[Hidden\\|x]]", ...as("key-b") });
+        expect(links(id)).toMatchObject([waits]);
+      }
+      // Gone in the same save.
+      const id = await bare(text);
+      put(id, "Hidden\\", "key-a");
+      await store.updateNote(id, { content: "[[Hidden\\|x]]", ...as("key-b") });
+      expect(links(id)).toMatchObject([waits]);
+      expect((await store.doctor()).findings.some((f) => f.type === "frozen_links")).toBe(true);
+    });
   });
 
   test("a note's saved scopes go back without reading the note again for each", async () => {
@@ -535,7 +659,7 @@ describe("a rename keeps each link's writer", () => {
     expect(links(back.id).filter((r) => r.scope === "key-a").length).toBe(N);
   });
 
-  test("an export of both readings comes back with the plain words' writer, a key or the owner", async () => {
+  test("an export of both readings comes back as both keys', or the owner's where the plain words were", async () => {
     const seesTheirs = (id: string) => getNoteTags(db, id).includes("theirs");
     setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-wide" ? seesTheirs : null));
     const h = await store.createNote("h", { path: "Hidden", tags: ["theirs"], ...own });
@@ -554,8 +678,7 @@ describe("a rename keeps each link's writer", () => {
       rmSync(dir, { recursive: true, force: true });
     }
     const back = async (path: string) => brief((await store.getNoteByPath(path))!.id);
-    expect(await back("Key")).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
-    expect(await back("Part")).toEqual([{ words: "Hidden", state: "missing", target: null, scope: "key-a" }]);
+    for (const path of ["Key", "Part"]) expect(await back(path)).toEqual([{ words: "Hidden", state: "missing", target: null, scope: both("key-a", "key-wide") }]);
     expect(await back("Real")).toContainEqual({ words: "Hidden\\", state: "missing", target: null, scope: "key-a" });
     expect(await back("Owner")).toEqual([{ words: "Hidden", state: "bound", target: h.id, scope: null }]);
   });

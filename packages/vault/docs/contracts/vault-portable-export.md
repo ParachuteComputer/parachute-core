@@ -182,7 +182,8 @@ vault already in use keeps its own, so it doesn't claim another vault's identity
 `parachute.link_scopes` as `{via, relationship, words, scope}` (the link itself comes back from the text or field); an
 import into the same vault resolves it in that key's view again, so a link that waited for a record the key can't see
 waits again. A key the importing door can't place sees nothing, so its links all come back waiting (frozen ones
-included). An import into the same vault that isn't a restore applies the export's scopes to rows with the same words
+included). A `scope` can name two keys whose links share a row (`both:[...]`: what both can see) or be
+`unknown:two-keys` (never binds). An import into the same vault that isn't a restore applies the export's scopes to rows with the same words
 too. Import reads formats 1, 2, 3 and 4 (format 3's `links` list by
 target id included). Git-history import reads format 4 as format 3 (it keeps bodies and fields). Pinned by
 `core/src/portable-md-v4.test.ts`.
