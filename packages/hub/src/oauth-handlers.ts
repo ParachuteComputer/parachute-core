@@ -2628,7 +2628,7 @@ async function allowHeldToTypes(
   const scopes = cap();
   const vault = scopes[0]?.split(":")[1];
   if (!vault) return { res: oauthErrorRedirect(params.redirectUri, "invalid_scope", "You can grant only the access you hold on this vault.", params.state), scopes: [] };
-  await endAppGrants(db, deps, takeAbandoned(db, deps.now?.() ?? new Date()));
+  void endAppGrants(db, deps, takeAbandoned(db, deps.now?.() ?? new Date()));
   const filed = await fileAppGrant(db, deps, { clientName: client.clientName, vault, scopes, types });
   if ("error" in filed) return filed;
   let ended: AppGrant[];
@@ -2998,8 +2998,10 @@ async function handleConsentSubmit(
     if (spent || before?.given || (madeNow && !leftBehind(madeNow))) return cardAgain("page_used");
     if (before && madeNow) return cardAgain(before.failed);
     // new, or it failed and made nothing: tried (again)
-    answer = { at: now.getTime(), userId: session.userId, clientId: client.clientId, reached: { all: false, named: new Set() }, failed: "grant_failed" };
-    presses.set(press, answer);
+    const mine: Answer = before ?? { at: 0, userId: session.userId, clientId: client.clientId, reached: { all: false, named: new Set() }, failed: "grant_failed" };
+    mine.at = now.getTime();
+    presses.set(press, mine);
+    answer = mine;
   }
   let scopes = params.scope.split(" ").filter((s) => s.length > 0);
   // Scopes the USER ticked in the "additional access" section — access the
@@ -3176,12 +3178,17 @@ async function handleConsentSubmit(
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
       const name = String(form.get("new_vault") ?? "").trim();
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, {
-        stopped: () => stopped() !== undefined,
+        stopped: () => stopped() !== undefined || getClient(db, client.clientId)?.status !== "approved",
         made: () => {
           if (answer) Object.assign(answer, { made: name, reached: { all: false, named: new Set([name]) }, failed: "grant_failed" });
         },
       });
-      if (problem) return cardAgain(pending?.stopped ?? problem);
+      if (problem) {
+        // in use, but by the vault an Allow of this app gave up on, made after all: said, as if it had been in time
+        const late = [...answers(db, (deps.now?.() ?? new Date()).getTime()).presses.values()].some((a) => a.made === name && !a.given && a.userId === session.userId && a.clientId === client.clientId);
+        if (problem === "vault_taken" && late) madeNow = name;
+        return cardAgain(pending?.stopped ?? problem);
+      }
       madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile
       const gone = noLongerApproved();

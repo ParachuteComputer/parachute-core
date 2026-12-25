@@ -917,15 +917,21 @@ describe("Allow, while something else happens", () => {
     // another app is making a vault of that name, and that fails
     let fail = () => {};
     const made = create;
-    create = () => new Promise((_, no) => (fail = () => no(new Error("no"))));
+    let making = false;
+    create = () => new Promise((_, no) => ((making = true), (fail = () => no(new Error("no")))));
     const other = allow(asks(app("Other")), NEW("fresh"));
-    await later(10);
+    await until(() => making);
     create = made;
     const p = await page(app(), {}, NEW("fresh"));
     const waiting = p.allow();
-    await later(10);
+    await later(50);
+    const unapproved = app("Third");
+    const third = allow(asks(unapproved), NEW("fresh"));
+    await later(50);
     denied(await p.deny());
+    db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(unapproved);
     fail();
+    expect((await third).status).toBe(403);
     await saysAgain(await other, "vault_failed");
     await saysAgain(await waiting, "page_used");
     expect(created).toEqual([]);
@@ -1106,6 +1112,9 @@ describe("Allow, while something else happens", () => {
     await later(50);
     expect(asked).toBe(0);
     nothingKept(id);
+    create = made;
+    // on another page, too: that name is in use, by the vault made for it
+    expect(await saysAgain(await allow(asks(id), NEW("fresh")), "vault_taken")).toContain("The vault <code>fresh</code> was made for this app");
     // made after all: its page names it now, and the app's next one starts on it
     expect(await saysAgain(await late.allow(), "grant_failed")).toContain("The vault <code>fresh</code> was made for this app");
     expect(created).toEqual(["fresh"]);

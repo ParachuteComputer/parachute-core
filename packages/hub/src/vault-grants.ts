@@ -47,7 +47,7 @@ export interface VaultGrantsDeps {
   knownIssuers?: readonly string[];
   /** Send a request to the vault through the hub's own vault proxy (its path is already the vault's). */
   forward?: (req: Request) => Promise<Response | undefined>;
-  /** Wait this long for the vault's whole answer (the call itself goes on for `CALL_WAITS` times that); absent: until it comes. */
+  /** Wait this long for the vault's whole answer (a PUT or DELETE itself goes on for `CALL_WAITS` times that); absent: until it comes. */
   vaultAnswersMs?: number;
   /** A call nobody waited for any more was answered after all, with this status. */
   late?: (status: number) => void;
@@ -263,7 +263,7 @@ export async function within<T>(ms: number, work: Promise<T>): Promise<{ done: T
   }
 }
 
-/** Two minutes, for an Allow's 15 seconds. Not cut off sooner: a slow vault may still do it, and then we hear of it. */
+/** Two minutes, for an Allow's 15 seconds. A change isn't cut off sooner: a slow vault may still make it, and then we hear of it. */
 const CALL_WAITS = 8;
 
 /** The same for any of the vault's `/api/<path>`, as its admin. */
@@ -274,7 +274,7 @@ export async function callVault(deps: VaultGrantsDeps, sub: string, vault: strin
     method,
     headers: { authorization: `Bearer ${await vaultAdminBearer(deps, sub, vault)}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    ...(deps.vaultAnswersMs ? { signal: AbortSignal.timeout(deps.vaultAnswersMs * CALL_WAITS) } : {}),
+    ...(deps.vaultAnswersMs ? { signal: AbortSignal.timeout(deps.vaultAnswersMs * (method === "GET" ? 1 : CALL_WAITS)) } : {}),
   });
   try {
     if (!deps.vaultAnswersMs) return (await deps.forward(req)) ?? null;
