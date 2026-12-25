@@ -78,6 +78,12 @@ describe("links for a record", () => {
     none({ ...applet("01APP", "Tasks", [{ type: "task", path: "Tasks/" }]), tags: ["applet"] }); // the plain word is no longer the platform's (spec §5.1)
   });
 
+  test("a type named by a domain may be opened, up to 128 characters; a dot anywhere else is refused", () => {
+    const opens = (type: string) => linksFor(app, task("Tasks/x", [type]), [applet("01APP", "Tasks", [{ type, path: "Tasks/" }])]).open_in?.length;
+    for (const type of ["computer.parachute/contact", "dev.example.app/thing/part", `dev.example.app/${"a".repeat(112)}`]) expect([type, opens(type)]).toEqual([type, 1]);
+    for (const type of ["v1.2", "task.x", "task/v1.2", "Dev.example/thing", `dev.example.app/${"a".repeat(113)}`, "a".repeat(65)]) expect([type, opens(type)]).toEqual([type, undefined]);
+  });
+
   // The app refuses the whole `opens` list for any of these (its parseOpens), so the applet opens nothing by itself
   // there, and a link naming it would open the applet without the record.
   test("an opens list the app refuses names nothing: each of the app's own rules", () => {
