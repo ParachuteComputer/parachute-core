@@ -44,6 +44,7 @@
 import { Database } from "bun:sqlite";
 import { timestampToMs } from "./cursor.js";
 import { nearestName } from "./tag-hierarchy.js";
+import { getTypeRecord, TypeConditionError } from "./tag-schemas.js";
 import { builtinOf, isBuiltinType, validateStructuredFieldValue, type StructuredFieldSpec } from "./builtin-types.js";
 
 // ---------------------------------------------------------------------------
@@ -364,6 +365,16 @@ interface NoteResolution {
   mergedFields: Map<string, MergedField>;
   /** Conflict warnings — same field declared by ≥2 ancestors with diverging specs. */
   conflicts: ValidationWarning[];
+}
+
+/** Throw unless `type` is there and has none of `fields`, of its own or from a parent. A caller that goes on to write does
+ *  both in one transaction. */
+export function assertFieldsNew(db: Database, type: string, fields: readonly string[]): void {
+  const own = getTypeRecord(db, type);
+  if (!own) throw new TypeConditionError("tag_not_found", type);
+  const { mergedFields } = resolveNoteSchemas(loadSchemaConfig(db), { tags: [type] });
+  const had = fields.filter((f) => mergedFields.has(f) || Object.hasOwn(own.fields ?? {}, f));
+  if (had.length > 0) throw new TypeConditionError("field_exists", type, had);
 }
 
 /**

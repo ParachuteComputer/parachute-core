@@ -400,9 +400,9 @@ export function plan(r: Report, d: Declaration, o?: { describeFields?: boolean; 
 }
 
 /** Do exactly this plan. Each type is looked at just before it is written, and again after. A type that is there is only
- *  ever given fields, whatever else its step holds; one to make is sent with `if_exists=error`, so a vault after 0.9.1
- *  keeps one that someone else makes in between. It throws when access has ended or the vault won't be read, unless something may have been written
- *  by then: that is in what it returns. */
+ *  ever given fields it lacks, whatever else its step holds. A vault after 0.9.1 keeps a type or a field that someone else
+ *  makes in between (`if_exists`, `if_field_exists`). It throws when access has ended or the vault won't be read, unless
+ *  something may have been written by then: that is in what it returns. */
 export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): Promise<Applied> {
   for (const { type, fields } of p.steps) checkFields(type, fields);
   const seen = JSON.parse(p.seen);
@@ -422,10 +422,17 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
       const before = await look(s, type);
       const parents = await Promise.all((parent_names ?? []).map((p) => look(s, p)));
       if (JSON.stringify(before) !== seen[type] || (define && before) || clash(before, false) || parents.some((p, i) => !p || JSON.stringify(p) !== seen[parent_names![i]!])) throw moved;
+      // What the type has already isn't sent: that would replace how the person describes it.
+      const lacks = Object.fromEntries(Object.entries(fields).filter(([k]) => !its(before?.fields, k)));
+      if (!define && !Object.keys(lacks).length) {
+        out.done.push(step);
+        continue;
+      }
       sent = true;
       // Only a new type gets a description and a parent; undefined isn't sent.
-      const lost = await call(s, "PUT", typePath(type) + (define ? "?if_exists=error" : ""), { description, parent_names, fields }).then(() => moved, (e) => e);
-      if (lost.body?.error_type === "type_exists") throw moved;
+      const lost = await call(s, "PUT", typePath(type) + `?if_${define ? "" : "field_"}exists=error`, { description, parent_names, fields: lacks }).then((told) => told && moved, (e) => e);
+      // null: the type is gone, so nothing was written, whatever someone makes by that name next.
+      if (!lost || /^(type|field)_exists$/.test(lost.body?.error_type)) throw moved;
       if (final(lost)) throw lost;
       // Written, or the answer was lost: look, don't repeat. A type someone else made meanwhile may have the fields and
       // not the parent.

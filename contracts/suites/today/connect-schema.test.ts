@@ -400,6 +400,32 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect(report.types[0]!.state).toBe("fits");
   });
 
+  test("another client describes the field just before this one's write arrives, or drops the type: theirs stands, though this key is an admin's", async () => {
+    const op = operator();
+    const [type, one, two] = [`race2-${RUN}`, F("race_three"), F("race_four")];
+    ok(await op.put(`/types/${enc(type)}`, { description: "x" }));
+    const a = await app(await pass({ level: "admin" }));
+    let meanwhile: (() => Promise<unknown>) | undefined;
+    const raced = {
+      reach: () => a.session.reach(),
+      api: async (method: string, path: string, body?: unknown) => {
+        const now = meanwhile;
+        if (method === "PUT" && now) (meanwhile = undefined), await now();
+        return a.session.api(method, path, body);
+      },
+    };
+    const d = declares({ [one]: { type: "string" }, [two]: { type: "string" } }, type);
+    const theirs = { type: "string", unique: true, description: "theirs" };
+    meanwhile = async () => ok(await op.put(`/types/${enc(type)}`, { fields: { [one]: theirs } }));
+    await ensure(raced, d, async () => true, { describeFields: true });
+    expect((await typeNow(type)).fields).toEqual({ [one]: theirs, [two]: { type: "string" } });
+    const more = declares({ [F("race_five")]: { type: "string" } }, type);
+    const p = plan(await inspect(raced, more), more, { describeFields: true });
+    meanwhile = async () => ok(await op.del(`/types/${enc(type)}`));
+    expect(await apply(raced, p)).toMatchObject({ done: [], refused: [{ why: "changed" }] });
+    expect((await op.get(`/types/${enc(type)}`)).status).toBe(404);
+  });
+
   test("a step that adds fields can't take a type's parent away, whatever is put in it", async () => {
     const op = operator();
     const [up, type, more] = [`base8-${RUN}`, `kept-${RUN}`, F("more8")];
