@@ -18,6 +18,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { currentGrantGeneration } from "./grant-generation.ts";
+import { isCoveredByGrant } from "./grants.ts";
 import { recordVaultsGiven } from "./vault-owners.ts";
 
 export const AUTH_CODE_TTL_SECONDS = 60;
@@ -125,7 +126,23 @@ export interface IssueAuthCodeOpts {
   codeChallengeMethod: string;
   /** An app held to types: what its tokens will carry, and the types. The code then gets `NARROWED_PKCE`. */
   narrowed?: { permissions: string; types: readonly string[] };
+  /** The press of Allow it answers, when that made the vault (oauth-handlers.ts `pressOf`). */
+  press?: string | null;
   now?: () => Date;
+}
+
+/**
+ * The code this app was given at that moment, while it can still be redeemed and the consent behind it stands: what a
+ * second press of the same Allow is answered with. An app held to types has no consent; ending its grant drops the code.
+ */
+export function codeStillOut(db: Database, given: { userId: string; clientId: string; at: string; now: Date }): string | null {
+  const row = db
+    .query<{ code: string; scopes: string; permissions: string | null }, [string, string, string, string]>(
+      "SELECT code, scopes, permissions FROM auth_codes WHERE user_id = ? AND client_id = ? AND created_at = ? AND used_at IS NULL AND expires_at > ?",
+    )
+    .get(given.userId, given.clientId, given.at, given.now.toISOString());
+  if (!row) return null;
+  return row.permissions !== null || isCoveredByGrant(db, given.userId, given.clientId, row.scopes.split(" ")) ? row.code : null;
 }
 
 export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
@@ -157,7 +174,7 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     permissions,
     grantTypes ? JSON.stringify(grantTypes) : null,
   );
-  recordVaultsGiven(db, opts.scopes, createdAt);
+  recordVaultsGiven(db, { clientId: opts.clientId, userId: opts.userId, scopes: opts.scopes, at: createdAt, press: opts.press });
   return {
     code,
     clientId: opts.clientId,

@@ -6,12 +6,14 @@
  * person behind it) is never erased on its own: an admin names it with `--also-vault`.
  *
  * `made_for_client` names the app whose Allow made it, when one did (BYOP slice 1), `made_by_press` that one press of
- * Allow, and `given_at` when an app was first given access to it.
+ * Allow (until another gives it), and `given_at` when that app was first given access to it.
  *
  * Keyed by vault name, like `vault_caps`, with no FK (vaults live in services.json). The table is created at start-up
  * (`ensureVaultOwners` in hub-db.ts), so hub.db stays at schema 24 and an older hub simply ignores it.
  */
 import type { Database } from "bun:sqlite";
+import { ACCOUNT_VAULTS_UNNARROWED, accountVaultsGrant, composedAccountGrant } from "@openparachute/door-contract";
+import { ACCOUNT_SELF_ADMIN_SCOPE, vaultScopeName } from "./scope-explanations.ts";
 
 /** Record the owner of a vault just made. A row already there (a re-made name) is replaced. */
 export function recordVaultOwner(
@@ -40,32 +42,50 @@ export interface VaultMadeFor {
   at: string;
   /** The press of Allow that made it; null when that isn't known. */
   press: string | null;
-  /** Some app was given access to it since it was made, whether or not it ever used it. */
-  given: boolean;
+  /** When the app was first given access to it, whether or not it ever used it; null for never. */
+  given: string | null;
 }
 
 /** The vaults this person made for this app at Allow, newest first. */
 export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: string): VaultMadeFor[] {
   return db
-    .query<{ name: string; at: string; press: string | null; given_at: string | null }, [string, string]>(
-      `SELECT vault_name AS name, created_at AS at, made_by_press AS press, given_at FROM vault_owners
+    .query<VaultMadeFor, [string, string]>(
+      `SELECT vault_name AS name, created_at AS at, made_by_press AS press, given_at AS given FROM vault_owners
        WHERE owner_user_id = ? AND made_for_client = ? ORDER BY created_at DESC, vault_name`,
     )
-    .all(ownerUserId, clientId)
-    .map(({ given_at, ...v }) => ({ ...v, given: given_at !== null }));
+    .all(ownerUserId, clientId);
+}
+
+/** The vaults these scopes reach by name, and whether they reach every vault of the person who gave them. */
+function vaultsReached(scopes: readonly string[]): { all: boolean; named: Set<string> } {
+  const door = composedAccountGrant(scopes, "self");
+  const older = accountVaultsGrant(scopes, "self");
+  const named = new Set([...door.vaults.keys(), ...(older && "vaults" in older ? older.vaults : [])]);
+  for (const s of scopes) {
+    const name = vaultScopeName(s);
+    if (name) named.add(name);
+  }
+  // account admin mints a token for any vault
+  const all = door.wildcard !== null || (older !== null && "blanket" in older) || scopes.includes(ACCOUNT_VAULTS_UNNARROWED) || scopes.includes(ACCOUNT_SELF_ADMIN_SCOPE);
+  return { all, named };
 }
 
 /**
- * Note that an app was given these scopes, on every vault they reach (issueAuthCode, which all of them pass). Kept on
- * the vault's own row: codes and tokens are cleaned up, and keep an old name when the vault is renamed.
+ * Note that an app was given these scopes, on the vaults made for it that they reach (issueAuthCode, which every
+ * giving passes). Kept on the vault's own row: codes and tokens are cleaned up, and keep an old name when the vault is
+ * renamed. `press`: the press of Allow this answers. Given by any other, the vault is no longer that of the press that
+ * made it, so an old page can't bring back what a later one gave less of.
  */
-export function recordVaultsGiven(db: Database, scopes: readonly string[], at: string): void {
-  for (const s of scopes) {
-    const parts = s.split(":");
-    // `vault:<name>:<level>`, `account:self:vaults:<name>:<level>`; any other account scope may reach them all
-    const name = parts[0] === "vault" ? parts[1] : parts[0] === "account" ? (parts[2] === "vaults" && parts[3]) || "*" : undefined;
-    if (name === "*") db.prepare("UPDATE vault_owners SET given_at = ? WHERE given_at IS NULL").run(at);
-    else if (name) db.prepare("UPDATE vault_owners SET given_at = ? WHERE vault_name = ? AND given_at IS NULL").run(at, name);
+export function recordVaultsGiven(db: Database, to: { clientId: string; userId: string; scopes: readonly string[]; at: string; press?: string | null }): void {
+  const { all, named } = vaultsReached(to.scopes);
+  const rows = db
+    .query<{ name: string; owner: string }, [string]>("SELECT vault_name AS name, owner_user_id AS owner FROM vault_owners WHERE made_for_client = ?")
+    .all(to.clientId);
+  for (const v of rows) {
+    if (!named.has(v.name) && !(all && v.owner === to.userId)) continue;
+    db.prepare(
+      "UPDATE vault_owners SET given_at = COALESCE(given_at, ?), made_by_press = CASE WHEN made_by_press = ? THEN made_by_press END WHERE vault_name = ?",
+    ).run(to.at, to.press ?? null, v.name);
   }
 }
 

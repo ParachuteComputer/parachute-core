@@ -452,7 +452,7 @@ const about = async (bearer: string) => reply(await safeFetch(`${vaultUrl()}/api
 const ALL = ["read", "create", "update", "delete"];
 
 /** The consent page an app would be shown for this ask: its status and its words (or where it was sent instead). */
-async function consentPage(ask: { clientId: string; types?: string; scope?: string; verifier?: string }): Promise<{ status: number; location: string | null; html: string; params: Record<string, string>; authorize: string }> {
+async function consentPage(ask: { clientId: string; types?: string; scope?: string; verifier?: string }): Promise<{ status: number; location: string | null; html: string; cache: string | null; params: Record<string, string>; authorize: string }> {
   const d = door();
   if (d.signIn.how !== "cookie") throw new Error("consentPage: this door has no consent page");
   const { as } = await discover();
@@ -466,7 +466,7 @@ async function consentPage(ask: { clientId: string; types?: string; scope?: stri
     ...(ask.types === undefined ? {} : { types: ask.types }),
   };
   const r = await safeFetch(`${as.authorization_endpoint}?${new URLSearchParams(params)}`, { redirect: "manual", headers: { cookie: d.signIn.cookie } });
-  return { status: r.status, location: r.headers.get("location"), html: await r.text(), params, authorize: as.authorization_endpoint };
+  return { status: r.status, location: r.headers.get("location"), html: await r.text(), cache: r.headers.get("cache-control"), params, authorize: as.authorization_endpoint };
 }
 
 describe("GET /api/vault says what the caller was given", () => {
@@ -797,24 +797,29 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
       const page = await consentPage(ask);
       expect(page.status).toBe(200);
       const body = filled(page.html, ["plant"]);
-      // the very same page, pressed twice
-      for (const round of [1, 2]) {
-        const r = await press(page.authorize, body);
-        expect(r.status, `round ${round}: ${r.headers.get("location")}`).toBe(302);
-        const code = new URL(r.headers.get("location")!).searchParams.get("code")!;
-        const tok = await form(as.token_endpoint, { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
-        expect(tok.status).toBe(200);
-        const got: any = await tok.json();
-        const v = await reply(await safeFetch(`${vaultUrl(name)}/api/vault`, { headers: { authorization: `Bearer ${got.access_token}` } }));
-        expect(v.status).toBe(200);
-        expect(v.body.grant.types).toEqual({ plant: ALL });
-      }
+      // the very same page, pressed twice: one answer, given twice
+      const [one, two] = [await press(page.authorize, body), await press(page.authorize, body)];
+      expect([one.status, two.status]).toEqual([302, 302]);
+      expect(two.headers.get("location")).toBe(one.headers.get("location"));
       // the same page with more ticked is another Allow; and so is a page drawn for the very same address, which the app writes
-      expect((await press(page.authorize, filled(page.html, ["plant", "recipe"]))).status, "more ticked").toBe(400);
+      const more = await press(page.authorize, filled(page.html, ["plant", "recipe"]));
+      expect(more.status, "more ticked").toBe(400);
       const replayed = await consentPage(ask);
       expect(replayed.params).toEqual(page.params);
       const r = await press(replayed.authorize, filled(replayed.html, ["plant"]));
       expect(r.status, `the same address again: ${r.headers.get("location")}`).toBe(400);
+      // no browser may keep a page and show it for another ask
+      for (const drawn of [page.cache, replayed.cache, more.headers.get("cache-control")]) expect(drawn).toBe("no-store");
+      const code = new URL(one.headers.get("location")!).searchParams.get("code")!;
+      const tok = await form(as.token_endpoint, { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier });
+      expect(tok.status).toBe(200);
+      const got: any = await tok.json();
+      const v = await reply(await safeFetch(`${vaultUrl(name)}/api/vault`, { headers: { authorization: `Bearer ${got.access_token}` } }));
+      expect(v.status).toBe(200);
+      expect(v.body.grant.types).toEqual({ plant: ALL });
+      // once the app has used it, that page gives nothing more
+      const spent = await press(page.authorize, body);
+      expect(spent.status, `used already: ${spent.headers.get("location")}`).toBe(400);
       expect(await vaults()).toEqual([...before, name].sort());
       // the app asks again: that vault isn't new any more, so naming it for a new one opens nothing
       const anew = await post(await consentPage({ clientId, scope: "vault:read vault:write", types: "plant" }), { new_vault: name, granted_type: "plant" });
@@ -848,7 +853,8 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
       expect(again).toMatch(new RegExp(`<input[^>]*name="vault_pick"[^>]*value="${name}"[^>]*checked`));
       const left = await account("GET", `/account/vaults/${enc(name)}/statements`);
       expect(left.status).toBe(200);
-      expect(left.body.grants.filter((g: any) => g.types)).toEqual([]);
+      // nobody reaches it: no row for this app, held to types or not
+      expect(left.body.grants).toEqual([]);
     } finally {
       await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
     }

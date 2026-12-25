@@ -21,7 +21,7 @@
  * handlers stay focused on protocol logic and the templates stay focused
  * on presentation.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { isSameOriginPath } from "./same-origin-path.ts";
 import type { Database } from "bun:sqlite";
 import {
@@ -40,6 +40,7 @@ import {
   AuthCodeRedirectMismatchError,
   AuthCodeUsedError,
   authCodeGeneration,
+  codeStillOut,
   issueAuthCode,
   redeemAuthCode,
 } from "./auth-codes.ts";
@@ -1829,7 +1830,7 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
 
   return htmlResponse(
     renderConsent({
-      pageId: randomBytes(16).toString("base64url"),
+      pageId: pageIdOf(session.id, parsed),
       ...consentProps(
         client,
         parsed,
@@ -1888,20 +1889,33 @@ function appTypesProblem(client: OAuthClient, raw: string, scopes: readonly stri
   return isParachutesOwn(client, deps) ? "types: Parachute's own apps aren't held to types" : check(raw, scopes);
 }
 
-/** One making of a vault at a time per name, in this process: a second Allow waits and finds the first one's vault. */
-const makingVault = new Map<string, Promise<unknown>>();
-/** A vault an Allow just made is still that Allow's when the same page is pressed again. Later, its name is taken. */
+/** An Allow that made its vault and then failed may be pressed again on the same page for this long. */
 const SAME_ALLOW_MS = 15 * 60_000;
+const newVaultAllows = new Map<string, Promise<unknown>>();
+
+/** One Allow for a new vault at a time per name, in this process: a second press waits and finds the first one's answer. */
+async function inTurn<T>(name: string, run: () => Promise<T>): Promise<T> {
+  const mine = (newVaultAllows.get(name) ?? Promise.resolve()).then(run);
+  const settled = mine.catch(() => undefined);
+  newVaultAllows.set(name, settled);
+  try {
+    return await mine;
+  } finally {
+    if (newVaultAllows.get(name) === settled) newVaultAllows.delete(name);
+  }
+}
 
 /**
- * Make the vault the person named for this app. Null when it is there for this very `press` (`pressOf`): made now, or
- * by an earlier press of the same page. Any other vault of that name, this app's own too, is not a new one.
+ * Make the vault the person named for this app. Null when it is there for this very `press` (`pressOf`) and nothing was
+ * given yet: made now, or by an earlier press of the same page that failed. Once given, a second press gets the code
+ * the first was answered with, never another: used, gone or taken back, the page is spent. Any other vault of that
+ * name, this app's own too, is not a new one.
  */
-async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string, press: string | null): Promise<CardError | null> {
+async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string, press: string | null): Promise<CardError | { code: string } | null> {
   const create = deps.createVault;
   if (!create) return "vault_failed";
   if (!validateVaultName(name).ok) return "vault_name";
-  const making = (makingVault.get(name) ?? Promise.resolve()).then(async (): Promise<CardError | null> => {
+  try {
     const made = await create(name, userId);
     if (!made.ok) {
       console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} was not made: ${made.status} ${made.message}`);
@@ -1912,17 +1926,14 @@ async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId:
       return null;
     }
     const mine = vaultsMadeFor(db, userId, clientId).find((v) => v.name === name);
-    return press !== null && mine?.press === press && Date.now() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
-  });
-  const settled = making.catch(() => undefined);
-  makingVault.set(name, settled);
-  try {
-    return await making;
+    if (!mine || press === null || mine.press !== press) return "vault_taken";
+    const now = deps.now?.() ?? new Date();
+    if (mine.given === null) return now.getTime() - Date.parse(mine.at) < SAME_ALLOW_MS ? null : "vault_taken";
+    const code = codeStillOut(db, { userId, clientId, at: mine.given, now });
+    return code ? { code } : "vault_taken";
   } catch (err) {
     console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} was not made: ${err instanceof Error ? err.message : String(err)}`);
     return "vault_failed";
-  } finally {
-    if (makingVault.get(name) === settled) makingVault.delete(name);
   }
 }
 
@@ -2434,6 +2445,8 @@ function issueAuthCodeRedirect(
    * (the skip gates read the grant). Absent on every silent path, which never drops anything.
    */
   consentedAsk?: readonly string[],
+  /** The press that made the vault, for an Allow of a new one (`pressOf`). */
+  press?: string | null,
 ): Response {
   // Anti-privesc cap at the single choke-point. Runs AFTER any narrowing the
   // callers did (unnamed `vault:admin` → `vault:<picked>:admin`), so it sees
@@ -2506,11 +2519,16 @@ function issueAuthCodeRedirect(
       scopes: dedupedScopes,
       codeChallenge: params.codeChallenge,
       codeChallengeMethod: params.codeChallengeMethod,
+      press,
       now: deps.now,
     });
   })();
+  return codeRedirect(params, code.code);
+}
+
+function codeRedirect(params: AuthorizeFormParams, code: string): Response {
   const u = new URL(params.redirectUri);
-  u.searchParams.set("code", code.code);
+  u.searchParams.set("code", code);
   if (params.state) u.searchParams.set("state", params.state);
   return redirectResponse(u.toString());
 }
@@ -2523,9 +2541,9 @@ function issueAuthCodeRedirect(
 async function allowHeldToTypes(
   db: Database,
   deps: OAuthDeps,
-  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[] },
+  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[]; newVault?: { press: string | null } },
 ): Promise<Response | { error: CardError }> {
-  const { params, client, userId, types } = ask;
+  const { params, client, userId, types, newVault } = ask;
   const cap = () => [...new Set(capScopesToUserAuthority(db, userId, ask.scopes, { userIsAdmin: isHubAdmin(db, userId) }))];
   const scopes = cap();
   const vault = scopes[0]?.split(":")[1];
@@ -2538,6 +2556,8 @@ async function allowHeldToTypes(
   try {
     [ended, code] = db.transaction((): [AppGrant[], string] => {
       if (getClient(db, client.clientId)?.status !== "approved" || cap().join(" ") !== scopes.join(" ")) throw new GrantChangedError();
+      // a new vault given on another page while this was filed isn't this Allow's any more
+      if (newVault && !vaultsMadeFor(db, userId, client.clientId).some((v) => v.name === vault && v.given === null && v.press === newVault.press)) throw new GrantChangedError();
       const was = narrowApp(db, { userId, clientId: client.clientId, vault, scopes, types }, deps.now?.() ?? new Date());
       const issued = issueAuthCode(db, {
         clientId: client.clientId,
@@ -2547,6 +2567,7 @@ async function allowHeldToTypes(
         codeChallenge: params.codeChallenge,
         codeChallengeMethod: params.codeChallengeMethod,
         narrowed: { permissions: JSON.stringify({ grant: filed.id }), types },
+        press: newVault?.press,
         now: deps.now,
       });
       return [was, issued.code];
@@ -2557,10 +2578,7 @@ async function allowHeldToTypes(
     throw err;
   }
   await endAppGrants(db, deps, ended);
-  const u = new URL(params.redirectUri);
-  u.searchParams.set("code", code);
-  if (params.state) u.searchParams.set("state", params.state);
-  return redirectResponse(u.toString());
+  return codeRedirect(params, code);
 }
 
 /**
@@ -2594,7 +2612,10 @@ export async function handleAuthorizePost(
   const csrfToken = typeof formCsrf === "string" ? formCsrf : "";
   const action = String(form.get("__action") ?? "");
   if (action === "login") return await handleLoginSubmit(db, req, form, deps, csrfToken);
-  if (action === "consent") return await handleConsentSubmit(db, req, form, deps, csrfToken);
+  if (action === "consent") {
+    const submit = () => handleConsentSubmit(db, req, form, deps, csrfToken);
+    return form.get("vault_pick") === VAULT_PICK_NEW ? await inTurn(newVaultName(form), submit) : await submit();
+  }
   return htmlError("Invalid form submission", "Unknown form action.", 400);
 }
 
@@ -2802,14 +2823,20 @@ async function handleConsentSubmit(
   }
   /** The vault this Allow, asked for a new one, goes on with: made now, or by an earlier press of the same page. */
   let madeNow: string | undefined;
+  const press = pressOf(form, session.id);
   /** `name` when it is a vault made for this app that no app was ever given: left behind by an Allow that failed. */
   const leftBehind = (name: string | undefined): string | undefined =>
     name &&
     listVaultNames((deps.loadServicesManifest ?? readServicesManifest)()).includes(name) &&
-    vaultsMadeFor(db, session.userId, client.clientId).some((v) => v.name === name && !v.given)
+    vaultsMadeFor(db, session.userId, client.clientId).some((v) => v.name === name && v.given === null)
       ? name
       : undefined;
-  const noLongerApproved = (made?: string): Response | null => {
+  const pickedVaultLeft = () => {
+    const pick = String(form.get("vault_pick") ?? "");
+    return leftBehind(pick === VAULT_PICK_NEW ? madeNow : pick);
+  };
+  const noLongerApproved = (): Response | null => {
+    const made = pickedVaultLeft();
     const now = getClient(db, client.clientId);
     return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps, made) : now.status !== "approved" ? notApproved(made) : null;
   };
@@ -2821,9 +2848,9 @@ async function handleConsentSubmit(
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
   const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
     const pick = String(form.get("vault_pick") ?? "");
-    const made = leftBehind(pick === VAULT_PICK_NEW ? madeNow : pick);
+    const made = pickedVaultLeft();
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
-    const gone = noLongerApproved(made);
+    const gone = noLongerApproved();
     if (gone) return gone;
     if (typeof error !== "string") {
       const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" ") };
@@ -3017,12 +3044,13 @@ async function handleConsentSubmit(
       // A vault of the app's own (BYOP §3.6), for the hub's owner. Made before anything is granted: if it can't be, the
       // page comes back and nothing is.
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
-      const name = String(form.get("new_vault") ?? "").trim();
-      const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, pressOf(form));
-      if (problem) return cardAgain(problem);
+      const name = newVaultName(form);
+      const made = await makeVaultFor(db, deps, name, session.userId, client.clientId, press);
+      if (typeof made === "string") return cardAgain(made);
+      if (made) return codeRedirect(params, made.code);
       madeNow = name;
       // making it took a while: the app may have been unapproved meanwhile
-      const gone = noLongerApproved(leftBehind(name));
+      const gone = noLongerApproved();
       if (gone) return gone;
       scopes = narrowVaultScopes(scopes, name);
     } else if (pickedVault === VAULT_PICK_ACCOUNT) {
@@ -3224,10 +3252,10 @@ async function handleConsentSubmit(
     return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) ?? [] });
   }
   if (types) {
-    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types });
+    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types, ...(madeNow ? { newVault: { press } } : {}) });
     return "error" in allowed ? cardAgain(allowed.error) : allowed;
   }
-  return issueAuthCodeRedirect(db, params, scopes, session.userId, deps, askedHere);
+  return issueAuthCodeRedirect(db, params, scopes, session.userId, deps, askedHere, madeNow ? press : undefined);
 }
 
 /**
@@ -3442,13 +3470,26 @@ function paramsFromForm(form: Awaited<ReturnType<Request["formData"]>>): Authori
   };
 }
 
+const newVaultName = (form: Awaited<ReturnType<Request["formData"]>>): string => String(form.get("new_vault") ?? "").trim();
+
 /**
- * One press of Allow, as one value: the id the hub gave the page when it drew it, with all the page sent. The same page
- * pressed twice gives the same; a page drawn again for the very same address, or with another choice on it, does not.
- * The app writes the address, so nothing in it can tell the two apart. Null for a form with no page id.
+ * The id the hub gives a consent page as it draws it: new each time, and signed for this session (whose id only the
+ * browser and the hub know) and this ask, so an id from anywhere else is none.
  */
-function pressOf(form: Awaited<ReturnType<Request["formData"]>>): string | null {
-  if (!form.get("page_id")) return null;
+function pageIdOf(sessionId: string, params: AuthorizeFormParams, nonce = randomBytes(16).toString("base64url")): string {
+  // whether "Only some types" is ticked is the person's, not the ask's
+  const ask = JSON.stringify([nonce, authorizeParamsToQuery({ ...params, onlyTypes: false })]);
+  return `${nonce}.${createHmac("sha256", sessionId).update(ask).digest("base64url")}`;
+}
+
+/**
+ * One press of Allow, as one value: the page's id (`pageIdOf`), with all the page sent. The same page pressed twice
+ * gives the same; a page drawn again for the very same address, or with another choice on it, does not. The app writes
+ * the address, so nothing in it can tell the two apart. Null for a form whose page id isn't the hub's.
+ */
+function pressOf(form: Awaited<ReturnType<Request["formData"]>>, sessionId: string): string | null {
+  const id = String(form.get("page_id") ?? "");
+  if (id !== pageIdOf(sessionId, paramsFromForm(form), id.split(".")[0])) return null;
   return createHash("sha256").update(JSON.stringify([...form].map(([k, v]) => [k, String(v)]))).digest("hex");
 }
 
