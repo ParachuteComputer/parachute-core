@@ -741,7 +741,7 @@ function renderVaultLevels(levels: ReadonlyArray<{ vault: string; max: "read" | 
 
 /**
  * What an app that asked for types reaches: each type ticked, for the person to untick (never to add), at the one level
- * the permissions above give; and where they are: the folders it asked for, ticked the same way, or anywhere. Posts
+ * the permissions above give; and where they are: the folders it asked for, ticked the same way (a single one is only said: it goes with Approve), or anywhere. Posts
  * `granted_type` and `granted_path`.
  */
 function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewProps["types"]>, ticked: { types: readonly string[]; paths: readonly string[] } = { types: names, paths: paths ?? [] }): string {
@@ -772,9 +772,10 @@ function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewPro
           <p class="picker-help">Only records of these types and the types under them${pickIn ? ", anywhere in this vault" : ""}.</p>
           <div class="vault-options">${rows}
           </div>
-          ${paths ? `<p class="picker-help reaches-folders">Only in ${paths.length === 1 ? "this folder" : "these folders"} and the folders inside.</p>
+          ${!paths ? "" : paths.length === 1 ? `<p class="picker-help reaches-folders">Only in this folder and the folders inside.</p>
+          <input type="hidden" name="granted_path" value="${escapeHtml(paths[0]!)}" />` : `<p class="picker-help reaches-folders">Only in these folders and the folders inside.</p>
           <div class="vault-options">${folders}
-          </div>` : ""}
+          </div>`}
           ${pickIn?.unnamable ? `<p class="picker-help">${pickIn.unnamable === 1 ? "1 more type can't" : `${pickIn.unnamable} more types can't`} be picked: an app can be held only to names in plain letters, with no space.</p>` : ""}
           <p class="picker-help reaches-until">Until ${day}.</p>
         </section>`;
@@ -2097,6 +2098,7 @@ const STYLES = `
   .vault-options:not(:has(input[value="${VAULT_PICK_NEW}"]:checked)) .new-vault-name { display: none; }
   .pick-types-note { margin: 0 0 1rem; font-weight: 600; }
   .reaches-until { margin: 0.6rem 0 0; }
+  .reaches-folders { margin-top: 0.6rem; }
   .vault-picker-empty .picker-help { color: ${PALETTE.danger}; }
   .vault-picker-empty .picker-help code { color: ${PALETTE.fg}; }
   .vault-picker-locked .picker-help { color: ${PALETTE.fgMuted}; }

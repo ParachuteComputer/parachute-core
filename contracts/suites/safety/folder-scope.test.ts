@@ -121,10 +121,26 @@ describe("a key held to tasks in one folder reads", () => {
     expect(idsOf(await ai.get(`/notes?limit=100&near[note_id]=${at.inside}&near[depth]=2`)).filter((id) => id !== at.inside)).toEqual([]);
   });
 
+  test("the list of links to nothing doesn't say which of them are to a hidden record", async () => {
+    const both = await make(`${FOLDER}links`, [TASK], `[[${R} Work/plan]] and [[${R} Work/nowhere]]`);
+    try {
+      const r = await ai.get("/unresolved-wikilinks");
+      expect(r.status).toBe(200);
+      const rows = r.body.unresolved.filter((u: any) => u.source_id === both).map((u: any) => JSON.stringify(u));
+      expect(rows.length).toBe(2);
+      expect(rows[0].replace("nowhere", "plan")).toBe(rows[1]);
+    } finally {
+      await op.del(`/notes/${both}`);
+    }
+  });
+
   test("counts, types and the vault's own figures count only what it can read", async () => {
     const stats = await ai.get("/vault?include_stats=true");
     expect(stats.status).toBe(200);
     expect(stats.body.stats.totalNotes).toBe(3);
+    expect(stats.body.map.total_notes).toBe(3);
+    expect(stats.body.map.tags.map((t: any) => [t.name, t.count])).toEqual([[TASK, 3]]);
+    expect(stats.body.map.unfiled_notes).toBe(0);
     const text = JSON.stringify(stats.body);
     for (const [what, id] of hidden) expect(text, what).not.toContain(id);
     expect(text).not.toContain(" Work");
@@ -137,8 +153,10 @@ describe("a key held to tasks in one folder reads", () => {
     const strict = await ai.post(`/types/${enc(TASK)}/conformance`, { fields: { note: { type: "string", required: true } } });
     expect([strict.status, strict.body.total_notes]).toEqual([200, 3]);
     for (const [what, id] of hidden) expect(JSON.stringify(strict.body), what).not.toContain(id);
-    const rolled = await ai.get(`/notes?aggregate=${enc(JSON.stringify({ group_by: "tag", op: "count" }))}`);
-    if (rolled.status === 200) expect(JSON.stringify(rolled.body)).not.toMatch(/"(count|value)":(4|5|6|7|8)\b/);
+    const rolled = await ai.get(`/notes?tag=${enc(TASK)}&aggregate[group_by]=tag&aggregate[op]=count`);
+    expect(rolled.status).toBe(200);
+    expect(JSON.stringify(rolled.body)).toContain(":3");
+    expect(JSON.stringify(rolled.body)).not.toMatch(/:(4|5|6|7|8)\b/);
   });
 
   test("the same over MCP", async () => {
@@ -158,6 +176,9 @@ describe("a key held to tasks in one folder reads", () => {
       const info = await say("vault-info", { include_stats: true });
       expect(info).toContain('"totalNotes":3');
       expect(info).not.toContain(" Work");
+      expect(info).toContain('"total_notes":3');
+      // and it is told where it may write, before a refusal says so
+      expect(c.client.getInstructions()).toContain(`\`${FOLDER}\``);
     } finally {
       await c.client.close();
     }

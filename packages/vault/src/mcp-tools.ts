@@ -114,6 +114,7 @@ export async function getServerInstruction(
           reach: connectionReach(
             hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read",
             auth.scoped_tags,
+            auth.scoped_paths ?? null,
           ),
         }
       : {}),

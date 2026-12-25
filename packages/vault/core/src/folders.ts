@@ -38,8 +38,11 @@ export function inFolders(path: string | null | undefined, folders: readonly str
   return folders.some((f) => p.startsWith(asciiLower(f)));
 }
 
-/** `inFolders` as SQL over a path column, with one parameter: `foldersParam`. */
-export const inFoldersSql = (pathColumn: string): string => `EXISTS (SELECT 1 FROM json_each(?) AS f WHERE instr(lower(${pathColumn}), lower(f.value)) = 1)`;
+/**
+ * `inFolders` as SQL over a path column, with one parameter: `foldersParam`. The column is named with its table
+ * (`n.path`): json_each has a `path` of its own, and a bare `path` in here would be that one, which matches nothing.
+ */
+export const inFoldersSql = (pathColumn: `${string}.path`): string => `EXISTS (SELECT 1 FROM json_each(?) AS f WHERE instr(lower(${pathColumn}), lower(f.value)) = 1)`;
 export const foldersParam = (folders: readonly string[]): string => JSON.stringify(folders);
 
 /**

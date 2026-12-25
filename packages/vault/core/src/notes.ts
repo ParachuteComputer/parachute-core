@@ -4583,7 +4583,7 @@ function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; f
   const where = [
     ...(opts.tagFilter ? [`id IN (${named(opts.tagFilter)})`] : []),
     ...(excluded.length > 0 ? [`id NOT IN (${named(excluded)})`] : []),
-    ...(opts.folders ? [inFoldersSql("path")] : []),
+    ...(opts.folders ? [inFoldersSql("notes.path")] : []),
     ...(opts.withoutHidden ? [`id NOT IN (SELECT note_id FROM record_types WHERE type_name IN (${PERSON_HIDDEN_TYPES_SQL}))`] : []),
   ];
   return {

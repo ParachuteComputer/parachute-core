@@ -209,6 +209,7 @@ export function handleUnresolvedWikilinks(
     return note !== null && noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   };
   const filtered = result.unresolved.filter(inScope);
+  const sortKey = (r: { source_id: string; relationship: string; target_path: string }) => `${r.source_id}\u0000${r.relationship}\u0000${r.target_path}`;
 
   // vault#239: a reference whose only candidates are OUT OF SCOPE is broken
   // in this reader's sub-vault, but its row stays `ambiguous`
@@ -231,7 +232,11 @@ export function handleUnresolvedWikilinks(
     return true;
   });
 
-  const merged = [...filtered, ...collapsed].slice(0, limit);
+  // One shape and one order for both, so neither the place nor the keys of a row say its target is there but hidden.
+  const merged = [...filtered, ...collapsed]
+    .map(({ source_id, source_path, target_path, relationship, ...rest }) => ({ source_id, source_path, target_path, relationship, ...rest }))
+    .sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : 1))
+    .slice(0, limit);
   return Response.json({ unresolved: merged, count: merged.length });
 }
 

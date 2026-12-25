@@ -12,7 +12,7 @@ the wire-level detail.
   key then reaches only records of those types in those folders, over HTTP, MCP and live updates. It can't create or
   move a record outside them. A record it makes with no path goes in the first folder.
 - **An app can ask for folders** with `paths` beside `types` when it signs someone in. The consent page shows each
-  folder, and you may untick some.
+  folder; if there are several, you may untick some.
 - `GET /api/vault` tells a key or app its folders in `grant.paths`; `parachute keys list` shows a key's types and folders.
 - **Fixed: a key held to types or tags could count records it can't see** with `POST /api/types/<name>/conformance`,
   and got samples of them. It now covers only what the key can see.

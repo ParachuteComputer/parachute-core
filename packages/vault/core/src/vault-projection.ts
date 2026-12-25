@@ -387,9 +387,10 @@ export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; rea
 /**
  * What a connection can read, said plainly at connect (0.9.1, SPEC §3.4): the whole vault at its level, or only the
  * records under a tag scope. Never less than the key can do: a write or admin key reads everything too. `level` is
- * the highest verb the key holds on this vault; `tags` is its tag scope (null or empty: none).
+ * the highest verb the key holds on this vault; `tags` is its tag scope (null or empty: none), `folders` those a grant
+ * holds it to beside them (null: anywhere).
  */
-export function connectionReach(level: "read" | "write" | "admin", tags: readonly string[] | null | undefined): string {
+export function connectionReach(level: "read" | "write" | "admin", tags: readonly string[] | null | undefined, folders: readonly string[] | null = null): string {
   const can =
     level === "admin"
       ? { whole: ", create, change and delete its records, and manage its types, settings and keys.", scoped: " It can also create, change and delete records and manage the vault's types, settings and keys." }
@@ -397,9 +398,12 @@ export function connectionReach(level: "read" | "write" | "admin", tags: readonl
         ? { whole: ", and create, change and delete its records.", scoped: " It can also create, change and delete records." }
         : { whole: ". It can't change anything.", scoped: " It can't change anything." };
   if (!tags || tags.length === 0) return `This connection can read the whole vault${can.whole}`;
-  const named = tags.map((t) => `\`${t}\``);
-  const list = named.length === 1 ? named[0] : `${named.slice(0, -1).join(", ")} or ${named[named.length - 1]}`;
-  return `This connection can read only the records tagged ${list} (subtags included); other records are hidden from it.${can.scoped}`;
+  const anyOf = (names: readonly string[]) => {
+    const named = names.map((t) => `\`${t}\``);
+    return named.length === 1 ? named[0] : `${named.slice(0, -1).join(", ")} or ${named[named.length - 1]}`;
+  };
+  const where = folders ? ` in ${anyOf(folders)}` : "";
+  return `This connection can read only the records tagged ${anyOf(tags)} (subtags included)${where}; other records are hidden from it.${can.scoped}${folders && level !== "read" ? ` Paths must start with ${anyOf(folders)}.` : ""}`;
 }
 
 /**

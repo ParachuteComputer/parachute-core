@@ -9,13 +9,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Added (folders on door grants)
 - A door grant (`PUT /api/grants/<id>`) takes `paths`, a list of folders. It narrows every read, search, link, count,
   file, live update and write to records of the grant's types in those folders; `403 not_granted` for a create or move
-  outside them (docs/HTTP_API.md, "A key held to some types"). `GET /api/vault` answers `grant.paths`.
+  outside them (docs/HTTP_API.md, "A key held to some types"). `GET /api/vault` answers `grant.paths`; the connect-time
+  brief and `GET /api` name the folders.
 - `permissions.needs` on a token: what its grant uses (`["paths"]`). A token whose `needs` isn't exactly that is refused, `401`.
 - For other hosts: `RestAuth.scopedPaths` and the MCP scope context's `scopedPaths` carry the folders; pass them wherever
   `scoped_tags` is passed.
 
 ### Fixed
 - `POST /api/types/<name>/conformance` counted and sampled records outside the caller's tags or types.
+- `GET /api/unresolved-wikilinks` gave a narrowed key a row of another shape, after the rest, where the link's target was there but hidden.
 
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,
