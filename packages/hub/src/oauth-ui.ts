@@ -681,7 +681,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below: Approve here to try again with it.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
-          ${someTicked && !vaultLevels && (!types?.pickIn || cardError) && cardError !== "types_none" && cardError !== "paths_none" ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
+          ${someTicked && !vaultLevels && !types?.pickIn && !cardError ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
           <ul class="scope-list">${scopeRows}</ul>
           ${readsVault ? `<p class="scope-vendor-note">What this app reads from your vault goes to the company that runs it.</p>` : ""}
         </section>
@@ -1394,7 +1394,7 @@ function reachLine(displayScope: string): string {
 function scopeWords(explanation: ScopeExplanation, types?: ConsentViewProps["types"], all = false): string {
   if (!types) return escapeHtml(explanation.label);
   const named = all || (!types.pickIn && types.names.length === 1) ? types.names.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : null;
-  const where = all && types.paths ? ` in ${types.paths.map(folderName).join(", ")}` : "";
+  const where = all && types.paths && !types.pickIn ? ` in ${types.paths.map(folderName).join(", ")} and the folders inside` : "";
   return `${explanation.level === "write" ? "Read, create, change and delete" : "Read"} ${named !== null ? `your ${named} records${where}.` : "records of the types below."}`;
 }
 

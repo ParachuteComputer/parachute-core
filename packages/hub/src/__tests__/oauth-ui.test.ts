@@ -158,10 +158,10 @@ describe("renderConsent", () => {
       expect(words(html)).not.toContain("whole vault");
       expect(words(html)).toContain("Read, create, change and delete your task records. Unavailable You can only read.");
       const none = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:write"], ungrantableScopes: { "vault:work:write": "You can only read." }, types: { names: ["task", "note"], paths: ["Todo/"], until: new Date() } });
-      expect(words(none)).toContain("delete your task , note records in Todo/ ."); // the page lists no types then
+      expect(words(none)).toContain("delete your task , note records in Todo/ and the folders inside."); // the page lists no types then
       const back = (scopes: string[]) => words(renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:work:admin"], cardError: "grant_failed", ticked: { scopes, extras: [], types: [], paths: [] } }));
-      expect(back(["vault:work:admin"])).toContain("Untick anything");
-      expect(back([])).not.toContain("Untick anything");
+      // a page that came back says what to do in its own words, which may be to tick
+      expect(back(["vault:work:admin"])).not.toContain("Untick anything");
     });
 
     test("the folder is named beside its limit, on the page an app asks with and the one a person picks on", () => {
