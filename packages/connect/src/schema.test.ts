@@ -37,6 +37,10 @@ function vault(o: { types?: Record<string, VaultType>; records?: Rec[]; reach?: 
       if (method === "PUT") {
         if (Array.isArray(reach.types) || reach.owner === false) return { status: 403, body: { error: "Forbidden", message: "needs admin" } };
         if (t && url.searchParams.get("if_exists") === "error") return { status: 409, body: { error_type: "type_exists", message: "there already" } };
+        if (url.searchParams.get("if_field_exists") === "error") {
+          if (!t) return { status: 404, body: { error_type: "tag_not_found" } };
+          if (Object.keys(body.fields).some((k) => Object.hasOwn(inEffect(type), k))) return { status: 409, body: { error_type: "field_exists", message: "there already" } };
+        }
         const violations = Object.entries(types).flatMap(([other, x]) => (other === type || x.origin === "builtin" ? [] : Object.entries(body.fields ?? {}).flatMap(([k, f]: [string, any]) => (Object.hasOwn(x.fields ?? {}, k) && (x.fields![k].type !== f.type || x.fields![k].indexed) ? [{ message: `${k}: ${other}` }] : []))));
         if (violations.length) return { status: 422, body: { error_type: "tag_field_conflict", violations } };
         types[type] = { ...t, ...(body.parent_names && { parent_names: body.parent_names }), ...(body.description !== undefined && { description: body.description }), fields: { ...t?.fields, ...body.fields } };
@@ -610,7 +614,7 @@ describe("a missing type with a suggested parent", () => {
     const both: Declaration = { uses: [use({ nick: text }), use({ nick: text, vat: text }, { type: "contact", suggested_parent: "person" })], types: [] };
     const v = vault(person({}));
     const p = plan(await inspect(v.session, both), both, { describeFields: true });
-    v.hooks.before = (m, path) => (m === "PUT" && path === "/api/types/person" ? { status: 503, body: {} } : undefined);
+    v.hooks.before = (m, path) => (m === "PUT" && path.startsWith("/api/types/person?") ? { status: 503, body: {} } : undefined);
     expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ step: { type: "person" }, why: "offline" }, { step: { type: "contact" }, why: "changed" }] });
     expect(v.types.contact).toBeUndefined();
   });
@@ -789,7 +793,7 @@ describe("apply", () => {
   test("sends only the missing fields, and leaves the rest and the description out", async () => {
     const v = vault(person({ email: { type: "string", description: "theirs" }, odd: { type: "json" } }, { description: "Mine" }));
     expect(await apply(v.session, await planned(v))).toMatchObject({ done: [{ kind: "add-fields" }], refused: [] });
-    expect(v.writes()).toEqual([{ method: "PUT", path: "/api/types/person", body: { fields: { phones: texts } } }]);
+    expect(v.writes()).toEqual([{ method: "PUT", path: "/api/types/person?if_field_exists=error", body: { fields: { phones: texts } } }]);
     expect(v.types.person).toEqual({ description: "Mine", fields: { email: { type: "string", description: "theirs" }, odd: { type: "json" }, phones: texts } });
   });
 
@@ -883,6 +887,38 @@ describe("apply", () => {
       w.hooks.before = (m) => (m === "GET" && w.writes().length ? stop() : undefined);
       expect((await apply(w.session, p)).refused).toMatchObject([{ step: p.steps[0]!, why, message }, { step: p.steps[1]!, why, message }]);
     }
+  });
+
+  test("another client describes the field, or takes the type away, between the last look and the write: theirs stands, and the step is refused as changed", async () => {
+    const theirs: [string, (types: Record<string, VaultType>) => void][] = [
+      ["a default", (t) => (t.person!.fields!.email = { ...text, default: "x" })],
+      ["unique", (t) => (t.person!.fields!.email = { ...text, unique: true })],
+      ["on its parent", (t) => Object.assign(t.person!, { inherited: { email: { ...text, unique: true } } })],
+      ["the type is gone", (t) => delete t.person],
+    ];
+    for (const [what, change] of theirs) {
+      const v = vault(person({}));
+      const p = await planned(v);
+      let left: unknown;
+      v.hooks.before = (m) => {
+        if (m !== "PUT") return;
+        change(v.types);
+        left = structuredClone(v.types.person);
+      };
+      expect([what, await apply(v.session, p)]).toMatchObject([what, { done: [], refused: [{ why: "changed" }] }]);
+      expect([what, v.types.person]).toEqual([what, left as any]);
+    }
+  });
+
+  test("a field the type has already isn't sent again: its description stays, and with nothing else to add nothing is sent", async () => {
+    const v = vault(person({ email: { ...text, description: "mine" } }));
+    const { seen } = plan(await inspect(v.session, uses({})), uses({}));
+    const step = (fields: Record<string, FieldSpec>) => ({ steps: [{ kind: "add-fields" as const, type: "person", fields }], seen });
+    expect(await apply(v.session, step({ email: text }))).toMatchObject({ done: [{ type: "person" }], refused: [] });
+    expect(v.writes()).toEqual([]);
+    expect(await apply(v.session, step({ email: text, nick: text }))).toMatchObject({ done: [{ type: "person" }], refused: [] });
+    expect(v.writes().map((w) => w.body)).toEqual([{ fields: { nick: text } }]);
+    expect(v.types.person!.fields).toEqual({ email: { ...text, description: "mine" }, nick: text });
   });
 
   test("two steps for one type: the second isn't refused for what the first added", async () => {

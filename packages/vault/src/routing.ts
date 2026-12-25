@@ -74,6 +74,8 @@ import {
   extractApiKey,
   type AuthResult,
 } from "./auth.ts";
+import { writeKeyNeedsAdmin } from "../core/src/type-write.ts";
+import { parseJsonBody } from "../core/src/rest/json.ts";
 import { hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, scopeForMethod, verbForMethod } from "./scopes.ts";
 import { getSharedEmbeddingProvider, getVaultStore } from "./vault-store.ts";
 import { resolveEmbeddingCapability } from "./embedding/capability.ts";
@@ -348,6 +350,21 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
       ...(skillsWithheld ? { "X-Parachute-Skills-Withheld": "true" } : {}),
     },
   });
+}
+
+/** Would a write key be refused this change to the vault's types as well (`/tags…` is the twin of `/types…`)? Reads the
+ *  body, so only for a request that is refused anyway. */
+async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"]): Promise<boolean> {
+  const [, , segment, sub] = subpath.split("/");
+  let name: string;
+  try {
+    name = decodeURIComponent(segment!);
+  } catch {
+    return false; // a key with the right scope hears what is wrong with the path
+  }
+  const parsed = req.method === "DELETE" ? null : await parseJsonBody(req);
+  const action = req.method === "DELETE" ? "delete" : req.method === "PUT" ? "update" : sub ? (sub as "rename" | "migrate" | "promote") : "merge";
+  return writeKeyNeedsAdmin(db, action, name, parsed?.ok ? parsed.body : {});
 }
 
 /**
@@ -1466,9 +1483,11 @@ export async function route(
   if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
     // T-797 H4: a key without write asking to change a type on the record door is a write short, not an admin short:
     // an owner's write key may define a type and add fields there (typeWriteOnly above). `/api/tags/*` stays admin.
+    // Not where a write key would be refused as well (a type named by a domain): then the scope to ask for is admin.
     // Only for the owner's unscoped key: a member's or a tag-scoped write key may change no type (type-write.ts).
     const typeWriteShort = !!recordsDoor && isTagSchemaMutation && !hasScopeForVault(auth.scopes, vaultName, "write") &&
-      auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
+      auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
+      !(await typeChangeNeedsAdmin(req, apiSubpath, store.db));
     const requiredApiScope = isReadOnlyPost
       ? SCOPE_READ
       : typeWriteShort

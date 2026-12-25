@@ -17,10 +17,18 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   with a parent outside its reach.
 - An applet's `opens` takes a type named by a domain, up to 128 characters. The Parachute app's own check must take it too.
 
+### Fixed
+- `POST /api/types/:name/conformance` counts and samples only the records a tag-scoped key (or one with a skills pin) can
+  see. It counted every record of the type and its subtypes, and showed their ids and paths.
+- A read key refused a change to a type is told `required_scope: vault:admin` where a write key would be refused too (a
+  type named by a domain, a type with records to delete), not `vault:write`.
+
 ### Added
 - `PUT /api/types/:name?if_exists=error` makes a type or answers `409 type_exists`, writing nothing, when the name is a type or
   a plain tag; checked in the write's transaction. Without it (or with `update`) a `PUT` changes the type that is there,
   as before.
+- `PUT /api/types/:name?if_field_exists=error` adds fields or answers `409 field_exists`, writing nothing, when the type has
+  one of them, of its own or from a parent; `404 tag_not_found` when the type is gone.
 - `doctor`: `dotted_type_name` (`warning`), one for each type with a dot in its first part.
 
 ### Changed (hidden types; no schema change)

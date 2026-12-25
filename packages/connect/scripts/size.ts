@@ -13,7 +13,7 @@ const rows: { what: string; min: number; gz: number; budget?: { min: number; gz:
   { what: ". (connect)", ...core, budget: { min: 30_400, gz: 10_875 } },
   { what: ". (connect, showDoorSheet)", ...(await measure(app(`export { connect, showDoorSheet } from "@/index.ts";\n`))) },
   { what: ". (everything: dist/index.js)", ...(await measure(entry("index"))) },
-  { what: "+ ./schema", ...(await plus(`export * from "@/schema.ts";\n`)), budget: { min: 9_900, gz: 4_050 } },
+  { what: "+ ./schema", ...(await plus(`export * from "@/schema.ts";\n`)), budget: { min: 10_100, gz: 4_120 } },
 ];
 
 const n = (x: number) => x.toLocaleString("en-US");

@@ -69,6 +69,7 @@ import {
   normalizeDateFields,
   type ResolvedSchemas,
   type ValidationStatus,
+  assertFieldsNew,
 } from "./schema-defaults.js";
 import {
   countConformanceViolations,
@@ -2690,8 +2691,9 @@ export class BunSqliteStore implements Store {
       max_versions?: number | null;
       kind?: "type" | "tag";
     },
-    /** `onlyNew`: write only if the name is free, else throw `TypeExistsError`. Checked in the write's transaction. */
-    opts?: { onlyNew?: boolean },
+    /** `onlyNew`: write only if the name is free. `newFields`: only if the type is there and has none of these, of its own
+     *  or from a parent. Else throw `TypeConditionError`. Checked in the write's transaction. */
+    opts?: { onlyNew?: boolean; newFields?: readonly string[] },
   ) {
     // Canonical-bare-tag guard (vault#XXX) for the SCHEMA path. Strip leading
     // `#` from the tag NAME being upserted and from every `parent_names` entry,
@@ -2799,6 +2801,7 @@ export class BunSqliteStore implements Store {
     try {
       result = this.transaction(() => {
         if (opts?.onlyNew) tagSchemaOps.assertNameFree(this.db, tag);
+        if (opts?.newFields) assertFieldsNew(this.db, tag, opts.newFields);
         const record = tagSchemaOps.upsertTagRecord(this.db, tag, patch);
 
         if (patch.fields !== undefined && !isBuiltinType(tag)) {
@@ -2883,7 +2886,7 @@ export class BunSqliteStore implements Store {
   async countTagConformance(
     tag: string,
     proposedFields: Record<string, tagSchemaOps.TagFieldSchema>,
-    opts?: { sampleLimit?: number },
+    opts?: { sampleLimit?: number; visible?: (note: Note) => boolean },
   ): Promise<ConformanceReport> {
     return countConformanceViolations(this.db, tag, proposedFields, opts);
   }

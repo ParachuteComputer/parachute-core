@@ -711,6 +711,22 @@ export function writeMergeProblem(
 }
 
 /**
+ * Would a write key be refused this change too, for want of admin? For a door that must name the scope a key without
+ * write lacks. Judged as for a key that made nothing here. `body` is the request's, as sent.
+ */
+export function writeKeyNeedsAdmin(db: Database, action: "update" | "delete" | "rename" | "migrate" | "promote" | "merge", name: string, body: Record<string, unknown>): boolean {
+  const problem = {
+    update: () => writeTypeProblem(db, name, body, null, false),
+    delete: () => writeDeleteProblem(db, name, null, false),
+    rename: () => writeRenameProblem(db, name, body.new_name, null, false),
+    migrate: () => writeMigrateProblem(db, name, body, null, false),
+    promote: () => writePromoteProblem(name, false),
+    merge: () => writeMergeProblem(db, body.sources, body.target, null, false),
+  }[action]();
+  return problem?.needsAdmin === true;
+}
+
+/**
  * Why a write-only caller may not delete `rawTag`, or null when it may (T-581).
  * Owner write may delete only an empty unused type/tag (0 records carry it, 0 subtypes name it as parent, not protected,
  * and no fence hit). Deleting a non-empty type/tag stays admin because tag removals and schema deletions are not in

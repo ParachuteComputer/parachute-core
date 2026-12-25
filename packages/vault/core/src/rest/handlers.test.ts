@@ -876,4 +876,61 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect((await put("person", "?if_exists=update", { description: "New" })).status).toBe(200);
     expect(await store.getTagRecord("person")).toMatchObject({ ...mine, description: "New" });
   });
+
+  test("PUT /types/:name?if_field_exists=error only adds fields to a type that is there: one it has, of its own or from a parent, stays as it is", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const put = async (name: string, query: string, body: unknown, writeCtx: RestContext["writeCtx"] = NO_WRITE_CTX) => {
+      const req = new Request(`http://localhost/api/types/${name}${query}`, { method: "PUT", body: JSON.stringify(body) });
+      TYPES_SPACE_REQUESTS.add(req);
+      const res = await handleTags(req, `/${name}`, makeCtx(store, { writeCtx }));
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const text = { type: "string" } as const;
+    const only = "?if_field_exists=error";
+    await store.upsertTagRecord("being", { kind: "type", fields: { born: { ...text, unique: true } } as any });
+    await store.upsertTagRecord("person", { kind: "type", parent_names: ["being"], fields: { email: { ...text, default: "x" } } as any });
+    const before = await store.getTagRecord("person");
+
+    // A write key hears the same: not that changing the field needs admin.
+    for (const ctx of [NO_WRITE_CTX, { ...NO_WRITE_CTX, typeWriteOnly: true }]) {
+      expect(await put("person", only, { fields: { email: text, nick: text } }, ctx)).toMatchObject({ status: 409, body: { error_type: "field_exists", type: "person", fields: ["email"] } });
+      expect(await put("person", only, { fields: { born: text } }, ctx)).toMatchObject({ status: 409, body: { error_type: "field_exists", fields: ["born"] } });
+    }
+    expect(await store.getTagRecord("person")).toEqual(before);
+
+    // The store looks again in the write's own transaction.
+    await expect(store.upsertTagRecord("person", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "field_exists" });
+    await expect(store.upsertTagRecord("gone", { fields: { email: text } }, { newFields: ["email"] })).rejects.toMatchObject({ error_type: "tag_not_found" });
+
+    // A type that is gone isn't made again; a word it doesn't know is refused; a new field goes in, and without the condition all is as before.
+    expect(await put("gone", only, { fields: { email: text } })).toMatchObject({ status: 404, body: { error_type: "tag_not_found" } });
+    expect(await store.getTagRecord("gone")).toBeNull();
+    expect(await put("person", "?if_field_exists=skip", { fields: { nick: text } })).toMatchObject({ status: 400, body: { field: "if_field_exists" } });
+    expect((await put("person", only, { fields: { nick: text } })).status).toBe(200);
+    expect((await store.getTagRecord("person"))!.fields).toEqual({ ...before!.fields, nick: text } as any);
+    expect((await put("person", "", { fields: { email: text } })).status).toBe(200);
+    expect((await store.getTagRecord("person"))!.fields!.email).toEqual(text);
+  });
+
+  test("a conformance check counts and shows a limited key only the records it can see: none of a subtype outside its scope, nor a private tag's", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("recipe/soup", { kind: "type" });
+    await store.upsertTagRecord("broth", { kind: "type", parent_names: ["recipe/soup"] });
+    await store.createNote("a", { path: "Mine", tags: ["recipe/soup"] });
+    await store.createNote("b", { path: "Hidden/broth", tags: ["broth"] });
+    await store.createNote("c", { path: "Hidden/private", tags: ["recipe/soup", "secret"] });
+    const host = makeMemoryHost({ privateTags: () => ({ state: "ok", tags: ["secret"] }) });
+    const check = async (scoped: string[] | null, fields: unknown) => {
+      const tagScope = scoped ? { allowed: await expandTokenTagScope(store, scoped, host), raw: scoped } : NO_TAG_SCOPE;
+      const req = new Request("http://localhost/api/types/recipe%2Fsoup/conformance", { method: "POST", body: JSON.stringify({ fields }) });
+      TYPES_SPACE_REQUESTS.add(req);
+      return (await (await handleTags(req, "/recipe%2Fsoup/conformance", makeCtx(store, { host, tagScope }))).json()) as any;
+    };
+    const need = { serves: { type: "integer", required: true } };
+    const seen = await check(["recipe"], need);
+    expect(seen).toMatchObject({ total_notes: 1, violating_notes: 1, sample: [{ path: "Mine" }] });
+    expect(JSON.stringify(seen)).not.toContain("Hidden");
+    expect((await check(["recipe"], {})).total_notes).toBe(1);
+    expect(await check(null, need)).toMatchObject({ total_notes: 3, violating_notes: 3 });
+  });
 });

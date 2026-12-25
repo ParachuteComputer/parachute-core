@@ -210,6 +210,42 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
     expect(r.body.hint).toContain("write key for this vault");
   });
 
+  test("a change to a type named by a domain, or one no write key may make: 403 vault:admin, since a write key would be refused too", async () => {
+    const admin = await mintJwt([`vault:${VAULT}:read`, `vault:${VAULT}:write`, `vault:${VAULT}:admin`]);
+    const [app, kid] = ["dev.example.h4/thing", "dev.example.h4/kid"];
+    for (const [type, body] of [[app, {}], ["h4-mine", {}], ["h4-other", {}], ["h4-spare", {}], ["h4-up", {}], [kid, { parent_names: ["h4-up"] }], ["h4-under", { parent_names: [app] }]] as const)
+      expect((await call(admin, "PUT", `/types/${encodeURIComponent(type)}`, { description: "x", ...body })).status).toBe(200);
+    expect((await call(admin, "POST", "/records", { path: "H4/label", tags: ["dev.example.h4/label"], body: "x" })).status).toBe(201);
+    const at = (type: string, sub = "") => `/types/${encodeURIComponent(type)}${sub}`;
+    const [read, write] = [await keys.read(), await keys.write()];
+    const cases: [string, string, string, unknown?][] = [
+      ["vault:admin", "PUT", at("dev.example.h4/new"), { description: "x" }],
+      ["vault:admin", "PUT", at(app), { fields: { h4a: { type: "string" } } }],
+      ["vault:admin", "PUT", at("h4-mine"), { parent_names: [app] }],
+      ["vault:admin", "POST", at("dev.example.h4/label", "/promote"), {}],
+      ["vault:admin", "POST", at("h4-mine", "/rename"), { new_name: "dev.example.h4/mine" }],
+      ["vault:admin", "POST", at("h4-up", "/rename"), { new_name: "h4-up2" }],
+      ["vault:admin", "POST", at(app, "/migrate"), { field: "x", transform: { kind: "to_string" } }],
+      ["vault:admin", "POST", "/types/merge", { sources: ["h4-mine"], target: app }],
+      ["vault:admin", "POST", "/types/merge", { sources: ["h4-up"], target: "h4-mine" }],
+      ["vault:admin", "DELETE", at(app)],
+      // What a write key may do still says write. A body that can't be read is judged by the name alone.
+      ["vault:write", "PUT", at("h4-under"), { parent_names: [app] }],
+      ["vault:write", "POST", "/types/merge", { sources: ["h4-spare"], target: "h4-other" }],
+      ["vault:write", "POST", at("h4-mine", "/rename"), { new_name: "h4-mine2" }],
+      ["vault:write", "DELETE", at("h4-other")],
+    ];
+    for (const [scope, method, path, body] of cases) {
+      const r = await call(read, method, path, body);
+      expect([method, path, r.status, r.body.required_scope]).toEqual([method, path, 403, scope]);
+      expect(r.body.hint).toContain(scope === "vault:admin" ? "admin key" : "write key");
+      // The scope named is the one that lets it through.
+      if (scope === "vault:admin") expect([path, (await call(write, method, path, body)).status]).toEqual([path, 403]);
+    }
+    for (const [, method, path, body] of cases.slice(-4)) expect([path, (await call(write, method, path, body)).status]).toEqual([path, 200]);
+    expect((await call(read, "PUT", at("h4-mine"), [1])).body.required_scope).toBe("vault:write");
+  });
+
   test("PUT /api/tags/:name stays admin (Prism pins it), and every scope 403 carries a hint without MCP's reconnect words", async () => {
     const tags = await call(await keys.read(), "PUT", "/tags/h4-plain", { description: "x" });
     expect(tags.status).toBe(403);

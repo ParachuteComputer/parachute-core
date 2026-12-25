@@ -676,20 +676,20 @@ function defaultMatchesType(value: unknown, type: string): boolean {
   }
 }
 
-/** The name a create-only type write (`onlyNew`) asked for is taken, by a type or a plain tag. Nothing was written. */
-export class TypeExistsError extends Error {
-  code = "TYPE_EXISTS" as const;
-  error_type = "type_exists" as const;
-
-  constructor(readonly type: string) {
-    super(`"${type}" is there already, so nothing was written.`);
-    this.name = "TypeExistsError";
+/**
+ * What a type write asked for (`onlyNew`, `newFields`) isn't so, and nothing was written: the name is taken by a type or a
+ * plain tag, the type has `fields` already, or there is no such type to add them to.
+ */
+export class TypeConditionError extends Error {
+  constructor(readonly error_type: "type_exists" | "field_exists" | "tag_not_found", readonly type: string, readonly fields?: string[]) {
+    super(`${error_type === "tag_not_found" ? `There is no type "${type}"` : fields ? `"${type}" already has ${fields.join(", ")}` : `"${type}" is there already`}, so nothing was written.`);
+    this.name = "TypeConditionError";
   }
 }
 
 /** Throw when the name is a type or a plain tag. A caller that goes on to write does both in one transaction. */
 export function assertNameFree(db: Database, name: string): void {
-  if (getTypeRecord(db, name) || getPlainTag(db, name)) throw new TypeExistsError(name);
+  if (getTypeRecord(db, name) || getPlainTag(db, name)) throw new TypeConditionError("type_exists", name);
 }
 
 export class ParentCycleError extends Error {
