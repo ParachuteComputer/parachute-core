@@ -353,6 +353,16 @@ describe("an app that names no types (Claude, ChatGPT), held to some by the pers
     expect(box(await get(claude(id)).text(), "only_types", "1")).toBe(false);
   });
 
+  test("held to types in a folder, then asked for no types: the page offers the same folder with them, and Approve keeps it", async () => {
+    const id = app("Task board");
+    await redeem(id, await allow({ ...claude(id), types: "task", paths: "Todo/" }, [...ONLY.slice(1), ["granted_type", "task"], ["granted_path", "Todo/"]]));
+    const page = await pick(id);
+    expect(page.html).not.toContain("anywhere in this vault");
+    expect(page.html).toContain('name="granted_path" value="Todo/"');
+    await redeem(id, await allow({ ...page.next, paths: hidden(page.html, "paths") }, [...ONLY.slice(1), ["granted_type", "task"], ["granted_path", "Todo/"]]));
+    expect([...grants.values()].at(-1)).toMatchObject({ types: { task: expect.any(Array) }, paths: ["Todo/"] });
+  });
+
   test("held to some types in one vault and given all of another since: an ask that names no vault still starts ticked", async () => {
     const id = app("ChatGPT");
     const ask = asks(id);

@@ -122,6 +122,8 @@ describe("a key held to tasks in one folder reads", () => {
   });
 
   test("the list of links to nothing doesn't say which of them are to a hidden record", async () => {
+    // more broken links outside its folders than one answer holds, all before its own
+    const noise = await make(`${R} Work/noise`, [TASK], Array.from({ length: 60 }, (_, i) => `[[${R} gone ${i}]]`).join(" "));
     const both = await make(`${FOLDER}links`, [TASK], `[[${R} Work/Zowhere]] and [[${R} Work/plan]]`);
     try {
       const r = await ai.get("/unresolved-wikilinks");
@@ -131,6 +133,7 @@ describe("a key held to tasks in one folder reads", () => {
       expect(rows[0]).toBe(rows[1].replace("Zowhere", "plan")); // in the order the vault gives any two, whatever case
     } finally {
       await op.del(`/notes/${both}`);
+      await op.del(`/notes/${noise}`);
     }
   });
 
@@ -177,6 +180,7 @@ describe("a key held to tasks in one folder reads", () => {
       expect(info).toContain('"totalNotes":3');
       expect(info).not.toContain(" Work");
       expect(info).toContain('"total_notes":3');
+      expect(JSON.parse(info).grant.paths).toEqual([FOLDER]);
       // and it is told where it may write, before a refusal says so
       expect(c.client.getInstructions()).toContain(`\`${FOLDER}\``);
     } finally {
@@ -240,7 +244,7 @@ describe("a key held to tasks in one folder writes", () => {
     const c = await mcp(`${s.vaultViaHub}/mcp`, key);
     try {
       const refused = async (tool: string, args: Record<string, unknown>, path: string) => {
-        const r = await c.call<any>(tool, args).then((x) => x, (e: any) => ({ error: e.message, error_type: e.refusal?.error_type }));
+        const r = await c.call<any>(tool, args).then((x) => x, (e: any) => ({ error: e.message, error_type: e.refusal?.error_type, folders: e.refusal?.folders }));
         expect(r.error, `${tool} ${path}`).toBeTruthy();
         return JSON.stringify(r).replaceAll(path, "<path>");
       };
@@ -252,6 +256,7 @@ describe("a key held to tasks in one folder writes", () => {
         moved.push(await refused("update-note", { id: at.inside, path, force: true }, path));
       }
       expect(made[0]).toContain("not_granted");
+      expect(made[0]).toContain(`"folders":${JSON.stringify([FOLDER])}`);
       expect(made[1]).toBe(made[0]!);
       expect(moved[0]).toContain("not_granted");
       expect(moved[1]).toBe(moved[0]!);

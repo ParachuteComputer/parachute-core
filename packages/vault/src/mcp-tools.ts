@@ -22,6 +22,7 @@ import { applyTagScopeWrappers, filterProjectionByScope, wrapReadTool } from "..
 import { countName } from "./name-usage.ts";
 import { getNoteTags } from "../core/src/notes.ts";
 import { linkScopeName } from "./link-scope.ts";
+import { callerGrant } from "../core/src/rest/vault.ts";
 import type { Note } from "../core/src/types.ts";
 import {
   buildVaultProjection,
@@ -446,7 +447,7 @@ export function generateScopedMcpTools(
   });
 
   const isAdmin = !auth || hasScopeForVault(auth.scopes, vaultName, "admin");
-  overrideVaultInfo(tools, vaultName);
+  overrideVaultInfo(tools, vaultName, auth);
   overrideUpdateVault(tools, vaultName, auth);
   applyTagDependencyGuards(tools, vaultName, scoped, isAdmin);
   // Tag scope, deny by default (core mcp-scope.ts, one copy for every door): a tool it has no wrapper for is refused
@@ -650,6 +651,7 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
 function overrideVaultInfo(
   tools: McpToolDef[],
   vaultName: string,
+  auth: AuthResult | undefined,
 ): void {
   const vaultInfo = tools.find((t) => t.name === "vault-info");
   if (!vaultInfo) return;
@@ -706,6 +708,10 @@ function overrideVaultInfo(
     if (projection.stats) {
       result.stats = projection.stats;
     }
+
+    // what a caller under a grant was given, as GET /api/vault says it
+    const grant = callerGrant(store.db, auth?.grant);
+    if (grant) result.grant = grant;
 
     return result;
   };

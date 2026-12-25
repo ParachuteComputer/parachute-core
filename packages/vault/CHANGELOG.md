@@ -17,7 +17,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ### Fixed
 - `POST /api/types/<name>/conformance` counted and sampled records outside the caller's tags or types.
-- `GET /api/unresolved-wikilinks` gave a narrowed key a row of another shape, after the rest, where the link's target was there but hidden.
+- `GET /api/unresolved-wikilinks` told a narrowed key which broken links were to a hidden record: by the row's shape and place, and
+  because other records' broken links used up `limit`. It now reads only the records the key can see.
+- MCP `vault-info` answers `grant`, as `GET /api/vault` does.
+- For other hosts: `listUnresolvedFor` replaces `listZeroVisibleAmbiguousAsUnresolved` and `listResolvedToInvisibleAsUnresolved`.
 
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,

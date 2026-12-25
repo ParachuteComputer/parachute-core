@@ -769,7 +769,7 @@ function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewPro
   return `
         <section class="vault-picker reaches">
           <h2 class="scopes-title">What it reaches</h2>
-          <p class="picker-help">Only records of these types and the types under them${pickIn ? ", anywhere in this vault" : ""}.</p>
+          <p class="picker-help">Only records of these types and the types under them${pickIn && !paths ? ", anywhere in this vault" : ""}.</p>
           <div class="vault-options">${rows}
           </div>
           ${!paths ? "" : paths.length === 1 ? `<p class="picker-help reaches-folders">Only in this folder and the folders inside.</p>

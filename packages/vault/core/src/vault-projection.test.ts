@@ -456,6 +456,6 @@ test("a key held to folders is told them at connect, and how to write in them; a
   );
   expect(connectionReach("read", ["task"], ["Todo/"])).not.toContain("New records");
   const many = connectionReach("write", ["task"], Array.from({ length: 16 }, (_, i) => `F${i}/`));
-  expect(many).toContain("`F3/` or 12 more folders");
+  expect(many).toContain("`F3/` or 12 more (`grant.paths`");
   expect(many).not.toContain("F4/");
 });

@@ -143,18 +143,28 @@ function rowPaths(r: Row): string[] | null {
   return paths as string[];
 }
 
-const fromRow = (r: Row): DoorGrant => ({
+/** `paths` given: a row for the list or to end, whose folders may be unreadable here (a later version's). */
+const fromRow = (r: Row, paths: string[] | null = rowPaths(r)): DoorGrant => ({
   id: r.id,
   origin: r.origin,
   grantee: r.grantee,
   by: r.by_kind,
   types: JSON.parse(r.types),
-  paths: rowPaths(r),
+  paths,
   deny: JSON.parse(r.deny),
   expires_at: r.expires_at,
   revoked_at: r.revoked_at,
   created_at: r.created_at,
 });
+
+/** A row to show or to end, never to serve: folders this engine can't read are none at all, so the row says it reaches nothing. */
+const shown = (r: Row): DoorGrant => {
+  try {
+    return fromRow(r);
+  } catch {
+    return fromRow(r, []);
+  }
+};
 
 /** One grant by id, in whatever state; null when the vault never had it. */
 export function getGrant(db: Database, id: string): DoorGrant | null {
@@ -166,7 +176,7 @@ export function getGrant(db: Database, id: string): DoorGrant | null {
 /** Every grant the vault keeps, oldest first. Nothing is deleted: an ended grant stays, marked (§3). */
 export function listGrants(db: Database): DoorGrant[] {
   if (!hasGrantsTable(db)) return [];
-  return (db.prepare("SELECT * FROM grants ORDER BY created_at, id").all() as Row[]).map(fromRow);
+  return (db.prepare("SELECT * FROM grants ORDER BY created_at, id").all() as Row[]).map(shown);
 }
 
 export function grantState(g: DoorGrant, now: Date = new Date()): GrantState {
@@ -195,9 +205,10 @@ export function fileDoorGrant(db: Database, id: string, g: DoorGrantInput, now: 
 
 /** End a grant now. Final: an ended grant never comes back (§3). False when the vault never had it. */
 export function endGrant(db: Database, id: string, now: Date = new Date()): DoorGrant | null {
-  if (!getGrant(db, id)) return null;
+  if (!hasGrantsTable(db)) return null;
   db.prepare("UPDATE grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(now.toISOString(), id);
-  return getGrant(db, id);
+  const r = db.prepare("SELECT * FROM grants WHERE id = ?").get(id) as Row | null;
+  return r ? shown(r) : null;
 }
 
 /**

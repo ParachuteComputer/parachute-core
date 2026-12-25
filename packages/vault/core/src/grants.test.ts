@@ -16,6 +16,16 @@ beforeEach(() => {
 const recipes = { grantee: "key:claude", types: { recipe: ["read", "create", "update", "delete"] }, expires_at: later(30) };
 
 describe("a door grant", () => {
+  it("with folders this version can't read is never served, and can still be listed and ended", () => {
+    fileDoorGrant(db, "claude", { ...recipes, paths: ["Todo/"] }, now);
+    fileDoorGrant(db, "other", recipes, now);
+    db.prepare("UPDATE grants SET paths = '{\"later\":true}' WHERE id = 'claude'").run();
+    expect(() => getGrant(db, "claude")).toThrow("can't be read");
+    expect(listGrants(db).map((g) => [g.id, g.paths])).toEqual([["claude", []], ["other", null]]);
+    expect(endGrant(db, "claude", now)?.revoked_at).toBe(now.toISOString());
+    expect(listGrants(db)[0]!.revoked_at).toBe(now.toISOString());
+  });
+
   it("is in force when filed, ends by revoke for good, and by its date", () => {
     expect(fileDoorGrant(db, "claude", recipes, now)).toBe("filed");
     expect(grantState(getGrant(db, "claude")!, now)).toBe("in_force");

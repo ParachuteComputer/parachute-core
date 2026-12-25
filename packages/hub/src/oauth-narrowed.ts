@@ -168,22 +168,22 @@ function sameAppIds(db: Database, clientId: string): Set<string> {
 }
 
 /**
- * The types this person last held this app to, in `vault`, or in any vault when the ask names none: what the page
+ * The types this person last held this app to, and the folders beside them (null: anywhere), in `vault`, or in any vault when the ask names none: what the page
  * starts from when the app asks again, so signing in again doesn't quietly give it the rest. Null when it last had the
  * whole vault, or nothing.
  */
-export function lastHeldTo(db: Database, userId: string, clientId: string, vault: string | null): string[] | null {
+export function lastHeldTo(db: Database, userId: string, clientId: string, vault: string | null): { types: string[]; paths: string[] | null } | null {
   const ids = [...sameAppIds(db, clientId)];
   const rows = db
-    .prepare(`SELECT k.types AS types, t.scopes AS scopes FROM keys k JOIN tokens t ON t.jti = k.jti WHERE t.user_id = ? AND t.client_id IN (${ids.map(() => "?").join(", ")}) ORDER BY k.created_at DESC, k.rowid DESC`)
-    .all(userId, ...ids) as { types: string | null; scopes: string }[];
+    .prepare(`SELECT k.types AS types, k.paths AS paths, t.scopes AS scopes FROM keys k JOIN tokens t ON t.jti = k.jti WHERE t.user_id = ? AND t.client_id IN (${ids.map(() => "?").join(", ")}) ORDER BY k.created_at DESC, k.rowid DESC`)
+    .all(userId, ...ids) as { types: string | null; paths: string | null; scopes: string }[];
   const seen = new Set<string>();
   for (const r of rows) {
     const vaults = list(r.scopes).flatMap((s) => /^vault:([^:]+):/.exec(s)?.[1] ?? []);
     // only the last in each vault counts
     const last = vaults.some((v) => (vault === null || v === vault) && !seen.has(v));
     for (const v of vaults) seen.add(v);
-    if (last && r.types) return JSON.parse(r.types) as string[];
+    if (last && r.types) return { types: JSON.parse(r.types) as string[], paths: r.paths ? (JSON.parse(r.paths) as string[]) : null };
   }
   return null;
 }

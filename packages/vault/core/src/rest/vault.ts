@@ -106,7 +106,7 @@ export interface HandleVaultOpts {
 }
 
 /** What the caller was given, and only that: whose grant it is, who else has one and when it was filed stay out. */
-function callerGrant(db: Parameters<typeof getGrant>[0], id: string | null | undefined): Record<string, unknown> | null {
+export function callerGrant(db: Parameters<typeof getGrant>[0], id: string | null | undefined): Record<string, unknown> | null {
   const g = id ? getGrant(db, id) : null;
   return g ? { id: g.id, types: g.types, ...(g.paths ? { paths: g.paths } : {}), deny: g.deny, expires_at: g.expires_at } : null;
 }

@@ -2966,7 +2966,7 @@ async function handleConsentSubmit(
   // nobody should find it unexplained. "A new vault" that wasn't made stays just that, also when the name typed is one
   // this app has already: that one has things in it, and the person asked for an empty one.
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
-  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
+  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: { types: readonly string[]; paths: readonly string[] | null } | null }): Response => {
     const pick = String(form.get("vault_pick") ?? "");
     const made = pickedVaultLeft();
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
@@ -2974,9 +2974,11 @@ async function handleConsentSubmit(
     if (gone) return gone;
     if (answer && typeof error === "string") answer.failed = error;
     if (typeof error !== "string") {
-      const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" ") };
+      // held to folders before, it is offered the same ones again: picking types never drops them unsaid
+      const folders = error.held?.paths ?? null;
+      const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" "), ...(folders ? { paths: folders.join(" ") } : {}) };
       return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(ask), req.url).href, { headers: req.headers }), deps, {
-        pickIn: error.pickIn, pick: "", newVault: "", scopes: error.scopes, extras: [], types: error.held, paths: [], onlyTypes: true,
+        pickIn: error.pickIn, pick: "", newVault: "", scopes: error.scopes, extras: [], types: error.held?.types ?? [], paths: folders ?? [], onlyTypes: true,
       });
     }
     const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);
@@ -3411,7 +3413,7 @@ async function handleConsentSubmit(
     const has = await vaultTypes(db, deps, vault);
     if (!has) return cardAgain("types_unknown");
     if (has.names.length === 0) return cardAgain(has.unnamable ? "types_unnamable" : "types_empty");
-    return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) ?? [] });
+    return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) });
   }
   if (answer) answer.reached = vaultsReached(scopes);
   // checked again as a grant that has to be filed first is recorded
