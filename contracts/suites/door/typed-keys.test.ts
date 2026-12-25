@@ -835,6 +835,40 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
     }
   });
 
+  test("on a vault that is there, too, a page is good for one answer: Allow twice gives one, and a page denied gives none", async () => {
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Twice garden ${runId("a")}`);
+    const vault = door().vault;
+    const reaching = async () => ((await account("GET", `/account/vaults/${enc(vault)}/statements`)).body.grants as { client?: string | null }[]).filter((g) => g.client === clientId);
+    const verifier = randomBytes(32).toString("base64url");
+    const ask = { clientId, scope: "vault:read vault:write", types: "plant", verifier };
+    const drawn = (html: string) => ({ ...Object.fromEntries(asDrawn(html)), vault_pick: vault, granted_type: "plant" });
+
+    const denied = await consentPage(ask);
+    const no = await post(denied, { ...drawn(denied.html), approve: "no" });
+    expect(new URL(no.headers.get("location")!).searchParams.get("error")).toBe("access_denied");
+    const after = await post(denied, { ...drawn(denied.html), approve: "yes" });
+    expect(after.status, `${after.headers.get("location")}`).toBe(400);
+    expect(await reaching()).toEqual([]);
+
+    const page = await consentPage(ask);
+    const [one, two] = await Promise.all([post(page, drawn(page.html)), post(page, drawn(page.html))]);
+    expect([one.status, two.status]).toEqual([302, 302]);
+    expect(two.headers.get("location")).toBe(one.headers.get("location"));
+    const code = new URL(one.headers.get("location")!).searchParams.get("code")!;
+    const redeem = { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: verifier };
+    const got: any = await (await form(as.token_endpoint, redeem)).json();
+    try {
+      expect((await about(got.access_token)).body.grant.types).toEqual({ plant: ALL });
+      expect((await post(page, drawn(page.html))).status).toBe(400);
+      // the app goes on with what it has
+      expect((await about(got.access_token)).status).toBe(200);
+      expect((await reaching()).length).toBe(1);
+    } finally {
+      await form(as.revocation_endpoint, { token: got.refresh_token, client_id: clientId });
+    }
+  });
+
   test("less given on a later page: the first page, pressed again, doesn't send its wider answer", async () => {
     const { as } = await discover();
     const clientId = await register(as.registration_endpoint, `Whole garden ${runId("a")}`);

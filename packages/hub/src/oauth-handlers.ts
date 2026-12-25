@@ -183,6 +183,7 @@ import {
 } from "./users.ts";
 import { validateVaultName } from "./vault-name.ts";
 import { listVaultNames } from "./vault-names.ts";
+import { within } from "./vault-grants.ts";
 import { recordVaultMadeFor, vaultsMadeFor, vaultsReached } from "./vault-owners.ts";
 import { isVaultEntry, shortName, vaultInstanceNameFor } from "./well-known.ts";
 import { familyKeyName, keyClaim, nextKeyName } from "./keys.ts";
@@ -336,6 +337,8 @@ export interface OAuthDeps {
   forward?: (req: Request) => Promise<Response | undefined>;
   /** How long an Allow waits for a vault's answer (oauth-narrowed.ts); set by tests. */
   vaultAnswersMs?: number;
+  /** How long an Allow waits for a vault to be made (`VAULT_MADE_MS`); set by tests. */
+  vaultMadeMs?: number;
   /** Make a vault owned by this person, for "a new vault" on the consent page. Absent: the page doesn't offer it. */
   createVault?: (name: string, ownerUserId: string) => Promise<ProvisionVaultResult>;
 }
@@ -1904,31 +1907,86 @@ async function inTurn<T>(key: string, run: () => Promise<T>): Promise<T> {
   }
 }
 
-/** What an Allow that made a vault was answered with: the code it gave and where it sent the browser, or why it failed. */
+/** An Allow being answered, or waiting its turn. */
+interface Pending {
+  /** Its page (`pageOf`); null when it has none of the hub's. */
+  page: string | null;
+  /** What the app held as this was pressed. */
+  held: Held;
+  /** Why it may give nothing any more: its page was denied, or the person took access of the app's back since. */
+  stopped?: CardError;
+}
+/** The Allows not answered yet, by person and app. */
+const pendingOf = new Map<string, Set<Pending>>();
+const appOf = (userId: string, clientId: string) => `${userId} ${clientId}`;
+
+/** What an app holds of a person's that can be taken back: its remembered consent and its sign-ins. */
+interface Held {
+  scopes: string[];
+  signIns: string[];
+}
+function heldBy(db: Database, userId: string, clientId: string): Held {
+  const rows = db
+    .query<{ family: string }, [string, string]>("SELECT DISTINCT coalesce(family_id, jti) AS family FROM tokens WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL")
+    .all(userId, clientId);
+  return { scopes: findGrant(db, userId, clientId)?.scopes ?? [], signIns: rows.map((r) => r.family) };
+}
+/** Read from what is stored, so it counts wherever it was done: on any page, by the app, or from the command line. */
+function stopIfTakenBack(db: Database, userId: string, clientId: string, p: Pending): void {
+  const now = heldBy(db, userId, clientId);
+  if (!p.held.scopes.every((s) => now.scopes.includes(s)) || !p.held.signIns.every((f) => now.signIns.includes(f))) p.stopped ??= "grant_failed";
+}
+/** Give (or end) access, in one step. What that itself ends is no reason to stop the Allows still waiting. */
+function giving<T>(db: Database, userId: string, clientId: string, give: () => T): T {
+  const waiting = [...(pendingOf.get(appOf(userId, clientId)) ?? [])];
+  for (const p of waiting) stopIfTakenBack(db, userId, clientId, p);
+  const out = give();
+  const held = heldBy(db, userId, clientId);
+  for (const p of waiting) p.held = held;
+  return out;
+}
+
+type Reached = ReturnType<typeof vaultsReached>;
+const overlap = (a: Reached, b: Reached): boolean =>
+  a.all ? b.all || b.named.size > 0 : b.all ? a.named.size > 0 : [...a.named].some((v) => b.named.has(v));
+
+/** What an Allow was answered with: the code it gave and where it sent the browser, or why it failed. */
 interface Answer {
   at: number;
   userId: string;
   clientId: string;
-  vault: string;
+  reached: Reached;
   given?: { code: string; location: string };
+  /** The vault it made. */
+  made?: string;
   failed: CardError;
-  /** That app was given that vault on another page since: this one is spent. */
+  /** That app was given one of those vaults on another page since: this one is spent. */
   over?: true;
+}
+/** What giving an app access came to: the answer, and the code in it with what that gives. No code: it was refused. */
+interface Given {
+  res: Response;
+  code?: string;
+  scopes: readonly string[];
 }
 /** How long the answer to a press is known. A code lasts a minute; a failure is worth naming for longer. */
 const ANSWER_MS = 15 * 60_000;
 /**
- * The answers to presses (`pressOf`) that made a vault, so a second press gets the first one's and does nothing more.
+ * The answers to presses (`pressOf`), so a second press gets the first one's and does nothing more; and the pages denied.
  * Kept in memory only: what an old page may still do is then never read from rows that other pages, other apps or
- * an older release have changed since. After a restart such a page is one the hub doesn't know, and the name is in use.
+ * an older release have changed since. After a restart such a page is one the hub doesn't know: it is answered anew,
+ * and the name of a vault it made is in use.
  */
-const answersOf = new WeakMap<Database, Map<string, Answer>>();
-function answers(db: Database, now: number): Map<string, Answer> {
-  const all = answersOf.get(db) ?? new Map<string, Answer>();
+const answersOf = new WeakMap<Database, { presses: Map<string, Answer>; denied: Map<string, { at: number }> }>();
+function answers(db: Database, now: number) {
+  const all = answersOf.get(db) ?? { presses: new Map(), denied: new Map() };
   answersOf.set(db, all);
-  for (const [press, a] of all) if (now - a.at >= ANSWER_MS) all.delete(press);
+  for (const kept of [all.presses, all.denied]) for (const [k, a] of kept) if (now - a.at >= ANSWER_MS) kept.delete(k);
   return all;
 }
+
+/** Making a vault takes seconds, and longer where the vault module has to be installed first. A browser waits this long. */
+const VAULT_MADE_MS = 90_000;
 
 /** Make the vault the person named for this app. A vault that is there already, this app's own too, is not a new one. */
 async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId: string, clientId: string): Promise<CardError | null> {
@@ -1936,14 +1994,24 @@ async function makeVaultFor(db: Database, deps: OAuthDeps, name: string, userId:
   if (!create) return "vault_failed";
   if (!validateVaultName(name).ok) return "vault_name";
   try {
-    const made = await inTurn(`vault ${name}`, () => create(name, userId));
+    let gaveUp = false;
+    // one that is made after all is noted too: the app's next page starts on it
+    const work = inTurn(`vault ${name}`, async () => {
+      const made = gaveUp ? null : await create(name, userId);
+      if (made?.ok && made.created) recordVaultMadeFor(db, name, clientId);
+      return made;
+    });
+    const made = (await within(deps.vaultMadeMs ?? VAULT_MADE_MS, work))?.done;
+    if (!made) {
+      gaveUp = true;
+      console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} wasn't made in time`);
+      return "vault_failed";
+    }
     if (!made.ok) {
       console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} was not made: ${made.status} ${made.message}`);
       return made.status === 409 ? "vault_taken" : made.status === 400 ? "vault_name" : "vault_failed";
     }
-    if (!made.created) return "vault_taken";
-    recordVaultMadeFor(db, name, clientId);
-    return null;
+    return made.created ? null : "vault_taken";
   } catch (err) {
     console.warn(`[oauth] a vault for client=${clientIdLogPrefix(clientId)} was not made: ${err instanceof Error ? err.message : String(err)}`);
     return "vault_failed";
@@ -2446,7 +2514,7 @@ export function grantableExtraScopes(
  * through this function's cap. So the invariant "no trusted-client shortcut
  * silently records a non-low-risk scope" holds across all paths.
  */
-function issueAuthCodeRedirect(
+function giveCode(
   db: Database,
   params: AuthorizeFormParams,
   scopes: string[],
@@ -2458,7 +2526,7 @@ function issueAuthCodeRedirect(
    * (the skip gates read the grant). Absent on every silent path, which never drops anything.
    */
   consentedAsk?: readonly string[],
-): Response {
+): Given {
   // Anti-privesc cap at the single choke-point. Runs AFTER any narrowing the
   // callers did (unnamed `vault:admin` → `vault:<picked>:admin`), so it sees
   // the final named shapes. Hub admin (isHubAdmin) bypasses — holds admin
@@ -2468,14 +2536,8 @@ function issueAuthCodeRedirect(
   // must carry the id-bound blanket `account:self:vaults`. Bind here at the
   // single mint choke-point so skip-consent and form-consent cannot diverge.
   const boundScopes = bindAccountVaultsScopes(scopes);
-  if (accountVaultsCombinedWithOtherScopes(boundScopes)) {
-    return oauthErrorRedirect(
-      params.redirectUri,
-      "invalid_scope",
-      "account:vaults cannot be combined with other scopes",
-      params.state,
-    );
-  }
+  const refused = (why: string): Given => ({ res: oauthErrorRedirect(params.redirectUri, "invalid_scope", why, params.state), scopes: [] });
+  if (accountVaultsCombinedWithOtherScopes(boundScopes)) return refused("account:vaults cannot be combined with other scopes");
   const cappedScopes = capScopesToUserAuthority(db, userId, boundScopes, { userIsAdmin });
   // Dedup HERE, after the cap, at the single mint choke-point every path funnels
   // through — so the auth-code row, the JWT `scope` claim, the refresh row, the
@@ -2496,14 +2558,7 @@ function issueAuthCodeRedirect(
   // A request that started empty (no scopes at all) is a separate, legitimate
   // "session token only" case the consent UI supports, so we only refuse when
   // the cap itself removed every scope.
-  if (cappedScopes.length === 0 && scopes.length > 0) {
-    return oauthErrorRedirect(
-      params.redirectUri,
-      "invalid_scope",
-      "You can grant only the access you hold on this vault.",
-      params.state,
-    );
-  }
+  if (cappedScopes.length === 0 && scopes.length > 0) return refused("You can grant only the access you hold on this vault.");
 
   // Record the grant with the CAPPED scopes (single source of truth) so
   // skip-consent re-entry can never widen back to an un-held verb.
@@ -2533,8 +2588,14 @@ function issueAuthCodeRedirect(
       now: deps.now,
     });
   })();
+  return { res: codeRedirect(params, code.code), code: code.code, scopes: dedupedScopes };
+}
+/** `giveCode` where nobody is asked: the answer alone. */
+const issueAuthCodeRedirect = (...args: Parameters<typeof giveCode>): Response => giveCode(...args).res;
+
+function codeRedirect(params: AuthorizeFormParams, code: string): Response {
   const u = new URL(params.redirectUri);
-  u.searchParams.set("code", code.code);
+  u.searchParams.set("code", code);
   if (params.state) u.searchParams.set("state", params.state);
   return redirectResponse(u.toString());
 }
@@ -2542,26 +2603,27 @@ function issueAuthCodeRedirect(
 /**
  * Allow, for an app held to types (oauth-narrowed.ts). The same cap as any mint, then: file the grant at the vault, and
  * only once it is there, in one synchronous step, end what the app held there before and write its code. A vault that
- * doesn't take the grant, or a person who lost the access meanwhile, leaves nothing granted and nothing recorded.
+ * doesn't take the grant, or a person who lost the access or stopped this meanwhile (`stopped`), leaves nothing granted
+ * and nothing recorded.
  */
 async function allowHeldToTypes(
   db: Database,
   deps: OAuthDeps,
-  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[] },
-): Promise<Response | { error: CardError }> {
+  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[]; stopped: () => boolean },
+): Promise<Given | { error: CardError }> {
   const { params, client, userId, types } = ask;
   const cap = () => [...new Set(capScopesToUserAuthority(db, userId, ask.scopes, { userIsAdmin: isHubAdmin(db, userId) }))];
   const scopes = cap();
   const vault = scopes[0]?.split(":")[1];
-  if (!vault) return oauthErrorRedirect(params.redirectUri, "invalid_scope", "You can grant only the access you hold on this vault.", params.state);
+  if (!vault) return { res: oauthErrorRedirect(params.redirectUri, "invalid_scope", "You can grant only the access you hold on this vault.", params.state), scopes: [] };
   await endAppGrants(db, deps, takeAbandoned(db, deps.now?.() ?? new Date()));
   const filed = await fileAppGrant(db, deps, { clientName: client.clientName, vault, scopes, types });
   if ("error" in filed) return filed;
   let ended: AppGrant[];
   let code: string;
   try {
-    [ended, code] = db.transaction((): [AppGrant[], string] => {
-      if (getClient(db, client.clientId)?.status !== "approved" || cap().join(" ") !== scopes.join(" ")) throw new GrantChangedError();
+    const give = db.transaction((): [AppGrant[], string] => {
+      if (ask.stopped() || getClient(db, client.clientId)?.status !== "approved" || cap().join(" ") !== scopes.join(" ")) throw new GrantChangedError();
       const was = narrowApp(db, { userId, clientId: client.clientId, vault, scopes, types }, deps.now?.() ?? new Date());
       const issued = issueAuthCode(db, {
         clientId: client.clientId,
@@ -2574,17 +2636,21 @@ async function allowHeldToTypes(
         now: deps.now,
       });
       return [was, issued.code];
-    })();
+    });
+    [ended, code] = giving(db, userId, client.clientId, give);
   } catch (err) {
     await endAppGrants(db, deps, [{ vault, id: filed.id }]);
     if (err instanceof GrantChangedError) return { error: "grant_failed" };
     throw err;
   }
   await endAppGrants(db, deps, ended);
-  const u = new URL(params.redirectUri);
-  u.searchParams.set("code", code);
-  if (params.state) u.searchParams.set("state", params.state);
-  return redirectResponse(u.toString());
+  // stopped while those ended: nobody has the code yet
+  if (ask.stopped()) {
+    db.prepare("DELETE FROM auth_codes WHERE code = ?").run(code);
+    await endAppGrants(db, deps, [{ vault, id: filed.id }]);
+    return { error: "grant_failed" };
+  }
+  return { res: codeRedirect(params, code), code, scopes };
 }
 
 /**
@@ -2619,11 +2685,21 @@ export async function handleAuthorizePost(
   const action = String(form.get("__action") ?? "");
   if (action === "login") return await handleLoginSubmit(db, req, form, deps, csrfToken);
   if (action === "consent") {
-    const submit = () => handleConsentSubmit(db, req, form, deps, csrfToken);
     // One Allow at a time for a person and an app: a vault made or a grant filed takes a while, and what another page
     // gives meanwhile must count as given after, not before. A second press then finds the first one's answer.
     const session = findActiveSession(db, req, deps.now ?? (() => new Date()));
-    return session && form.get("approve") === "yes" ? await inTurn(`allow ${session.userId} ${form.get("client_id")}`, submit) : await submit();
+    if (!session || form.get("approve") !== "yes") return await handleConsentSubmit(db, req, form, deps, csrfToken);
+    const clientId = String(form.get("client_id") ?? "");
+    const app = appOf(session.userId, clientId);
+    const pending: Pending = { page: pageOf(form, session.id), held: heldBy(db, session.userId, clientId) };
+    const waiting = pendingOf.get(app) ?? new Set();
+    pendingOf.set(app, waiting.add(pending));
+    try {
+      return await inTurn(`allow ${app}`, () => handleConsentSubmit(db, req, form, deps, csrfToken, pending));
+    } finally {
+      waiting.delete(pending);
+      if (waiting.size === 0) pendingOf.delete(app);
+    }
   }
   return htmlError("Invalid form submission", "Unknown form action.", 400);
 }
@@ -2738,6 +2814,8 @@ async function handleConsentSubmit(
   form: Awaited<ReturnType<Request["formData"]>>,
   deps: OAuthDeps,
   csrfToken: string,
+  /** This Allow, for the hub to stop; none for a Deny. */
+  pending?: Pending,
 ): Promise<Response> {
   const params = paramsFromForm(form);
   params.scope = withoutNarrowedAccountVaults(params.scope); // T-446: see isNarrowedAccountVaultsScope
@@ -2823,6 +2901,14 @@ async function handleConsentSubmit(
     );
   }
   if (!approve) {
+    // Heard at once, not after an Allow of this page that is still waiting for a vault: that one gives nothing now.
+    // What an Allow has given already is ended where access is ended, not here.
+    const page = pageOf(form, session.id);
+    if (page !== null) {
+      const now = (deps.now?.() ?? new Date()).getTime();
+      answers(db, now).denied.set(page, { at: now });
+      for (const p of pendingOf.get(appOf(session.userId, client.clientId)) ?? []) if (p.page === page) p.stopped = "page_used";
+    }
     return oauthErrorRedirect(
       params.redirectUri,
       "access_denied",
@@ -2832,8 +2918,13 @@ async function handleConsentSubmit(
   }
   /** The new vault this press made, or its first press did. */
   let madeNow: string | undefined;
-  /** What a second press of this page will be answered with, once this one made a vault. */
+  /** What a second press of this page will be answered with. */
   let answer: Answer | undefined;
+  /** Why this Allow may give nothing any more, if so. */
+  const stopped = (): CardError | undefined => {
+    if (pending) stopIfTakenBack(db, session.userId, client.clientId, pending);
+    return pending?.stopped;
+  };
   /** `name` when it is a vault made for this app that no app was ever given: left behind by an Allow that failed. */
   const leftBehind = (name: string | undefined): string | undefined =>
     name &&
@@ -2850,15 +2941,12 @@ async function handleConsentSubmit(
     const now = getClient(db, client.clientId);
     return !now ? unknownClientResponse(params.clientId, params.redirectUri, deps, made) : now.status !== "approved" ? notApproved(made) : null;
   };
-  const answered = (res: Response): Response => {
-    const now = deps.now?.() ?? new Date();
-    const location = res.headers.get("location");
-    const code = location && new URL(location).searchParams.get("code");
-    if (!code || !codeStillOut(db, code, now)) return res; // refused; the app's own address may have a `code` in it
-    if (answer) answer.given = { code, location };
-    const reached = vaultsReached(scopes);
-    for (const a of answers(db, now.getTime()).values())
-      if (a !== answer && a.userId === session.userId && a.clientId === client.clientId && (reached.all || reached.named.has(a.vault))) a.over = true;
+  const answered = ({ res, code, scopes: gives }: Given): Response => {
+    if (!code) return res;
+    const reached = vaultsReached(gives);
+    if (answer) Object.assign(answer, { given: { code, location: res.headers.get("location")! }, reached });
+    for (const a of answers(db, (deps.now?.() ?? new Date()).getTime()).presses.values())
+      if (a !== answer && a.userId === session.userId && a.clientId === client.clientId && overlap(a.reached, reached)) a.over = true;
     return res;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
@@ -2893,6 +2981,22 @@ async function handleConsentSubmit(
       onlyTypes: form.get("only_types") === "1",
     });
   };
+  // A second press of a page gets the first one's answer, while that can be used; a page is good for one.
+  const press = pressOf(form, session.id);
+  if (press !== null) {
+    const now = deps.now?.() ?? new Date();
+    const { presses, denied } = answers(db, now.getTime());
+    const before = presses.get(press);
+    const spent = denied.has(pageOf(form, session.id)!) || before?.over;
+    if (!spent && before?.given && codeStillOut(db, before.given.code, now)) return redirectResponse(before.given.location);
+    madeNow = before?.made;
+    // its code was used or taken back, or the vault it made was given or removed since
+    if (spent || before?.given || (madeNow && !leftBehind(madeNow))) return cardAgain("page_used");
+    if (before && madeNow) return cardAgain(before.failed);
+    // new, or it failed and made nothing: tried (again)
+    answer = { at: now.getTime(), userId: session.userId, clientId: client.clientId, reached: { all: false, named: new Set() }, failed: "grant_failed" };
+    presses.set(press, answer);
+  }
   let scopes = params.scope.split(" ").filter((s) => s.length > 0);
   // Scopes the USER ticked in the "additional access" section — access the
   // client didn't request but the consenting user chose to grant. Unioned in
@@ -3067,22 +3171,10 @@ async function handleConsentSubmit(
       // page comes back and nothing is.
       if (!userIsAdmin || !deps.createVault) return htmlError("Pick a vault", "Only the hub's owner can make a vault here.", 403);
       const name = String(form.get("new_vault") ?? "").trim();
-      const now = deps.now?.() ?? new Date();
-      const known = answers(db, now.getTime());
-      const press = pressOf(form, session.id);
-      const before = press === null ? undefined : known.get(press);
-      if (before?.given && !before.over && codeStillOut(db, before.given.code, now)) return redirectResponse(before.given.location);
-      if (before && !before.given && leftBehind(name)) {
-        madeNow = name;
-        return cardAgain(before.failed);
-      }
-      // its code was used or taken back, or the vault was given or removed since: a page is good for one answer
-      if (before) return cardAgain("page_used");
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId);
       if (problem) return cardAgain(problem);
       madeNow = name;
-      answer = { at: now.getTime(), userId: session.userId, clientId: client.clientId, vault: name, failed: "page_used" };
-      if (press !== null) known.set(press, answer);
+      if (answer) Object.assign(answer, { made: name, reached: { all: false, named: new Set([name]) } });
       // making it took a while: the app may have been unapproved meanwhile
       const gone = noLongerApproved();
       if (gone) return gone;
@@ -3261,10 +3353,11 @@ async function handleConsentSubmit(
       // ask shows the page instead of replaying the old levels.
       const noneAt = deps.now?.() ?? new Date();
       const userId = session.userId;
-      db.transaction(() => {
+      const end = db.transaction(() => {
         applyAccountDoorChoice(db, userId, params.clientId, [], noneAt);
         if (findGrant(db, userId, params.clientId)) recordGrant(db, userId, params.clientId, [], noneAt, isAccountDoorChoiceScope);
-      })();
+      });
+      giving(db, userId, params.clientId, end);
       return oauthErrorRedirect(
         params.redirectUri,
         "access_denied",
@@ -3285,11 +3378,15 @@ async function handleConsentSubmit(
     if (has.names.length === 0) return cardAgain(has.unnamable ? "types_unnamable" : "types_empty");
     return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) ?? [] });
   }
+  if (answer) answer.reached = vaultsReached(scopes);
+  // checked again as a grant that has to be filed first is recorded
+  const why = stopped();
+  if (why) return cardAgain(why);
   if (types) {
-    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types });
-    return "error" in allowed ? cardAgain(allowed.error) : answered(allowed);
+    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types, stopped: () => stopped() !== undefined });
+    return "error" in allowed ? cardAgain(pending?.stopped ?? allowed.error) : answered(allowed);
   }
-  return answered(issueAuthCodeRedirect(db, params, scopes, session.userId, deps, askedHere));
+  return answered(giving(db, session.userId, client.clientId, () => giveCode(db, params, scopes, session.userId, deps, askedHere)));
 }
 
 /**
@@ -3514,14 +3611,19 @@ function pageIdOf(sessionId: string, params: AuthorizeFormParams, nonce = random
   return `${nonce}.${createHmac("sha256", sessionId).update(ask).digest("base64url")}`;
 }
 
+/** The id of the page this was sent from; null when that isn't the hub's. */
+function pageOf(form: Awaited<ReturnType<Request["formData"]>>, sessionId: string): string | null {
+  const id = String(form.get("page_id") ?? "");
+  return id === pageIdOf(sessionId, paramsFromForm(form), id.split(".")[0]) ? id : null;
+}
+
 /**
  * One press of Allow, as one value: the page's id (`pageIdOf`), with all the page sent. The same page pressed twice
  * gives the same; a page drawn again for the very same address, or with another choice on it, does not. The app writes
  * the address, so nothing in it can tell the two apart. Null for a form whose page id isn't the hub's.
  */
 function pressOf(form: Awaited<ReturnType<Request["formData"]>>, sessionId: string): string | null {
-  const id = String(form.get("page_id") ?? "");
-  if (id !== pageIdOf(sessionId, paramsFromForm(form), id.split(".")[0])) return null;
+  if (pageOf(form, sessionId) === null) return null;
   return createHash("sha256").update(JSON.stringify([...form].map(([k, v]) => [k, String(v)]))).digest("hex");
 }
 

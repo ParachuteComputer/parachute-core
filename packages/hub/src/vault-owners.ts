@@ -6,7 +6,7 @@
  * person behind it) is never erased on its own: an admin names it with `--also-vault`.
  *
  * `made_for_client` names the app whose Allow made it, when one did (BYOP slice 1), and `given_at`
- * when that app was first given access to it.
+ * when an app, that one or another, was first given access to it.
  *
  * Keyed by vault name, like `vault_caps`, with no FK (vaults live in services.json). The table is created at start-up
  * (`ensureVaultOwners` in hub-db.ts), so hub.db stays at schema 24 and an older hub simply ignores it.
@@ -34,7 +34,7 @@ export function recordVaultMadeFor(db: Database, vaultName: string, clientId: st
   db.prepare("UPDATE vault_owners SET made_for_client = ? WHERE vault_name = ?").run(clientId, vaultName);
 }
 
-/** The vaults this person made for this app at Allow, newest first; `given`: the app was given access to it since, whether or not it ever used it. */
+/** The vaults this person made for this app at Allow, newest first; `given`: an app was given access to it since, whether or not it ever used it. */
 export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: string): { name: string; given: boolean }[] {
   return db
     .query<{ name: string; given_at: string | null }, [string, string]>(
@@ -59,17 +59,17 @@ export function vaultsReached(scopes: readonly string[]): { all: boolean; named:
 }
 
 /**
- * Note that an app was given these scopes, on the vaults made for it that they reach (issueAuthCode, which every
- * giving passes). Kept on the vault's own row: codes and tokens are cleaned up, and keep an old name when the vault is
+ * Note that an app was given these scopes, on the vaults they reach (issueAuthCode, which every giving passes). An app
+ * that reaches every vault of the person, as their own Parachute does, counts only for a vault made for it. Kept on the vault's own row: codes and tokens are cleaned up, and keep an old name when the vault is
  * renamed. It only says whether the page may call the vault left behind; no access is decided by it.
  */
 export function recordVaultsGiven(db: Database, to: { clientId: string; userId: string; scopes: readonly string[]; at: string }): void {
   const { all, named } = vaultsReached(to.scopes);
   const rows = db
-    .query<{ name: string; owner: string }, [string]>("SELECT vault_name AS name, owner_user_id AS owner FROM vault_owners WHERE made_for_client = ? AND given_at IS NULL")
-    .all(to.clientId);
+    .query<{ name: string; owner: string; app: string | null }, []>("SELECT vault_name AS name, owner_user_id AS owner, made_for_client AS app FROM vault_owners WHERE given_at IS NULL")
+    .all();
   for (const v of rows) {
-    if (named.has(v.name) || (all && v.owner === to.userId)) db.prepare("UPDATE vault_owners SET given_at = ? WHERE vault_name = ?").run(to.at, v.name);
+    if (named.has(v.name) || (all && v.owner === to.userId && v.app === to.clientId)) db.prepare("UPDATE vault_owners SET given_at = ? WHERE vault_name = ?").run(to.at, v.name);
   }
 }
 
