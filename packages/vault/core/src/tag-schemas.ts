@@ -676,6 +676,22 @@ function defaultMatchesType(value: unknown, type: string): boolean {
   }
 }
 
+/** The name a create-only type write (`onlyNew`) asked for is taken, by a type or a plain tag. Nothing was written. */
+export class TypeExistsError extends Error {
+  code = "TYPE_EXISTS" as const;
+  error_type = "type_exists" as const;
+
+  constructor(readonly type: string) {
+    super(`"${type}" is there already, so nothing was written.`);
+    this.name = "TypeExistsError";
+  }
+}
+
+/** Throw when the name is a type or a plain tag. A caller that goes on to write does both in one transaction. */
+export function assertNameFree(db: Database, name: string): void {
+  if (getTypeRecord(db, name) || getPlainTag(db, name)) throw new TypeExistsError(name);
+}
+
 export class ParentCycleError extends Error {
   code = "PARENT_CYCLE" as const;
   error_type = "parent_cycle" as const;

@@ -847,4 +847,33 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(attBody.error_type).toBe("builtin_class_forbidden");
     expect(JSON.stringify(attBody)).not.toContain("applet");
   });
+
+  test("PUT /types/:name?if_exists=error only makes a type: one made while the write was being checked is kept too", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const put = async (name: string, query: string, body: unknown, host: Partial<DoorHost> = {}) => {
+      const req = new Request(`http://localhost/api/types/${name}${query}`, { method: "PUT", body: JSON.stringify(body) });
+      TYPES_SPACE_REQUESTS.add(req);
+      const res = await handleTags(req, `/${name}`, makeCtx(store, {}, host));
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const mine = { description: "Mine", fields: { nick: { type: "string" } } };
+    const theirs = { description: "Theirs", parent_names: ["company"], fields: { nick: { type: "string", description: "theirs" } } } as const;
+    const kept = async (name: string) => expect(await store.getTagRecord(name)).toMatchObject(theirs);
+    expect((await put("person", "?if_exists=error", mine)).status).toBe(200);
+    expect(await put("person", "?if_exists=error", { description: "x" })).toMatchObject({ status: 409, body: { error_type: "type_exists", type: "person" } });
+    expect(await store.getTagRecord("person")).toMatchObject(mine);
+
+    // Another client's write lands while this one waits for what the keys hold.
+    const lands: Partial<DoorHost> = { tagHolders: async () => (await store.upsertTagRecord("contact", theirs as any), { keys: [], privateTags: [] }) };
+    expect(await put("contact", "?if_exists=error", { ...mine, parent_names: ["person"] }, lands)).toMatchObject({ status: 409, body: { error_type: "type_exists" } });
+    await kept("contact");
+
+    // A plain tag's name is taken; a word it doesn't know is refused, not ignored; without it, as before.
+    await store.createNote("x", { tags: ["label"] });
+    expect(await put("label", "?if_exists=error", mine)).toMatchObject({ status: 409, body: { error_type: "type_exists" } });
+    expect(await put("other", "?if_exists=ignore", mine)).toMatchObject({ status: 400, body: { error_type: "invalid_request", field: "if_exists" } });
+    expect(await store.getTagRecord("other")).toBeNull();
+    expect((await put("person", "?if_exists=update", { description: "New" })).status).toBe(200);
+    expect(await store.getTagRecord("person")).toMatchObject({ ...mine, description: "New" });
+  });
 });
