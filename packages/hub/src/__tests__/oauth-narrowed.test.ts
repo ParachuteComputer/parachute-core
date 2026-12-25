@@ -130,6 +130,10 @@ const nothingKept = (clientId: string) => {
   expect(db.prepare("SELECT count(*) AS n FROM tokens WHERE client_id = ?").get(clientId)).toEqual({ n: 0 });
   expect(findGrant(db, userId, clientId)).toBeNull();
 };
+const until = async (is: () => boolean) => {
+  for (let i = 0; i < 200 && !is(); i++) await Bun.sleep(25);
+  expect(is()).toBe(true);
+};
 const WORK: [string, string][] = [["vault_pick", "work"], ["granted_type", "task"]];
 const NEW = (name: string): [string, string][] => [["vault_pick", ":new:"], ["new_vault", name], ["granted_type", "task"]];
 
@@ -193,7 +197,7 @@ describe("Allow, for an app held to types", () => {
     };
     expect((await allow(asks(id, { types: "task" }), WORK)).status).toBe(403);
     expect(getClient(db, id)?.status).toBe("pending");
-    expect(grants.size).toBe(0);
+    await until(() => grants.size === 0);
     nothingKept(id);
   });
 
@@ -262,7 +266,7 @@ describe("Allow, for an app held to types", () => {
     const kept = [...grants.keys()][1] as string;
     db.prepare("UPDATE auth_codes SET expires_at = '2020-01-01T00:00:00.000Z'").run();
     await allow(asks(app("Third"), { types: "task" }), WORK);
-    expect(grants.has(left)).toBe(false);
+    await until(() => !grants.has(left));
     expect(grants.has(kept)).toBe(true);
   });
 
@@ -651,6 +655,7 @@ describe("a vault of the app's own, made at Allow", () => {
     await saysAgain(await stuck, "grant_failed");
     expect((await next).status).toBe(302);
     // the grant it may have kept is still being ended: waiting stopped, not the call
+    await until(() => ending !== undefined);
     expect(ending!.signal.aborted).toBe(false);
     // nor one that starts its answer and stops
     deps.forward = async (req) =>
@@ -864,10 +869,6 @@ describe("Allow, while something else happens", () => {
   };
   const denied = (res: Response) => expect(back(res).searchParams.get("error")).toBe("access_denied");
   const later = (ms = 0) => Bun.sleep(ms);
-  const until = async (is: () => boolean) => {
-    for (let i = 0; i < 200 && !is(); i++) await later(25);
-    expect(is()).toBe(true);
-  };
 
   test("Deny on the same page stops an Allow that is still at the vault, or waiting its turn, and the page is spent", async () => {
     const id = app();
@@ -884,7 +885,7 @@ describe("Allow, while something else happens", () => {
     await saysAgain(await first, "page_used");
     await saysAgain(await waiting, "page_used");
     nothingKept(id);
-    expect(grants.size).toBe(0);
+    await until(() => grants.size === 0);
     await saysAgain(await p.allow(), "page_used");
     nothingKept(id);
   });
@@ -899,6 +900,32 @@ describe("Allow, while something else happens", () => {
     vault.go();
     await until(() => grants.size === 1);
     expect((await redeem(id, res)).status).toBe(200);
+  });
+
+  test("nor for what other apps left behind, and a read is cut off as soon as nobody waits for it", async () => {
+    const id = app();
+    await allow(asks(app("Other"), TYPED), WORK);
+    db.prepare("UPDATE auth_codes SET expires_at = '2020-01-01T00:00:00.000Z'").run();
+    const vault = hold("DELETE");
+    expect((await allow(asks(id, TYPED), WORK)).status).toBe(302);
+    expect(grants.size).toBe(2);
+    vault.go();
+    await until(() => grants.size === 1);
+
+    deps.vaultAnswersMs = 100;
+    let read: Request | undefined;
+    deps.forward = (req) => ((read = req), new Promise(() => {}));
+    await saysAgain(await allow(asks(id, { only_types: "1" }), [["vault_pick", "work"]]), "types_unknown");
+    await later(50);
+    expect(read!.signal.aborted).toBe(true);
+  });
+
+  test("a vault made in time and left behind isn't picked for the person when they ask for a new one of that name", async () => {
+    const id = app();
+    putStatus = 503;
+    await saysAgain(await (await page(id, TYPED, NEW("fresh"))).allow(), "grant_failed");
+    const html = await saysAgain(await (await page(id, TYPED, NEW("fresh"))).allow(), "vault_taken");
+    expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")]).toEqual([false, true]);
   });
 
   test("a new vault isn't made for an Allow that was stopped while it waited, for its turn or for the name", async () => {
@@ -981,7 +1008,7 @@ describe("Allow, while something else happens", () => {
       vault.go();
       await saysAgain(await typed, "grant_failed");
       await saysAgain(await whole, "grant_failed");
-      expect(grants.size).toBe(0);
+      await until(() => grants.size === 0);
       expect(db.prepare("SELECT count(*) AS n FROM auth_codes WHERE used_at IS NULL").get()).toEqual({ n: 0 });
       // asked anew, it can be given
       expect((await allow(asks(id), [["vault_pick", "work"]])).status).toBe(302);
@@ -999,7 +1026,7 @@ describe("Allow, while something else happens", () => {
     await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
     vault.go();
     await saysAgain(await wider, "grant_failed");
-    expect(grants.size).toBe(0);
+    await until(() => grants.size === 0);
   });
 
   test("holding one registration of an app to types doesn't stop an Allow of another that is waiting", async () => {

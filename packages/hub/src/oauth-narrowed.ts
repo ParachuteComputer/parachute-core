@@ -121,7 +121,7 @@ export async function fileAppGrant(
   console.warn(`[grants] ${ask.vault} didn't take an app's grant (${filed ? `${filed.status} ${(await filed.text().catch(() => "")).slice(0, 200)}` : "unreachable"})`);
   if (filed?.status === 400) return { error: "types_refused" };
   // no clear answer: it may have been kept
-  await endAppGrants(db, deps, [{ vault: ask.vault, id }]);
+  void endAppGrants(db, deps, [{ vault: ask.vault, id }]);
   return { error: "grant_failed" };
 }
 

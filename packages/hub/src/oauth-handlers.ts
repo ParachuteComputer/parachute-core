@@ -1957,8 +1957,9 @@ interface Answer {
   clientId: string;
   reached: Reached;
   given?: { code: string; location: string };
-  /** The vault it made. */
+  /** The vault it made; `late`: only after it was answered. */
   made?: string;
+  late?: true;
   failed: CardError;
   /** That app was given one of those vaults on another page since: this one is spent. */
   over?: true;
@@ -1995,8 +1996,8 @@ async function makeVaultFor(
   name: string,
   userId: string,
   clientId: string,
-  /** `stopped`: it isn't wanted any more. `made`: it is there, in time or after this gave up. */
-  press: { stopped: () => boolean; made: () => void },
+  /** `stopped`: it isn't wanted any more. `made`: it is there, in time or (`late`) after this gave up. */
+  press: { stopped: () => boolean; made: (late: boolean) => void },
 ): Promise<CardError | null> {
   const create = deps.createVault;
   if (!create) return "vault_failed";
@@ -2008,7 +2009,7 @@ async function makeVaultFor(
       const made = gaveUp || press.stopped() ? null : await create(name, userId);
       if (made?.ok && made.created) {
         recordVaultMadeFor(db, name, clientId);
-        press.made();
+        press.made(gaveUp);
       }
       return made;
     });
@@ -2651,7 +2652,7 @@ async function allowHeldToTypes(
     });
     [ended, code] = giving(db, userId, give);
   } catch (err) {
-    await endAppGrants(db, deps, [{ vault, id: filed.id }]);
+    void endAppGrants(db, deps, [{ vault, id: filed.id }]);
     if (err instanceof GrantChangedError) return { error: "grant_failed" };
     throw err;
   }
@@ -3179,14 +3180,15 @@ async function handleConsentSubmit(
       const name = String(form.get("new_vault") ?? "").trim();
       const problem = await makeVaultFor(db, deps, name, session.userId, client.clientId, {
         stopped: () => stopped() !== undefined || getClient(db, client.clientId)?.status !== "approved",
-        made: () => {
-          if (answer) Object.assign(answer, { made: name, reached: { all: false, named: new Set([name]) }, failed: "grant_failed" });
+        made: (late) => {
+          if (answer) Object.assign(answer, { made: name, ...(late ? { late } : {}), reached: { all: false, named: new Set([name]) }, failed: "grant_failed" });
         },
       });
       if (problem) {
-        // in use, but by the vault an Allow of this app gave up on, made after all: said, as if it had been in time
-        const late = [...answers(db, (deps.now?.() ?? new Date()).getTime()).presses.values()].some((a) => a.made === name && !a.given && a.userId === session.userId && a.clientId === client.clientId);
-        if (problem === "vault_taken" && late) madeNow = name;
+        // there after all: the vault an Allow of this app gave up on. Said, as if it had been in time. Not one that was
+        // in time: its own page said so, and this one asks for an empty vault.
+        const late = [...answers(db, (deps.now?.() ?? new Date()).getTime()).presses.values()].some((a) => a.late && a.made === name && !a.given && a.userId === session.userId && a.clientId === client.clientId);
+        if (late) madeNow = name;
         return cardAgain(pending?.stopped ?? problem);
       }
       madeNow = name;
