@@ -16,7 +16,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   doesn't bind any more. An owner's link that comes to a key's words takes the key's scope; an owner's row already there stays.
 - A row an older version kept for `[[X\]]` and `[[X\|label]]` together stays the first link's. The second gets a row of
   its own on the next save, rename, restore or import, which waits for good under the scope `unknown:two-keys`, since who wrote
-  it isn't known. To bind it, take the link out, save, and write it again. Doctor counts both kinds of waiting row in `frozen_links`.
+  it isn't known (an import can't tell even where it was the owner's). To bind it, take the link out, save, and write it again. Doctor counts both kinds of waiting row in `frozen_links`.
 - A restore by a scoped key gives each link back to the key that wrote it, in the view of both. A link bound as it was
   whose key is gone stays bound, under that key's scope, if the other keys see its record. Before, every link took the restoring key's scope.
 - Rows already widened aren't swept. A repaired `reference` value's row now has the new path as its words at once, so

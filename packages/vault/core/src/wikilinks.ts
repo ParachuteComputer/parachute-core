@@ -498,6 +498,9 @@ function scopeKeys(scope: string): string[] {
   return [UNKNOWN_SCOPE];
 }
 
+/** Whether the key named `key` is a writer of a row with `scope`. */
+export const isScopeOf = (scope: string | null, key: string): boolean => scope !== null && scopeKeys(scope).includes(key);
+
 /** What each key `scope` names can see; null for one that can't be placed. */
 function keyViews(db: Database, scope: string): (((noteId: string) => boolean) | null)[] {
   const resolver = SCOPE_RESOLVERS.get(db);

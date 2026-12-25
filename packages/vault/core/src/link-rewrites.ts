@@ -16,7 +16,7 @@ import {
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Rows that come to the same words become one, which binds only
  * where every writer of theirs can see (`sharedScope`); one the owner already had under the new words stays the owner's.
- * It stays bound if both were bound to the record the new words name. A row bound to another record than that waits
+ * It stays bound if both were bound to the record the new words name, or one was and the other adds no writer. A row bound to another record than that waits
  * again, for the next sync or heal to bind it in its own writer's view.
  */
 export function moveLinkRows(
@@ -70,8 +70,10 @@ export function moveLinkRows(
     if (stays && !right(there) && names) wait.run(sourceId, via, relationship, key);
     const scope = there.scope === null && !brought.has(key) ? null : sharedScope(there.scope, row.scope);
     setScope(db, at, scope);
+    // Bound already for everyone whose link it now is: both were, or one was and the other adds no key.
     const agree = right(there) && right(moved) && there.target_id === moved.target_id;
-    if (scope !== null && !agree) restoreLinkScope(db, sourceId, via as "body" | "field", relationship, to, scope);
+    const bound = right(there) ? there : right(moved) ? moved : null;
+    if (scope !== null && !agree && bound?.scope !== scope) restoreLinkScope(db, sourceId, via as "body" | "field", relationship, to, scope);
     const now = readOne(db, at);
     if (now) rows.set(key, now);
     else rows.delete(key);

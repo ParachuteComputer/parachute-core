@@ -16,7 +16,7 @@ import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import { extractH1Title } from "./notes.js";
 import { newReading } from "./link-rewrites.js";
-import { parseWikilinks, readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
+import { isScopeOf, parseWikilinks, readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { blankCode, linkPipe, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
@@ -122,8 +122,8 @@ function linkNameOf(
     const has = body.find((r) => r.text_key === key);
     if (has && has.state === "bound" && has.target_id !== id) return false;
     if (has && has.scope !== writerScope && (has.target_id !== id || gone.includes(has))) return false;
-    // A row under the old reading of `[[name\|x]]` carries over with its scope (link-rewrites.ts).
-    if (!has && body.some((r) => newReading(r.text_key) === key && r.scope !== null && r.scope !== writerScope)) return false;
+    // A row under the old reading of `[[name\|x]]` takes the words at the save, maybe for good (link-rewrites.ts).
+    if (!has && body.some((r) => newReading(r.text_key) === key && r.scope !== null)) return false;
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
@@ -169,7 +169,7 @@ export function planLinkEdits(
     // is no link here (D1), and removing its own says nothing about the record.
     // A body link's words are in text the writer reads, so they're its words too.
     const wordsMay = (r: LinkRow) =>
-      r.via === "body" || r.state !== "bound" || !visible || visible(r.target_id!) || (!!writerScope && r.scope === writerScope);
+      r.via === "body" || r.state !== "bound" || !visible || visible(r.target_id!) || (!!writerScope && isScopeOf(r.scope, writerScope));
     gone.push(...mine.filter((r) => r.state !== "external" && ((targetId !== null && r.target_id === targetId) || (r.text_key === key && wordsMay(r)))));
   }
   let body = content;
