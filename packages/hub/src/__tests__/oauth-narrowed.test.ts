@@ -124,6 +124,8 @@ const saysAgain = async (res: Response, why: CardError): Promise<string> => {
   return html;
 };
 const box = (html: string, name: string, value: string) => new RegExp(`name="${name}" value="${value}"( checked)?`).exec(html)?.[1] === " checked";
+/** The page as a person reads it. */
+const seen = (html: string) => html.replace(/<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").replace(/ \./g, ".");
 /** Nothing granted: no code, no token, no remembered consent. */
 const nothingKept = (clientId: string) => {
   expect(db.prepare("SELECT count(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
@@ -369,6 +371,30 @@ describe("an app that names no types (Claude, ChatGPT), held to some by the pers
     expect(login.status).toBe(401);
     const form = await login.text();
     expect([hidden(form, "types"), hidden(form, "paths"), hidden(form, "only_types")]).toEqual(["", "", "1"]);
+  });
+
+  test("the page to pick from names the folder it keeps, also when it comes back; the person may let the types be anywhere instead", async () => {
+    const id = app("Task board");
+    const folders = async (paths: string) => redeem(id, await allow({ ...claude(id), types: "task", paths }, [...ONLY.slice(1), ["granted_type", "task"], ...paths.split(/(?<=\/) /).map((f): [string, string] => ["granted_path", f])]));
+    await folders("Todo/");
+    const page = await pick(id);
+    const ask = { ...page.next, paths: hidden(page.html, "paths") };
+    const here: [string, string][] = [...ONLY.slice(1), ["types_of", "work"], ["granted_path", "Todo/"]];
+    expect(seen(page.html)).toContain("Only in Todo/ and the folders inside, as last time.");
+    const back = await saysAgain(await allow(ask, here), "types_none");
+    expect(seen(back)).toContain("Only in Todo/ and the folders inside, as last time.");
+    expect(box(back, "any_folder", "1")).toBe(false);
+    expect(box(await saysAgain(await allow(ask, [...here, ["any_folder", "1"]]), "types_none"), "any_folder", "1")).toBe(true);
+    await redeem(id, await allow(ask, [...here, ["granted_type", "task"], ["any_folder", "1"]]));
+    expect("paths" in [...grants.values()].at(-1)!).toBe(false);
+    // two folders are there to untick
+    await folders("Todo/ Work/");
+    expect(seen((await pick(id)).html)).toContain("Only in these folders and the folders inside, as last time.");
+    // the app's own ask for a folder is not the person's to widen by a field the page never drew
+    const own = await get({ ...claude(id), types: "task", paths: "Todo/" }).text();
+    expect(own).not.toContain('name="any_folder"');
+    await redeem(id, await allow({ ...claude(id), types: "task", paths: "Todo/" }, [...ONLY.slice(1), ["granted_type", "task"], ["granted_path", "Todo/"], ["any_folder", "1"]]));
+    expect([...grants.values()].at(-1)).toMatchObject({ paths: ["Todo/"] });
   });
 
   test("held to some types in one vault and given all of another since: an ask that names no vault still starts ticked", async () => {

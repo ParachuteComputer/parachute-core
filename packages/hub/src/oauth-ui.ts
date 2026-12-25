@@ -229,7 +229,7 @@ export interface ConsentViewProps {
   /** The vault picked, when it was made for this app and the app never got it: said beside the error, so an empty vault isn't a surprise. */
   madeVault?: string;
   /** The boxes the person had left ticked (`scopes` null: the page drew none). */
-  ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[]; paths: readonly string[] };
+  ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[]; paths: readonly string[]; anyFolder?: boolean };
 }
 
 /** Why the consent page came back. */
@@ -526,8 +526,8 @@ export function renderConsent(props: ConsentViewProps): string {
               return renderUngrantableScopeRow(displayed, ungrantableReason);
             }
             return levelsDecide(wire)
-              ? `${renderScopeRow(wire, displayed, false)}<input type="hidden" name="granted_scope" value="${escapeHtml(wire)}" />`
-              : renderScopeRow(wire, displayed, true, !!types, ticked?.scopes);
+              ? `${renderScopeRow(wire, displayed, false, { types })}<input type="hidden" name="granted_scope" value="${escapeHtml(wire)}" />`
+              : renderScopeRow(wire, displayed, true, { types, ticked: ticked?.scopes });
           })
           .join("\n");
   // 0.9.1 (SPEC §3.4): a vault grant reaches the whole vault at its level, and what the app reads leaves the box.
@@ -647,9 +647,9 @@ export function renderConsent(props: ConsentViewProps): string {
             <dt>Client ID</dt>
             <dd><code>${escapeHtml(clientId)}</code></dd>${
               scopes.length > 0
-                ? `\n            <dt>Requested scopes</dt>\n            <dd><code>${escapeHtml(scopes.join(" "))}</code></dd>`
+                ? `\n            <dt>Requested scopes</dt>\n            <dd><code>${escapeHtml(displayedScopes.map((d, i) => (d.includes("<TBD>") ? uniqueScopes[i] : d)).join(" "))}</code></dd>`
                 : ""
-            }
+            }${grantableExtras?.length ? `\n            <dt>Can be added</dt>\n            <dd><code>${escapeHtml(grantableExtras.join(" "))}</code></dd>` : ""}
           </dl>
         </details>`;
   const body = `
@@ -680,6 +680,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below: Approve here to try again with it.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
+          ${grantableIndices.length > 0 && !vaultLevels ? `<p class="picker-help">Untick anything you do not want to share.</p>` : ""}
           <ul class="scope-list">${scopeRows}</ul>
           ${readsVault ? `<p class="scope-vendor-note">What this app reads from your vault goes to the company that runs it.</p>` : ""}
         </section>
@@ -739,20 +740,25 @@ function renderVaultLevels(levels: ReadonlyArray<{ vault: string; max: "read" | 
         </section>`;
 }
 
+/** A folder by its name, spaces and all (`.folder-name`). */
+const folderName = (f: string): string => `<code class="folder-name">${escapeHtml(f)}</code>`;
+
 /**
  * What an app that asked for types reaches: each type ticked, for the person to untick (never to add), at the one level
- * the permissions above give; and where they are: the folders it asked for, ticked the same way (a single one is only said: it goes with Approve), or anywhere. Posts
- * `granted_type` and `granted_path`.
+ * the permissions above give; and under it where they are: the folders it asked for, ticked the same way (a single one
+ * is only said: it goes with Approve), or anywhere. On the page a person picks from, the folders are those it was held
+ * to last time, and the person may let them go (`any_folder`). Posts `granted_type` and `granted_path`.
  */
-function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewProps["types"]>, ticked: { types: readonly string[]; paths: readonly string[] } = { types: names, paths: paths ?? [] }): string {
+function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewProps["types"]>, ticked: { types: readonly string[]; paths: readonly string[]; anyFolder?: boolean } = { types: names, paths: paths ?? [] }): string {
   // said on each type's own line, so no type is read without its place; the list a person picks from says it once, above
-  const where = !paths ? " anywhere in this vault" : paths.length === 1 ? ` in <code>${escapeHtml(paths[0]!)}</code>` : " in the folders below";
+  const where = !paths ? "anywhere in this vault" : paths.length === 1 ? `in ${folderName(paths[0]!)}` : "in the folders below";
+  const lastTime = pickIn ? ", as last time" : "";
   const rows = names
     .map(
       (t) => `
             <label class="vault-option">
               <input type="checkbox" name="granted_type" value="${escapeHtml(t)}"${ticked.types.includes(t) ? " checked" : ""} />
-              <span class="vault-option-name"><code>${escapeHtml(t)}</code>${pickIn ? "" : where}</span>
+              <span class="vault-option-name"><code>${escapeHtml(t)}</code>${pickIn ? "" : ` <span class="reaches-where">${where}</span>`}</span>
             </label>`,
     )
     .join("");
@@ -761,7 +767,7 @@ function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewPro
       (f) => `
             <label class="vault-option">
               <input type="checkbox" name="granted_path" value="${escapeHtml(f)}"${ticked.paths.includes(f) ? " checked" : ""} />
-              <span class="vault-option-name"><code>${escapeHtml(f)}</code></span>
+              <span class="vault-option-name">${folderName(f)}</span>
             </label>`,
     )
     .join("");
@@ -772,9 +778,15 @@ function renderTypes({ names, paths, until, pickIn }: NonNullable<ConsentViewPro
           <p class="picker-help">Only records of these types and the types under them${pickIn && !paths ? ", anywhere in this vault" : ""}.</p>
           <div class="vault-options">${rows}
           </div>
-          ${!paths ? "" : paths.length === 1 ? `<p class="picker-help reaches-folders">Only in this folder and the folders inside.</p>
-          <input type="hidden" name="granted_path" value="${escapeHtml(paths[0]!)}" />` : `<p class="picker-help reaches-folders">Only in these folders and the folders inside.</p>
+          ${!paths ? "" : `<div class="reaches-folders">
+          ${paths.length === 1 ? `<p class="picker-help">Only in ${folderName(paths[0]!)} and the folders inside${lastTime}.</p>
+          <input type="hidden" name="granted_path" value="${escapeHtml(paths[0]!)}" />` : `<p class="picker-help">Only in these folders and the folders inside${lastTime}.</p>
           <div class="vault-options">${folders}
+          </div>`}
+          ${pickIn ? `<label class="vault-option">
+            <input type="checkbox" name="any_folder" value="1"${ticked.anyFolder ? " checked" : ""} />
+            <span class="vault-option-name">Anywhere in this vault instead</span>
+          </label>` : ""}
           </div>`}
           ${pickIn?.unnamable ? `<p class="picker-help">${pickIn.unnamable === 1 ? "1 more type can't" : `${pickIn.unnamable} more types can't`} be picked: an app can be held only to names in plain letters, with no space.</p>` : ""}
           <p class="picker-help reaches-until">Until ${day}.</p>
@@ -1367,29 +1379,33 @@ export function renderUnknownClient(props: UnknownClientViewProps): string {
  * Render a requested scope that the signed-in user's role cannot grant (NEW-5).
  * No checkbox is emitted so it can never appear pre-checked or be posted as granted.
  */
+/** The one vault a scope names, said under its words; nothing for any other scope. */
+function vaultLine(displayScope: string): string {
+  const vault = /^vault:([^:<*]+):[a-z]+$/.exec(displayScope)?.[1];
+  return vault ? `<span class="scope-label">Vault: <code>${escapeHtml(vault)}</code></span>` : "";
+}
+
 function renderUngrantableScopeRow(displayScope: string, reason: string): string {
   const tbdMatch = displayScope.match(/^vault:<TBD>:(read|write|admin)$/);
   const lookup = tbdMatch ? `vault:${tbdMatch[1]}` : displayScope;
   const explanation = explainScope(lookup);
-  const label = explanation
-    ? `<span class="scope-label">${escapeHtml(explanation.label)}</span>`
-    : "";
   return `<li class="scope scope-unavailable">
       <div class="scope-choice scope-read-only">
         <span class="scope-choice-body">
           <span class="scope-head">
-            <code class="scope-name">${escapeHtml(displayScope)}</code>
+            ${explanation ? `<span class="scope-plain">${escapeHtml(explanation.label)}</span>` : `<code class="scope-name">${escapeHtml(displayScope)}</code>`}
             <span class="badge badge-unavailable">Unavailable</span>
           </span>
           <span class="scope-unavailable-reason">${escapeHtml(reason)}</span>
-          ${label}
+          ${vaultLine(displayScope)}
         </span>
       </div>
     </li>`;
 }
 
 /**
- * One consent row.
+ * One consent row. On the consent page (`consent` given) it leads with what the scope lets the app do, in words, and the
+ * scope itself is in Technical details; the page before it, where the owner approves an app, shows the scope.
  *
  * Takes the WIRE scope and the DISPLAY scope separately, and that separation is
  * load-bearing. The checkbox `value` must be the wire form, because
@@ -1401,7 +1417,14 @@ function renderUngrantableScopeRow(displayScope: string, reason: string): string
  * missed it by omitting `displayVault`, so no substitution occurred and the two
  * forms happened to coincide.
  */
-function renderScopeRow(scope: string, displayScope: string = scope, interactive = true, heldToTypes = false, ticked?: readonly string[] | null): string {
+function renderScopeRow(
+  scope: string,
+  displayScope: string = scope,
+  interactive = true,
+  consent?: { types?: ConsentViewProps["types"]; ticked?: readonly string[] | null },
+): string {
+  const ticked = consent?.ticked;
+  const types = consent?.types;
   // Special-case the `<TBD>` placeholder substituted by `canonicalConsentScope`
   // when the consent picker hasn't bound a vault yet — `explainScope` doesn't
   // match it because `<` / `>` aren't in the vault-name charset, but the
@@ -1429,11 +1452,11 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
     </li>`;
   }
   // An app held to types reads and changes those, never "the whole vault" the scope alone says.
-  const label = !heldToTypes
-    ? explanation.label
-    : explanation.level === "write"
-      ? "Read, create, change and delete records of the types below."
-      : "Read records of the types below.";
+  // One it asked for by name is named here; it can't be unticked without the whole ask.
+  const only = types && !types.pickIn && types.names.length === 1 ? types.names[0]! : null;
+  const label = !types
+    ? escapeHtml(explanation.label)
+    : `${explanation.level === "write" ? "Read, create, change and delete" : "Read"} ${only !== null ? `your <code>${escapeHtml(only)}</code> records.` : "records of the types below."}`;
   const risk = riskForExplanation(explanation);
   // Two classes: `scope-<level>` keeps every existing style working, and
   // `risk-<tier>` carries the colour. They're separate because a scope's verb
@@ -1444,7 +1467,10 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
   const badge = isAccountConnection ? "" : badgeForLevel(explanation);
   const scopeHeading = isAccountConnection
     ? `<span class="scope-title">Access to your vaults</span>`
-    : `<code class="scope-name">${escapeHtml(displayScope)}</code>`;
+    : consent
+      ? `<span class="scope-plain">${label}</span>`
+      : `<code class="scope-name">${escapeHtml(displayScope)}</code>`;
+  const below = !consent || isAccountConnection ? `<span class="scope-label">${label}</span>` : vaultLine(displayScope);
   // Pending-vault hint surfaces the silent-narrowing semantics for admin
   // operators who land on the consent screen before touching the picker.
   // Once they pick, the form submission narrows the scope to the chosen
@@ -1478,7 +1504,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
             ${scopeHeading}
             ${badge}
           </span>
-          <span class="scope-label">${escapeHtml(label)}</span>
+          ${below}
           ${riskNote}
           ${pendingNote}
         </span>
@@ -1511,17 +1537,16 @@ function renderGrantableExtras(extras: readonly string[], expanded: boolean, tic
       // one place a user acts on the information. Unknown is not low — it is
       // unassessed, and unassessed is shown as elevated.
       const risk = e ? riskForExplanation(e) : "elevated";
-      const label = e ? e.label : "Defined by the requesting app — no built-in description.";
       const badge = e ? badgeForLevel(e) : "";
       return `<li class="scope risk-${risk} extra-scope">
           <label class="extra-scope-label">
             <input type="checkbox" name="extra_scope" value="${escapeHtml(scope)}"${ticked.includes(scope) ? " checked" : ""} />
             <span class="extra-scope-body">
               <span class="scope-head">
-                <code class="scope-name">${escapeHtml(scope)}</code>
+                ${e ? `<span class="scope-plain">${escapeHtml(e.label)}</span>` : `<code class="scope-name">${escapeHtml(scope)}</code>`}
                 ${badge}
               </span>
-              <span class="scope-label">${escapeHtml(label)}</span>
+              ${e ? vaultLine(scope) : `<span class="scope-label">Defined by the requesting app — no built-in description.</span>`}
               ${e ? scopeRiskNote(scope, e, risk) : accountWideRiskNote(scope, risk)}
             </span>
           </label>
@@ -1909,6 +1934,8 @@ const STYLES = `
     font-weight: 600;
     color: ${PALETTE.fg};
   }
+  .scope-plain { flex: 1 1 12rem; min-width: 0; font-size: 0.92rem; font-weight: 500; overflow-wrap: anywhere; }
+  .scope-plain code, .scope-label code { font-family: ${FONT_MONO}; font-size: 0.92em; }
   .scope-label {
     font-size: 0.88rem;
     color: ${PALETTE.fgMuted};
@@ -2098,7 +2125,12 @@ const STYLES = `
   .vault-options:not(:has(input[value="${VAULT_PICK_NEW}"]:checked)) .new-vault-name { display: none; }
   .pick-types-note { margin: 0 0 1rem; font-weight: 600; }
   .reaches-until { margin: 0.6rem 0 0; }
-  .reaches-folders { margin-top: 0.6rem; }
+  .reaches-folders { margin: 0.6rem 0 0 1.6rem; padding-left: 0.7rem; border-left: 2px solid ${PALETTE.borderControl}; }
+  .reaches-folders .vault-options + .vault-option { margin-top: 0.4rem; }
+  .reaches-where { display: block; font-size: 0.88rem; color: ${PALETTE.fgMuted}; }
+  /* a folder's name exactly as it is: two spaces in a row are two, and a long one wraps instead of being cut */
+  .folder-name { white-space: break-spaces; overflow-wrap: anywhere; }
+  .vault-option-name { min-width: 0; overflow-wrap: anywhere; }
   .vault-picker-empty .picker-help { color: ${PALETTE.danger}; }
   .vault-picker-empty .picker-help code { color: ${PALETTE.fg}; }
   .vault-picker-locked .picker-help { color: ${PALETTE.fgMuted}; }
@@ -2320,7 +2352,7 @@ const STYLES = `
     .card { background: #25221d; border-color: #3a362f; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3); }
     .brand, h1 .client-name { color: #72b086; }
     h1 { color: #f0ece4; }
-    .subtitle, .field-label, .scopes-title, .scope-label, .trust-marker, .picker-help,
+    .subtitle, .field-label, .scopes-title, .scope-label, .reaches-where, .trust-marker, .picker-help,
     .extras-summary, .extras-note, .approve-meta-label, .approve-share-help,
     .technical-details-summary, .technical-details-list dt { color: #c2bcb3; }
     .scope-vendor-note, .client-return-note, .vault-locked-note, .scope-pending-note,
@@ -2330,7 +2362,7 @@ const STYLES = `
     .scope { background: #1f1c18; border-color: #4a453c; }
     .scope-unavailable { background: #2b2721; border-color: #857f75; }
     .scope-unavailable-reason { color: #f0ece4; }
-    .scope-name, .scope-title, .approve-meta-value-plain { color: #f0ece4; }
+    .scope-name, .scope-title, .scope-plain, .approve-meta-value-plain { color: #f0ece4; }
     .scope-admin .scope-name, .risk-elevated .scope-name, .scope-risk-admin { color: #e6b85c; }
     .risk-high .scope-name, .scope-risk-note, .error-title, .error-banner, .stale-assignment-banner { color: #f09080; }
     .role-cap-banner { background: #1f1c18; border-color: #857f75; color: #f0ece4; }

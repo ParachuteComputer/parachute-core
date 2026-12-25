@@ -387,13 +387,13 @@ describe("the consent page says what the connection can read", () => {
 
   test("read: the whole vault, and where it goes", async () => {
     expect(await permissions(READ)).toBe(
-      "Permissions requested vault:<vault>:read read Read the whole vault: every note, tag and attachment, and its settings. What this app reads from your vault goes to the company that runs it.",
+      "Permissions requested Untick anything you do not want to share. Read the whole vault: every note, tag and attachment, and its settings. read Vault: <vault> What this app reads from your vault goes to the company that runs it.",
     );
   });
 
   test("write: it reads the whole vault too", async () => {
     expect(await permissions(`vault:${s.vaultName}:write`)).toBe(
-      "Permissions requested vault:<vault>:write write Read the whole vault. Create, edit, and delete notes and attachments, and apply existing tags to them. What this app reads from your vault goes to the company that runs it.",
+      "Permissions requested Untick anything you do not want to share. Read the whole vault. Create, edit, and delete notes and attachments, and apply existing tags to them. write Vault: <vault> What this app reads from your vault goes to the company that runs it.",
     );
   });
 });

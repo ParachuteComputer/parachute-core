@@ -121,6 +121,38 @@ describe("renderConsent", () => {
     }
   });
 
+  describe("held to types", () => {
+    const held = (types: Partial<NonNullable<Parameters<typeof renderConsent>[0]["types"]>>, scopes = ["vault:work:read"]) =>
+      renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes, types: { names: ["task"], until: new Date("2027-01-02T00:00:00Z"), ...types } });
+    const words = (html: string) => html.replace(/<style[\s\S]*?<\/style>/g, "").replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+    test("the page says in plain words what is asked, and to untick; scope strings are in Technical details only", () => {
+      const html = held({ paths: ["Todo/"] });
+      expect(words(html)).toContain("Untick anything you do not want to share. Read your task records");
+      expect(words(held({}, ["vault:work:write"]))).toContain("Read, create, change and delete your task records");
+      expect(words(held({ names: ["task", "note"] }))).toContain("Read records of the types below");
+      const [above, details] = html.split('<details class="technical-details"') as [string, string];
+      expect(words(above)).not.toContain("vault:work:read");
+      expect(words(above)).toContain("Vault: work");
+      expect(details).toContain("vault:work:read");
+    });
+
+    test("the folder is named beside its limit, on the page an app asks with and the one a person picks on", () => {
+      for (const pickIn of [undefined, { vault: "work", unnamable: 0 }]) expect(words(held({ paths: ["Todo/"], ...(pickIn ? { pickIn } : {}) }))).toContain("Only in Todo/ and the folders inside");
+    });
+
+    test("two folders that differ only in their spaces look different: every folder is drawn with its spaces kept, and wraps", () => {
+      const html = held({ paths: ["Project A/", "Project  A/"] });
+      expect(html).toMatch(/\.folder-name \{[^}]*white-space: break-spaces;[^}]*overflow-wrap: anywhere;/);
+      for (const f of ["Project A/", "Project  A/"]) expect(html).toContain(`<code class="folder-name">${f}</code>`);
+      for (const paths of [["Project  A/"], ["Project  A/", "B/"]]) {
+        const drawn = held({ paths }).replace(/value="[^"]*"/g, "").split("Project  A/").slice(0, -1);
+        expect(drawn.length).toBeGreaterThan(0);
+        for (const before of drawn) expect(before).toEndWith('<code class="folder-name">');
+      }
+    });
+  });
+
   test("a scope with no built-in words keeps a ticked box: a consent that posts its ticks must not drop it", () => {
     const html = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes: ["vault:read", "mystery.module:do-thing"] });
     expect(html).toContain('<input type="checkbox" name="granted_scope" value="mystery.module:do-thing" checked />');
@@ -727,11 +759,9 @@ describe("renderConsent displayVault substitution", () => {
     });
     expect(html).toContain("vault:my-vault:read");
     expect(html).toContain("vault:my-vault:write");
-    // Raw unnamed form (the thing this PR fixes) must NOT appear in the
-    // rendered scope-row code blocks. Scope name shows up inside
-    // `<code class="scope-name">…</code>` so check the row substring.
-    expect(html).not.toMatch(/<code class="scope-name">vault:read<\/code>/);
-    expect(html).not.toMatch(/<code class="scope-name">vault:write<\/code>/);
+    // each row names the vault in words; the scopes are in Technical details, never in the unnamed form
+    expect(html.match(/Vault: <code>my-vault<\/code>/g)).toHaveLength(2);
+    expect(html).toContain("<dd><code>vault:my-vault:read vault:my-vault:write</code></dd>");
   });
 
   test("admin user, single-vault hub → picker pre-checks the only vault, consent shows it", () => {
@@ -744,11 +774,11 @@ describe("renderConsent displayVault substitution", () => {
       vaultPicker: { unnamedVerbs: ["read"], availableVaults: ["default"] },
       displayVault: "default",
     });
-    expect(html).toContain("vault:default:read");
-    expect(html).not.toMatch(/<code class="scope-name">vault:read<\/code>/);
+    expect(html).toContain("Vault: <code>default</code>");
+    expect(html).toContain("<dd><code>vault:default:read</code></dd>");
   });
 
-  test("admin user, multi-vault hub → displayVault=null renders <TBD> + picker hint", () => {
+  test("admin user, multi-vault hub → displayVault=null says the vault is picked below", () => {
     const html = renderConsent({
       params: PARAMS,
       csrfToken: CSRF,
@@ -758,7 +788,7 @@ describe("renderConsent displayVault substitution", () => {
       vaultPicker: { unnamedVerbs: ["read"], availableVaults: ["work", "personal"] },
       displayVault: null,
     });
-    expect(html).toContain("vault:&lt;TBD&gt;:read");
+    expect(html).not.toContain("TBD");
     expect(html).toContain("scope-pending-note");
     expect(html).toContain("A specific vault is picked below");
     // explainScope label still resolves via the verb-form lookup.
@@ -774,7 +804,8 @@ describe("renderConsent displayVault substitution", () => {
       scopes: ["vault:admin"],
       displayVault: "u",
     });
-    expect(html).toContain('<code class="scope-name">vault:u:admin</code>');
+    expect(html).toContain("Vault: <code>u</code>");
+    expect(html).toContain("<dd><code>vault:u:admin</code></dd>");
   });
 
   test("display-normalized duplicate vault scopes render one row", () => {

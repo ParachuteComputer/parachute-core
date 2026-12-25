@@ -1345,6 +1345,8 @@ interface CardAgain {
   extras: readonly string[];
   types: readonly string[];
   paths: readonly string[];
+  /** On the page to pick types from: "anywhere in this vault instead" of the folders it was held to. */
+  anyFolder?: boolean;
   /** The person ticked "Only some types". */
   onlyTypes: boolean;
   /** The vault an Allow of this app made and left behind, which the page starts on. */
@@ -1862,7 +1864,7 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
       ),
       ...(typesAsked ? { types: { names: askedTypes(parsed.types), ...(parsed.paths != null ? { paths: askedPaths(parsed.paths) } : {}), until: grantEnd(deps.now?.() ?? new Date()), ...(again?.pickIn ? { pickIn: again.pickIn } : {}) } } : {}),
       ...(offerTypes ? { onlyTypes: { on: again ? again.onlyTypes : parsed.onlyTypes || lastHeldTo(db, session.userId, client.clientId, vaultOf(levels)) !== null } } : {}),
-      ...(again ? { ...(again.error ? { cardError: again.error } : {}), ...(again.madeVault ? { madeVault: again.madeVault } : {}), ticked: { scopes: again.scopes, extras: again.extras, types: again.types, paths: again.paths } } : {}),
+      ...(again ? { ...(again.error ? { cardError: again.error } : {}), ...(again.madeVault ? { madeVault: again.madeVault } : {}), ticked: { scopes: again.scopes, extras: again.extras, types: again.types, paths: again.paths, anyFolder: again.anyFolder === true } } : {}),
     }),
     again?.error ? 400 : 200,
     // never a kept copy: it would carry the id of a page drawn before
@@ -2992,6 +2994,7 @@ async function handleConsentSubmit(
       extras: form.getAll("extra_scope").map(String),
       types: form.getAll("granted_type").map(String),
       paths: form.getAll("granted_path").map(String),
+      anyFolder: form.get("any_folder") === "1",
       onlyTypes: form.get("only_types") === "1",
     });
   };
@@ -3108,8 +3111,9 @@ async function handleConsentSubmit(
     types = ticked;
   }
   // The same for the folders it asked for beside them (S15). In the app's order: a record it makes with no path goes in the first.
+  // Folders the page to pick types from kept from last time (`types_of`) are the person's own: they may let them go.
   let paths: string[] | null = null;
-  if (params.paths != null) {
+  if (params.paths != null && !(form.get("types_of") !== null && form.get("any_folder") === "1")) {
     const problem = pathsAskProblem(params.paths, params.types);
     if (problem) return htmlError("Access not allowed", `${problem}.`, 400);
     const asked = askedPaths(params.paths);
