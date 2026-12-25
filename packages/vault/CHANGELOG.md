@@ -20,6 +20,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - A restore by a scoped key gives each link back to the key that wrote it, in the view of both. A link bound as it was
   whose key is gone stays bound, under that key's scope, if the other keys see its record; one
   that waited waits on, and so does one deleted by an older version, which didn't save which it was. Before, every link took the restoring key's scope.
+- A key held to a root that is no type itself (`dev.example.app`, reaching `dev.example.app/thing`) counts as known, so its
+  waiting links heal and its restored ones are judged in its view.
 - Rows already widened aren't swept. A repaired `reference` value's row now has the new path as its words at once, so
   `links.remove` by that path takes the value too, and a (forced) write of the old path back is a new value, which
   names nothing.
