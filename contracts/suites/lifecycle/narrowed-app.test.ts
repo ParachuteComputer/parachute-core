@@ -7,6 +7,8 @@
 //   - a hub from before this (the real 0.9.1, pins.json rollback_core, `bun run build:rollback`) can neither refresh it,
 //     nor redeem its code, nor skip the consent page for it, by its own consent record, by another app of the same name,
 //     or by having been registered by the hub's owner; the same hub still refreshes an app that was never held;
+//   - a key held to folders (slice 2) says so in its token (`needs`), which 0.9.1's vault doesn't know: it refuses the
+//     key rather than reading the types and serving them everywhere. A key with types alone works on both;
 //   - a consent page not shown never files a grant: asked again, the page is shown and the vault's grants stay as they were.
 // Red before the slice (a hub that ignores `types` gives such an app the whole vault).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -65,7 +67,7 @@ interface Ask {
   verifier: string;
   params: Record<string, string>;
 }
-const newAsk = (client: string, types?: string): Ask => {
+const newAsk = (client: string, types?: string, paths?: string): Ask => {
   const verifier = randomBytes(32).toString("base64url");
   return {
     client,
@@ -78,6 +80,7 @@ const newAsk = (client: string, types?: string): Ask => {
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
       code_challenge_method: "S256",
       ...(types ? { types } : {}),
+      ...(paths ? { paths } : {}),
     },
   };
 };
@@ -95,6 +98,7 @@ async function allow(a: Ask): Promise<string> {
   must(page.status === 200, `no consent page: ${page.status} ${html.slice(0, 200)}`);
   const body = new URLSearchParams({ ...a.params, __action: "consent", __csrf: csrfIn(html)!, approve: "yes" });
   for (const t of a.params.types?.split(" ") ?? []) body.append("granted_type", t);
+  if (a.params.paths) body.append("granted_path", a.params.paths);
   const r = await post("/oauth/authorize", body, cookies());
   const code = new URL(r.headers.get("location") ?? "about:blank").searchParams.get("code");
   must(code, `Allow gave ${r.status} ${r.headers.get("location")} ${(await r.text()).slice(0, 300)}`);
@@ -126,6 +130,9 @@ const names = { plain: `Whole ${vault}`, held: `Held ${vault}`, own: `Own ${vaul
 const app: Record<"plain" | "held" | "own" | "twin", string> = { plain: "", held: "", own: "", twin: "" };
 let plain: Tokens;
 let held: Tokens;
+/** Year-long keys the owner made: one for recipes, one for recipes in one folder. And an app held to that folder. */
+const keys: Record<"types" | "folder", string> = { types: "", folder: "" };
+let board: { client: string; tokens: Tokens };
 
 beforeAll(async () => {
   must(existsSync(oldBin), `no build of the 0.9 to go back to at ${info.rollbackCoreDir}: run \`bun run build:rollback\``);
@@ -168,6 +175,19 @@ beforeAll(async () => {
   app.own = await register(names.own, true);
   const o = newAsk(app.own, "recipe");
   await tokens(await redeem(o, await allow(o)), "the owner's own app's code");
+  // The slice-2 half: the same, in one folder.
+  const who = await safeFetch(`${origin}/account/token`, { method: "POST", headers: { "content-type": "application/json", origin, "x-csrf-token": csrf, ...cookies() }, body: JSON.stringify({ __csrf: csrf }) });
+  const account = ((await who.json()) as any).token;
+  must(who.status === 200 && account, `setup: /account/token gave ${who.status}`);
+  for (const [name, more] of [["types", {}], ["folder", { paths: ["Kitchen/"] }]] as const) {
+    const r = await safeFetch(`${origin}/account/keys`, { method: "POST", headers: { authorization: `Bearer ${account}`, "content-type": "application/json" }, body: JSON.stringify({ name: `key-${name}`, vault, can: "write", types: ["recipe"], ...more }) });
+    const b: any = await r.json();
+    must(r.status === 201, `a key with ${name} gave ${r.status} ${JSON.stringify(b).slice(0, 200)}`);
+    keys[name] = b.token;
+  }
+  const client = await register(`Board ${vault}`);
+  const b = newAsk(client, "recipe", "Kitchen/");
+  board = { client, tokens: await tokens(await redeem(b, await allow(b)), "the folder app's code") };
 }, 180_000);
 
 afterAll(async () => {
@@ -190,6 +210,16 @@ describe("an app held to recipes, on this release", () => {
     expect(await grants()).toEqual(before);
     // the app that was never held is remembered, as before
     expect(await shown(newAsk(app.plain))).toBe("skipped");
+  });
+});
+
+describe("held to recipes in one folder, on this release", () => {
+  test("the key and the app reach the folder and nothing outside it; their tokens say what the vault must understand", async () => {
+    for (const bearer of [keys.folder, board.tokens.access_token]) {
+      expect(claims(bearer).permissions).toEqual({ grant: expect.any(String), needs: ["paths"] });
+      expect((await api("/notes", bearer, { method: "POST", body: { content: "in", tags: ["recipe"], path: `Kitchen/${randomBytes(4).toString("hex")}` } })).status).toBe(201);
+      expect((await api("/notes", bearer, { method: "POST", body: { content: "out", tags: ["recipe"], path: `Elsewhere/${randomBytes(4).toString("hex")}` } })).status).toBe(403);
+    }
   });
 });
 
@@ -241,6 +271,12 @@ describe("the hub goes back to 0.9.1", () => {
     expect(r.status).toBe(400);
     expect(((await r.json()) as any).error).toBe("invalid_grant");
 
+    // the folder: the key's own token still holds (nobody mints it anew), and this vault can't read what it needs
+    expect((await api("/vault", keys.types)).status, "a key for types alone works here").toBe(200);
+    for (const path of ["/vault", "/notes?limit=5", "/notes?tag=recipe"]) expect((await api(path, keys.folder)).status, `the folder key: ${path}`).toBe(401);
+    expect((await refresh(board.client, board.tokens.refresh_token)).status).toBe(400);
+    expect((await api("/vault", board.tokens.access_token)).status).toBe(401);
+
     const again = await register(names.held);
     for (const [what, c] of Object.entries({ held: app.held, "the same app elsewhere": app.twin, "the same app, registered again": again, "the owner's own app": app.own }))
       expect(await shown(newAsk(c)), what).toBe("page");
@@ -255,5 +291,8 @@ describe("the hub goes back to 0.9.1", () => {
     held = await tokens(await refresh(app.held, held.refresh_token), "the refresh on this release");
     const about: any = await (await api("/vault", held.access_token)).json();
     expect(Object.keys(about.grant.types)).toEqual(["recipe"]);
+    expect((await api("/vault", keys.folder)).status).toBe(200);
+    const next = await tokens(await refresh(board.client, board.tokens.refresh_token), "the folder app's refresh on this release");
+    expect(((await (await api("/vault", next.access_token)).json()) as any).grant.paths).toEqual(["Kitchen/"]);
   }, 180_000);
 });

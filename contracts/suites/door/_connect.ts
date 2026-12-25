@@ -156,10 +156,10 @@ export async function register(registrationEndpoint: string, appName: string): P
 /**
  * Everything a consumer app does to connect, given only the MCP URL and the person's approval. `asDrawn`: the person
  * presses Approve on the page as the door draws it, rather than the contract naming the approval's fields. `types`: the
- * types the app asks to be held to; `form`: what the person changes on the page before approving. `clientId`: an app
+ * types the app asks to be held to, and `paths` the folders beside them; `form`: what the person changes on the page before approving. `clientId`: an app
  * that registered before, asking again.
  */
-export async function connect(opts: { scope?: (vault: string) => string; appName: string; asDrawn?: boolean; types?: readonly string[]; form?: Fields; clientId?: string }): Promise<Connected & Discovery> {
+export async function connect(opts: { scope?: (vault: string) => string; appName: string; asDrawn?: boolean; types?: readonly string[]; paths?: readonly string[]; form?: Fields; clientId?: string }): Promise<Connected & Discovery> {
   const d = door();
   const disc = await discover();
   const { as } = disc;
@@ -178,6 +178,7 @@ export async function connect(opts: { scope?: (vault: string) => string; appName
     state,
     resource: mcpUrl(),
     ...(opts.types ? { types: opts.types.join(" ") } : {}),
+    ...(opts.paths ? { paths: opts.paths.join(" ") } : {}),
   };
   const back = new URL(await (opts.asDrawn ? approveAsDrawn(as.authorization_endpoint, params) : approve(as.authorization_endpoint, params, opts.form)));
   expect(`${back.origin}${back.pathname}`).toBe(REDIRECT);
