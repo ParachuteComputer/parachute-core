@@ -33,6 +33,56 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - A write's `open_in` names an applet whose `opens` has a parent of the record's type. `linksFor` (`app-links.ts`) takes
   the hierarchy as a fourth argument; without it a type claims only itself.
 
+### Security (links the vault rewrites; no schema change)
+- A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
+  (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
+  next saved, became a new row with no scope, which could heal onto a record the writing key can't see. Words a rename
+  itself introduces take the renamer's view.
+- Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
+  `both:["<key>","<key>"]`, and it binds only onto a record both can see, now and later. If either key is gone it
+  doesn't bind any more. An owner's link that comes to a key's words takes the key's scope; an owner's row already there stays.
+- A row an older version kept for `[[X\]]` and `[[X\|label]]` together stays the first link's. The second gets a row of
+  its own on the next save, rename, restore or import, which waits for good under the scope `unknown:two-keys`, since who wrote
+  it isn't known (an import can't tell even where it was the owner's). To bind it, take the link out, save, and write it again. Doctor counts both kinds of waiting row in `frozen_links`.
+- A restore by a scoped key gives each link back to the key that wrote it, in the view of both. A link bound as it was
+  whose key is gone stays bound, under that key's scope, if the other keys see its record; one
+  that waited waits on, and so does one deleted by an older version, which didn't save which it was. Before, every link took the restoring key's scope.
+- Rows already widened aren't swept. A repaired `reference` value's row now has the new path as its words at once, so
+  `links.remove` by that path takes the value too, and a (forced) write of the old path back is a new value, which
+  names nothing.
+
+### Fixed (links the vault rewrites; no schema change)
+- `renameTag` resyncs the link rows of every body it rewrites; `[[_tags/old\|label]]` in a table is rewritten too.
+- `links.point` writes `[[path\|words]]` in a table row. The parser, the rename rewrite and `expand_links` read `\|` as
+  the pipe, so the target has no trailing backslash. Links already written that way bind when their record is next saved.
+- `links.point` at a record with no name a link can hold (no path or title, or one with `[`, `]`, `|`, `#`, a backtick) leaves the words as they were and
+  answers with the `link_not_pointed` warning. Before, the path was written as it was and could write another link. `path.ext` is
+  written where the plain path wouldn't do (another record shares it, or the body has a link by it that goes elsewhere, or
+  another key's that is still waiting or that this write removes), and a record with no path is written by its title (before, by its id, which finds nothing).
+- `renameTag` follows into `[[_tags/old |label]]` and `[[_tags/old \|label]]` too, with a space before the pipe.
+- `links.remove` by the old words (`Target\`) takes `[[Target\|label]]` out of the text along with the row kept for it. Before, the
+  row went and the link stayed. Restoring a record with an old saved link to itself makes no broken link of it.
+- `links.remove` and `links.point` find links as the parser reads them: with spaces around the words, with an empty label,
+  and never across another link's brackets.
+- `links.remove` and `links.point` skip code. One scanner (`core/src/markdown-ranges.ts`) now says what is code for them,
+  the link parser and `expand_links`: also `~~~` fences and spans of several backticks; an escaped backtick opens
+  nothing. Fences and indented blocks (four spaces) follow CommonMark, in quotes and list items too: a fence closes only
+  at a fence in the same quote or item, indented at most three spaces. A link row whose `[[words]]` turn out to be in code goes when that body is next saved.
+
+### Changed (types named by a domain; no schema change)
+- A type with a dot before its first `/` (`core/src/type-names.ts`: `<authority>/<name>`, with `typeToNsid` and `nsidToType` for
+  ATProto's names) is admin's: without admin, `PUT`/`DELETE /api/types/:name`, `rename`, `merge`, `migrate`, `promote` and MCP
+  `manage-types` answer `insufficient_scope` for one, for a new parent that is one, and for a merge or a rename onto one
+  or that takes away the parent of one.
+  Plain tags with a dot are unaffected. A record write that names one declares no fields on it.
+- A tag-scoped key's type and tag lists, `GET /api/types/:name` and `/effective` include names under its roots by `/`
+  (`recipe/soup` for `recipe`), whose records it could already read and write; not one
+  with a parent outside its reach.
+- An applet's `opens` takes a type named by a domain, up to 128 characters. The Parachute app's own check must take it too.
+
+### Added
+- `doctor`: `dotted_type_name` (`warning`), one for each type with a dot in its first part.
+
 ### Changed (hidden types; no schema change)
 - Records of a type with `hidden: true` that a person hid (`origin = 'user'`, not `guide` or `template`) are not embedded: not on write,
   not by the sweep, and `embeddings_pending` doesn't count them. Hiding a type deletes its records' `note_vectors`; each

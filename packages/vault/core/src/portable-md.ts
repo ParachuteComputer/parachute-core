@@ -104,7 +104,8 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
-import { isExternalUri, restoreLinkScope, scopeView } from "./wikilinks.js";
+import { restoreLinkScopes } from "./link-rewrites.js";
+import { isExternalUri, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
 
 // ---------------------------------------------------------------------------
@@ -3866,7 +3867,7 @@ async function importVaultReplay(
   // (D1, D3: into the vault the export came from only), so one that waited for a record the key can't see waits again.
   if (!opts.dryRun && sameVault) {
     for (const [sourceId, portable] of seenNotes) {
-      for (const l of portable.link_scopes ?? []) restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
+      if (portable.link_scopes) restoreLinkScopes(store.db, sourceId, portable.content, portable.link_scopes);
     }
   }
 

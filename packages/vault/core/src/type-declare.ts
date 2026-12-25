@@ -25,6 +25,7 @@ import { hasSkillType } from "./skills.js";
 import { isBuiltinType } from "./builtin-types.js";
 import { reservedType } from "./app-links.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
+import { hasDottedRoot } from "./type-names.js";
 
 /** How many of the type's records are read (newest first). A new type has one or a few. */
 const SAMPLE = 50;
@@ -51,9 +52,9 @@ function fits(k: Kind, type: string, values: unknown[]): boolean {
   return false;
 }
 
-/** Is `name` a type whose fields the vault may declare from its records? */
+/** Is `name` a type whose fields the vault may declare from its records? Not an app's own or a shared one: its app says. */
 export function declaresFromRecords(db: Database, name: string): boolean {
-  if (!name || name.startsWith("_") || hasSkillType([name]) || isBuiltinType(name) || reservedType(name) || /^guide(?:\/|$)/i.test(name)) return false;
+  if (!name || name.startsWith("_") || hasSkillType([name]) || isBuiltinType(name) || hasDottedRoot(name) || reservedType(name) || /^guide(?:\/|$)/i.test(name)) return false;
   const t = getTypeRecord(db, name);
   return !!t && t.origin === "user" && Object.keys(t.fields ?? {}).length === 0;
 }

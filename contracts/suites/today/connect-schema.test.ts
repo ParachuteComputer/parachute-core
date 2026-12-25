@@ -41,6 +41,8 @@ const declares = (fields: Record<string, FieldSpec>, type = PERSON, folder: stri
   types: [],
 });
 
+const ok = (r: { status: number; body: unknown }) => expect([r.status < 300, r.body]).toEqual([true, r.body]);
+
 const typeNow = async (type = PERSON) => {
   const { status, body } = await operator().get(`/types/${enc(type)}`);
   expect(status).toBe(200);
@@ -195,14 +197,162 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect(await write("c", { [who]: `${RUN}/Links/${place}`, [source]: "x" })).toBe(422);
   });
 
-  test("another type has the field's name for something else: refused in the vault's words, and nothing is added", async () => {
-    const other = `other-${RUN}`;
-    await operator().put(`/types/${enc(other)}`, { fields: { [F("rating")]: { type: "integer" } } });
+  test("another type has a field's name for something else: the vault refuses the whole write, so the plan leaves that field out, says so, and the rest is added", async () => {
+    const op = operator();
+    const [other, type] = [`other-${RUN}`, `contact-${RUN}`];
+    const [kind, held, extra] = [F("rating"), F("held"), F("extra")];
+    ok(await op.put(`/types/${enc(other)}`, { fields: { [kind]: { type: "integer" }, [held]: { type: "string", indexed: true } } }));
+    const text: FieldSpec = { type: "string" };
+    const d = declares({ [kind]: text, [held]: text, [extra]: text }, type);
     const a = await app(await pass({ level: "write" }));
-    const d = declares({ [F("rating")]: { type: "string" }, [F("extra")]: { type: "string" } });
-    const { refused } = await apply(a.session, plan(await inspect(a.session, d), d, { describeFields: true }));
-    expect(refused).toMatchObject([{ why: "refused", message: expect.stringContaining(F("rating")) }]);
-    expect((await typeNow()).fields).not.toHaveProperty(F("extra"));
+    const p = plan(await inspect(a.session, d), d);
+    expect(p.left_out.map((x) => x.field).sort()).toEqual([held, kind].sort());
+    for (const x of p.left_out) expect(x.message).toContain(other);
+    // Why they are left out: with either one, the vault makes no type at all.
+    for (const field of [kind, held]) {
+      const whole = { steps: [{ kind: "define" as const, type, description: "x", fields: { [field]: text, [extra]: text } }], seen: p.seen };
+      expect((await apply(a.session, whole)).refused).toMatchObject([{ why: "refused", message: expect.stringContaining(field) }]);
+      expect((await op.get(`/types/${enc(type)}`)).status).toBe(404);
+    }
+    expect(await apply(a.session, p)).toMatchObject({ done: [{ type }], refused: [] });
+    expect((await typeNow(type)).fields).toEqual({ [extra]: text });
+    // And it works undescribed, as the plan says.
+    expect((await op.post("/records", { types: [type], path: `${RUN}/Contact/1`, fields: { [kind]: "five", [held]: "x" } })).status).toBe(201);
+  });
+
+  test("a suggested parent the vault has: one write, with the parent and only what it lacks; or on its own, as the person says", async () => {
+    const op = operator();
+    const [base, under, alone] = [`base2-${RUN}`, `under-${RUN}`, `alone-${RUN}`];
+    const [mail, on] = [F("mail"), F("on_phone")];
+    ok(await op.put(`/types/${enc(base)}`, { fields: { [mail]: { type: "string" } } }));
+    ok(await op.post("/records", { types: [base], path: `${RUN}/Base/1` }));
+    const wants = (type: string): Declaration => ({ uses: [{ type, suggested_parent: base, label: "Contacts", why: "x", fields: { [mail]: { type: "string" }, [on]: { type: "boolean" } } }], types: [] });
+    const a = await app(await pass({ level: "write" }));
+    const seen = await inspect(a.session, wants(under));
+    expect(seen.types[0]).toMatchObject({ state: "missing", parent: { type: base, records: 1, setup: "inherit" } });
+    expect((await ensure(a.session, wants(under), async () => true)).types[0]!.state).toBe("fits");
+    expect(a.writes().map((w) => w.body)).toEqual([{ description: "Contacts", parent_names: [base], fields: { [on]: { type: "boolean" } } }]);
+    expect(await typeNow(under)).toMatchObject({ parent_names: [base], fields: { [on]: { type: "boolean" } } });
+    await ensure(a.session, wants(alone), async () => ({ [alone]: "standalone" as const }));
+    expect(await typeNow(alone)).toMatchObject({ parent_names: null, fields: { [mail]: { type: "string" }, [on]: { type: "boolean" } } });
+    // Both read as the same type to the app from here on; only what `type=<parent>` finds differs.
+    for (const type of [under, alone]) {
+      expect((await inspect(a.session, wants(type))).types[0]).toMatchObject({ state: "fits", fields: [{ kind: "same" }, { kind: "same" }] });
+      ok(await op.post("/records", { types: [type], path: `${RUN}/${type}` }));
+    }
+    const all = (await op.get(`/records?type=${enc(base)}`)).body as { path: string }[];
+    expect(all.map((r) => r.path).sort()).toEqual([`${RUN}/Base/1`, `${RUN}/${under}`]);
+  });
+
+  test("a parent with a rule the app would break is offered second; unique and a default are said, there and on the type itself", async () => {
+    const op = operator();
+    const [strict, rules] = [`strict2-${RUN}`, `rules-${RUN}`];
+    const [state, mail2, how] = [F("state"), F("mail2"), F("how")];
+    ok(await op.put(`/types/${enc(strict)}`, { fields: { [state]: { type: "string", enum: ["friend"], strict: true } } }));
+    ok(await op.put(`/types/${enc(rules)}`, { fields: { [mail2]: { type: "string", unique: true }, [how]: { type: "string", default: "met" } } }));
+    const a = await app(await pass({ level: "write" }));
+    const parent = async (up: string, field: string) => (await inspect(a.session, { uses: [{ type: `new-${RUN}`, suggested_parent: up, label: "x", why: "x", fields: { [field]: { type: "string" } } }], types: [] })).types[0]!.parent;
+    expect(await parent(strict, state)).toMatchObject({ setup: "standalone", fields: [{ kind: "refuses" }] });
+    expect(await parent(rules, mail2)).toMatchObject({ setup: "inherit", fields: [{ kind: "same", unique: true }] });
+    expect((await inspect(a.session, declares({ [mail2]: { type: "string" }, [how]: { type: "string" } }, rules))).types[0]).toMatchObject({ state: "notes", fields: [{ field: mail2, unique: true }, { field: how, default: "met" }] });
+    // What `unique` means to the app.
+    const add = async (n: number) => (await op.post("/records", { types: [rules], path: `${RUN}/Rules/${n}`, fields: { [mail2]: "a@example.test" } })).status;
+    expect([await add(1), await add(2)]).toEqual([201, 409]);
+  });
+
+  test("the parent takes on a rule that refuses the app's records while the person is reading: they are asked again, and what they get takes them", async () => {
+    const op = operator();
+    const [up, type, mail3, must] = [`base3-${RUN}`, `kid-${RUN}`, F("mail3"), F("must")];
+    ok(await op.put(`/types/${enc(up)}`, { fields: { [mail3]: { type: "string" } } }));
+    const a = await app(await pass({ level: "write" }));
+    const d: Declaration = { uses: [{ type, suggested_parent: up, label: "Kid", why: "x", fields: { [mail3]: { type: "string" } } }], types: [] };
+    const offered: unknown[] = [];
+    await ensure(a.session, d, async (_, r) => {
+      if (offered.push(r.types[0]!.parent!.setup) === 1) ok(await op.put(`/types/${enc(up)}`, { fields: { [must]: { type: "string", strict: true, required: true } } }));
+      return true;
+    });
+    expect(offered).toEqual(["inherit", "standalone"]);
+    expect(await typeNow(type)).toMatchObject({ parent_names: null, fields: { [mail3]: { type: "string" } } });
+    expect((await op.post("/records", { types: [type], path: `${RUN}/Kid/1`, fields: { [mail3]: "a@example.test" } })).status).toBe(201);
+  });
+
+  test("the parent takes on a rule between two looks of one inspection: neither type goes under it on what was seen before", async () => {
+    const op = operator();
+    const [up, mail4, must2] = [`base5-${RUN}`, F("mail4"), F("must2")];
+    ok(await op.put(`/types/${enc(up)}`, { fields: { [mail4]: { type: "string" } } }));
+    const a = await app(await pass({ level: "write" }));
+    let first: Promise<unknown> | undefined;
+    const between = {
+      reach: () => a.session.reach(),
+      api: async (method: string, path: string, body?: unknown) => {
+        const get = () => a.session.api(method, path, body);
+        if (!path.includes(enc(up)) || !path.endsWith("/effective")) return get();
+        if (first) return first.then(get);
+        const r = get();
+        first = r.then(() => op.put(`/types/${enc(up)}`, { fields: { [must2]: { type: "string", strict: true, required: true } } })).then(ok);
+        await first;
+        return r;
+      },
+    };
+    const d: Declaration = { uses: ["one", "two"].map((n) => ({ type: `${n}-${RUN}`, suggested_parent: up, label: n, why: "x", fields: { [mail4]: { type: "string" as const } } })), types: [] };
+    const p = plan(await inspect(between, d), d);
+    expect(p.steps).toMatchObject([{ parent_names: [up] }, { parent_names: [up] }]);
+    expect(await apply(between, p)).toMatchObject({ done: [], refused: [{ why: "changed" }, { why: "changed" }] });
+    expect(a.writes()).toEqual([]);
+  });
+
+  test("a parent that never stops changing: the person is asked five times at most, and nothing is made under it", async () => {
+    const op = operator();
+    const [up, type, mail5] = [`base6-${RUN}`, `never-${RUN}`, F("mail5")];
+    const change = async (n: number) => ok(await op.put(`/types/${enc(up)}`, { fields: { [mail5]: { type: "string", default: `v${n}` } } }));
+    await change(0);
+    const a = await app(await pass({ level: "write" }));
+    let asked = 0;
+    const r = await ensure(a.session, { uses: [{ type, suggested_parent: up, label: "x", why: "x", fields: { [mail5]: { type: "string" } } }], types: [] }, async () => {
+      if (++asked > 9) throw new Error("asked for ever");
+      await change(asked);
+      return true;
+    });
+    expect([asked, r.types[0]!.state, a.writes()]).toEqual([5, "missing", []]);
+  });
+
+  test("two folders say one field two ways, and another type has the name too: the type's own first use is what is listed, and the plan says so", async () => {
+    const [firm, type, field] = [`firm-${RUN}`, `both-${RUN}`, F("reach_at")];
+    const at = (t: string, folder: string, f: FieldSpec) => ({ type: t, folder: `${RUN}/${folder}/`, label: folder, why: "x", fields: { [field]: f } });
+    const a = await app(await pass({ level: "write" }));
+    const d: Declaration = { uses: [at(firm, "Firms", { type: "string" }), at(type, "One", { type: "string" }), at(type, "Two", { type: "string", cardinality: "many" })], types: [] };
+    expect(plan(await inspect(a.session, d), d).left_out).toMatchObject([{ type, field, message: expect.stringContaining("Two") }]);
+    await ensure(a.session, d, async () => true);
+    expect((await typeNow(type)).fields).toEqual({ [field]: { type: "string" } });
+  });
+
+  test("a field called __proto__ that only the second folder has is sent with the rest: the vault's refusal is heard, not a yes with the field gone", async () => {
+    const [type, one] = [`proto-${RUN}`, F("one2")];
+    const at = (folder: string, fields: string) => ({ type, folder: `${RUN}/${folder}/`, label: folder, why: "x", fields: JSON.parse(fields) as Record<string, FieldSpec> });
+    const a = await app(await pass({ level: "write" }));
+    const d: Declaration = { uses: [at("One", `{"${one}":{"type":"string"}}`), at("Two", '{"__proto__":{"type":"string"}}')], types: [] };
+    await expect(ensure(a.session, d, async () => true)).rejects.toMatchObject({ code: "needs-admin", message: expect.stringContaining("__proto__") });
+    expect(a.writes().map((w) => Object.keys(w.body.fields))).toEqual([[one, "__proto__"]]);
+    expect((await operator().get(`/types/${enc(type)}`)).status).toBe(404);
+  });
+
+  test("one type in two folders: one write makes it, with its parent and both uses' fields", async () => {
+    const [up, type] = [`base4-${RUN}`, `twice-${RUN}`];
+    ok(await operator().put(`/types/${enc(up)}`, { description: "x" }));
+    const a = await app(await pass({ level: "write" }));
+    const at = (folder: string, field: string) => ({ type, folder: `${RUN}/${folder}/`, suggested_parent: up, label: folder, why: "x", fields: { [F(field)]: { type: "string" as const } } });
+    await ensure(a.session, { uses: [at("One", "one"), at("Two", "two")], types: [] }, async () => true);
+    expect(a.writes().length).toBe(1);
+    expect(await typeNow(type)).toMatchObject({ description: "One", parent_names: [up], fields: { [F("one")]: { type: "string" }, [F("two")]: { type: "string" } } });
+  });
+
+  test("a key limited to a type isn't told that one under it, hidden for a parent out of its reach, is missing", async () => {
+    const op = operator();
+    const [root, secret] = [`root-${RUN}`, `secret-${RUN}`];
+    for (const [t, body] of [[secret, { description: "x" }], [root, { description: "x" }], [`${root}/diary`, { parent_names: [secret] }]] as const) ok(await op.put(`/types/${enc(t)}`, body));
+    const a = await app(await pass({ level: "write", tags: [root] }));
+    expect((await inspect(a.session, declares({}, `${root}/diary`))).types[0]).toMatchObject({ state: "cannot-write", records: null });
+    expect((await inspect(a.session, declares({}, root))).types[0]).toMatchObject({ state: "fits" });
   });
 
   test("the name is a plain tag here, not a type: refused in the vault's words, with nobody asked", async () => {
@@ -214,11 +364,16 @@ describe.skipIf(process.env.CONTRACT_TARGET !== "candidate")("@openparachute/con
     expect(a.writes()).toEqual([]);
   });
 
-  test("a type the app brings: defined under its domain, then given the fields a newer version adds", async () => {
+  test("a type the app brings: only admin makes one or adds to it, so a write sign-in isn't offered it, and an admin's gets it", async () => {
     const id = `dev.example.${RUN}/chart`;
     const brings = (fields: Record<string, FieldSpec>): Declaration => ({ uses: [], types: [{ parachute_type: 1, id, version: "1.0.0", label: "Chart", description: "One chart.", fields }] });
     const first: Record<string, FieldSpec> = { [F("subject")]: { type: "reference", target_types: [PERSON] }, [F("place")]: { type: "object", fields: { city: { type: "string" } } } };
-    const a = await app(await pass({ level: "write" }));
+    const w = await app(await pass({ level: "write" }));
+    const found = await ensure(w.session, brings(first), () => Promise.reject(new Error("asked")));
+    expect(found.types[0]).toMatchObject({ state: "missing" });
+    expect(plan(found, brings(first)).left_out).toMatchObject([{ type: id, message: expect.stringContaining("admin") }]);
+    expect((await operator().get(`/types/${enc(id)}`)).status).toBe(404);
+    const a = await app(await pass({ level: "admin" }));
     expect((await ensure(a.session, brings(first), async () => true)).types[0]).toMatchObject({ state: "fits", records: 0, fields: [{ kind: "same" }, { kind: "same" }] });
     expect(await typeNow(id)).toMatchObject({ description: "One chart.", fields: first });
     await ensure(a.session, brings({ ...first, [F("house")]: { type: "integer" } }), async () => true);

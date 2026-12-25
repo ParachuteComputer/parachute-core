@@ -23,6 +23,34 @@ the wire-level detail.
 - **A record that is both follows `contact`'s rules**, on every write. It used to depend on the names' order.
 - **After a write, an AI also gets the link to the applet that opens the parent type.**
 
+## Unreleased: links hold when the vault rewrites them (no schema change)
+
+- **Security: renaming a record no longer widens a limited key's link to it.** A link written by a key held to some
+  types or tags could, after a rename, later point at a record that key can't see. It now stays that key's link. Links
+  already widened by an earlier rename aren't found or put back.
+- **Fixed: pointing a link in a table (`links.point`) broke the table.** It now writes `[[Target\|words]]` there, and a
+  link written that way is read as a link to `Target`.
+- **Security: pointing a link at a record with `]]` in its path could write a second link.** Such a record isn't pointed
+  at now, nor one with `[`, `]`, `|`, `#` or a backtick in its path; the answer says so.
+- **Fixed: removing or pointing a link changed samples in code.** Code spans and fenced blocks are left as they are,
+  `~~~` blocks, indented blocks and spans of several backticks too, and `[[words]]` in them no longer count as links.
+- **Fixed: after a tag rename, links in the text it rewrote were still known by the old words.**
+
+## Unreleased: types named by a domain, and an easier setup for apps' types (no schema change)
+
+- **A type may be named `<authority>/<name>`, a domain reversed and then a name** (`dev.example.app/thing`,
+  `computer.parachute/contact`): an app's own type or a shared one. Your own types stay plain (`person`, `task`).
+- **Only an admin key may make or change such a type**, or put a type under one, merge into one or rename onto one. An
+  app or AI with write access could until now. It may still add and change records of these types.
+- **If you have a type with a dot in its first part** (`v1.2`), it is still yours and works as before; changing the type
+  now takes an admin key. `doctor` lists each one.
+- A key held to `dev.example.app` (or `recipe`) now also lists the types named under it and reads their fields, not only
+  their records.
+- An applet may open such a type (`opens`).
+- **`@openparachute/connect/schema`**: `suggested_parent` offers to put a new type under one you have, or on its own; a
+  field whose name another type uses for something else is left out and said, where before the whole type was refused;
+  `unique` and defaults are reported.
+
 ## Unreleased: backups can be encrypted with one setting (no schema change)
 
 - **`backup.encrypt_to: <age public key>`** (env `PARACHUTE_BACKUP_ENCRYPT_TO`) encrypts every backup from then on:

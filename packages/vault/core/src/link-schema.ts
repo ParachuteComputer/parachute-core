@@ -19,7 +19,8 @@
  * binding, `bound_at`, `created_at`, `metadata` and `scope` (D2).
  *
  * `scope` names the narrow key (a tag-scoped or skills-pinned key's `via`) that introduced the row; NULL for any
- * other writer. A scoped row heals only onto a record that key can see (see `setLinkScopeResolver`).
+ * other writer. A scoped row heals only onto a record that key can see (see `setLinkScopeResolver`). A row two keys
+ * share names both, and heals onto what both see (wikilinks.ts `sharedScope`).
  */
 import type { Database } from "bun:sqlite";
 import { transaction } from "./txn.js";

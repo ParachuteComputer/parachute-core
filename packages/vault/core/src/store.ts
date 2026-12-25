@@ -46,6 +46,7 @@ import {
   type LinkScopeResolver,
   resolveLinkTargetDetailed,
 } from "./wikilinks.js";
+import { moveLinkRows, resyncRewrittenBody } from "./link-rewrites.js";
 import { normalizePath } from "./paths.js";
 import { chunkForInClause } from "./sql-in.js";
 import { timestampToMs } from "./cursor.js";
@@ -1239,8 +1240,10 @@ export class BunSqliteStore implements Store {
         this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
         this.assertAppletAuthorityForNote(id, updates?.skillAuthority, "change an applet", updates?.standing);
       }
+      let before: string | undefined;
       if (willWriteNoteRow(updates)) {
         const prior = readPriorNoteRow(this.db, id);
+        before = prior?.content ?? undefined;
         if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicyFor(id), next: { path: updates.path, extension: updates.extension } });
       }
       const note = noteOps.updateNote(this.db, id, updates);
@@ -1250,12 +1253,12 @@ export class BunSqliteStore implements Store {
       // we don't have the new value pre-write — read it back off the returned
       // note so a `[[Foo]]` introduced via append still creates the link.
       if (updates.content !== undefined || updates.append !== undefined || updates.prepend !== undefined) {
-        syncWikilinks(this.db, id, note.content, linkVisible, linkScope);
+        syncWikilinks(this.db, id, note.content, linkVisible, linkScope, before);
       }
 
       if (updates.path !== undefined && note.path) {
         if (cascadePlan && oldPath && oldPath !== note.path) {
-          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
+          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills, { visible: linkVisible, scope: linkScope });
         }
         if (oldPath && oldPath !== note.path) {
           this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
@@ -1367,10 +1370,11 @@ export class BunSqliteStore implements Store {
    * only when the NEW basename would no longer resolve back to this note —
    * i.e. the move created a fresh collision.
    *
-   * Each rewritten source is re-parsed via `syncWikilinks`, so its `links`
-   * rows and their states stay consistent with the new text.
+   * Each rewritten source's `links` rows move to the new words, keeping the
+   * scope of the key that wrote them, then follow the new text
+   * (`resyncRewrittenBody`).
    */
-  private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
+  private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false, writer?: LinkWriter): void {
     if (plan.size === 0 || !note.path) return;
     const newPath = note.path;
 
@@ -1416,7 +1420,7 @@ export class BunSqliteStore implements Store {
         const prior = readPriorNoteRow(this.db, sourceId);
         if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
         noteOps.updateNote(this.db, sourceId, { content: updated });
-        syncWikilinks(this.db, sourceId, updated);
+        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, writer);
         refreshCompactState(this.db, sourceId);
         rewritten?.add(sourceId);
       }
@@ -1435,7 +1439,8 @@ export class BunSqliteStore implements Store {
    * store-level index repair with no tag-scope filtering, version-captured
    * (`cascade-rename`), attributed, and bumping `updated_at`. Runs in the
    * caller's transaction; the indexed generated columns recompute from the
-   * metadata JSON on write.
+   * metadata JSON on write. The value's link row moves with it, so it keeps
+   * the scope of the key that wrote it.
    */
   private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (!note.path) return;
@@ -1482,6 +1487,8 @@ export class BunSqliteStore implements Store {
         }
         next ??= { ...source.metadata };
         next[field] = repaired;
+        const old = (Array.isArray(value) ? value : [value]).filter(matches) as string[];
+        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const));
       }
       if (!next) continue;
 
@@ -2365,7 +2372,12 @@ export class BunSqliteStore implements Store {
   }
 
   async renameTag(oldName: string, newName: string, opts?: { actor?: string; via?: string }): Promise<noteOps.RenameTagResult> {
-    const result = noteOps.renameTag(this.db, oldName, newName, opts, this.historyPolicy);
+    let result: noteOps.RenameTagResult;
+    try {
+      result = noteOps.renameTag(this.db, oldName, newName, opts, this.historyPolicy, { renamed: () => { this._tagHierarchy = null; } });
+    } finally {
+      this._tagHierarchy = null; // also when it rolled back after `renamed`
+    }
     // Vault#240: the cascade rewrites parent_names in OTHER tag rows as
     // part of the same transaction, plus tokens.scoped_tags and
     // indexed_fields.declarer_tags. Both caches are tag-keyed, so they

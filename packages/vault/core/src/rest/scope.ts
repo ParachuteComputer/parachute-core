@@ -29,7 +29,7 @@ import type { NoteVisible } from "../notes.js";
 import type { TagFieldViolation } from "../tag-schemas.js";
 import { ParentCycleError } from "../tag-schemas.js";
 import { IndexedFieldError, IndexedFieldLimitError } from "../indexed-fields.js";
-import { getTagExpansion, stripTagHash } from "../tag-hierarchy.js";
+import { DEFAULT_TAG_NAME, getTagExpansion, stripTagHash, type TagHierarchy } from "../tag-hierarchy.js";
 import { isSkillTypeName } from "../skills.js";
 import { BUILTINS, LEGACY_SCOPE_ALIASES, OLD_PLAIN_PLATFORM_NAMES } from "../builtin-types.js";
 import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "../skills-rev.js";
@@ -147,6 +147,7 @@ export async function expandTokenTagScope(
     aliasedPriv,
     await store.expandTagsWithDescendants(aliasedScoped),
     aliasedPriv.length > 0 ? await store.expandTagsWithDescendants(aliasedPriv) : new Set(),
+    store.getTagHierarchy(),
   );
 }
 
@@ -168,7 +169,7 @@ export function expandTokenTagScopeNow(
     for (const t of tags) for (const x of getTagExpansion(hierarchy, t, "subtypes")) out.add(x);
     return out;
   };
-  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv));
+  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv), hierarchy);
 }
 
 function deniedScope(): TagScopeSet {
@@ -177,8 +178,20 @@ function deniedScope(): TagScopeSet {
   return denied;
 }
 
-function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>): TagScopeSet {
+function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>, hierarchy: TagHierarchy): TagScopeSet {
   const out = new TagScopeSet(expanded);
+  // Records of `recipe/soup` or `dev.example.app/thing` are in scope for `recipe` or `dev.example.app` by their first
+  // part alone (`noteWithinTagScope`), so those names are too: the type list and one type's fields name them. Not one
+  // under a parent this key can't see: reading the type would name that parent and its fields.
+  const byName = [...hierarchy.allTags].filter((t) => !out.has(t) && scoped_tags.includes(t.split("/")[0]!));
+  for (const t of byName) out.add(t);
+  for (let hid = byName.length > 0; hid; ) {
+    hid = false;
+    for (const [parent, children] of hierarchy.childrenOf) {
+      if (out.has(parent) || parent === DEFAULT_TAG_NAME) continue;
+      for (const c of children) if (!expanded.has(c) && out.delete(c)) hid = true;
+    }
+  }
   out.scopedRoots = [...scoped_tags];
   if (priv.length > 0) {
     // Exempt = covered by the token itself: in the expanded allowlist, or
@@ -287,11 +300,18 @@ export function tagDeniedByPrivateTags(tag: string, allowed: Set<string> | null)
   return !(allowed.has(tag) || allowed.scopedRoots.some((s) => under(tag, s)));
 }
 
+/** Does the scope reach notes by this tag: in the allowlist, or under one of its roots by name? */
+const tagReachedByScope = (tag: string, allowed: TagScopeSet): boolean => allowed.has(tag) || allowed.scopedRoots.includes(tag.split("/")[0]!);
+/** A note with these tags is one the scope can't read ({@link noteWithinTagScope}). */
+const tagsHiddenFromScope = (tags: string[], allowed: TagScopeSet): boolean =>
+  tags.some((t) => tagDeniedByPrivateTags(t, allowed)) || !tags.some((t) => tagReachedByScope(t, allowed));
+
 /**
  * Scoped `list-tags` counts under private tags (vault#766). Core's counts are
  * vault-wide; once a private tag hides a co-tagged note, an in-scope tag's
  * `count` / `expanded_count` would still include it and leak its existence.
- * Subtract the notes the caller can't see. No-op when nothing is private.
+ * Subtract the notes the caller can't see. So with a subtype outside the scope, under a type the scope reaches only by
+ * its name (`broth` under `recipe/soup`, for `recipe`). No-op when nothing is private and every subtype is in scope.
  */
 export async function scrubTagCountsForPrivateTags<T extends { name: string; count: number; expanded_count?: number }>(
   store: Store,
@@ -299,7 +319,10 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
   allowed: Set<string> | null,
 ): Promise<T[]> {
   if (!(allowed instanceof TagScopeSet)) return tags;
-  if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) return tags;
+  if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) {
+    const under = await store.expandTagsWithDescendants(tags.map((t) => t.name));
+    if ([...under].every((t) => tagReachedByScope(t, allowed))) return tags;
+  }
   const rows = store.db.prepare("SELECT note_id, name AS tag_name FROM record_names").all() as { note_id: string; tag_name: string }[];
   const byNote = new Map<string, string[]>();
   for (const r of rows) {
@@ -307,7 +330,7 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
     if (l) l.push(r.tag_name);
     else byNote.set(r.note_id, [r.tag_name]);
   }
-  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => tagDeniedByPrivateTags(t, allowed)));
+  const hidden = [...byNote.values()].filter((ts) => tagsHiddenFromScope(ts, allowed));
   if (hidden.length === 0) return tags;
   const out: T[] = [];
   for (const t of tags) {
@@ -954,7 +977,7 @@ export function scopedCountFilterWithSkillsPin(
 
 /**
  * Subtract hidden skill notes from `list-tags` counts when `skillsPin` withholds skills. Runs after
- * {@link scrubTagCountsForPrivateTags}, so a note that one already took off (it carries a private tag) is not taken off twice.
+ * {@link scrubTagCountsForPrivateTags}, so a note that one already took off is not taken off twice.
  */
 export async function scrubTagCountsForHiddenSkills<T extends { name: string; count: number; expanded_count?: number }>(
   store: Store,
@@ -976,8 +999,7 @@ export async function scrubTagCountsForHiddenSkills<T extends { name: string; co
     if (l) l.push(r.tag_name);
     else byNote.set(r.note_id, [r.tag_name]);
   }
-  const privatelyHidden = (ts: string[]) => allowed instanceof TagScopeSet && ts.some((t) => tagDeniedByPrivateTags(t, allowed));
-  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => skillSet.has(t)) && !privatelyHidden(ts));
+  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => skillSet.has(t)) && !(allowed instanceof TagScopeSet && tagsHiddenFromScope(ts, allowed)));
   if (hidden.length === 0) return tags;
   const out: T[] = [];
   for (const t of tags) {
