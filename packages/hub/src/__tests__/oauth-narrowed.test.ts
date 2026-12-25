@@ -1035,25 +1035,31 @@ describe("Allow, while something else happens", () => {
 
   test("a vault, or the making of one, that never answers and can't be stopped: the Allow is given up all the same", async () => {
     const forward = deps.forward!;
-    deps.vaultAnswersMs = 200;
-    (deps as { vaultMadeMs?: number }).vaultMadeMs = 200;
+    const until = async (is: () => boolean) => {
+      for (let i = 0; i < 200 && !is(); i++) await later(25);
+      expect(is()).toBe(true);
+    };
+    deps.vaultAnswersMs = 500;
+    deps.vaultMadeMs = 500;
     const id = app();
-    let answers = (_: unknown) => {};
+    let answers = async () => {};
     // never, and deaf to being given up
-    deps.forward = (req) => (req.method === "PUT" ? new Promise((r) => (answers = () => r(forward(req)))) : forward(req));
+    deps.forward = (req) => (req.method === "PUT" ? new Promise((r) => (answers = async () => {
+      const res = await forward(req);
+      expect(grants.size).toBe(1);
+      r(res);
+    }))) : forward(req));
     await saysAgain(await allow(asks(id, TYPED), WORK), "grant_failed");
     // it took the grant after all: ended again, for nobody holds it
-    answers(null);
-    await later(50);
-    expect(grants.size).toBe(0);
+    await answers();
+    await until(() => grants.size === 0);
     // it took the grant and never finished saying so
     deps.forward = async (req) => {
       const res = await forward(req);
       return req.method === "PUT" ? new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")) }), { status: 201 }) : res;
     };
     await saysAgain(await allow(asks(id, TYPED), WORK), "grant_failed");
-    await later(50);
-    expect(grants.size).toBe(0);
+    await until(() => grants.size === 0);
     deps.forward = forward;
 
     const made = create;
@@ -1066,6 +1072,7 @@ describe("Allow, while something else happens", () => {
     create = (name) => (asked++, slow(name));
     await saysAgain(await allow(asks(id), NEW("fresh")), "vault_failed");
     finish();
+    await until(() => vaultsMadeFor(db, userId, id).length === 1);
     await later(50);
     expect(asked).toBe(0);
     nothingKept(id);
@@ -1076,14 +1083,14 @@ describe("Allow, while something else happens", () => {
   }, 20_000);
 
   test("a grant's end is given up too, much later than the Allow that asked for it", async () => {
-    deps.vaultAnswersMs = 100;
+    deps.vaultAnswersMs = 250;
     const id = app();
     const got = await redeem(id, await allow(asks(id, TYPED), WORK));
     let ending: Request | undefined;
     deps.forward = (req) => ((ending = req), new Promise(() => {}));
     await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
     expect(ending!.signal.aborted).toBe(false);
-    await later(1200);
+    await later(2200);
     expect(ending!.signal.aborted).toBe(true);
   });
 
