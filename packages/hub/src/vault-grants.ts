@@ -262,7 +262,8 @@ export async function callVault(deps: VaultGrantsDeps, sub: string, vault: strin
     ...(deps.vaultAnswersMs ? { signal: AbortSignal.timeout(deps.vaultAnswersMs) } : {}),
   });
   try {
-    return (await deps.forward(req)) ?? null;
+    const res = await deps.forward(req);
+    return req.signal.aborted ? null : (res ?? null); // the hub's proxy answers 499 for a call given up
   } catch {
     return null;
   }

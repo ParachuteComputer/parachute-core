@@ -178,10 +178,12 @@ export interface AppGrant {
 }
 /** End grants at their vaults. Their tokens are already dead at the hub, so a vault that can't be reached is only logged. */
 export async function endAppGrants(db: Database, deps: NarrowedDeps, grants: readonly AppGrant[]): Promise<void> {
-  // at once: a vault that doesn't answer is waited for one time, not once for each
-  await Promise.all(
-    grants.map((g) => endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
+  // at once, and waited for one time; a slow vault still gets each call to its end, so no grant is left there for that
+  const { vaultAnswersMs, ...to } = vaultDeps(db, deps);
+  const ended = Promise.all(
+    grants.map((g) => endFiledGrant(to, FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
   );
+  if (grants.length > 0) await Promise.race([ended, Bun.sleep(vaultAnswersMs!)]);
 }
 
 const list = (scopes: string): string[] => scopes.split(" ").filter(Boolean);

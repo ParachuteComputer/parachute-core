@@ -636,13 +636,20 @@ describe("a vault of the app's own, made at Allow", () => {
     const forward = deps.forward!;
     let asked = 0;
     deps.vaultAnswersMs = 1000;
-    // as the hub's own way to a vault: nothing comes back until the call is given up
-    deps.forward = (req) => (asked++, new Promise((_, fail) => req.signal.addEventListener("abort", () => fail(req.signal.reason))));
+    // as the hub's own way to a vault: nothing comes back until the call is given up, then 499
+    let ending: Request | undefined;
+    deps.forward = (req) => {
+      asked++;
+      if (req.method === "DELETE") ending = req;
+      return new Promise((done) => req.signal.addEventListener("abort", () => done(new Response(null, { status: 499 }))));
+    };
     const stuck = allow(asks(id, { types: "task" }), WORK);
     while (asked === 0) await Bun.sleep(5);
     const next = allow(asks(id), [["vault_pick", "work"]]);
     await saysAgain(await stuck, "grant_failed");
     expect((await next).status).toBe(302);
+    // the grant it may have kept is still being ended: waiting stopped, not the call
+    expect(ending!.signal.aborted).toBe(false);
     // nor one that starts its answer and stops
     deps.forward = async (req) =>
       new Response(new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode("[")), req.signal.addEventListener("abort", () => c.error(req.signal.reason))) }));
