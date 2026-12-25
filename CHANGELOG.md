@@ -19,7 +19,9 @@ the wire-level detail.
 - An applet may open such a type (`opens`).
 - **`@openparachute/connect/schema`**: `suggested_parent` offers to put a new type under one you have, or on its own; a
   field whose name another type uses for something else is left out and said, where before the whole type was refused;
-  `unique` and defaults are reported.
+  `unique` and defaults are reported. A type two apps make at the same moment keeps what the first one said
+  (`PUT /api/types/:name?if_exists=error`), adding fields never touches a type's parent or description, and a new type
+  leaves to its parent the fields the same plan adds there.
 
 ## Unreleased: backups can be encrypted with one setting (no schema change)
 
