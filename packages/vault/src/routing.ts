@@ -52,6 +52,7 @@
  * UX audit, 2026-05-25).
  */
 
+import { Database } from "bun:sqlite";
 import { backupHealthForHttp } from "./backup-health.ts";
 import { countName, restRouteName, typesRouteName } from "./name-usage.ts";
 import { recordsRoute } from "../core/src/rest-records.ts";
@@ -74,6 +75,10 @@ import {
   extractApiKey,
   type AuthResult,
 } from "./auth.ts";
+import { initSchema } from "../core/src/schema.ts";
+import { hasDottedRoot } from "../core/src/type-names.ts";
+import { writeKeyNeedsAdmin } from "../core/src/type-write.ts";
+import { parseJsonBody } from "../core/src/rest/json.ts";
 import { hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, scopeForMethod, verbForMethod } from "./scopes.ts";
 import { getSharedEmbeddingProvider, getVaultStore } from "./vault-store.ts";
 import { resolveEmbeddingCapability } from "./embedding/capability.ts";
@@ -348,6 +353,42 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
       ...(skillsWithheld ? { "X-Parachute-Skills-Withheld": "true" } : {}),
     },
   });
+}
+
+/** A vault with nothing in it, never written to. */
+let blank: Store["db"] | undefined;
+const blankVault = (): Store["db"] => {
+  if (!blank) {
+    const db = new Database(":memory:");
+    initSchema(db);
+    blank = db;
+  }
+  return blank;
+};
+
+/** Would a write key be refused this change to the vault's types as well (`/tags…` is the twin of `/types…`)? Reads the
+ *  body, so only for a request that is refused anyway. `seesAll` false: judged as on a blank vault, by the names and the
+ *  change alone, so the answer tells nothing of this one. So it may say admin where a write key would do: a domain in the
+ *  name of a plain tag or of a parent the type has already, a plain field for a `view` or `guide` that is defined. */
+async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"], seesAll: boolean): Promise<boolean> {
+  const [, , segment, sub] = subpath.split("/");
+  let name: string;
+  try {
+    name = decodeURIComponent(segment!);
+  } catch {
+    return false; // a key with the right scope hears what is wrong with the path
+  }
+  if (!seesAll && hasDottedRoot(name)) return true;
+  const parsed = req.method === "DELETE" ? null : await parseJsonBody(req);
+  const action = req.method === "DELETE" ? "delete" : req.method === "PUT" ? "update" : sub ? (sub as "rename" | "migrate" | "promote") : "merge";
+  const body = parsed?.ok ? parsed.body : {};
+  try {
+    const others: unknown[] = action === "rename" ? [body.new_name] : action === "merge" ? [body.target].concat(body.sources) : [];
+    if (!seesAll && others.some((n) => typeof n === "string" && hasDottedRoot(n))) return true;
+    return writeKeyNeedsAdmin(seesAll ? db : blankVault(), action, name, body);
+  } catch {
+    return false; // a body nothing can be made of: refused all the same
+  }
 }
 
 /**
@@ -1466,9 +1507,12 @@ export async function route(
   if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
     // T-797 H4: a key without write asking to change a type on the record door is a write short, not an admin short:
     // an owner's write key may define a type and add fields there (typeWriteOnly above). `/api/tags/*` stays admin.
+    // Not where a write key would be refused as well (a type named by a domain): then the scope to ask for is admin.
     // Only for the owner's unscoped key: a member's or a tag-scoped write key may change no type (type-write.ts).
     const typeWriteShort = !!recordsDoor && isTagSchemaMutation && !hasScopeForVault(auth.scopes, vaultName, "write") &&
-      auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
+      auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0) &&
+      // The answer tells of the type's records (has it any, what do they hold), so only a key that sees them all gets it.
+      !(await typeChangeNeedsAdmin(req, apiSubpath, store.db, hasScopeForVault(auth.scopes, vaultName, "read") && !auth.skills_pin));
     const requiredApiScope = isReadOnlyPost
       ? SCOPE_READ
       : typeWriteShort

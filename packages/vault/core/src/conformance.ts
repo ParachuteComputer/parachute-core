@@ -38,6 +38,7 @@ import {
 } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 import type { TagFieldSchema } from "./tag-schemas.js";
+import type { Note } from "./types.js";
 import { getTagDescendants, loadTagHierarchy } from "./tag-hierarchy.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
@@ -139,13 +140,14 @@ function overlayProposedSchema(
  * empty (nothing to enforce).
  *
  * The walk is UNBOUNDED — every note carrying the tag or a descendant, not a
- * `queryNotes` page (vault#592). `total_notes` is a real total.
+ * `queryNotes` page (vault#592). `total_notes` is a real total. `visible` (a narrow key) leaves out the notes the
+ * caller can't see: they are neither counted nor sampled.
  */
 export function countConformanceViolations(
   db: Database,
   tag: string,
   proposedFields: Record<string, TagFieldSchema>,
-  opts: { sampleLimit?: number } = {},
+  opts: { sampleLimit?: number; visible?: (note: Note) => boolean } = {},
 ): ConformanceReport {
   const sampleLimit = opts.sampleLimit ?? 20;
   const checkedFields = Object.keys(proposedFields);
@@ -192,7 +194,8 @@ export function countConformanceViolations(
   }
   if (idSet.size === 0) return empty;
 
-  const notes = getNotes(db, Array.from(idSet));
+  const all = getNotes(db, Array.from(idSet));
+  const notes = opts.visible ? all.filter(opts.visible) : all;
   if (notes.length === 0) return empty;
 
   if (checkedFields.length === 0) {
