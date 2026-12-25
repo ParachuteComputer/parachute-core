@@ -49,7 +49,9 @@ export function linkScopeView(store: Store, db: Database, scope: string): ((note
   const folders = prefix === FOLDERS_PREFIX ? parsed.folders : null;
   if (prefix === FOLDERS_PREFIX && (!tags || foldersProblem(folders))) return null;
   // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
-  if (tags && !tags.some((t) => db.prepare("SELECT 1 FROM tags WHERE name = ? UNION ALL SELECT 1 FROM types WHERE name = ? LIMIT 1").get(t, t))) return null;
+  // A root (`dev.example.app`) needs no type of its own: the key reaches what is named under it.
+  const names = db.prepare("SELECT 1 FROM (SELECT name FROM tags UNION ALL SELECT name FROM types) WHERE name = ?1 OR instr(name, ?2) = 1 LIMIT 1");
+  if (tags && !tags.some((t) => names.get(t, t.includes("/") ? null : `${t}/`))) return null;
   const allowed = expandTokenTagScopeNow(store, tags, folders as string[] | null);
   return (noteId: string) =>
     noteVisibleWithSkillsPin(db, { id: noteId, tags: getNoteTags(db, noteId) } as Note, allowed, tags, pin);

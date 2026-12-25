@@ -3,12 +3,13 @@
 //  - a link a tag-scoped key wrote still never points at a record that key can't see, after the record it named is
 //    renamed (D1: the row keeps its writer's scope);
 //  - two keys' links that come to the same words point only at a record both can see;
+//  - a key held to a root (`dev.example.app`) that names no type itself is still known when its links come back;
 //  - `[[_tags/old]]` still points at its record after the tag is renamed;
 //  - `links.point` in a table row escapes the pipe, so the row keeps its cells, and the link holds;
 //  - `links.point` at a record whose path would end the link early (`]]`) writes nothing;
 //  - `links.remove` and `links.point` leave sample links in code as they are.
 // Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope",
-// "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link", "point-takes-anothers-row", "pipe-row-takes-anothers-view", "shared-row-forgets-a-key" and "remove-edits-code" put the bugs back.
+// "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link", "point-takes-anothers-row", "pipe-row-takes-anothers-view", "shared-row-forgets-a-key", "root-key-forgotten" and "remove-edits-code" put the bugs back.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, rest, runId, services } from "../lib.ts";
 import { note } from "./_lib.ts";
@@ -47,6 +48,23 @@ describe("links whose words the vault rewrites", () => {
     expect((await op.del(`/notes/${enc(target)}`)).status).toBe(200);
     await note(`${R}/a/new`, "hidden", [`${R}other`]);
     expect(await targets(src)).toEqual([]);
+  });
+
+  test("a key held to a root with no type of its own is still that key: its link is restored in its view, and heals", async () => {
+    const root = `${R}.example`;
+    const w = rest(s.vaultViaHub, await pass({ level: "write", tags: [root] }));
+    const later = await note(`${R}/root/x`, "seen, for now", [`${root}/thing`]);
+    const made = await w.post("/notes", { path: `${R}/root/src`, content: `[[${R}/root/x]] [[${R}/root/y]]`, tags: [`${root}/thing`] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const src = made.body.id as string;
+    expect(await targets(src)).toEqual([later]);
+    const y = await note(`${R}/root/y`, "seen", [`${root}/thing`]);
+    expect((await targets(src)).sort()).toEqual([later, y].sort());
+    // Out of the key's view, then the record with the link goes and the owner brings it back.
+    await patch(later, { tags: { add: [`${R}other`], remove: [`${root}/thing`] } });
+    expect((await op.del(`/notes/${enc(src)}`)).status).toBe(200);
+    expect((await op.post(`/notes/${enc(src)}/restore`, { version_ix: 0 })).status).toBe(200);
+    expect(await targets(src)).toEqual([y]);
   });
 
   test("two keys' links a rename brings to the same words don't point at a record one of the keys can't see", async () => {
