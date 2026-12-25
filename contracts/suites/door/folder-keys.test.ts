@@ -257,6 +257,36 @@ describe.skipIf(lacks("oauth-approval"))("an app that asks for some types in som
     expect((await about(app.access)).body.grant).toMatchObject({ types: { [w.T]: ["read"] }, paths: [w.F] });
   });
 
+  test("a page is good for one answer: Allow twice gives the folders once, a denied page gives none, and an older page can't bring a wider one back", async () => {
+    const w = await theWorld();
+    const { as } = await discover();
+    const appName = `One answer ${runId("a")}`;
+    const clientId = await register(as.registration_endpoint, appName);
+    const G = `${runId("Work")}/`;
+    const ask = { clientId, types: w.T, paths: `${w.F} ${G}` };
+    const inForce = async () => (await list()).filter((g) => g.app === appName && g.state === "in_force").map((g) => g.paths);
+    // the app's code comes with the access; a grant with no key yet shows only at the vault
+    const atVault = async () => ((await rest("admin").get("/grants")).body.grants as any[]).filter((g) => (g.paths ?? []).includes(w.F) && g.id.startsWith("one-answer") && g.state === "in_force").map((g) => g.paths);
+    const same = (f: [string, string][]) => f;
+
+    const no = await page(ask);
+    expect((await no.press((f) => f.map(([k, v]) => [k, k === "approve" ? "no" : v]))).location).toContain("error=access_denied");
+    expect((await no.press(same)).location).not.toContain("code=");
+    expect(await atVault()).toEqual([]);
+
+    const wide = await page(ask);
+    const [one, two] = await Promise.all([wide.press(same), wide.press(same)]);
+    expect(one.location).toContain("code=");
+    expect(two.location).toBe(one.location);
+    expect(await atVault()).toEqual([[w.F, G]]);
+    const less = await (await page(ask)).press((f) => f.filter(([k, v]) => k !== "granted_path" || v === w.F));
+    expect(less.location).toContain("code=");
+    expect((await wide.press(same)).location).not.toContain("code=");
+    for (let i = 0; i < 50 && (await atVault()).length > 1; i++) await Bun.sleep(100); // the wider one ends just after
+    expect(await atVault()).toEqual([[w.F]]);
+    expect(await inForce()).toEqual([]); // nobody came for the code
+  });
+
   test("an app that asks for types and no folder is told apart: the page says anywhere in this vault", async () => {
     const w = await theWorld();
     const { as } = await discover();

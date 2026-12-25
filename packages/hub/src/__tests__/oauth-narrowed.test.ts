@@ -934,6 +934,43 @@ describe("Allow, while something else happens", () => {
     nothingKept(id);
   });
 
+  test("the same for an app that asks for folders: a stopped Allow gives none of them, one pressed twice gives them once, and an older page can't bring the wider ones back", async () => {
+    const id = app();
+    const ASK = { types: "task", paths: "Todo/ Work/" };
+    const ticked = (...folders: string[]): [string, string][] => [...WORK, ...folders.map((f): [string, string] => ["granted_path", f])];
+    const held = () => [...grants.values()].map((g) => (g as { paths?: string[] }).paths);
+    const p = await page(id, ASK, ticked("Todo/", "Work/"));
+    const vault = hold("PUT");
+    const first = p.allow();
+    await vault.reached;
+    denied(await p.deny());
+    vault.go();
+    await saysAgain(await first, "page_used");
+    nothingKept(id);
+    await until(() => grants.size === 0);
+
+    const wide = await page(id, ASK, ticked("Todo/", "Work/"));
+    const [a, b] = await Promise.all([wide.allow(), wide.allow()]);
+    expect(b.headers.get("location")).toBe(a.headers.get("location"));
+    expect(held()).toEqual([["Todo/", "Work/"]]);
+    const less = await (await page(id, ASK, ticked("Todo/"))).allow();
+    await until(() => grants.size === 1);
+    expect(held()).toEqual([["Todo/"]]);
+    await saysAgain(await wide.allow(), "page_used");
+    expect(held()).toEqual([["Todo/"]]);
+    const got = await redeem(id, less);
+    expect((await validateAccessToken(db, got.body.access_token, ISSUER)).payload.permissions).toEqual({ grant: expect.any(String), needs: ["paths"] });
+
+    // a wider Allow under way when the owner takes the app's access back
+    const again = hold("PUT");
+    const under = (await page(id, ASK, ticked("Todo/", "Work/"))).allow();
+    await again.reached;
+    await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+    again.go();
+    await saysAgain(await under, "grant_failed");
+    await until(() => grants.size === 0);
+  });
+
   test("an Allow is answered without waiting for what the app had before to end at the vault, which goes on", async () => {
     const id = app();
     await redeem(id, await allow(asks(id, TYPED), [["vault_pick", "work"], ["granted_type", "diary"]]));
