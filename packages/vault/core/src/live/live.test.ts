@@ -538,7 +538,7 @@ describe("LiveSink fan-out", () => {
     hub.register({ vaultName: "v", matcher: prepared.matcher, tagScopeAllowed: prepared.tagScopeAllowed, tagScopeRaw: ["task"], sink: rec.sink, lean: false, tracksFlush: false, countsTowardCap: false });
     const ctx = { vaultName: "v", privateTags: [] };
     // the private tags can't be read for one event: nothing is sent, and the folders are kept after it
-    hub.dispatchNoteEvent("created", await store.createNote("early", { path: "Todo/early", tags: ["task"], ...OWNER }), store, { vaultName: "v", privateTags: { vaultName: "v", privateTags: () => ({ kind: "invalid", reason: "made up" }) } });
+    hub.dispatchNoteEvent("created", await store.createNote("early", { path: "Todo/early", tags: ["task"], ...OWNER }), store, { vaultName: "v", privateTags: { vaultName: "v", privateTags: () => ({ state: "invalid", reason: "made up" }) } });
     const inside = await store.createNote("in", { path: "Todo/a", tags: ["task"], ...OWNER });
     for (const [content, path] of [["out", "Work/a"], ["none", undefined]] as const) hub.dispatchNoteEvent("created", await store.createNote(content, { ...(path ? { path } : {}), tags: ["task"], ...OWNER }), store, ctx);
     // deleted when it had no path; a record of that id is in the folder by the time it is told
