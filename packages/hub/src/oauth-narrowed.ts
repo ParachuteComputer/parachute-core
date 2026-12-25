@@ -66,9 +66,13 @@ export interface NarrowedDeps {
   issuer: string;
   /** The hub's own vault proxy (vault-grants.ts). */
   forward?: (req: Request) => Promise<Response | undefined>;
+  /** `VAULT_ANSWERS_MS`, for a test. */
+  vaultAnswersMs?: number;
   now?: () => Date;
 }
-const vaultDeps = (db: Database, deps: NarrowedDeps): VaultGrantsDeps => ({ db, issuer: deps.issuer, ...(deps.forward ? { forward: deps.forward } : {}) });
+/** An Allow waits for the vault, and the app's next Allow waits for that one. Well under the minute a code lasts. */
+const VAULT_ANSWERS_MS = 15_000;
+const vaultDeps = (db: Database, deps: NarrowedDeps): VaultGrantsDeps => ({ db, issuer: deps.issuer, vaultAnswersMs: deps.vaultAnswersMs ?? VAULT_ANSWERS_MS, ...(deps.forward ? { forward: deps.forward } : {}) });
 
 /** The stored `permissions` as the claim to sign, whole and unread; null when it isn't an object (nothing is minted). */
 export function storedPermissions(text: string): Record<string, unknown> | null {
@@ -174,9 +178,10 @@ export interface AppGrant {
 }
 /** End grants at their vaults. Their tokens are already dead at the hub, so a vault that can't be reached is only logged. */
 export async function endAppGrants(db: Database, deps: NarrowedDeps, grants: readonly AppGrant[]): Promise<void> {
-  for (const g of grants) {
-    await endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`));
-  }
+  // at once: a vault that doesn't answer is waited for one time, not once for each
+  await Promise.all(
+    grants.map((g) => endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
+  );
 }
 
 const list = (scopes: string): string[] => scopes.split(" ").filter(Boolean);

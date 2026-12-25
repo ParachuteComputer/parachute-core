@@ -46,8 +46,7 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   vault made. It never makes or gives anything more, and is
   spent once the app is given that vault on another page. One app's Allows by one person are handled one at a time.
   The consent page is no longer kept in the browser's cache.
-- A vault that doesn't answer the hub's own call within a minute counts as unreachable (an Allow, `POST /account/keys`
-  with `types`, ending a grant).
+- An Allow gives up a call to a vault that hasn't answered in 15 seconds, as if it couldn't be reached.
 - Four nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
   `vault_owners.made_for_client`, `vault_owners.given_at`. Older releases ignore them.
 

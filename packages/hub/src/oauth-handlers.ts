@@ -334,6 +334,8 @@ export interface OAuthDeps {
   knownIssuers?: () => readonly string[];
   /** The hub's own vault proxy: files and ends the grant of an app held to types (oauth-narrowed.ts). */
   forward?: (req: Request) => Promise<Response | undefined>;
+  /** How long an Allow waits for a vault's answer (oauth-narrowed.ts); set by tests. */
+  vaultAnswersMs?: number;
   /** Make a vault owned by this person, for "a new vault" on the consent page. Absent: the page doesn't offer it. */
   createVault?: (name: string, ownerUserId: string) => Promise<ProvisionVaultResult>;
 }

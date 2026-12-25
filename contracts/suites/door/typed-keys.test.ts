@@ -835,6 +835,24 @@ describe.skipIf(lacks("oauth-approval"))("a vault of its own, made at Allow", ()
     }
   });
 
+  test("less given on a later page: the first page, pressed again, doesn't send its wider answer", async () => {
+    const { as } = await discover();
+    const clientId = await register(as.registration_endpoint, `Whole garden ${runId("a")}`);
+    const name = `own-${runId("v")}`;
+    const drawn = (html: string) => Object.fromEntries(asDrawn(html));
+    try {
+      const page = await consentPage({ clientId, scope: "vault:write" });
+      const first = { ...drawn(page.html), vault_pick: ":new:", new_vault: name };
+      for (const press of [1, 2]) expect((await post(page, first)).status, `press ${press}`).toBe(302);
+      const later = await consentPage({ clientId, scope: "vault:read" });
+      expect((await post(later, { ...drawn(later.html), vault_pick: name })).status).toBe(302);
+      const r = await post(page, first);
+      expect(r.status, `${r.headers.get("location")}`).toBe(400);
+    } finally {
+      await account("DELETE", `/account/vaults/${enc(name)}`, { confirm: name });
+    }
+  });
+
   test("made, but it can't hold the app to a type it asked for: nothing is granted, and the page names the vault it left and starts on it", async () => {
     const { as } = await discover();
     const clientId = await register(as.registration_endpoint, `Odd garden ${runId("a")}`);

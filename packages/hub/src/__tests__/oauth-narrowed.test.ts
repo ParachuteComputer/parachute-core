@@ -631,6 +631,25 @@ describe("a vault of the app's own, made at Allow", () => {
     expect((await allow(ask, form)).headers.get("location")).toBe(first.headers.get("location"));
   });
 
+  test("a vault that never answers doesn't hold the app's next Allow up for good", async () => {
+    const id = app();
+    const forward = deps.forward!;
+    let asked = 0;
+    deps.vaultAnswersMs = 1000;
+    // as the hub's own way to a vault: nothing comes back until the call is given up
+    deps.forward = (req) => (asked++, new Promise((_, fail) => req.signal.addEventListener("abort", () => fail(req.signal.reason))));
+    const stuck = allow(asks(id, { types: "task" }), WORK);
+    while (asked === 0) await Bun.sleep(5);
+    const next = allow(asks(id), [["vault_pick", "work"]]);
+    await saysAgain(await stuck, "grant_failed");
+    expect((await next).status).toBe(302);
+    // nor one that starts its answer and stops
+    deps.forward = async (req) =>
+      new Response(new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode("[")), req.signal.addEventListener("abort", () => c.error(req.signal.reason))) }));
+    await saysAgain(await allow(asks(id, { only_types: "1" }), [["vault_pick", "work"]]), "types_unknown");
+    deps.forward = forward;
+  }, 60_000);
+
   test("a second press makes nothing: it is answered without asking for the vault again, and not at all once the app is unapproved", async () => {
     const id = app();
     const form = [...NEW("fresh"), pageId(await get(asks(id)).text())];
