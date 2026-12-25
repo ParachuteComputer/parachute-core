@@ -45,7 +45,7 @@ export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: strin
 }
 
 /** The vaults these scopes reach by name, and whether they reach every vault of the person who gave them. */
-function vaultsReached(scopes: readonly string[]): { all: boolean; named: Set<string> } {
+export function vaultsReached(scopes: readonly string[]): { all: boolean; named: Set<string> } {
   const door = composedAccountGrant(scopes, "self");
   const older = accountVaultsGrant(scopes, "self");
   const named = new Set([...door.vaults.keys(), ...(older && "vaults" in older ? older.vaults : [])]);

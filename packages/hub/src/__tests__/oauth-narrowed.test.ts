@@ -753,7 +753,7 @@ describe("a vault of the app's own, made at Allow", () => {
     await saysAgain(await back.again(), "page_used");
     // less given on a later page, with no types; of another vault, it leaves the page as it was
     const both = await pressed(id, "both");
-    expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "work"]])).status).toBe(302);
+    expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "work"], ["extra_scope", "account:self:read"]])).status).toBe(302);
     expect((await both.again()).status).toBe(302);
     expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "both"]])).status).toBe(302);
     await saysAgain(await both.again(), "page_used");

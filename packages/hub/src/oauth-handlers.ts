@@ -183,7 +183,7 @@ import {
 } from "./users.ts";
 import { validateVaultName } from "./vault-name.ts";
 import { listVaultNames } from "./vault-names.ts";
-import { recordVaultMadeFor, vaultsMadeFor } from "./vault-owners.ts";
+import { recordVaultMadeFor, vaultsMadeFor, vaultsReached } from "./vault-owners.ts";
 import { isVaultEntry, shortName, vaultInstanceNameFor } from "./well-known.ts";
 import { familyKeyName, keyClaim, nextKeyName } from "./keys.ts";
 
@@ -2854,8 +2854,9 @@ async function handleConsentSubmit(
     const code = location && new URL(location).searchParams.get("code");
     if (!code || !codeStillOut(db, code, now)) return res; // refused; the app's own address may have a `code` in it
     if (answer) answer.given = { code, location };
+    const reached = vaultsReached(scopes);
     for (const a of answers(db, now.getTime()).values())
-      if (a !== answer && a.userId === session.userId && a.clientId === client.clientId && scopes.some((s) => !isNamedVaultScope(s) || s.startsWith(`vault:${a.vault}:`))) a.over = true;
+      if (a !== answer && a.userId === session.userId && a.clientId === client.clientId && (reached.all || reached.named.has(a.vault))) a.over = true;
     return res;
   };
   // The page again, in answer to this post, saying why nothing was granted and keeping what was chosen. Nothing of it
