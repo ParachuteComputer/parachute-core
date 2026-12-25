@@ -1376,15 +1376,19 @@ export function renderUnknownClient(props: UnknownClientViewProps): string {
 }
 
 /**
+ * Which vault or surface a scope is for, said under its words, which leave the name out (`explainScope`); nothing for a
+ * scope that names none, or one whose vault is still to be picked.
+ */
+function reachLine(displayScope: string): string {
+  const [, kind, name] = /^(vault|surface):([^:<]+):[a-z]+$/.exec(displayScope) ?? [];
+  if (!kind || !name) return "";
+  return `<span class="scope-label">${name === "*" ? `Every ${kind}` : `${kind === "vault" ? "Vault" : "Surface"}: <code>${escapeHtml(name)}</code>`}</span>`;
+}
+
+/**
  * Render a requested scope that the signed-in user's role cannot grant (NEW-5).
  * No checkbox is emitted so it can never appear pre-checked or be posted as granted.
  */
-/** The one vault a scope names, said under its words; nothing for any other scope. */
-function vaultLine(displayScope: string): string {
-  const vault = /^vault:([^:<*]+):[a-z]+$/.exec(displayScope)?.[1];
-  return vault ? `<span class="scope-label">Vault: <code>${escapeHtml(vault)}</code></span>` : "";
-}
-
 function renderUngrantableScopeRow(displayScope: string, reason: string): string {
   const tbdMatch = displayScope.match(/^vault:<TBD>:(read|write|admin)$/);
   const lookup = tbdMatch ? `vault:${tbdMatch[1]}` : displayScope;
@@ -1397,7 +1401,7 @@ function renderUngrantableScopeRow(displayScope: string, reason: string): string
             <span class="badge badge-unavailable">Unavailable</span>
           </span>
           <span class="scope-unavailable-reason">${escapeHtml(reason)}</span>
-          ${vaultLine(displayScope)}
+          ${reachLine(displayScope)}
         </span>
       </div>
     </li>`;
@@ -1470,7 +1474,7 @@ function renderScopeRow(
     : consent
       ? `<span class="scope-plain">${label}</span>`
       : `<code class="scope-name">${escapeHtml(displayScope)}</code>`;
-  const below = !consent || isAccountConnection ? `<span class="scope-label">${label}</span>` : vaultLine(displayScope);
+  const below = !consent || isAccountConnection ? `<span class="scope-label">${label}</span>` : reachLine(displayScope);
   // Pending-vault hint surfaces the silent-narrowing semantics for admin
   // operators who land on the consent screen before touching the picker.
   // Once they pick, the form submission narrows the scope to the chosen
@@ -1546,7 +1550,7 @@ function renderGrantableExtras(extras: readonly string[], expanded: boolean, tic
                 ${e ? `<span class="scope-plain">${escapeHtml(e.label)}</span>` : `<code class="scope-name">${escapeHtml(scope)}</code>`}
                 ${badge}
               </span>
-              ${e ? vaultLine(scope) : `<span class="scope-label">Defined by the requesting app — no built-in description.</span>`}
+              ${e ? reachLine(scope) : `<span class="scope-label">Defined by the requesting app — no built-in description.</span>`}
               ${e ? scopeRiskNote(scope, e, risk) : accountWideRiskNote(scope, risk)}
             </span>
           </label>

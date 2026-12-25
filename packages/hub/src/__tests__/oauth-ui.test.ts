@@ -121,6 +121,20 @@ describe("renderConsent", () => {
     }
   });
 
+  test("each row says which vault or surface it is for: the words of a scope leave the name out", () => {
+    const html = renderConsent({
+      params: PARAMS,
+      csrfToken: CSRF,
+      clientId: "c",
+      clientName: "App",
+      scopes: ["surface:blog:write", "surface:shop:write", "surface:*:read", "vault:work:read"],
+      ungrantableScopes: { "surface:shop:write": "Not yours to give." },
+      grantableExtras: ["vault:home:admin"],
+    });
+    const above = html.split('<details class="technical-details"')[0]!;
+    for (const said of ["Surface: <code>blog</code>", "Surface: <code>shop</code>", "Every surface", "Vault: <code>work</code>", "Vault: <code>home</code>"]) expect(above).toContain(said);
+  });
+
   describe("held to types", () => {
     const held = (types: Partial<NonNullable<Parameters<typeof renderConsent>[0]["types"]>>, scopes = ["vault:work:read"]) =>
       renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "App", scopes, types: { names: ["task"], until: new Date("2027-01-02T00:00:00Z"), ...types } });
