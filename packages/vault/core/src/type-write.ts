@@ -794,7 +794,7 @@ export function writeDeleteProblem(
   if (namedAsParent(db, name) || (rawTag !== name && namedAsParent(db, rawTag))) {
     return needs(
       `Deleting "${name}", which other type(s) name in parent_names,`,
-      " Remove it from their parent_names first with `update`, or use admin.",
+      " Taking it off their parent_names is admin's too.",
     );
   }
   return null;
