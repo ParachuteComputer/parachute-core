@@ -910,6 +910,14 @@ describe("apply", () => {
     }
   });
 
+  test("a write the vault refused because the type was gone isn't reported as done when someone makes the type again before the look after it", async () => {
+    const v = vault(person({}));
+    const p = await planned(v);
+    v.hooks.before = (m) => void (m === "PUT" && delete v.types.person);
+    v.hooks.after = (m) => void (m === "PUT" && (v.types.person = { fields: { email: text, phones: texts } }));
+    expect(await apply(v.session, p)).toMatchObject({ done: [], refused: [{ why: "changed" }] });
+  });
+
   test("a field the type has already isn't sent again: its description stays, and with nothing else to add nothing is sent", async () => {
     const v = vault(person({ email: { ...text, description: "mine" } }));
     const { seen } = plan(await inspect(v.session, uses({})), uses({}));

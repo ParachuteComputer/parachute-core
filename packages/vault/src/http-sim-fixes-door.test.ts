@@ -251,12 +251,32 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
     const odd = await call(read, "PUT", at("h4-odd"), { fields: { h4s: { type: "string", enum: [{ toString: 1, valueOf: 1 }] } } });
     expect([odd.status, odd.body.error_type]).toEqual([403, "insufficient_scope"]);
     // A key that can't read the vault, or that skills are withheld from, learns nothing of a type's records from the scope
-    // it is told; a domain in the name still says admin.
+    // it is told. What only admin may do whatever the vault holds still says admin, by the names and the change alone.
     for (const key of [await mintJwt([`vault:${VAULT}:migrate`]), await mintJwt([`vault:${VAULT}:read`], { skills_pin: "none" })]) {
       const told = async (type: string) => { const r = await call(key, "DELETE", at(type)); return [r.status, r.body.required_scope]; };
       expect(await told("h4-odd")).toEqual([403, "vault:write"]);
       expect(await told("h4-nosuch")).toEqual([403, "vault:write"]);
       expect(await told(app)).toEqual([403, "vault:admin"]);
+      const always: [string, string, unknown?][] = [
+        ...["_default", "_h4", "parachute/skill", "view", "guide"].map((n): [string, string] => ["DELETE", at(n)]),
+        ["PUT", at("_default"), { description: "x" }],
+        ["PUT", at("parachute/skill"), { description: "x" }],
+        ["PUT", at("h4-odd"), { max_versions: 1 }],
+        ["PUT", at("h4-odd"), { parent_names: [app] }],
+        ["POST", at("_default", "/migrate"), { field: "x", transform: { kind: "to_string" } }],
+        ["POST", at("h4-odd", "/rename"), { new_name: "_h4" }],
+        ["POST", at("h4-odd", "/rename"), { new_name: "dev.example.h4/other" }],
+        ["POST", "/types/merge", { sources: ["h4-odd"], target: "_default" }],
+        ["POST", "/types/merge", { sources: ["h4-odd"], target: app }],
+        ["POST", "/types/merge", { sources: [app], target: "h4-odd" }],
+      ];
+      for (const [method, path, body] of always) {
+        expect([method, path, (await call(key, method, path, body)).body.required_scope]).toEqual([method, path, "vault:admin"]);
+        expect([method, path, (await call(write, method, path, body)).status]).toEqual([method, path, 403]);
+      }
+      // A plain change says write, and so does a body nothing can be made of.
+      for (const body of [{ description: "x" }, { fields: { h4z: { type: "string" } } }, [1]])
+        expect((await call(key, "PUT", at("h4-odd"), body)).body.required_scope).toBe("vault:write");
     }
   });
 

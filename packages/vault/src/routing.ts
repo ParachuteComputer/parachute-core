@@ -52,6 +52,7 @@
  * UX audit, 2026-05-25).
  */
 
+import { Database } from "bun:sqlite";
 import { backupHealthForHttp } from "./backup-health.ts";
 import { countName, restRouteName, typesRouteName } from "./name-usage.ts";
 import { recordsRoute } from "../core/src/rest-records.ts";
@@ -74,6 +75,7 @@ import {
   extractApiKey,
   type AuthResult,
 } from "./auth.ts";
+import { initSchema } from "../core/src/schema.ts";
 import { hasDottedRoot } from "../core/src/type-names.ts";
 import { writeKeyNeedsAdmin } from "../core/src/type-write.ts";
 import { parseJsonBody } from "../core/src/rest/json.ts";
@@ -353,8 +355,21 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
   });
 }
 
+/** A vault with nothing in it, never written to: what is refused here is refused whatever a vault holds. */
+let blank: Store["db"] | undefined;
+const blankVault = (): Store["db"] => {
+  if (!blank) {
+    const db = new Database(":memory:");
+    initSchema(db);
+    blank = db;
+  }
+  return blank;
+};
+
 /** Would a write key be refused this change to the vault's types as well (`/tags…` is the twin of `/types…`)? Reads the
- *  body, so only for a request that is refused anyway. `seesAll` false: judged by the type's name alone. */
+ *  body, so only for a request that is refused anyway. `seesAll` false: judged as on a blank vault, by the names and the
+ *  change alone, so the answer tells nothing of this one. Where that leaves it open (a name that starts with a domain,
+ *  which may be a plain tag's) it says admin, which does either way. */
 async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"], seesAll: boolean): Promise<boolean> {
   const [, , segment, sub] = subpath.split("/");
   let name: string;
@@ -363,11 +378,14 @@ async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db
   } catch {
     return false; // a key with the right scope hears what is wrong with the path
   }
-  if (!seesAll) return hasDottedRoot(name);
+  if (!seesAll && hasDottedRoot(name)) return true;
   const parsed = req.method === "DELETE" ? null : await parseJsonBody(req);
   const action = req.method === "DELETE" ? "delete" : req.method === "PUT" ? "update" : sub ? (sub as "rename" | "migrate" | "promote") : "merge";
+  const body = parsed?.ok ? parsed.body : {};
   try {
-    return writeKeyNeedsAdmin(db, action, name, parsed?.ok ? parsed.body : {});
+    const others: unknown[] = action === "rename" ? [body.new_name] : action === "merge" ? [body.target].concat(body.sources) : [];
+    if (!seesAll && others.some((n) => typeof n === "string" && hasDottedRoot(n))) return true;
+    return writeKeyNeedsAdmin(seesAll ? db : blankVault(), action, name, body);
   } catch {
     return false; // a body nothing can be made of: refused all the same
   }

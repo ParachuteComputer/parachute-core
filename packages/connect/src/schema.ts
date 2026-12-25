@@ -430,8 +430,9 @@ export async function apply(s: SchemaSession, p: Pick<Plan, "steps" | "seen">): 
       }
       sent = true;
       // Only a new type gets a description and a parent; undefined isn't sent.
-      const lost = await call(s, "PUT", typePath(type) + `?if_${define ? "" : "field_"}exists=error`, { description, parent_names, fields: lacks }).then(() => moved, (e) => e);
-      if (/^(type|field)_exists$/.test(lost.body?.error_type)) throw moved;
+      const lost = await call(s, "PUT", typePath(type) + `?if_${define ? "" : "field_"}exists=error`, { description, parent_names, fields: lacks }).then((told) => told && moved, (e) => e);
+      // null: the type is gone, so nothing was written, whatever someone makes by that name next.
+      if (!lost || /^(type|field)_exists$/.test(lost.body?.error_type)) throw moved;
       if (final(lost)) throw lost;
       // Written, or the answer was lost: look, don't repeat. A type someone else made meanwhile may have the fields and
       // not the parent.
