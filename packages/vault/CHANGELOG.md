@@ -40,6 +40,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
   next saved, became a new row with no scope, which could heal onto a record the writing key can't see. Words a rename
   itself introduces take the renamer's view.
+- A new path that doesn't read as the renamed record (`Other]] [[x`, `Other#x`, `Other|x`, or another record's id in a
+  `reference` field) makes the rewritten link the renamer's as well as its writer's. Before, a scoped key could rename a
+  record so that the owner's link to it went, in the owner's view, to a record the key can't see.
+- A saved link scope this vault doesn't write (an import can hold any JSON) can't be placed: `null` no longer stops the
+  restore, and one with odd `tags` or `pin` isn't read as a wider view.
 - Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
   `both:["<key>","<key>"]`, and it binds only onto a record both can see, now and later. If either key is gone it
   doesn't bind any more. An owner's link that comes to a key's words takes the key's scope; an owner's row already there stays.
@@ -60,7 +65,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `links.point` writes `[[path\|words]]` in a table row. The parser, the rename rewrite and `expand_links` read `\|` as
   the pipe, so the target has no trailing backslash. Links already written that way bind when their record is next saved.
 - `links.point` at a record with no name a link can hold (no path or title, or one with `[`, `]`, `|`, `#`, a backtick) leaves the words as they were and
-  answers with the `link_not_pointed` warning. Before, the path was written as it was and could write another link. `path.ext` is
+  answers with the `link_not_pointed` warning. So does one whose title, being also its id, is another record's path. Before, the path was written as it was and could write another link. `path.ext` is
   written where the plain path wouldn't do (another record shares it, or the body has a link by it that goes elsewhere, or
   another key's that is still waiting or that this write removes), and a record with no path is written by its title (before, by its id, which finds nothing).
 - `renameTag` follows into `[[_tags/old |label]]` and `[[_tags/old \|label]]` too, with a space before the pipe.

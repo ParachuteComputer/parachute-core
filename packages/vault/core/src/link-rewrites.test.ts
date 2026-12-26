@@ -64,6 +64,47 @@ describe("a rename keeps each link's writer", () => {
     expect(links(src.id)[0]).toMatchObject({ created_at: "2020-01-01T00:00:00.000Z", metadata: '{"since":2024}' });
   });
 
+  // The new path is the renamer's text. Where it doesn't read as the renamed record, it is the renamer's link too.
+  for (const [how, taken, path] of [
+    ["ends the link early", { path: "Hidden" }, "Hidden]] [[Other"],
+    ["reads as a part of another record", { path: "Hidden" }, "Hidden#x"],
+    ["reads as another record under a label", { path: "Hidden" }, "Hidden|x"],
+    ["reads as another record's path and extension", { path: "Hidden", extension: "csv" }, "Hidden.csv"],
+  ] as const) {
+    test(`a narrow key's rename can't turn the owner's link to a record it can't see: a path that ${how}`, async () => {
+      const hidden = await store.createNote("secret", { ...taken, tags: ["theirs"], ...own });
+      const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+      const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
+      await store.updateNote(target.id, { path, ...narrow });
+      expect(await body(src.id)).toContain("[[Hidden");
+      expect(links(src.id).map((r) => r.target_id)).not.toContain(hidden.id);
+      // Nor later, when the record it can't see comes back to the name.
+      await store.updateNote(hidden.id, { path: "Away", ...own });
+      await store.updateNote(hidden.id, { path: "Hidden", ...own });
+      await store.updateNote(src.id, { content: `${await body(src.id)} more`, ...narrow });
+      expect(links(src.id).map((r) => r.target_id)).not.toContain(hidden.id);
+    });
+  }
+
+  test("nor a link in a field: a path that is another record's id", async () => {
+    await store.upsertTagRecord("mine", { fields: { about: { type: "reference" } } } as never);
+    const hidden = await store.createNote("secret", { id: "hidden-one", tags: ["theirs"], ...own });
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("s", { path: "Src", tags: ["mine"], metadata: { about: "Old" }, ...own });
+    expect(links(src.id).map((r) => r.target_id)).toEqual([target.id]);
+    await store.updateNote(target.id, { path: hidden.id, ...narrow });
+    expect((await store.getNote(src.id))!.metadata).toMatchObject({ about: hidden.id });
+    await store.updateNote(src.id, { metadata: { about: hidden.id, n: 1 }, ...own });
+    expect(brief(src.id)).toEqual([{ words: hidden.id, state: "missing", target: null, scope: "key-a" }]);
+  });
+
+  test("an owner's own rename still keeps the owner's link the owner's", async () => {
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
+    await store.updateNote(target.id, { path: "New", ...narrow });
+    expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: null }]);
+  });
+
   test("after a rename the link still never heals onto a record its key can't see", async () => {
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...narrow });
@@ -908,6 +949,17 @@ describe("links.point", () => {
     await edit(src.id, point);
     expect(await body(src.id)).toBe("| a | b |\n|---|---|\n| [[Things/Target\\|foo bar]] | baz |\n\nthen [[Things/Target|foo bar]]");
     expect(brief(src.id)).toEqual([{ words: "Things/Target", state: "bound", target, scope: null }]);
+  });
+
+  test("a title that is the record's own id isn't its name when another record's path is that id", async () => {
+    const titled = await store.createNote("# same-name\n", { id: "same-name", ...own });
+    const src = await store.createNote("[[foo bar]]", { path: "S", ...own });
+    const at = { point: [{ words: "foo bar", target: titled.id }] };
+    // Alone, the title does name it.
+    expect(planLinkEdits(db, src, at, src.content).content).toBe("[[same-name|foo bar]]");
+    await store.createNote("other", { path: "same-name", ...own });
+    expect((await edit(src.id, at)).unpointed).toMatchObject([{ reason: "target_not_writable" }]);
+    expect(await body(src.id)).toBe("[[foo bar]]");
   });
 
   test.each([
