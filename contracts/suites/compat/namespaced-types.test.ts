@@ -119,7 +119,7 @@ describe("a type under an authority is a type like any other", () => {
 });
 
 /** The refusals, over both doors. `name` is what may not be touched. */
-async function refusedBothWays(path: ["PUT" | "POST" | "DELETE", string, unknown?], tool: Record<string, unknown>, forGrant = false) {
+async function refusedBothWays(path: ["PUT" | "POST" | "DELETE", string, unknown?], tool: Record<string, unknown>, forGrant = false, why = /admin/) {
   const token = await pass({ level: "write" });
   const [method, at, body] = path;
   const r = await rest(s.vaultViaHub, token).call(method, at, body);
@@ -132,6 +132,8 @@ async function refusedBothWays(path: ["PUT" | "POST" | "DELETE", string, unknown
     const no = await c.refused("manage-types", tool);
     expect([JSON.stringify(tool), no?.error_type]).toEqual([JSON.stringify(tool), "insufficient_scope"]);
     expect(String(no?.message)).toMatch(/admin/);
+    // Another rule can refuse the same call: this one says whose type it is.
+    for (const message of [no?.message, r.body?.message]) expect(String(message)).toMatch(why);
   } finally {
     await c.close();
   }
@@ -172,7 +174,7 @@ describe("a write key may not make or change one", () => {
     for (const t of [up, other]) ok(await op.put(`/types/${enc(t)}`, { description: t }), t);
     ok(await op.put(`/types/${enc(down)}`, { parent_names: [up] }), "an app's type under a personal one");
     await refusedBothWays(["POST", `/types/${enc(up)}/rename`, { new_name: `renamed-${R}` }], { action: "rename", old_name: up, new_name: `renamed-${R}` });
-    await refusedBothWays(["POST", "/types/merge", { sources: [up], target: other }], { action: "merge", sources: [up], target: other });
+    await refusedBothWays(["POST", "/types/merge", { sources: [up], target: other }], { action: "merge", sources: [up], target: other }, false, /parent of .*an app's or a shared type/);
     await refusedBothWays(["DELETE", `/types/${enc(up)}`], { action: "delete", name: up });
     expect(ok(await op.get(`/types/${enc(down)}`), "the app's type").parent_names).toEqual([up]);
     expect((await op.get(`/types/${enc(up)}`)).status).toBe(200);
