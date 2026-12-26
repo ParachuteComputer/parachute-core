@@ -293,9 +293,10 @@ export function scopedStatsFilter(
  * The count-query filter for a scoped caller: the allowlist to count
  * through, minus notes carrying a denied tag. A fail-closed scope counts
  * nothing (empty allowlist). The allowlist also takes every tag in use whose
- * `/` root is one of the token's own `scoped_tags` (an undeclared string-form
- * sub-tag such as `work/meetings`), because `noteWithinTagScope` admits those
- * notes on reads; without them the counts missed notes the token can read.
+ * `/` root is one of the token's own `scoped_tags`, because
+ * `noteWithinTagScope` admits those notes on reads. `buildScope` already puts
+ * most of them in `allowed`, but not one declared under a parent the token
+ * can't see; without this the counts missed notes the token can read.
  */
 export function scopedCountFilter(
   store: Store,
