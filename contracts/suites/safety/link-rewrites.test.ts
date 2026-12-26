@@ -2,13 +2,14 @@
 // links stay what they were:
 //  - a link a tag-scoped key wrote still never points at a record that key can't see, after the record it named is
 //    renamed (D1: the row keeps its writer's scope);
+//  - nor does anyone's link after a scoped key renames its target to a path that reads as such a record;
 //  - two keys' links that come to the same words point only at a record both can see;
 //  - a key held to a root (`dev.example.app`) that names no type itself is still known when its links come back;
 //  - `[[_tags/old]]` still points at its record after the tag is renamed;
 //  - `links.point` in a table row escapes the pipe, so the row keeps its cells, and the link holds;
-//  - `links.point` at a record whose path would end the link early (`]]`) writes nothing;
+//  - `links.point` at a record whose path would end the link early (`]]`), or whose title goes to another record, writes nothing;
 //  - `links.remove` and `links.point` leave sample links in code as they are.
-// Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope",
+// Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope", "rename-lends-link-scope", "point-title-as-id",
 // "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link", "point-takes-anothers-row", "pipe-row-takes-anothers-view", "shared-row-forgets-a-key", "root-key-forgotten" and "remove-edits-code" put the bugs back.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, rest, runId, services } from "../lib.ts";
@@ -48,6 +49,21 @@ describe("links whose words the vault rewrites", () => {
     expect((await op.del(`/notes/${enc(target)}`)).status).toBe(200);
     await note(`${R}/a/new`, "hidden", [`${R}other`]);
     expect(await targets(src)).toEqual([]);
+  });
+
+  test("a scoped key's rename can't turn someone's link to a record the key can't see (a path that ends or cuts the link)", async () => {
+    const MINE = `${R}mine4`;
+    const w = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE] }));
+    for (const [i, more] of ["]] [[x", "#x", "|x"].entries()) {
+      const H = `${R}/n${i}/hidden`;
+      const hidden = await note(H, "hidden", [`${R}other4`]);
+      const target = await note(`${R}/n${i}/old`, "target", [MINE]);
+      const src = await note(`${R}/n${i}/src`, `[[${R}/n${i}/old]]`, [MINE]);
+      expect(await targets(src)).toEqual([target]);
+      const r = await w.patch(`/notes/${enc(target)}`, { force: true, path: `${H}${more}` });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(await targets(src), `renamed to …hidden${more}`).not.toContain(hidden);
+    }
   });
 
   test("a key held to a root with no type of its own is still that key: its link is restored in its view, and heals", async () => {
@@ -146,6 +162,19 @@ describe("links whose words the vault rewrites", () => {
     const target = await note(path, "t", []);
     const src = await note(`${R}/i/src`, "[[foo bar]]", []);
     const r = await op.patch(`/notes/${enc(src)}`, { force: true, links: { point: [{ words: "foo bar", target }] } });
+    expect(r.status).toBe(200);
+    expect(JSON.stringify(r.body.warnings)).toContain("link_not_pointed");
+    expect(await content(src)).toBe("[[foo bar]]");
+    expect(await targets(src)).not.toContain(other);
+  });
+
+  test("links.point at a record whose title is its own id, and another record's path, leaves the text: it would go to the other", async () => {
+    const id = `01JF3Q8Z9X${[...crypto.getRandomValues(new Uint8Array(16))].map((b) => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[b & 31]).join("")}`;
+    const made = await op.post("/notes", { id, content: `# ${id}\n` });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const other = await note(id, "o", []);
+    const src = await note(`${R}/id/src`, "[[foo bar]]", []);
+    const r = await op.patch(`/notes/${enc(src)}`, { force: true, links: { point: [{ words: "foo bar", target: id }] } });
     expect(r.status).toBe(200);
     expect(JSON.stringify(r.body.warnings)).toContain("link_not_pointed");
     expect(await content(src)).toBe("[[foo bar]]");

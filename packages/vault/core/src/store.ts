@@ -1278,7 +1278,7 @@ export class BunSqliteStore implements Store {
           this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills, { visible: linkVisible, scope: linkScope });
         }
         if (oldPath && oldPath !== note.path) {
-          this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
+          this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills, { visible: linkVisible, scope: linkScope });
         }
         resolveUnresolvedWikilinks(this.db, note.path, id);
         // vault#581 — a rename is one of the two ways an ambiguity stops being
@@ -1437,7 +1437,7 @@ export class BunSqliteStore implements Store {
         const prior = readPriorNoteRow(this.db, sourceId);
         if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
         noteOps.updateNote(this.db, sourceId, { content: updated });
-        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, writer);
+        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, { id: note.id, writer });
         refreshCompactState(this.db, sourceId);
         rewritten?.add(sourceId);
       }
@@ -1459,7 +1459,7 @@ export class BunSqliteStore implements Store {
    * metadata JSON on write. The value's link row moves with it, so it keeps
    * the scope of the key that wrote it.
    */
-  private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
+  private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false, writer?: LinkWriter): void {
     if (!note.path) return;
     const oldKey = normalizePath(oldPath)?.toLowerCase();
     if (!oldKey) return;
@@ -1505,7 +1505,7 @@ export class BunSqliteStore implements Store {
         next ??= { ...source.metadata };
         next[field] = repaired;
         const old = (Array.isArray(value) ? value : [value]).filter(matches) as string[];
-        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const));
+        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const), [], { id: note.id, writer });
       }
       if (!next) continue;
 

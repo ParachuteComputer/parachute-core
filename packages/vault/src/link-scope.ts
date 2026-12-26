@@ -37,16 +37,20 @@ export function linkScopeName(rawTags: string[] | null | undefined, skillsPin: s
 export function linkScopeView(store: Store, db: Database, scope: string): ((noteId: string) => boolean) | null {
   const prefix = [PREFIX, FOLDERS_PREFIX].find((p) => scope.startsWith(p));
   if (!prefix) return null;
-  let parsed: { tags?: unknown; pin?: unknown; folders?: unknown };
+  let parsed: { tags?: unknown; pin?: unknown; folders?: unknown } | null;
   try {
     parsed = JSON.parse(scope.slice(prefix.length));
   } catch {
     return null;
   }
-  const tags = Array.isArray(parsed.tags) && parsed.tags.every((t) => typeof t === "string") ? (parsed.tags as string[]) : null;
-  const pin = typeof parsed.pin === "string" ? parsed.pin : null;
+  // An import can bring any JSON. A part that isn't as we write it leaves the name unread: without it the view would be wider.
+  const { tags: rawTags = null, pin: rawPin = null } = parsed ?? {};
+  if (rawTags !== null && !(Array.isArray(rawTags) && rawTags.every((t) => typeof t === "string"))) return null;
+  if (rawPin !== null && typeof rawPin !== "string") return null;
+  const tags = rawTags as string[] | null;
+  const pin = rawPin as string | null;
   if (!tags && !pin) return null;
-  const folders = prefix === FOLDERS_PREFIX ? parsed.folders : null;
+  const folders = prefix === FOLDERS_PREFIX ? parsed?.folders : null;
   if (prefix === FOLDERS_PREFIX && (!tags || foldersProblem(folders))) return null;
   // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
   // A root (`dev.example.app`) needs no type of its own: the key reaches what is named under it.
