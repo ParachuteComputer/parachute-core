@@ -384,7 +384,8 @@ export function loosens(db: Database, name: string, change: TypeChange): ReturnT
 /** The first inherited rule a rename takes off a type, with every name in `moved` (old to new) changed at once. */
 function renameLoosens(db: Database, moved: ReadonlyMap<string, string>): ReturnType<typeof firstLoss> {
   const hierarchy = loadTagHierarchy(db);
-  const under = new Set([...moved.values()].filter((to) => namedAsParent(db, to)).flatMap((to) => [...getTagDescendants(hierarchy, to)]));
+  const named = [...moved.values()].filter((to) => namedAsParent(db, to));
+  const under = new Set(named.flatMap((to) => [...getTagDescendants(hierarchy, to)]).filter((type) => isType(db, type)));
   if (under.size === 0) return null;
   const now = loadSchemaConfig(db);
   const name = (n: string) => moved.get(n) ?? n;
@@ -711,8 +712,11 @@ export function writeRenameProblem(
     }
   }
   // A new name others name as a parent brings its own fields and parents: one may now decide a field over the parent with the rule.
-  const loosened = renameLoosens(db, new Map(moves.filter((m) => isType(db, m.src)).map((m) => [m.src, m.dst])));
-  if (loosened) {
+  // `#name` and `name` can be two types, and the rename moves one with what is under it: each is checked on its own.
+  for (const base of new Set([oldName, from])) {
+    const own = moves.filter(({ src }) => isType(db, src) && (src === base || src.toLowerCase().startsWith(`${base.toLowerCase()}/`)));
+    const loosened = renameLoosens(db, new Map(own.map((m) => [m.src, m.dst])));
+    if (!loosened) continue;
     return needs(
       `Renaming "${from}" to "${to}", which would have "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost),`,
       " That would take inherited rules off records of a type that names it as a parent.",

@@ -592,7 +592,7 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
   if (row.state === "bound" && row.target_id && (view(row.target_id) || (row.target_id === bound && goesBack(db, scope, bound)))) return;
   if (row.state === "orphaned") return;
   const d = decide(db, row.via, row.written, view);
-  if (d.state === "missing" && awaits(db, scope, bound)) {
+  if (d.state !== "bound" && awaits(db, scope, bound)) {
     setState(db, { ...row, was_id: bound }, { state: "orphaned" });
     return;
   }
@@ -1691,7 +1691,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       if (d.state === "bound") { state = "bound"; target = d.target; }
       else if (d.state === "ambiguous") state = "ambiguous";
     }
-    if (state === "missing" && awaits(db, s.scope, s.target)) state = "orphaned";
+    if (state !== "bound" && awaits(db, s.scope, s.target)) state = "orphaned";
     insertRow(db, {
       source_id: sourceId, via: s.via, relationship: s.relationship, written: s.written, text_key: key, state,
       target_id: target, was_id: state === "orphaned" ? s.target : null, scope: sharedScope(s.scope, writer?.visible ? writer.scope ?? null : null),
