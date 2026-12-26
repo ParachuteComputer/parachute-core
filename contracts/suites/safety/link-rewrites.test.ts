@@ -80,10 +80,10 @@ describe("links whose words the vault rewrites", () => {
   test("the owner's link a scoped key's rename reworded is still the owner's: restored, it goes back to its record", async () => {
     const MINE = `${R}mine5`;
     const w = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE] }));
-    const target = await note(`${R}/o/old`, "target", [MINE]);
-    const src = await note(`${R}/o/src`, `[[${R}/o/old]]`, [`${R}other5`]);
-    expect((await w.patch(`/notes/${enc(target)}`, { force: true, path: `${R}/o/new` })).status).toBe(200);
-    expect(await content(src)).toBe(`[[${R}/o/new]]`);
+    const target = await note(`${R}/ow/old`, "target", [MINE]);
+    const src = await note(`${R}/ow/src`, `[[${R}/ow/old]]`, [`${R}other5`]);
+    expect((await w.patch(`/notes/${enc(target)}`, { force: true, path: `${R}/ow/new` })).status).toBe(200);
+    expect(await content(src)).toBe(`[[${R}/ow/new]]`);
     // The owner files the record as something else, out of the key's view.
     await patch(target, { tags: { add: [`${R}other5`], remove: [MINE] } });
     expect(await targets(src)).toEqual([target]);
