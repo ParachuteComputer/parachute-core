@@ -14,7 +14,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
   key can't see: at once with a path like `Other]] [[x` or `Other#x`, or after the renamed record is deleted. An owner's rename
   changes no scope. So after a key's rename the owner's link no longer heals, or comes back in a restore, to a record the key
-  can't see. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
+  can't see; to make it the owner's alone again, take the link out, save, and write it again. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
 - A saved link scope this vault doesn't write (an import can hold any JSON) can't be placed: `null` no longer stops the
   restore, and one with odd `tags` or `pin` isn't read as a wider view.
 - Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
