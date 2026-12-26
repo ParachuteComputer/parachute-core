@@ -1603,8 +1603,8 @@ function scanFrozenLinks(db: Database): DoctorFinding[] {
     type: "frozen_links",
     severity: "info",
     subject: `${plural(frozen, "link")} that can't heal`,
-    detail: `${plural(frozen, "link")} written by a narrow key wait for a record, but the vault can no longer tell what that key could see (its types are gone), so they won't bind on their own.`,
-    remedy: "Read them with query-notes {has_broken_links: true, include_broken_links: true}; add each again from a key that can see its record (links.add), or remove it (links.remove).",
+    detail: `${plural(frozen, "link")} written by a narrow key wait for a record, but the vault can no longer tell what that key could see (its types are gone) or which of two keys wrote the link, so they won't bind on their own.`,
+    remedy: "Read them with query-notes {has_broken_links: true, include_broken_links: true}; add each again from a key that can see its record (links.add), or remove it (links.remove). For a [[link]] in the text or a field's value, take it out, save, and write it again.",
   }];
 }
 

@@ -31,17 +31,24 @@ export function linkScopeName(rawTags: string[] | null | undefined, skillsPin?: 
 /** The view a scope name stands for, rebuilt now; null when the name isn't one this door writes. */
 export function linkScopeView(store: Store, db: Database, scope: string): ((noteId: string) => boolean) | null {
   if (!scope.startsWith(PREFIX)) return null;
-  let parsed: { tags?: unknown; pin?: unknown };
+  let parsed: { tags?: unknown; pin?: unknown } | null;
   try {
     parsed = JSON.parse(scope.slice(PREFIX.length));
   } catch {
     return null;
   }
-  const tags = Array.isArray(parsed.tags) && parsed.tags.every((t) => typeof t === "string") ? (parsed.tags as string[]) : null;
-  const pin = typeof parsed.pin === "string" ? parsed.pin : null;
+  // An import can bring any JSON. A part we don't write, or not as we write it, leaves the name unread: without it the view would be wider.
+  if (parsed && Object.keys(parsed).some((k) => k !== "tags" && k !== "pin")) return null;
+  const { tags: rawTags = null, pin: rawPin = null } = parsed ?? {};
+  if (rawTags !== null && !(Array.isArray(rawTags) && rawTags.every((t) => typeof t === "string"))) return null;
+  if (rawPin !== null && typeof rawPin !== "string") return null;
+  const tags = rawTags as string[] | null;
+  const pin = rawPin as string | null;
   if (!tags && !pin) return null;
   // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
-  if (tags && !tags.some((t) => db.prepare("SELECT 1 FROM tags WHERE name = ? UNION ALL SELECT 1 FROM types WHERE name = ? LIMIT 1").get(t, t))) return null;
+  // A root (`dev.example.app`) needs no type of its own: the key reaches what is named under it.
+  const names = db.prepare("SELECT 1 FROM (SELECT name FROM tags UNION ALL SELECT name FROM types) WHERE name = ?1 OR instr(name, ?2) = 1 LIMIT 1");
+  if (tags && !tags.some((t) => names.get(t, t.includes("/") ? null : `${t}/`))) return null;
   const allowed = expandTokenTagScopeNow(store, tags);
   return (noteId: string) =>
     noteVisibleWithSkillsPin(db, { id: noteId, tags: getNoteTags(db, noteId) } as Note, allowed, tags, pin);

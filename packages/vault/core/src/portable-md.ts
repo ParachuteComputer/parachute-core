@@ -104,7 +104,8 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
-import { isExternalUri, restoreLinkScope, scopeView } from "./wikilinks.js";
+import { restoreLinkScopes } from "./link-rewrites.js";
+import { hasRenamer, isExternalUri, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
 
 // ---------------------------------------------------------------------------
@@ -235,13 +236,15 @@ export interface PortableDirectLink {
 /**
  * A body or field link a narrow key wrote, in a Format 4 export: `parachute.link_scopes` lists `{via, relationship,
  * words, scope}`. The link itself comes back from the text or the field; this says whose view it lives in, so an
- * import into the same vault resolves it in that view again (D1, D3).
+ * import into the same vault resolves it in that view again (D1, D3). `target`: the record the link goes to, or went to
+ * before it was deleted, when a key renamed that record (`renamedBy`): the link keeps it, though that key may not see it any more.
  */
 export interface PortableLinkScope {
   via: "body" | "field";
   relationship: string;
   words: string;
   scope: string;
+  target?: string;
 }
 
 /** Attachment reference in frontmatter. Binary file lives at
@@ -770,9 +773,9 @@ function linkScopesFrom(raw: unknown): PortableLinkScope[] {
   const out: PortableLinkScope[] = [];
   for (const e of raw) {
     if (!e || typeof e !== "object") continue;
-    const { via, relationship, words, scope } = e as Record<string, unknown>;
+    const { via, relationship, words, scope, target } = e as Record<string, unknown>;
     if ((via === "body" || via === "field") && typeof relationship === "string" && typeof words === "string" && typeof scope === "string" && scope !== "") {
-      out.push({ via, relationship, words, scope });
+      out.push({ via, relationship, words, scope, ...(typeof target === "string" ? { target } : {}) });
     }
   }
   return out;
@@ -1274,9 +1277,12 @@ export async function noteToPortable(
 
   // A narrow key's body and field links: which view each lives in (the link comes back from the text or field).
   const linkScopes = (store.db.prepare(
-    "SELECT via, relationship, written, scope FROM links WHERE source_id = ? AND via IN ('body', 'field') AND scope IS NOT NULL ORDER BY via, relationship, text_key",
-  ).all(note.id) as { via: "body" | "field"; relationship: string; written: string; scope: string }[])
-    .map((r) => ({ via: r.via, relationship: r.relationship, words: r.written, scope: r.scope }));
+    "SELECT via, relationship, written, scope, COALESCE(target_id, was_id) AS target FROM links WHERE source_id = ? AND via IN ('body', 'field') AND scope IS NOT NULL ORDER BY via, relationship, text_key",
+  ).all(note.id) as { via: "body" | "field"; relationship: string; written: string; scope: string; target: string | null }[])
+    .map((r) => ({
+      via: r.via, relationship: r.relationship, words: r.written, scope: r.scope,
+      ...(r.target && hasRenamer(r.scope) ? { target: r.target } : {}),
+    }));
 
   const atts = await store.getAttachments(note.id);
   const attachments: PortableAttachmentRef[] = atts
@@ -3866,7 +3872,7 @@ async function importVaultReplay(
   // (D1, D3: into the vault the export came from only), so one that waited for a record the key can't see waits again.
   if (!opts.dryRun && sameVault) {
     for (const [sourceId, portable] of seenNotes) {
-      for (const l of portable.link_scopes ?? []) restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
+      if (portable.link_scopes) restoreLinkScopes(store.db, sourceId, portable.content, portable.link_scopes);
     }
   }
 
