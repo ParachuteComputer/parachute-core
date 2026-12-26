@@ -39,13 +39,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
   next saved, became a new row with no scope, which could heal onto a record the writing key can't see.
-- A link whose words a scoped key's rename changes is that key's as well as its writer's: it stays bound, and later goes only
-  where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
+- A link whose words a scoped key's rename changes keeps that key's name beside its writer's (`renamed:<key>` in its scope): it
+  stays bound, and when its words are resolved again it goes only where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
   key can't see: at once with a path like `Other]] [[x` or `Other#x`, or after the renamed record is deleted. An owner's rename
-  changes no scope. So after a key's rename the owner's link no longer heals, or comes back in a restore, to a record the key
-  can't see; to make it the owner's alone again, take the link out, save, and write it again. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
+  changes no scope. The link itself is still its writer's: when it or its record is deleted and restored, or the vault is exported and imported
+  into the same vault, it goes back to the record it was bound to, whether or not the renaming key sees that or still exists
+  (`parachute.link_scopes` carries that record's id as `target`). But after a key's rename the owner's link never goes to
+  another record that key can't see; to make it the owner's alone again, take the link out, save, and write it again. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
 - A saved link scope this vault doesn't write (an import can hold any JSON) can't be placed: `null` no longer stops the
-  restore, and one with odd `tags` or `pin` isn't read as a wider view.
+  restore, and one with odd `tags` or `pin`, or a part this vault doesn't know, isn't read as a wider view.
 - Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
   `both:["<key>","<key>"]`, and it binds only onto a record both can see, now and later. If either key is gone it
   doesn't bind any more. An owner's link that comes to a key's words takes the key's scope; an owner's row already there stays.

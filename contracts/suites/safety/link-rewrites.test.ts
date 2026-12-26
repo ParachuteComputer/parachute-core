@@ -3,13 +3,14 @@
 //  - a link a tag-scoped key wrote still never points at a record that key can't see, after the record it named is
 //    renamed (D1: the row keeps its writer's scope);
 //  - nor does anyone's link after a scoped key renames its target to a path that reads as such a record;
+//  - but such a link is still its writer's: restored, it goes back to its own record, whatever the renaming key sees by then;
 //  - two keys' links that come to the same words point only at a record both can see;
 //  - a key held to a root (`dev.example.app`) that names no type itself is still known when its links come back;
 //  - `[[_tags/old]]` still points at its record after the tag is renamed;
 //  - `links.point` in a table row escapes the pipe, so the row keeps its cells, and the link holds;
 //  - `links.point` at a record whose path would end the link early (`]]`), or whose title goes to another record, writes nothing;
 //  - `links.remove` and `links.point` leave sample links in code as they are.
-// Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope", "rename-lends-link-scope", "point-title-as-id",
+// Fixed in packages/vault (core/src/link-rewrites.ts, link-writes.ts, markdown-ranges.ts). Mutants "rename-drops-link-scope", "rename-lends-link-scope", "renamer-counts-as-writer", "point-title-as-id",
 // "tag-rename-leaves-link-rows", "point-breaks-table", "point-injects-link", "point-takes-anothers-row", "pipe-row-takes-anothers-view", "shared-row-forgets-a-key", "root-key-forgotten" and "remove-edits-code" put the bugs back.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, rest, runId, services } from "../lib.ts";
@@ -74,6 +75,25 @@ describe("links whose words the vault rewrites", () => {
     expect((await w.del(`/notes/${enc(target)}`)).status).toBe(200);
     expect((await w.patch(`/notes/${enc(src)}`, { force: true, append: " ." })).status).toBe(200);
     expect(await targets(src)).not.toContain(hidden);
+  });
+
+  test("the owner's link a scoped key's rename reworded is still the owner's: restored, it goes back to its record", async () => {
+    const MINE = `${R}mine5`;
+    const w = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE] }));
+    const target = await note(`${R}/o/old`, "target", [MINE]);
+    const src = await note(`${R}/o/src`, `[[${R}/o/old]]`, [`${R}other5`]);
+    expect((await w.patch(`/notes/${enc(target)}`, { force: true, path: `${R}/o/new` })).status).toBe(200);
+    expect(await content(src)).toBe(`[[${R}/o/new]]`);
+    // The owner files the record as something else, out of the key's view.
+    await patch(target, { tags: { add: [`${R}other5`], remove: [MINE] } });
+    expect(await targets(src)).toEqual([target]);
+    for (const id of [src, target]) {
+      expect((await op.del(`/notes/${enc(id)}`)).status).toBe(200);
+      const versions = (await op.get(`/notes/${enc(id)}/versions`)).body.versions as { version_ix: number }[];
+      const last = Math.max(...versions.map((v) => v.version_ix));
+      expect((await op.post(`/notes/${enc(id)}/restore`, { version_ix: last })).status).toBe(200);
+      expect(await targets(src), id === src ? "its own record restored" : "the record it points at restored").toEqual([target]);
+    }
   });
 
   test("a key held to a root with no type of its own is still that key: its link is restored in its view, and heals", async () => {

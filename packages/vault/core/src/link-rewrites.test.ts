@@ -95,7 +95,7 @@ describe("a rename keeps each link's writer", () => {
     await store.updateNote(target.id, { path: hidden.id, ...narrow });
     expect((await store.getNote(src.id))!.metadata).toMatchObject({ about: hidden.id });
     await store.updateNote(src.id, { metadata: { about: hidden.id, n: 1 }, ...own });
-    expect(brief(src.id)).toEqual([{ words: hidden.id, state: "missing", target: null, scope: "key-a" }]);
+    expect(brief(src.id)).toEqual([{ words: hidden.id, state: "missing", target: null, scope: "renamed:key-a" }]);
   });
 
   test("nor by a name a hidden record shares, once the renamed record is gone", async () => {
@@ -103,7 +103,7 @@ describe("a rename keeps each link's writer", () => {
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
     await store.updateNote(target.id, { path: "Secret", ...narrow });
-    expect(brief(src.id)).toEqual([{ words: "Secret", state: "bound", target: target.id, scope: "key-a" }]);
+    expect(brief(src.id)).toEqual([{ words: "Secret", state: "bound", target: target.id, scope: "renamed:key-a" }]);
     await store.deleteNote(target.id, own);
     await store.updateNote(src.id, { content: "[[Secret]] .", ...narrow });
     expect(links(src.id).map((r) => r.target_id)).not.toContain(hidden.id);
@@ -126,7 +126,9 @@ describe("a rename keeps each link's writer", () => {
     const self = await store.createNote("me [[Old]]", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
     await store.updateNote(self.id, { path: "Hidden]] [[Hidden/too", ...own, linkVisible: sees, linkScope: null });
-    for (const id of [self.id, src.id]) expect([...new Set(links(id).map((r) => r.scope))]).toEqual([UNKNOWN]);
+    expect([...new Set(links(self.id).map((r) => r.scope))]).toEqual([UNKNOWN]);
+    // The link it renamed, and the one its path put beside it.
+    expect(links(src.id).map((r) => r.scope).sort()).toEqual([`renamed:${UNKNOWN}`, UNKNOWN]);
   });
 
   test("an owner's rename leaves each link its writer's", async () => {
@@ -969,6 +971,89 @@ describe("a tag rename keeps the links of the text it rewrites", () => {
     await store.renameTag("work", "job");
     expect(links(src.id).map((r) => r.written)).toEqual(["https://example.com/?#job"]);
   });
+});
+
+// A scoped key's rename leaves its mark on the owner's link, but the link is still the owner's: it goes back to the record it
+// was bound to whatever that key sees by then. Only words that are resolved again go by the key's view too.
+describe("the owner's link after a scoped key's rename comes back", () => {
+  let target: string;
+  let src: string;
+  const bound = () => [{ words: "New", state: "bound", target, scope: "renamed:key-a" }];
+  async function exported() {
+    const dir = mkdtempSync(join(tmpdir(), "renamed-"));
+    try {
+      await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+      await importPortableVault(store, { inDir: dir, blowAway: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const gone = () => setLinkScopeResolver(db, () => null);
+  const retag = () => store.untagNote(target, ["mine"], own);
+
+  beforeEach(async () => {
+    target = (await store.createNote("t", { path: "Old", tags: ["mine", "theirs"], ...own })).id;
+    src = (await store.createNote("[[Old]]", { path: "S", tags: ["theirs"], ...own })).id;
+    await store.updateNote(target, { path: "New", ...narrow });
+    expect(brief(src)).toEqual(bound());
+  });
+
+  for (const [how, change] of [["the key no longer sees the record", retag], ["the key is gone", gone]] as const) {
+    test(`${how}: its own record is deleted and restored`, async () => {
+      await change();
+      await store.deleteNote(src, own);
+      await store.restoreNoteVersion(src, (await store.listNoteVersions(src))[0]!.version_ix, own);
+      expect(brief(src)).toEqual(bound());
+    });
+
+    test(`${how}: the record it points at is deleted and restored`, async () => {
+      await change();
+      await store.deleteNote(target, own);
+      expect(links(src)[0]!.state).toBe("orphaned");
+      await store.restoreNoteVersion(target, (await store.listNoteVersions(target))[0]!.version_ix, own);
+      expect(brief(src)).toEqual(bound());
+    });
+
+    test(`${how}: an export and an import`, async () => {
+      await change();
+      await exported();
+      expect(brief(src)).toEqual(bound());
+    });
+  }
+
+  test("but one that lost its record waits, through an import too, when a record the key can't see has taken the name", async () => {
+    await store.deleteNote(target, own);
+    const hidden = await store.createNote("hidden", { path: "New", tags: ["theirs"], ...own });
+    expect(links(src).map((r) => r.target_id)).toEqual([null]);
+    await store.updateNote(src, { content: "[[New]] .", ...own });
+    expect(links(src).map((r) => r.target_id)).not.toContain(hidden.id);
+    await exported();
+    expect(brief(src)).toEqual([{ words: "New", state: "missing", target: null, scope: "renamed:key-a" }]);
+    await store.deleteNote(hidden.id, own);
+    const seen = await store.createNote("seen", { path: "New", tags: ["mine"], ...own });
+    expect(brief(src)).toEqual([{ words: "New", state: "bound", target: seen.id, scope: "renamed:key-a" }]);
+  });
+
+  test("and a link another key wrote still comes back only where that key sees", async () => {
+    const seesB = (id: string) => getNoteTags(db, id).includes("theirs");
+    setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : s === "key-b" ? seesB : null));
+    const b = await store.createNote("[[New]]", { path: "B", tags: ["theirs"], linkVisible: seesB, linkScope: "key-b", ...own });
+    await store.updateNote(target, { path: "Newer", ...narrow });
+    const scope = both("key-b", "renamed:key-a");
+    expect(brief(b.id)).toEqual([{ words: "Newer", state: "bound", target, scope }]);
+    await store.untagNote(target, ["mine"], own);
+    await exported();
+    expect(brief(b.id)).toEqual([{ words: "Newer", state: "bound", target, scope }]);
+    await store.untagNote(target, ["theirs"], own);
+    await exported();
+    expect(brief(b.id)).toEqual([{ words: "Newer", state: "missing", target: null, scope }]);
+  });
+});
+
+test("a key that writes a link and then renames its record is just its writer", () => {
+  expect(sharedScope("key-a", "renamed:key-a")).toBe("key-a");
+  expect(sharedScope("renamed:key-a", null)).toBe("renamed:key-a");
+  expect(both("key-b", "renamed:key-a")).toBe('both:["key-b","renamed:key-a"]');
 });
 
 describe("links.point", () => {
