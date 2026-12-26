@@ -16,7 +16,7 @@ import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
 import { extractH1Title } from "./notes.js";
 import { newReading } from "./link-rewrites.js";
-import { isScopeOf, parseWikilinks, readRows, resolveTargetForWriter, sharedScope, type LinkRow } from "./wikilinks.js";
+import { isScopeOf, parseWikilinks, readRows, resolveBodyWordsForWriter, resolveTargetForWriter, sharedScope, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { blankCode, linkPipe, tableRowTest } from "./markdown-ranges.js";
 import { transaction } from "./txn.js";
@@ -140,7 +140,7 @@ function linkNameOf(
     const raw = `[[${name}|x]]`;
     const read = parseWikilinks(raw);
     return read.length === 1 && read[0]!.raw === raw && read[0]!.target === name && read[0]!.display === "x" &&
-      resolveTargetForWriter(db, name, visible) === id;
+      resolveBodyWordsForWriter(db, name, visible) === id;
   }) ?? null;
 }
 

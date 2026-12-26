@@ -1481,6 +1481,12 @@ export function resolveTargetForWriter(db: Database, target: string, visible?: (
   return d.state === "bound" ? d.target : null;
 }
 
+/** The record a body link's words name as `visible` sees the vault, or null. Body words are never an id. */
+export function resolveBodyWordsForWriter(db: Database, words: string, visible?: (noteId: string) => boolean): string | null {
+  const d = decide(db, "body", words, visible);
+  return d.state === "bound" ? d.target : null;
+}
+
 /** Resolve a structured-link `target` to its full {@link Note} (`links.remove` needs the target's path). */
 export function resolveStructuredLinkNote(db: Database, target: string): Note | null {
   const id = resolveLinkTarget(db, target);
