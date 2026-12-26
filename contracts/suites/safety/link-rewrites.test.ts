@@ -64,6 +64,16 @@ describe("links whose words the vault rewrites", () => {
       expect(r.status, JSON.stringify(r.body)).toBe(200);
       expect(await targets(src), `renamed to …hidden${more}`).not.toContain(hidden);
     }
+    // A path that does name the renamed record, by a name a hidden record shares: once the renamed one is gone.
+    const name = `${R}shared`;
+    const hidden = await note(`${R}/s/a/${name}`, "hidden", [`${R}other4`]);
+    const target = await note(`${R}/s/old`, "target", [MINE]);
+    const src = await note(`${R}/s/src`, `[[${R}/s/old]]`, [MINE]);
+    expect((await w.patch(`/notes/${enc(target)}`, { force: true, path: name })).status).toBe(200);
+    expect(await targets(src)).toEqual([target]);
+    expect((await w.del(`/notes/${enc(target)}`)).status).toBe(200);
+    expect((await w.patch(`/notes/${enc(src)}`, { force: true, append: " ." })).status).toBe(200);
+    expect(await targets(src)).not.toContain(hidden);
   });
 
   test("a key held to a root with no type of its own is still that key: its link is restored in its view, and heals", async () => {

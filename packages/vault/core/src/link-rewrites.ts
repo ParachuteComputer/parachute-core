@@ -12,12 +12,6 @@ import {
   UNKNOWN_SCOPE, type LinkRow, type LinkWriter, type ParsedWikilink,
 } from "./wikilinks.js";
 
-/** The record a rename gave a new path, and who renamed it. */
-export type Renamed = { id: string; writer?: LinkWriter };
-
-/** Whose the words a rename wrote are; a narrow writer with no name is no key we know. */
-const renamerScope = ({ writer }: Renamed): string | null => (writer?.visible ? writer.scope ?? UNKNOWN_SCOPE : null);
-
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Rows that come to the same words become one, which binds only
@@ -25,9 +19,9 @@ const renamerScope = ({ writer }: Renamed): string | null => (writer?.visible ? 
  * It stays bound if both were bound to the record the new words name, or one was and the other adds no writer. A row bound to another record than that waits
  * again, for the next sync or heal to bind it in its own writer's view.
  *
- * `renamed`: the rename of one record that brought the new words, which are text its writer chose. Where they don't
- * name that record (a path like `Other]] [[x` or `Other#x`, or another record's id), they are that writer's link too,
- * so it goes only where both writers can see.
+ * `renamer`: who brought the new words. They are text it chose, and may name another record now (a path like
+ * `Other]] [[x` or `Other#x`, another record's id) or once the renamed one is gone. So a narrow renamer's words are its
+ * link too: it goes only where both it and the link's writer can see.
  */
 export function moveLinkRows(
   db: Database,
@@ -36,8 +30,10 @@ export function moveLinkRows(
   relationship: string,
   moves: Iterable<readonly [from: string, to: string]>,
   kept: Iterable<string> = [],
-  renamed?: Renamed,
+  renamer?: LinkWriter,
 ): void {
+  // A narrow writer with no name is no key we know.
+  const brings = renamer?.visible ? renamer.scope ?? UNKNOWN_SCOPE : null;
   const rows = new Map(readRows(db, sourceId, via, relationship).map((r) => [r.text_key, r]));
   const stay = new Set([...kept].map((w) => linkTextKey(w)));
   const moving = new Map<string, { to: string; row: LinkRow }>();
@@ -61,11 +57,11 @@ export function moveLinkRows(
       WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   );
   const brought = new Set<string>();
-  for (const { to, row: from } of moving.values()) {
+  for (const { to, row: old } of moving.values()) {
     const key = linkTextKey(to);
     const at = { source_id: sourceId, via, relationship, text_key: key };
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
-    const row = renamed && names !== renamed.id ? { ...from, scope: sharedScope(from.scope, renamerScope(renamed)) } : from;
+    const row = { ...old, scope: sharedScope(old.scope, brings) };
     const right = (r: LinkRow) => r.state === "bound" && (!names || r.target_id === names);
     const was = row.target_id ?? row.was_id;
     const moved: LinkRow = { ...row, written: to, text_key: key };
@@ -103,7 +99,7 @@ export function resyncRewrittenBody(
   before: string,
   after: string,
   reword: (words: string) => string,
-  renamed?: Renamed,
+  renamer?: LinkWriter,
 ): void {
   carryEscapedPipeRows(db, sourceId, before, before, reword);
   const moves: [string, string][] = [];
@@ -114,9 +110,9 @@ export function resyncRewrittenBody(
     if (to !== undefined && to !== target) moves.push([target, to]);
     old.add(linkTextKey(to ?? target));
   }
-  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target), renamed);
+  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target), renamer);
   for (const r of readRows(db, sourceId, "body")) old.delete(r.text_key);
-  syncWikilinks(db, sourceId, after, renamed?.writer?.visible, renamed?.writer?.scope);
+  syncWikilinks(db, sourceId, after, renamer?.visible, renamer?.scope);
   const del = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
   for (const key of old) del.run(sourceId, WIKILINK_RELATIONSHIP, key);
 }
