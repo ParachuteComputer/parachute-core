@@ -269,7 +269,15 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
         ["POST", "/types/merge", { sources: ["h4-odd"], target: "_default" }],
         ["POST", "/types/merge", { sources: ["h4-odd"], target: app }],
         ["POST", "/types/merge", { sources: [app], target: "h4-odd" }],
+        // Whether these need admin hangs on which type has which parent, so they always say it.
+        ["PUT", at("h4-kid"), { parent_names: [] }],
+        ["PUT", at("h4-kid"), { description: "x", parent_names: null }],
+        ["POST", "/types/merge", { sources: ["h4-parent"], target: "h4-odd" }],
       ];
+      expect((await call(admin, "PUT", at("h4-kid"), { parent_names: ["h4-parent"] })).status).toBe(200);
+      // The same words for types that aren't there.
+      for (const [method, path, body] of [["PUT", at("h4-nosuch"), { parent_names: [] }], ["POST", "/types/merge", { sources: ["h4-no1"], target: "h4-no2" }]] as const)
+        expect([path, (await call(key, method, path, body)).body.required_scope]).toEqual([path, "vault:admin"]);
       for (const [method, path, body] of always) {
         expect([method, path, (await call(key, method, path, body)).body.required_scope]).toEqual([method, path, "vault:admin"]);
         expect([method, path, (await call(write, method, path, body)).status]).toEqual([method, path, 403]);
