@@ -370,8 +370,8 @@ const blankVault = (): Store["db"] => {
  *  body, so only for a request that is refused anyway. `seesAll` false: judged as on a blank vault, by the names and the
  *  change alone, so the answer tells nothing of this one. So it may say admin where a write key would do: any merge and any
  *  `parent_names` (whether a parent goes hangs on which type has which), a domain in the name of a plain tag, a plain
- *  field for a `view` or `guide` that is defined. And it may say write where what the vault holds makes it admin's: a
- *  rename or a field that takes an inherited rule off, or deleting a type that has records. */
+ *  field for a `view` or `guide` that is defined. And it may say write where only what the vault holds makes it
+ *  admin's: a type with records deleted, a rename or a field that takes a rule off, a type renamed from over an app's. */
 async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db"], seesAll: boolean): Promise<boolean> {
   const [, , segment, sub] = subpath.split("/");
   let name: string;
@@ -386,8 +386,7 @@ async function typeChangeNeedsAdmin(req: Request, subpath: string, db: Store["db
   const body = parsed?.ok ? parsed.body : {};
   try {
     if (!seesAll && (action === "merge" || (action === "update" && body.parent_names !== undefined))) return true;
-    const others: unknown[] = action === "rename" ? [body.new_name] : action === "merge" ? [body.target].concat(body.sources) : [];
-    if (!seesAll && others.some((n) => typeof n === "string" && hasDottedRoot(n))) return true;
+    if (!seesAll && action === "rename" && typeof body.new_name === "string" && hasDottedRoot(body.new_name)) return true;
     return writeKeyNeedsAdmin(seesAll ? db : blankVault(), action, name, body);
   } catch {
     return false; // a body nothing can be made of: refused all the same

@@ -117,7 +117,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   see. It counted every record of the type and its subtypes, and showed their ids and paths.
 - A read key refused a change to a type is told `required_scope: vault:admin` where the type rules would refuse a write key
   too (a type named by a domain, a type with records to delete), not `vault:write`.
-  For a key that can't see every record, only the names and the change itself decide (`_default`, a skill type, a domain).
+  For a key that can't see every record, only the names and the change itself decide (`_default`, a skill type, a domain); a merge or a
+  change of parents always says admin.
 
 ### Added
 - `PUT /api/types/:name?if_exists=error` makes a type or answers `409 type_exists`, writing nothing, when the name is a type or
