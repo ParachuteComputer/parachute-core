@@ -173,7 +173,7 @@ describe("links whose words the vault rewrites", () => {
     const made = await op.post("/notes", { id, content: `# ${id}\n` });
     expect(made.status, JSON.stringify(made.body)).toBe(201);
     const other = await note(id, "o", []);
-    const src = await note(`${R}/t/src`, "[[foo bar]]", []);
+    const src = await note(`${R}/id/src`, "[[foo bar]]", []);
     const r = await op.patch(`/notes/${enc(src)}`, { force: true, links: { point: [{ words: "foo bar", target: id }] } });
     expect(r.status).toBe(200);
     expect(JSON.stringify(r.body.warnings)).toContain("link_not_pointed");
