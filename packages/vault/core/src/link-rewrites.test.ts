@@ -121,6 +121,14 @@ describe("a rename keeps each link's writer", () => {
     }
   });
 
+  test("a narrow renamer the door gives no name: every link its rename wrote waits for good, and none is the owner's", async () => {
+    await store.createNote("secret", { path: "Hidden", tags: ["theirs"], ...own });
+    const self = await store.createNote("me [[Old]]", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
+    await store.updateNote(self.id, { path: "Hidden]] [[Hidden/too", ...own, linkVisible: sees, linkScope: null });
+    for (const id of [self.id, src.id]) expect([...new Set(links(id).map((r) => r.scope))]).toEqual([UNKNOWN]);
+  });
+
   test("an owner's rename leaves each link its writer's", async () => {
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });

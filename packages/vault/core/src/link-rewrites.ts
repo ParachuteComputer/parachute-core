@@ -12,6 +12,9 @@ import {
   UNKNOWN_SCOPE, type LinkRow, type LinkWriter, type ParsedWikilink,
 } from "./wikilinks.js";
 
+/** Whose the words a rename wrote are: null for the owner; a narrow writer with no name is no key we know. */
+const renamerScope = (renamer?: LinkWriter): string | null => (renamer?.visible ? renamer.scope ?? UNKNOWN_SCOPE : null);
+
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Rows that come to the same words become one, which binds only
@@ -32,8 +35,7 @@ export function moveLinkRows(
   kept: Iterable<string> = [],
   renamer?: LinkWriter,
 ): void {
-  // A narrow writer with no name is no key we know.
-  const brings = renamer?.visible ? renamer.scope ?? UNKNOWN_SCOPE : null;
+  const brings = renamerScope(renamer);
   const rows = new Map(readRows(db, sourceId, via, relationship).map((r) => [r.text_key, r]));
   const stay = new Set([...kept].map((w) => linkTextKey(w)));
   const moving = new Map<string, { to: string; row: LinkRow }>();
@@ -114,7 +116,7 @@ export function resyncRewrittenBody(
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target), renamer);
   for (const r of readRows(db, sourceId, "body")) old.delete(r.text_key);
-  syncWikilinks(db, sourceId, after, renamer?.visible, renamer?.scope);
+  syncWikilinks(db, sourceId, after, renamer?.visible, renamerScope(renamer));
   const del = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
   for (const key of old) del.run(sourceId, WIKILINK_RELATIONSHIP, key);
 }
