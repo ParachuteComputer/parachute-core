@@ -579,7 +579,8 @@ export function setScope(db: Database, row: Pick<LinkRow, "source_id" | "via" | 
  * Put a body or field link back in the view of the key that wrote it (a restore import: the text was re-read as the
  * importer). The row takes `scope` and is resolved again in that view: a link bound to a record the key can't see
  * waits again, and one that view can bind is bound. `bound`: the record it was bound to when it was saved. A link that
- * goes to it now stays, if its writers see it, whatever a key that only renamed the record sees.
+ * goes to it now stays, if its writers see it, whatever a key that only renamed the record sees; and one that waits while
+ * that record is gone goes back to it with it, as an orphan does.
  */
 export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string, bound?: string): void {
   const row = db.prepare(
@@ -591,6 +592,10 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
   if (row.state === "bound" && row.target_id && (view(row.target_id) || (row.target_id === bound && goesBack(db, scope, bound)))) return;
   if (row.state === "orphaned") return;
   const d = decide(db, row.via, row.written, view);
+  if (d.state === "missing" && awaits(db, scope, bound)) {
+    setState(db, { ...row, was_id: bound }, { state: "orphaned" });
+    return;
+  }
   if (d.state === row.state && (d.state !== "bound" || d.target === row.target_id)) return;
   // A body link never points at its own record (the syncs drop such a row too).
   if (d.state === "bound" && row.via === "body" && d.target === row.source_id) {
@@ -598,6 +603,11 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
     return;
   }
   setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
+}
+
+/** Whether a row with `scope` waits for `was`, its record, which is gone: by the words alone a renaming key's view decides. */
+function awaits(db: Database, scope: string | null, was: string | null | undefined): was is string {
+  return !!was && !!scope && hasRenamer(scope) && !db.prepare("SELECT 1 FROM notes WHERE id = ?").get(was);
 }
 
 /** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
@@ -1674,7 +1684,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       const scope = sharedScope(have.scope, s.scope);
       if (scope && scope !== have.scope && have.state !== "external" && s.via !== "direct") {
         if (s.scope && s.bound && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
-        else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope);
+        else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope, s.target ?? undefined);
       }
       continue;
     }
@@ -1690,7 +1700,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     let state: LinkState = "missing";
     let target: string | null = null;
     const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
-    if (back && (!s.scope || own?.(back.id) || (s.bound && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
+    if (back && (!s.scope || goesBack(db, s.scope, back.id) || (s.bound && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
       state = "bound";
       target = back.id;
     } else if (own !== null) {
@@ -1700,9 +1710,10 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       if (d.state === "bound") { state = "bound"; target = d.target; }
       else if (d.state === "ambiguous") state = "ambiguous";
     }
+    if (state === "missing" && awaits(db, s.scope, s.target)) state = "orphaned";
     insertRow(db, {
       source_id: sourceId, via: s.via, relationship: s.relationship, written: s.written, text_key: key, state,
-      target_id: target, scope: sharedScope(s.scope, writer?.visible ? writer.scope ?? null : null),
+      target_id: target, was_id: state === "orphaned" ? s.target : null, scope: sharedScope(s.scope, writer?.visible ? writer.scope ?? null : null),
       bound_at: state === "bound" ? created : null, metadata: JSON.stringify(s.metadata ?? {}), created_at: created,
     });
   }

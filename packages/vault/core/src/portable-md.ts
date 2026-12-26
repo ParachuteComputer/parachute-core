@@ -236,8 +236,8 @@ export interface PortableDirectLink {
 /**
  * A body or field link a narrow key wrote, in a Format 4 export: `parachute.link_scopes` lists `{via, relationship,
  * words, scope}`. The link itself comes back from the text or the field; this says whose view it lives in, so an
- * import into the same vault resolves it in that view again (D1, D3). `target`: the record a bound link goes to, when a
- * key renamed that record (`renamedBy`): the link keeps it, though that key may not see it any more.
+ * import into the same vault resolves it in that view again (D1, D3). `target`: the record the link goes to, or went to
+ * before it was deleted, when a key renamed that record (`renamedBy`): the link keeps it, though that key may not see it any more.
  */
 export interface PortableLinkScope {
   via: "body" | "field";
@@ -1277,11 +1277,11 @@ export async function noteToPortable(
 
   // A narrow key's body and field links: which view each lives in (the link comes back from the text or field).
   const linkScopes = (store.db.prepare(
-    "SELECT via, relationship, written, scope, state, target_id FROM links WHERE source_id = ? AND via IN ('body', 'field') AND scope IS NOT NULL ORDER BY via, relationship, text_key",
-  ).all(note.id) as { via: "body" | "field"; relationship: string; written: string; scope: string; state: string; target_id: string | null }[])
+    "SELECT via, relationship, written, scope, COALESCE(target_id, was_id) AS target FROM links WHERE source_id = ? AND via IN ('body', 'field') AND scope IS NOT NULL ORDER BY via, relationship, text_key",
+  ).all(note.id) as { via: "body" | "field"; relationship: string; written: string; scope: string; target: string | null }[])
     .map((r) => ({
       via: r.via, relationship: r.relationship, words: r.written, scope: r.scope,
-      ...(r.state === "bound" && r.target_id && hasRenamer(r.scope) ? { target: r.target_id } : {}),
+      ...(r.target && hasRenamer(r.scope) ? { target: r.target } : {}),
     }));
 
   const atts = await store.getAttachments(note.id);
