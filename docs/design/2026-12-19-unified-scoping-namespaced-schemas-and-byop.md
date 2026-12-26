@@ -380,7 +380,7 @@ UNTIL
 
 ## 4. Namespaced types
 
-### 4.1 The grammar **[lean, decision 3]**
+### 4.1 The grammar **[decision 3, ratified by Aaron 2026-12-24]**
 
 | Kind | Shape | Examples | Who may define it |
 |---|---|---|---|
@@ -758,7 +758,7 @@ no existing behaviour unless it says so. "Both doors" means the box here and Clo
 |---|---|---|---|---|
 | **0** | **`packages/connect`, against today's hub.** Door discovery, dynamic registration, PKCE, `services` for the vault URL, records with `if_updated_at`, the socket. A `today` contract drives it end to end from another origin, as `contracts/suites/today/consumer-connector.test.ts` does for MCP. | **Open Birth Chart on a real vault of its own, now.** Proves the flow and measures B4's cost. | new package, new contract | nothing |
 | **1** (built, on the box) | **Types at OAuth consent.** The card's "what it reaches" with types, at the one level a door grant holds today (read, or read and change); Allow files a door grant the way a typed key does. [spec §7.3] already decides this. Adds `grant` to `GET /api/vault` (B6). Makes a vault at Allow for "a vault of its own" (§3.6). Carries §3.4's three rollback requirements: stored permissions copied unread; no refresh row or consent record a 0.9 hub can mint or skip the card from; a skipped card never files a new grant. | Any OAuth client, AI or app, held to types. The card exists. | `hub/oauth-handlers.ts`, `hub/oauth-ui.ts`, `core/rest/vault.ts`; `contracts/suites/door/typed-keys.test.ts` grows; `lifecycle/` for the rollbacks | nothing: a client that asks for nothing narrower gets what it gets today |
-| **2** | **Folders on door grants, grant-wide.** `paths` on the grant row, `scoped_paths` in the checkpoint, `permissions.needs`, the conflict-check order (§3.3). | "Tasks in `Todo/`". A slice of a main vault that is safe to offer. | `core/grants.ts`, `vault/auth.ts`, `core/rest/scope.ts`, the fan-out, tickets, link view names; `safety/` contracts for each surface in §3.3 | nothing: `paths` is optional |
+| **2** (built, on the box) | **Folders on door grants, grant-wide.** `paths` on the grant row, `scoped_paths` in the checkpoint, `permissions.needs`, the conflict-check order (§3.3). | "Tasks in `Todo/`". A slice of a main vault that is safe to offer. | `core/grants.ts`, `vault/auth.ts`, `core/rest/scope.ts`, the fan-out, tickets, link view names; `safety/` contracts for each surface in §3.3 | nothing: `paths` is optional |
 | **3** | **Rows on door grants.** Verbs per type, a folder per row, `*` (§3.5 step 3). Closes S3 for door grants. `needs` gains `rows`: a slice-2 vault reading a slice-3 row is the rollback `needs` exists for. | "Its charts in `Charts/`, and read my people." Add-only and read-only rows side by side. A vault of its own becomes a grant. | `core/grants.ts`, the checkpoint's predicate, the card; `lifecycle/` | nothing: today's shape is the one-row-per-type case |
 | **4** | **App manifests as client ids.** The fetch, the checks, the narrow-only rule, `iss` on the redirect (B10), the discovery flag. | No approve click on a box. A verified address on the card. | `hub/oauth-handlers.ts`, `hub/clients.ts`, `door-contract/discovery.ts` | nothing: a new kind of `client_id` |
 | **5** | **Namespaced types.** The dotted-root rule; declaring under, merging into or renaming into a granted type as admin (§4.2 rule 6); type documents, install at the card through the pack installer with its five changes (§4.3). | Regina ships a todo app and its types arrive cleanly. | `core/type-write.ts`, `vault/external-packs.ts` and its move behind the door, the card | two rules tighten for a write-level key: it can't create a dotted-root type, and it can't declare a type under, merge into or rename into a dotted-root or granted one |
@@ -779,6 +779,8 @@ do something that stays.
 ---
 
 ## 7. Decisions for Aaron
+
+Decided as leaned: 1 (2026-12-25) and 3 (2026-12-24).
 
 | # | The question | Lean | Why it's yours |
 |---|---|---|---|

@@ -837,7 +837,7 @@ export class PathValidationError extends Error {
 
 /**
  * Reject a caller-supplied note path that can never round-trip safely
- * (vault#589 / FIX 2). Two rules, both enforced at the WRITE surface only
+ * (vault#589 / FIX 2), or isn't text. Two rules more, both enforced at the WRITE surface only
  * (REST + MCP create/update, exactly where `validateExtension` sits):
  *
  *   1. **No NUL byte** — never valid in a filename. A NUL-in-path note keeps
@@ -858,7 +858,7 @@ export class PathValidationError extends Error {
  */
 export function validatePath(path: unknown): void {
   if (path === null || path === undefined) return;
-  if (typeof path !== "string") return; // non-string: not a path; caller's shape check owns it
+  if (typeof path !== "string") throw new PathValidationError(JSON.stringify(path) ?? String(path), "isn't text");
   // NUL check on the RAW value — `normalizePath` strips NUL, so this must run
   // before normalization to actually reject rather than silently clean.
   if (path.includes("\0")) {
