@@ -13,7 +13,8 @@
  * is left undeclared, as is one another type declares with a kind these values don't fit; where another type
  * declares the field and the values fit, its kind (and index) is followed, since one field name is one kind of value
  * across the vault. A field the type inherits is already declared, with its parent's rules: it is never declared again
- * here, since a bare kind on the subtype would override the parent's enum, strict and required.
+ * here, since a bare kind on the subtype would override the parent's enum, strict and required. Nor is one that would do
+ * that to a type under it, which has the field with its rules from another parent.
  *
  * Callers: every write that names `types`, after the write: core mcp.ts (create-note/update-note
  * and so create-record/update-record), the box's REST notes and records, Cloud's REST notes. Not for a tag-scoped
@@ -26,6 +27,7 @@ import { isBuiltinType } from "./builtin-types.js";
 import { reservedType } from "./app-links.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
 import { hasDottedRoot } from "./type-names.js";
+import { loosens } from "./type-write.js";
 
 /** How many of the type's records are read (newest first). A new type has one or a few. */
 const SAMPLE = 50;
@@ -126,6 +128,7 @@ export function fieldsFromRecords(db: Database, name: string, writer?: { by: str
     } else {
       out[field] = { type: k };
     }
+    if (loosens(db, name, { fields: { [field]: out[field]! } })) delete out[field];
   }
   return out;
 }

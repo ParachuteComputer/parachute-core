@@ -362,7 +362,7 @@ const enforced = ({ type, enum: values, cardinality, target_types, fields, open,
  * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
  * a strict one, with other values allowed). Taking a parent off is refused before this.
  */
-function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
+export function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
   if (!change.fields && change.parent_names === undefined) return null;
   const now = loadSchemaConfig(db);
   const then = { ...now, tagToFields: new Map(now.tagToFields), tagToParents: new Map(now.tagToParents) };
@@ -680,6 +680,15 @@ export function writeRenameProblem(
       return needs(
         `Renaming "${src}" to "${dst}", which other types name as their parent (${binds.why}),`,
         " That would bind their records.",
+      );
+    }
+    // `dst` becomes a parent with what `src` declares and inherits: it may now decide a field over a parent with the rule.
+    const type = getTypeRecord(db, src);
+    const loosened = type && loosens(db, dst, { fields: type.fields ?? undefined, parent_names: type.parent_names ?? undefined });
+    if (loosened) {
+      return needs(
+        `Renaming "${src}" to "${dst}", which would decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost),`,
+        " That would take inherited rules off records of a type that names it as a parent.",
       );
     }
   }

@@ -315,6 +315,22 @@ describe("T-581 review round 2: rename and merge can't bind the person's records
     expect(writeRenameProblem(db, "soft", "ghost", me, false)).toBeNull();
     expect(writeRenameProblem(db, "base2", "free-name", me, false)).toBeNull();
   });
+  it("renaming a type onto a parent's name where it would take a rule off the types under it needs admin", () => {
+    const db = withGhost();
+    const add = db.prepare("INSERT INTO types (name, origin, hidden, fields, parents) VALUES (?, 'user', 0, ?, ?)");
+    add.run("strictp", JSON.stringify({ f: { type: "string", enum: ["a"], strict: true } }), "[]");
+    add.run("child", "{}", JSON.stringify(["gone", "strictp"]));
+    add.run("late", "{}", JSON.stringify(["strictp", "gone2"]));
+    add.run("loose", JSON.stringify({ f: { type: "string" } }), "[]");
+    add.run("under", "{}", JSON.stringify(["loose"]));
+    add.run("box/x", JSON.stringify({ f: { type: "string" } }), "[]");
+    add.run("child3", "{}", JSON.stringify(["gone3/x", "strictp"]));
+    expect(writeRenameProblem(db, "loose", "gone", me, false)?.message).toMatch(/"loose" to "gone".*"f" of "child" \(strict would be lost\)/);
+    expect(writeRenameProblem(db, "under", "gone", me, false)?.needsAdmin).toBe(true); // through its own parent
+    expect(writeRenameProblem(db, "box", "gone3", me, false)?.needsAdmin).toBe(true); // a sub-type moves with it
+    expect(writeRenameProblem(db, "loose", "gone2", me, false)).toBeNull(); // the parent with the rule comes first
+    expect(writeRenameProblem(db, "soft", "gone", me, false)).toBeNull(); // no field in common
+  });
   it("merging the person's type into a type with a binding field (or one that inherits it) needs admin", () => {
     const db = withGhost();
     expect(writeMergeProblem(db, ["task"], "base2", me, false)?.needsAdmin).toBe(true);
