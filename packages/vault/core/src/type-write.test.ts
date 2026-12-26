@@ -338,6 +338,15 @@ describe("T-581 review round 2: rename and merge can't bind the person's records
     add.run("over5", JSON.stringify({ f: { type: "string", enum: ["a"], strict: true } }), JSON.stringify(["src5"]));
     add.run("child5", "{}", JSON.stringify(["gone5", "over5"]));
     expect(writeRenameProblem(db, "src5", "gone5", me, false)).toBeNull();
+    // `#loose6` and `loose6` are two types: a rename moves the one named
+    add.run("#loose6", JSON.stringify({ f: { type: "string" } }), "[]");
+    add.run("loose6", JSON.stringify({ g: { type: "string" } }), "[]");
+    expect(writeRenameProblem(db, "#loose6", "gone", me, false)?.message).toContain('"f" of "child"');
+    // a name with no type yet has no rule to lose, though `_default` has one
+    add.run("_default", JSON.stringify({ d: { type: "string", strict: true } }), "[]");
+    add.run("own7", JSON.stringify({ d: { type: "string" } }), "[]");
+    add.run("child7", JSON.stringify({ d: { type: "string", strict: true } }), JSON.stringify(["gone7"]));
+    expect(writeRenameProblem(db, "own7", "gone7", me, false)).toBeNull();
     expect(writeRenameProblem(db, "loose", "gone2", me, false)).toBeNull(); // the parent with the rule comes first
     expect(writeRenameProblem(db, "soft", "gone", me, false)).toBeNull(); // no field in common
   });

@@ -1022,6 +1022,16 @@ describe("the owner's link after a scoped key's rename comes back", () => {
         for (const id of order) await back(id);
         expect([gone, order, brief(src)]).toEqual([gone, order, bound()]);
       }
+      // or two others share the name meanwhile
+      await store.deleteNote(target, own);
+      await store.deleteNote(src, own);
+      const others = [];
+      for (const dir of ["a", "b"]) others.push(await store.createNote("o", { path: `${dir}/New`, tags: ["mine"], ...own }));
+      await back(src);
+      expect(links(src).map((r) => [r.state, r.was_id])).toEqual([["orphaned", target]]);
+      for (const o of others) await store.deleteNote(o.id, own);
+      await back(target);
+      expect(brief(src)).toEqual(bound());
       // or an import comes between
       await store.deleteNote(target, own);
       await exported();
