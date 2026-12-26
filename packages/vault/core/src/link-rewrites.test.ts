@@ -98,11 +98,23 @@ describe("a rename keeps each link's writer", () => {
     expect(brief(src.id)).toEqual([{ words: hidden.id, state: "missing", target: null, scope: "key-a" }]);
   });
 
-  test("an owner's own rename still keeps the owner's link the owner's", async () => {
+  test("nor by a name a hidden record shares, once the renamed record is gone", async () => {
+    const hidden = await store.createNote("secret", { path: "a/Secret", tags: ["theirs"], ...own });
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
-    await store.updateNote(target.id, { path: "New", ...narrow });
-    expect(brief(src.id)).toEqual([{ words: "New", state: "bound", target: target.id, scope: null }]);
+    await store.updateNote(target.id, { path: "Secret", ...narrow });
+    expect(brief(src.id)).toEqual([{ words: "Secret", state: "bound", target: target.id, scope: "key-a" }]);
+    await store.deleteNote(target.id, own);
+    await store.updateNote(src.id, { content: "[[Secret]] .", ...narrow });
+    expect(links(src.id).map((r) => r.target_id)).not.toContain(hidden.id);
+  });
+
+  test("an owner's rename leaves each link its writer's", async () => {
+    const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
+    const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });
+    const theirs = await store.createNote("[[Old]]", { path: "Src2", tags: ["mine"], ...narrow });
+    await store.updateNote(target.id, { path: "New", ...own });
+    expect([src, theirs].map((n) => brief(n.id)[0]!.scope)).toEqual([null, "key-a"]);
   });
 
   test("after a rename the link still never heals onto a record its key can't see", async () => {
