@@ -25,6 +25,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **Taking a parent off a type needs admin** (`403 insufficient_scope`), over `PUT /api/types/:name` and `manage-types`, on
   any type. `parent_names` replaces the list, so a write key sends the parents the type has and any it adds. Before, write
   could, and with the parent went every rule it passed down.
+- **Merging away a type that another type names as its parent needs admin** too, unless that type goes in the same merge: the
+  type under it kept a parent that wasn't there and lost its rules. Before, write could. A policy change of its own.
 - Restoring a deleted record whose `unique` value another record of the family took meanwhile leaves the type off
   (`types_left_off`). Two that already shared it come back as they were, if the other is unchanged since the delete.
 - **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records

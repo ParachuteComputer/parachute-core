@@ -8,7 +8,7 @@
  *   - add values to a field's `enum`, or drop `enum` values currently used by 0 records of that type;
  *   - convert a field's type (e.g. `string` → `reference`, `integer`, `number`, `boolean`, `date`) when every existing
  *     non-null value on records of that type resolves/converts cleanly without data loss;
- *   - rename or merge types/tags, unless `force` would be needed past a scoped-key / `private_tags` / `published` fence;
+ *   - rename types/tags, or merge them (not away from a type that names one as a parent), unless `force` would be needed past a scoped-key / `private_tags` / `published` fence;
  *   - migrate field values (dry-run and `apply: true`) for lossless/reversible transforms;
  *   - delete an empty unused type/tag (0 records carry it, 0 subtypes name it as parent, no fence hit).
  *
@@ -68,7 +68,7 @@ export type TypeRefusal = { message: string; needsAdmin: boolean; /** refused be
 
 /** What write access may do with types, for the refusal's words. */
 export const WRITE_MAY =
-  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields and parents, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
+  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields and parents, promote tags to types, rename types, merge types no other type has as a parent, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
 
 /** What a member is told when a change to the vault's shape is refused. */
 export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
@@ -104,6 +104,12 @@ export function typeCreator(db: Database, name: string): TypeWriter | null {
     | null;
   if (!row || (row.created_by === null && row.created_via === null)) return null;
   return { by: row.created_by, via: row.created_via };
+}
+
+/** The types that name `name` among their parents. */
+function typesNaming(db: Database, name: string): string[] {
+  const rows = db.prepare("SELECT DISTINCT t.name AS name FROM types t, json_each(CASE WHEN json_valid(t.parents) THEN t.parents ELSE '[]' END) p WHERE p.value = ? ORDER BY t.name").all(name) as { name: string }[];
+  return rows.map((r) => r.name);
 }
 
 /** Does any type name `name` among its parents (whether or not `name` has a row)? Fields flow to a parent's children. */
@@ -785,6 +791,13 @@ export function writeMergeProblem(
   // A merged source is gone, and the types that named it as a parent lose the cap it passed down.
   const falls = capFalls(db, { gone: (sources as unknown[]).filter((s): s is string => typeof s === "string" && s !== to) });
   if (falls) return needs(`Merging these types (${falls.why})`);
+  // The types that name a source keep a parent that isn't there, and lose what it passed down, as when it is taken off.
+  const gone = named.filter((n) => n !== to);
+  for (const parent of gone) {
+    // A merge takes a source by the name as written: `#kid` leaves `kid` where it is.
+    const child = typesNaming(db, parent).find((t) => t === to || !sources.includes(t));
+    if (child !== undefined) return needs(`Merging away "${stripTagHash(parent)}", a parent of "${child}",`);
+  }
   return null;
 }
 

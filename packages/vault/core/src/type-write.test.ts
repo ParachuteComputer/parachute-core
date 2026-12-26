@@ -350,6 +350,21 @@ describe("T-581 review round 2: rename and merge can't bind the person's records
   });
 });
 
+describe("merging away a type that others name as a parent needs admin", () => {
+  it("whatever it passes down; not when the types that name it go in the same merge", () => {
+    const db = vault();
+    const add = db.prepare("INSERT INTO types (name, origin, hidden, parents) VALUES (?, 'user', 0, ?)");
+    for (const [name, ...parents] of [["base"], ["kid", "base"], ["kid2", "base"], ["other"]] as const) add.run(name, JSON.stringify(parents));
+    for (const [sources, target] of [[["base"], "other"], [["other", "#base"], "book"], [["base", "#kid", "#kid2"], "other"], [["base"], "kid"], [["base", "kid"], "other"]] as const) {
+      const r = writeMergeProblem(db, sources, target, me, false);
+      expect([sources, r?.needsAdmin, r?.message]).toEqual([sources, true, expect.stringMatching(/"base", a parent of "kid2?", needs admin/)]);
+    }
+    for (const [sources, target] of [[["kid"], "base"], [["other"], "base"], [["base", "kid", "kid2"], "other"], [["base"], "base"]] as const) {
+      expect([sources, writeMergeProblem(db, sources, target, me, false)]).toEqual([sources, null]);
+    }
+  });
+});
+
 describe("T-581 review round 3: a rename moves sub-types, and a legacy #name is its own row", () => {
   function withShelf() {
     const db = vault();
