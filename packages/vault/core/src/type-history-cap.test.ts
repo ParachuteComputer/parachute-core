@@ -206,8 +206,8 @@ describe("write access can't bring a cap onto others' records", () => {
       expect(writeTypeProblem(db, "kid", { parent_names }, me, false)?.message).toContain("needs admin");
     }
     expect(writeMergeProblem(db, ["big"], "other", me, false)?.message).toContain("would keep only 2 past versions, not 50");
-    // a merge that keeps as much or more is still write's
-    expect(writeMergeProblem(db, ["small"], "other", me, false)).toBeNull();
+    // a merge that keeps as much or more is refused only for taking a parent away
+    expect(writeMergeProblem(db, ["small"], "other", me, false)?.message).toContain('Merging away "small", a parent of "kid"');
   });
 });
 

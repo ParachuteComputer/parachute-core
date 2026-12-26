@@ -37,7 +37,8 @@ export function linkScopeView(store: Store, db: Database, scope: string): ((note
   } catch {
     return null;
   }
-  // An import can bring any JSON. A part that isn't as we write it leaves the name unread: without it the view would be wider.
+  // An import can bring any JSON. A part we don't write, or not as we write it, leaves the name unread: without it the view would be wider.
+  if (parsed && Object.keys(parsed).some((k) => k !== "tags" && k !== "pin")) return null;
   const { tags: rawTags = null, pin: rawPin = null } = parsed ?? {};
   if (rawTags !== null && !(Array.isArray(rawTags) && rawTags.every((t) => typeof t === "string"))) return null;
   if (rawPin !== null && typeof rawPin !== "string") return null;

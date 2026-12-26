@@ -19,10 +19,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   field again without `unique` is left out. So `unique` now counts among the fields that bind: with write and not admin,
   adding a `unique` field, or a parent that has one, needs a type whose records are all the caller's (`403`, as `strict`).
 - With write and not admin, declaring an inherited field again on such a type, or placing a parent that does before the one
-  with the rules, is refused too (`403`) when it loses `required`, `strict`, `unique`, `indexed` or a `default`.
+  with the rules, is refused too (`403`) when it loses `required`, `strict`, `unique`, `indexed` or a `default`. So is
+  renaming a type onto the name of a parent that was missing. The first record of a type with no fields no longer declares
+  a field that would do that to a type under it.
 - **Taking a parent off a type needs admin** (`403 insufficient_scope`), over `PUT /api/types/:name` and `manage-types`, on
   any type. `parent_names` replaces the list, so a write key sends the parents the type has and any it adds. Before, write
   could, and with the parent went every rule it passed down.
+- **Merging away a type that another type names as its parent needs admin** too, unless that type goes in the same merge: the
+  type under it kept a parent that wasn't there and lost its rules. Before, write could. A policy change of its own.
 - Restoring a deleted record whose `unique` value another record of the family took meanwhile leaves the type off
   (`types_left_off`). Two that already shared it come back as they were, if the other is unchanged since the delete.
 - **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
@@ -39,13 +43,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
   next saved, became a new row with no scope, which could heal onto a record the writing key can't see.
-- A link whose words a scoped key's rename changes is that key's as well as its writer's: it stays bound, and later goes only
-  where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
+- A link whose words a scoped key's rename changes keeps that key's name beside its writer's (`renamed:<key>` in its scope): it
+  stays bound, and when its words are resolved again it goes only where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
   key can't see: at once with a path like `Other]] [[x` or `Other#x`, or after the renamed record is deleted. An owner's rename
-  changes no scope. So after a key's rename the owner's link no longer heals, or comes back in a restore, to a record the key
-  can't see; to make it the owner's alone again, take the link out, save, and write it again. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
+  changes no scope. The link itself is still its writer's: when it or its record (or both, in any order) is deleted and restored, or the vault is exported and imported
+  into the same vault, it goes back to the record it was bound to, whether or not the renaming key sees that or still exists
+  (`parachute.link_scopes` carries that record's id as `target`). But after a key's rename the owner's link never goes to
+  another record that key can't see; to make it the owner's alone again, take the link out, save, and write it again. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
 - A saved link scope this vault doesn't write (an import can hold any JSON) can't be placed: `null` no longer stops the
-  restore, and one with odd `tags` or `pin` isn't read as a wider view.
+  restore, and one with odd `tags` or `pin`, or a part this vault doesn't know, isn't read as a wider view.
 - Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
   `both:["<key>","<key>"]`, and it binds only onto a record both can see, now and later. If either key is gone it
   doesn't bind any more. An owner's link that comes to a key's words takes the key's scope; an owner's row already there stays.

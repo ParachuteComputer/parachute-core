@@ -8,7 +8,7 @@
  *   - add values to a field's `enum`, or drop `enum` values currently used by 0 records of that type;
  *   - convert a field's type (e.g. `string` → `reference`, `integer`, `number`, `boolean`, `date`) when every existing
  *     non-null value on records of that type resolves/converts cleanly without data loss;
- *   - rename or merge types/tags, unless `force` would be needed past a scoped-key / `private_tags` / `published` fence;
+ *   - rename types/tags, or merge them (not away from a type that names one as a parent), unless `force` would be needed past a scoped-key / `private_tags` / `published` fence;
  *   - migrate field values (dry-run and `apply: true`) for lossless/reversible transforms;
  *   - delete an empty unused type/tag (0 records carry it, 0 subtypes name it as parent, no fence hit).
  *
@@ -40,7 +40,7 @@ import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-typ
 import { chunkForInClause } from "./sql-in.js";
 import { historyCapOf } from "./history.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
-import { filledDefault, inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
+import { filledDefault, inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type ResolvedSchemas, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
@@ -68,7 +68,7 @@ export type TypeRefusal = { message: string; needsAdmin: boolean; /** refused be
 
 /** What write access may do with types, for the refusal's words. */
 export const WRITE_MAY =
-  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields and parents, promote tags to types, rename or merge types, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
+  "With write access you can create and update types (but not one named by a domain, like dev.example.app/thing), edit descriptions, add fields and parents, promote tags to types, rename types, merge types no other type has as a parent, migrate field values, losslessly convert field types, drop unused enum values, and delete empty unused types.";
 
 /** What a member is told when a change to the vault's shape is refused. */
 export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
@@ -104,6 +104,12 @@ export function typeCreator(db: Database, name: string): TypeWriter | null {
     | null;
   if (!row || (row.created_by === null && row.created_via === null)) return null;
   return { by: row.created_by, via: row.created_via };
+}
+
+/** The types that name `name` among their parents. */
+function typesNaming(db: Database, name: string): string[] {
+  const rows = db.prepare("SELECT DISTINCT t.name AS name FROM types t, json_each(CASE WHEN json_valid(t.parents) THEN t.parents ELSE '[]' END) p WHERE p.value = ? ORDER BY t.name").all(name) as { name: string }[];
+  return rows.map((r) => r.name);
 }
 
 /** Does any type name `name` among its parents (whether or not `name` has a row)? Fields flow to a parent's children. */
@@ -362,7 +368,7 @@ const enforced = ({ type, enum: values, cardinality, target_types, fields, open,
  * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
  * a strict one, with other values allowed). Taking a parent off is refused before this.
  */
-function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
+export function loosens(db: Database, name: string, change: TypeChange): ReturnType<typeof firstLoss> {
   if (!change.fields && change.parent_names === undefined) return null;
   const now = loadSchemaConfig(db);
   const then = { ...now, tagToFields: new Map(now.tagToFields), tagToParents: new Map(now.tagToParents) };
@@ -372,8 +378,29 @@ function loosens(db: Database, name: string, change: TypeChange): { type: string
     const parents = ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean);
     then.tagToParents.set(name, parents);
   }
-  for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
-    const after = resolveNoteSchemas(then, { tags: [type] }).mergedFields;
+  return firstLoss(now, then, getTagDescendants(loadTagHierarchy(db), name));
+}
+
+/** The first inherited rule a rename takes off a type, with every name in `moved` (old to new) changed at once. */
+function renameLoosens(db: Database, moved: ReadonlyMap<string, string>): ReturnType<typeof firstLoss> {
+  const hierarchy = loadTagHierarchy(db);
+  const under = new Set([...moved.values()].filter((to) => namedAsParent(db, to)).flatMap((to) => [...getTagDescendants(hierarchy, to)]));
+  if (under.size === 0) return null;
+  const now = loadSchemaConfig(db);
+  const name = (n: string) => moved.get(n) ?? n;
+  const then = {
+    ...now,
+    allTags: new Set([...now.allTags].map(name)),
+    tagToFields: new Map([...now.tagToFields].map(([n, fields]) => [name(n), fields])),
+    tagToParents: new Map([...now.tagToParents].map(([n, parents]) => [name(n), parents.map(name)])),
+  };
+  return firstLoss(now, then, under, name);
+}
+
+/** The first rule one of `types` has in `now` and not in `then`, where it is called `renamed(type)`. */
+function firstLoss(now: ResolvedSchemas, then: ResolvedSchemas, types: Iterable<string>, renamed = (type: string) => type): { type: string; field: string; lost: string[]; by: string } | null {
+  for (const type of types) {
+    const after = resolveNoteSchemas(then, { tags: [renamed(type)] }).mergedFields;
     for (const [field, was] of resolveNoteSchemas(now, { tags: [type] }).mergedFields) {
       const is = after.get(field);
       if (!is) continue;
@@ -683,6 +710,14 @@ export function writeRenameProblem(
       );
     }
   }
+  // A new name others name as a parent brings its own fields and parents: one may now decide a field over the parent with the rule.
+  const loosened = renameLoosens(db, new Map(moves.filter((m) => isType(db, m.src)).map((m) => [m.src, m.dst])));
+  if (loosened) {
+    return needs(
+      `Renaming "${from}" to "${to}", which would have "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost),`,
+      " That would take inherited rules off records of a type that names it as a parent.",
+    );
+  }
   const skills = skillTypeNames(db);
   const prefix = `${from.toLowerCase()}/`;
   if ([...skills].some((s) => s.startsWith(prefix))) {
@@ -756,6 +791,13 @@ export function writeMergeProblem(
   // A merged source is gone, and the types that named it as a parent lose the cap it passed down.
   const falls = capFalls(db, { gone: (sources as unknown[]).filter((s): s is string => typeof s === "string" && s !== to) });
   if (falls) return needs(`Merging these types (${falls.why})`);
+  // The types that name a source keep a parent that isn't there, and lose what it passed down, as when it is taken off.
+  const gone = named.filter((n) => n !== to);
+  for (const parent of gone) {
+    // A merge takes a source by the name as written: `#kid` leaves `kid` where it is.
+    const child = typesNaming(db, parent).find((t) => t === to || !sources.includes(t));
+    if (child !== undefined) return needs(`Merging away "${stripTagHash(parent)}", a parent of "${child}",`);
+  }
   return null;
 }
 
