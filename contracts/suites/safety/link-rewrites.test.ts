@@ -169,7 +169,7 @@ describe("links whose words the vault rewrites", () => {
   });
 
   test("links.point at a record whose title is its own id, and another record's path, leaves the text: it would go to the other", async () => {
-    const id = `${R}-same-name`;
+    const id = `01JF3Q8Z9X${[...crypto.getRandomValues(new Uint8Array(16))].map((b) => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[b & 31]).join("")}`;
     const made = await op.post("/notes", { id, content: `# ${id}\n` });
     expect(made.status, JSON.stringify(made.body)).toBe(201);
     const other = await note(id, "o", []);
