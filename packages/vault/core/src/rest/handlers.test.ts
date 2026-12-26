@@ -950,6 +950,13 @@ describe("core/src/rest portable handlers via DoorHost", () => {
       }
     }
     expect((await store.queryNotes({})).map((n) => n.path)).toEqual(["A"]);
+    // The same for a key held to folders: not "outside your folders", of a path it didn't send.
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["task"], ["Todo/"], host);
+    const res = await handleNotes(
+      new Request("http://localhost/api/notes/Other%2FX", { method: "PATCH", body: JSON.stringify({ content: "x", path: 5, tags: ["task"], if_missing: "create" }) }),
+      "/Other%2FX", makeCtx(store, { host, tagScope: { allowed, raw: ["task"] } }));
+    expect([res.status, (await res.json() as any).error_type]).toEqual([400, "invalid_path"]);
   });
 
   test("a conformance check counts and shows a limited key only the records it can see: none of a subtype outside its scope, nor a private tag's", async () => {

@@ -815,6 +815,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 |---|---|---|---|
 | `file_too_large` | 413 | `limit`, `got` | Upload exceeds the 100MB cap. |
 | `blocked_upload_extension` | 400 | `extension` | The extension is on the active-content blocklist (`.html`, `.svg`, `.js`, `.css`, ...) — same-origin XSS surface if served back. |
+| `invalid_path` | 400 | — | A record's `path` isn't text, holds a NUL byte or has a `..` part. Nothing was written. |
 | `invalid_path` | 403 | — | The requested storage path resolves outside the vault's assets directory (traversal guard). |
 | `invalid_request` | 400 | `hint` | The body isn't parseable as `multipart/form-data` at all (bad boundary, truncated body, wrong `Content-Type`) — vault#588. Distinct from `missing_required_field`, which is a well-formed multipart body missing the `file` field. |
 

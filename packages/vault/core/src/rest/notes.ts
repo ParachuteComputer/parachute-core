@@ -3137,14 +3137,14 @@ async function handleNotesInner(
           }
           const idLooksLikePath = idOrPathStr.includes("/") || !/^[A-Za-z0-9_-]+$/.test(idOrPathStr);
           const explicitPath = typeof body.path === "string" ? body.path as string : undefined;
+          // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
+          // Covers both the explicit `path` and the idOrPath-as-path shape.
+          validatePath(body.path ?? (idLooksLikePath ? idOrPathStr : undefined));
           assertNewPathInFolders(scopeFolders(tagScope.allowed), explicitPath ?? (idLooksLikePath ? idOrPathStr : undefined));
           // Validate extension before reaching the Store (vault#328).
           const createExt = body.extension !== undefined
             ? validateExtension(body.extension)
             : undefined;
-          // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
-          // Covers both the explicit `path` and the idOrPath-as-path shape.
-          validatePath(body.path ?? (idLooksLikePath ? idOrPathStr : undefined));
           // T-679: `created_at` is checked as POST checks it. The id here is the URL's (any note-id shape, as
           // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
           const upsertCreatedAt = validateCreatedAt(body.createdAt ?? body.created_at);

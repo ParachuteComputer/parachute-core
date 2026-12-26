@@ -51,7 +51,7 @@ export function linkScopeView(store: Store, db: Database, scope: string): ((note
   const pin = rawPin as string | null;
   if (!tags && !pin) return null;
   const folders = prefix === FOLDERS_PREFIX ? parsed?.folders : null;
-  if (prefix === FOLDERS_PREFIX && (!tags || foldersProblem(folders))) return null;
+  if (prefix === FOLDERS_PREFIX ? !tags || foldersProblem(folders) : parsed && "folders" in parsed) return null;
   // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
   // A root (`dev.example.app`) needs no type of its own: the key reaches what is named under it.
   const names = db.prepare("SELECT 1 FROM (SELECT name FROM tags UNION ALL SELECT name FROM types) WHERE name = ?1 OR instr(name, ?2) = 1 LIMIT 1");

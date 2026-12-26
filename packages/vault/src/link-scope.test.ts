@@ -14,4 +14,5 @@ test.each(["null", "5", '"x"', "[]", "{}", "{", '{"tags":null,"pin":null}', '{"t
     expect(linkScopeView(store, db, linkScopeName(["work"], null, ["Todo/"])!)).toBeFunction();
     expect(linkScopeView(store, db, `view:${json}`)).toBeNull();
     expect(linkScopeView(store, db, `view+folders:${json}`)).toBeNull();
+    expect(linkScopeView(store, db, 'view:{"tags":["work"],"pin":null,"folders":["Todo/"]}')).toBeNull();
   });
