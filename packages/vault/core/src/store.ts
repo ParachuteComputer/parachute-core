@@ -1437,7 +1437,7 @@ export class BunSqliteStore implements Store {
         const prior = readPriorNoteRow(this.db, sourceId);
         if (prior) captureVersion(this.db, prior, { ...attr, op: "cascade-rename", policy: this.historyPolicyFor(sourceId) });
         noteOps.updateNote(this.db, sourceId, { content: updated });
-        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, { id: note.id, writer });
+        resyncRewrittenBody(this.db, sourceId, row.content, updated, (w) => mapping.get(w.toLowerCase()) ?? w, writer);
         refreshCompactState(this.db, sourceId);
         rewritten?.add(sourceId);
       }
@@ -1505,7 +1505,7 @@ export class BunSqliteStore implements Store {
         next ??= { ...source.metadata };
         next[field] = repaired;
         const old = (Array.isArray(value) ? value : [value]).filter(matches) as string[];
-        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const), [], { id: note.id, writer });
+        moveLinkRows(this.db, sourceId, "field", field, old.map((v) => [v, note.path!] as const), [], writer);
       }
       if (!next) continue;
 

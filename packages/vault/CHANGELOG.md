@@ -54,11 +54,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Security (links the vault rewrites; no schema change)
 - A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
-  next saved, became a new row with no scope, which could heal onto a record the writing key can't see. Words a rename
-  itself introduces take the renamer's view.
-- A new path that doesn't read as the renamed record (`Other]] [[x`, `Other#x`, `Other|x`, or another record's id in a
-  `reference` field) makes the rewritten link the renamer's as well as its writer's. Before, a scoped key could rename a
-  record so that the owner's link to it went, in the owner's view, to a record the key can't see.
+  next saved, became a new row with no scope, which could heal onto a record the writing key can't see.
+- A link whose words a scoped key's rename changes is that key's as well as its writer's: it stays bound, and later goes only
+  where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
+  key can't see: at once with a path like `Other]] [[x` or `Other#x`, or after the renamed record is deleted. An owner's rename
+  changes no scope.
 - A saved link scope this vault doesn't write (an import can hold any JSON) can't be placed: `null` no longer stops the
   restore, and one with odd `tags` or `pin` isn't read as a wider view.
 - Where two keys' links come to share a row (a rename, a restore, an import), its scope names both,
