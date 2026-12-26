@@ -6,6 +6,23 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a subtype keeps its parent's rules (no schema change)
+
+- **Read this if you have types under other types.** Say `contact` is under `person`. What `person` says about a field now
+  holds for contacts too, in more cases than before:
+  - **A list of allowed values, `strict` and `required` stay.** They used to stop after the first contact that carried
+    the field, if `contact` had no fields of its own. Where that already happened, remove the field from `contact`.
+  - **`unique` counts them together:** a contact and a person, or two kinds of person, can't share an email. A write that
+    would is refused. Records that already share one stay as they are and can still be edited. Adding a
+    `unique` field to a type that holds other people's records, or that other types are under, now needs admin,
+    and so does declaring a field again without the rules it inherits, or taking a parent off a type. Restoring a deleted record whose value was taken
+    meanwhile leaves its type off and says so.
+  - **A `default` fills a new contact's field.** Existing records aren't touched.
+- **If `contact` declares a field again without the parent's rules, it still wins, but each record now says so** in its
+  `schema_conflict` warning.
+- **A record that is both follows `contact`'s rules**, on every write. It used to depend on the names' order.
+- **After a write, an AI also gets the link to the applet that opens the parent type.**
+
 ## Unreleased: links hold when the vault rewrites them (no schema change)
 
 - **Security: renaming a record no longer widens a limited key's link to it.** A link written by a key held to some

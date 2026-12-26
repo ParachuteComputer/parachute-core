@@ -2932,7 +2932,7 @@ async function handleNotesInner(
                 code: "types_left_off",
                 // Only names the restoring key could see: a scoped key can't restore a deleted record (above).
                 types: leftOff,
-                message: `It came back without these types: ${leftOff.join(", ")}. A type left off is one that is no longer a type, one whose rules today its old fields break, or a skill this key may not make; add it back with PATCH once the fields fit.`,
+                message: `It came back without these types: ${leftOff.join(", ")}. A type left off is one that is no longer a type, one whose rules today its old fields break (or whose unique value another record has taken), or a skill this key may not make; add it back with PATCH once the fields fit.`,
               }]
             : [];
         return Response.json(
@@ -3586,7 +3586,7 @@ async function handleNotesInner(
         // Tags
         if (body.tags?.add?.length) {
           await store.tagNote(note.id, body.tags.add, { newTypes: PENDING_TYPES.get(req)?.names, skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
-          await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
+          await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority, body.tags.remove);
         }
         if (body.tags?.remove?.length) {
           await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });

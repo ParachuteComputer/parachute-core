@@ -12,7 +12,7 @@ import { normalizePath } from "./paths.js";
 import { ULID_REGEX } from "./ulid.js";
 import { countNoteVersions } from "./history.js";
 import { QueryError } from "./query-operators.js";
-import { TAG_EXPAND_MODES, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
+import { TAG_EXPAND_MODES, getTagDescendants, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
 import {
   collectUnknownTagWarnings,
   emptySearchWarning,
@@ -52,6 +52,7 @@ import {
 import * as tagSchemaOps from "./tag-schemas.js";
 import type { TagFieldSchema } from "./tag-schemas.js";
 import {
+  filledDefault,
   loadSchemaConfig,
   resolveNoteSchemas,
   SchemaValidationError,
@@ -996,7 +997,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           ? []
           : openingApplets(noteOps.queryNotes(db, { tags: [APPLET_TAG], expand: "exact", limit: MAX_APPLETS_READ }).filter((a) => !ambiguityVisible || ambiguityVisible(a.id)));
       }
-      return linksFor(app, seen, applets ?? []);
+      return linksFor(app, seen, applets ?? [], (type) => getTagDescendants(store.getTagHierarchy(), type));
     };
   };
   const linkScope = linkVisible ? (opts?.linkScope ?? opts?.writeContext?.via ?? "narrow") : null;
@@ -3176,7 +3177,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             const tagsOp = item.tags as { add?: string[]; remove?: string[] } | undefined;
             if (tagsOp?.add?.length) {
               await store.tagNote(note.id, tagsOp.add, { newTypes: newTypesOf.get(params), skillAuthority: callerSkillAuthority, standing: writeStanding });
-              await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority);
+              await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority, tagsOp.remove);
             }
             if (tagsOp?.remove?.length) {
               await store.untagNote(note.id, tagsOp.remove, { skillAuthority: callerSkillAuthority, standing: writeStanding });
@@ -4398,61 +4399,65 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
  * inherits this behavior with zero handler-side work.
  *
  * vault#299: this runs AFTER the create write (so AFTER the strict gate) and
- * intentionally does NOT re-run `enforceStrict`. Defaults are always
- * conforming by construction — `store.upsertTagRecord` validates a field's
+ * intentionally does NOT re-run `enforceStrict`. A default always conforms
+ * to its own declaration — `store.upsertTagRecord` validates a field's
  * `default` against its own `type`/`enum` BEFORE the schema can be persisted
  * (`InvalidFieldDefaultError` / `TagFieldConflictError` reason
- * `invalid_default`), so a default can never violate type/enum at read time
- * here. And a `required` strict field is already caught at the pre-write
+ * `invalid_default`). Another of the record's types may still refuse it, so
+ * one its strict rules refuse is left out. And a `required` strict field is already caught at the pre-write
  * gate, so a note that would need a default to satisfy `required` never
  * reaches this filler (the create was rejected first) — declaring a
  * `default` does NOT satisfy `required`; the caller must still set the field
  * explicitly. Don't add a defaults path that could inject a violating value
  * without re-gating.
  */
-/** The defaults `applySchemaDefaults` would offer for these tags (first tag declaring a field wins). */
+/**
+ * The defaults `applySchemaDefaults` would offer for these tags. The declaration that decides a field (schema-defaults.ts,
+ * a parent's included) gives its default; when it has none, the next that no subtype among them overrides. A parent's
+ * default whose field a subtype declares again isn't inherited: the subtype's own list may not take it.
+ * A field any of them holds `unique` gets none, its own type's included: the second record would be refused, after it
+ * was saved. `_default`'s fields give no defaults to other types' records, and Parachute's own types' defaults
+ * (builtin-types.ts) are for their readers: they are never written into a record.
+ */
 export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, unknown> {
-  const schemas = tagSchemaOps.getTagSchemaMap(db);
+  const schemas = loadSchemaConfig(db);
   const defaults: Record<string, unknown> = {};
-  for (const tag of tags) {
-    const fields = schemas[tag]?.fields;
-    if (!fields) continue;
-    for (const [field, fieldSchema] of Object.entries(fields)) {
-      if (field in defaults) continue;
-      const value = defaultForField(fieldSchema);
-      if (value !== undefined) defaults[field] = value;
-    }
+  // In the order a record's types are read back, so the gate below and the write agree whatever order the caller gave.
+  for (const [field, merged] of resolveNoteSchemas(schemas, { tags: [...tags].sort() }).mergedFields) {
+    const value = filledDefault(merged);
+    if (value !== undefined) defaults[field] = value;
   }
   return defaults;
 }
 
+/** `leaving`: types the same update takes off the record after this, whose rules no longer count. */
 export async function applySchemaDefaults(
   store: Store,
   db: Database,
   noteIds: string[],
   tags: string[],
   skillAuthority: SkillAuthority,
+  leaving: readonly string[] = [],
 ): Promise<string[]> {
-  const schemas = tagSchemaOps.getTagSchemaMap(db);
-  if (Object.keys(schemas).length === 0) return [];
-
-  const defaults: Record<string, unknown> = {};
-  for (const tag of tags) {
-    const schema = schemas[tag];
-    if (!schema?.fields) continue;
-    for (const [field, fieldSchema] of Object.entries(schema.fields)) {
-      if (field in defaults) continue; // first tag that declares a REAL default wins
-      const value = defaultForField(fieldSchema);
-      if (value === undefined) continue; // no `default` declared — leave the slot open for a later tag
-      defaults[field] = value;
-    }
-  }
-  if (Object.keys(defaults).length === 0) return [];
+  const offered = schemaDefaultsFor(db, tags);
+  if (Object.keys(offered).length === 0) return [];
+  const gone = new Set(leaving.map((t) => stripTagHash(t).toLowerCase()));
 
   const mutated: string[] = [];
   for (const noteId of noteIds) {
     const note = noteOps.getNote(db, noteId);
     if (!note) continue;
+    // One that a strict rule of the record's types refuses is left out: it would make the record's next edit fail.
+    // So is one the record's types together don't offer: another type's default or `unique` decides the field there.
+    const defaults = { ...offered };
+    const types = (note.tags ?? []).filter((t) => !gone.has(t.toLowerCase()));
+    const deciding = schemaDefaultsFor(db, types);
+    for (const f of Object.keys(offered)) if (JSON.stringify(deciding[f]) !== JSON.stringify(offered[f])) delete defaults[f];
+    for (const v of strictViolations(store.validateNoteAgainstSchemas({ tags: types, metadata: offered }))) {
+      // `field` is the field's name, or a path into its value (`address.city`).
+      if (v.field in offered) delete defaults[v.field];
+      else for (const f of Object.keys(offered)) if (v.field.startsWith(`${f}.`) || v.field.startsWith(`${f}[`)) delete defaults[f];
+    }
     const existing = (note.metadata as Record<string, unknown>) ?? {};
     const missing: Record<string, unknown> = {};
     for (const [field, value] of Object.entries(defaults)) {
@@ -4469,15 +4474,6 @@ export async function applySchemaDefaults(
     mutated.push(noteId);
   }
   return mutated;
-}
-
-/**
- * Resolve a field's backfill value — its declared `default` (vault#553
- * Decision B), or `undefined` when none was declared (the field stays
- * absent). Exported alongside `applySchemaDefaults` for `src/routes.ts`.
- */
-export function defaultForField(field: { default?: unknown }): unknown {
-  return field.default;
 }
 
 // ---------------------------------------------------------------------------

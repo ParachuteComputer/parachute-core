@@ -67,6 +67,8 @@ import {
   loadSchemaConfig,
   validateNote as runValidateNote,
   resolveNoteSchemas,
+  walkAncestors,
+  uniqueAcross,
   normalizeDateFields,
   type ResolvedSchemas,
   type ValidationStatus,
@@ -504,7 +506,7 @@ export class BunSqliteStore implements Store {
         const merged = resolution.mergedFields.get(fieldName);
         // The field must actually be `reference` in THIS note's effective
         // schema — a descendant tag can override it to a non-reference type
-        // (first-in-walk wins), in which case this note doesn't get a link.
+        // (a subtype, then first-in-walk), in which case this note doesn't get a link.
         if (!merged || merged.spec.type !== "reference") continue;
         this.backfillOneReferenceField(note.id, fieldName, metadata[fieldName]);
       }
@@ -614,6 +616,13 @@ export class BunSqliteStore implements Store {
     refuseAppletWrite(shape, false);
   }
 
+  /** Was the live record last changed before `at`? A machine write may leave `updated_at` alone, but not the history. */
+  private unchangedSince(noteId: string, at: string): boolean {
+    return !!this.db.prepare(
+      "SELECT 1 FROM notes n WHERE n.id = ?1 AND n.updated_at_ms < ?3 AND NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.note_id = n.id AND v.superseded_at >= ?2)",
+    ).get(noteId, at, Date.parse(at));
+  }
+
   /**
    * Store-level built-in write-class and shape enforcement (§6.2).
    * Runs below every route (REST, MCP, restore, field migration, triggers) so no path can bypass class or shape rules.
@@ -630,6 +639,8 @@ export class BunSqliteStore implements Store {
     nextMetadata?: Record<string, unknown>;
     skillAuthority: SkillAuthority | undefined;
     standing?: BuiltinWriteStanding;
+    /** A deleted record coming back: when it was deleted, and the values it held then. */
+    restoring?: { deletedAt: string; fields: Record<string, unknown> };
   }): void {
     if (params.skillAuthority === "owner-below-door") return;
     const st = params.standing;
@@ -854,7 +865,7 @@ export class BunSqliteStore implements Store {
     }
 
     // Shape Rule 2 (§6.2 & §2.5): Unique scalar fields (`slug`, `subject`, or user-declared `unique: true`)
-    const uniqueFieldsToCheck: { typeName: string; field: string }[] = [];
+    const uniqueFieldsToCheck: { typeName: string; field: string; across?: Set<string> }[] = [];
     if (nextBuiltin) {
       for (const [fname, fspec] of Object.entries(nextBuiltin.fields)) {
         if (fspec.unique) uniqueFieldsToCheck.push({ typeName: nextBuiltin.type, field: fname });
@@ -862,25 +873,36 @@ export class BunSqliteStore implements Store {
     }
     const schemaCfg = this.getSchemaConfig();
     // A user type may arrive in `tags` (the note door folds them); only declared types have fields here, so walking
-    // both lists checks every type the record will carry.
-    for (const t of new Set([...params.nextTypes, ...params.nextPlainTags])) {
+    // both lists checks every type the record will carry, and every type those are subtypes of.
+    const carried = new Set([...params.nextTypes, ...params.nextPlainTags]);
+    const walked = new Set<string>();
+    for (const t of carried) walkAncestors(t, schemaCfg, walked, []);
+    for (const t of walked) {
       if (isBuiltinType(t)) continue;
-      const fields = schemaCfg.tagToFields.get(t);
-      if (!fields) continue;
-      for (const [fname, fspec] of Object.entries(fields)) {
-        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: t, field: fname });
+      for (const [fname, fspec] of Object.entries(schemaCfg.tagToFields.get(t) ?? {})) {
+        if (!fspec.unique) continue;
+        const across = uniqueAcross(schemaCfg, this.getTagHierarchy().childrenOf, t, fname);
+        if ([...carried].some((c) => across.has(c))) uniqueFieldsToCheck.push({ typeName: t, field: fname, across });
       }
     }
-    for (const { typeName, field } of uniqueFieldsToCheck) {
+    for (const { typeName, field, across = new Set([typeName]) } of uniqueFieldsToCheck) {
       const val = finalMeta[field];
       if (val === undefined || val === null || val === "") continue;
+      // A record that already held this value under the rule isn't making a duplicate now: one from before the rule
+      // reached its type (subtypes once weren't compared) must not lock the record. Records of the very type
+      // that declares the rule are always compared, as before.
+      const held = existingMeta[field] === val && (params.existing?.tags ?? []).some((t) => across.has(t));
+      // Nor does a restore make one with a record nobody changed since the delete: the two shared the value before it.
+      // (Versions don't keep a live record's types, so one changed since can't be told from one that took the value.)
+      const back = !isBuiltinType(typeName) && params.restoring && params.restoring.fields[field] === val ? params.restoring : null;
+      const among = held ? (carried.has(typeName) ? [typeName] : []) : [...across];
+      if (among.length === 0) continue;
       const rows = this.db
         .prepare(
-          `SELECT n.id, n.path, n.extension, n.metadata
-             FROM notes n JOIN record_types rt ON rt.note_id = n.id
-            WHERE rt.type_name = ? AND n.id != ?`,
+          `SELECT n.id, n.path, n.extension, n.metadata FROM notes n
+            WHERE n.id IN (SELECT note_id FROM record_types WHERE type_name IN (SELECT value FROM json_each(?))) AND n.id != ?`,
         )
-        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
+        .all(JSON.stringify(among), params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
       const finalExt = params.nextExtension !== undefined ? params.nextExtension : (params.existing?.extension ?? "md");
       for (const row of rows) {
         if (typeName === "parachute/applet") {
@@ -893,12 +915,14 @@ export class BunSqliteStore implements Store {
         let m: Record<string, unknown> = {};
         try { m = JSON.parse(row.metadata ?? "{}"); } catch {}
         if (m[field] !== val) continue;
+        if (back && this.unchangedSince(row.id, back.deletedAt)) continue;
         if (st?.isVisible) {
           const other = noteOps.getNote(this.db, row.id);
           if (!other || !st.isVisible(other)) continue;
         }
+        // An inherited rule's type isn't named: a scoped key may write the subtype and not know its parent.
         throw new BuiltinRecordError(
-          `Another ${typeName} record already uses ${field}="${String(val)}".`,
+          `Another ${carried.has(typeName) ? `${typeName} ` : ""}record already uses ${field}="${String(val)}".`,
           { error_type: "unique_conflict", status: 409, field },
         );
       }
@@ -1550,6 +1574,7 @@ export class BunSqliteStore implements Store {
       nextMetadata: r.fields,
       skillAuthority: opts?.skillAuthority,
       standing: opts?.standing,
+      restoring: { deletedAt: tomb.superseded_at, fields: getVersion(this.db, id, tomb.version_ix)?.metadata ?? {} },
     });
     // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
     const passes = (types: string[]) => {

@@ -681,7 +681,9 @@ The accepted sets are in `core/src/rest/params.ts`.
 `default`, `target_types` (or `target_tags`); another key is refused `400 unknown_parameter` with `field:
 "fields.<f>.<key>"` and `did_you_mean` (`values` → `enum`, `target` → `target_types`, `multiple` → `cardinality`),
 unless the field already holds that key with that value. A read key asking for a type change on `/api/types` is told
-`required_scope: "vault:write"`. An `insufficient_scope` 403 carries a `hint`. A path under `/api/records/` or
+`required_scope: "vault:write"`, or `"vault:admin"` where a write key would be refused too. For a key
+that can't read the whole vault (no read scope, or a skills pin) only the names and the change decide, so that answer can be off;
+a merge or a `parent_names` always says `"vault:admin"` there. An `insufficient_scope` 403 carries a `hint`. A path under `/api/records/` or
 `/api/types/` that matches no route because a name holds a `/` answers `404` with `did_you_mean`, the `%2F` form.
 `sort` takes `asc` or `desc` (any case); another value sorts by the default with an `invalid_value` warning. `if_exists`
 takes `error`, `ignore`, `update`, `replace`; another value is `400 invalid_request` (`valid`, `did_you_mean`).

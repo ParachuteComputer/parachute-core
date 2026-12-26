@@ -6,6 +6,39 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (type inheritance; no schema change)
+- A type with no fields of its own no longer declares its parent's fields again, as bare kinds, off its first record. That
+  dropped the parent's `enum`, `strict` and `required`: the second record could hold anything. A type this already
+  happened to keeps those fields, and its records carry a `schema_conflict`; remove the field from the subtype
+  (`manage-types` `fields: {"<field>": null}`, admin) to have the parent's rules back.
+- `schema_conflict` also when the declaration that wins leaves out the other's `strict`, `required`, `unique` or
+  `cardinality`; the message names them. (`unique` only where it no longer holds for the record.) Only `type`, `enum` and `target_types` were compared. Advisory, as before.
+  Between two unrelated types on one record the other's rules are now checked in that case too, warnings only.
+- **`unique` holds across a type and its subtypes**, `409 unique_conflict` where such a write used to land. Records that
+  already share a value stay editable; a create, a changed value or a type given is refused. A subtype that declares the
+  field again without `unique` is left out. So `unique` now counts among the fields that bind: with write and not admin,
+  adding a `unique` field, or a parent that has one, needs a type whose records are all the caller's (`403`, as `strict`).
+- With write and not admin, declaring an inherited field again on such a type, or placing a parent that does before the one
+  with the rules, is refused too (`403`) when it loses `required`, `strict`, `unique`, `indexed` or a `default`. So is
+  renaming a type onto the name of a parent that was missing. The first record of a type with no fields no longer declares
+  a field that would do that to a type under it.
+- **Taking a parent off a type needs admin** (`403 insufficient_scope`), over `PUT /api/types/:name` and `manage-types`, on
+  any type. `parent_names` replaces the list, so a write key sends the parents the type has and any it adds. Before, write
+  could, and with the parent went every rule it passed down.
+- **Merging away a type that another type names as its parent needs admin** too, unless that type goes in the same merge: the
+  type under it kept a parent that wasn't there and lost its rules. Before, write could. A policy change of its own.
+- Restoring a deleted record whose `unique` value another record of the family took meanwhile leaves the type off
+  (`types_left_off`). Two that already shared it come back as they were, if the other is unchanged since the delete.
+- **`default` passes down** to a subtype's records on create, and when the type is given to a record. Existing records
+  aren't filled. `_default`'s fields give neither, and a field held
+  `unique` is never filled, its own type's `default` included: the second record was refused after it was saved. A default that a strict rule of the record's other types refuses is
+  no longer written: it made the next edit fail.
+- On a record carrying a type and its subtype, or two types under one parent, the subtype that declares a field decides
+  over the parent, on create and on edit. It was whichever
+  came first: the caller's order on create, the alphabet on edit.
+- A write's `open_in` names an applet whose `opens` has a parent of the record's type. `linksFor` (`app-links.ts`) takes
+  the hierarchy as a fourth argument; without it a type claims only itself.
+
 ### Security (links the vault rewrites; no schema change)
 - A rename's cascade moves each link row to its new words with its `scope`, binding, metadata and `created_at`
   (`core/src/link-rewrites.ts`). Before, the rewritten body link, and a repaired `reference` value once its field was
@@ -68,7 +101,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   see. It counted every record of the type and its subtypes, and showed their ids and paths.
 - A read key refused a change to a type is told `required_scope: vault:admin` where the type rules would refuse a write key
   too (a type named by a domain, a type with records to delete), not `vault:write`.
-  For a key that can't see every record, only the names and the change itself decide (`_default`, a skill type, a domain).
+  For a key that can't see every record, only the names and the change itself decide (`_default`, a skill type, a domain); a merge or a
+  change of parents always says admin.
 
 ### Added
 - `PUT /api/types/:name?if_exists=error` makes a type or answers `409 type_exists`, writing nothing, when the name is a type or

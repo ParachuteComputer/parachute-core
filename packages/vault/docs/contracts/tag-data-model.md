@@ -112,7 +112,7 @@ The string-form sub-tag fallback (per `patterns/tag-scoped-tokens.md` §Storage 
 
 ## Schema inheritance
 
-Schema inheritance is real: a tag's effective field map is its own `fields` ∪ every ancestor's `fields`, with **first-in-walk** precedence. Shipped in vault#272 (closed vault#270).
+Schema inheritance is real: a tag's effective field map is its own `fields` ∪ every ancestor's `fields`, where a type's own declaration overrides its ancestors' and, of the rest, the **first in the walk** wins. Shipped in vault#272 (closed vault#270).
 
 ### Walk semantics
 
@@ -121,15 +121,23 @@ For a note carrying tags `[A, B, ...]`, the resolver visits, in order:
 1. Each note tag, then its `parent_names` (depth-first, declaration order), cycle-protected via a visited Set.
 2. The implicit universal parent `_default` (see below), appended last.
 
-The first specification encountered for any field name wins. Operator-controlled precedence is therefore "first-in-`parent_names`-array wins" — a tag's earlier parents outrank its later parents.
+**A subtype overrides its ancestors**, whatever order the note's types were given or read back in, and however the walk reached the ancestor: on `["person", "contact"]`, with `contact` under `person`, `contact` decides on create and on edit, and so it does beside a sibling that also leads to `person`. This goes for each field on its own.
 
-Conflicts (same field declared by two ancestors with diverging `type` or `enum`) surface as advisory `schema_conflict` warnings on the response's `validation_status.warnings`. The warning carries:
+Of the declarations no subtype on the note overrides, the first encountered wins. Two types neither of which is under the other keep the order given: the caller's on a create, alphabetical on an edit, so which of the two decides a field they both declare can change between them (known gap, pinned as failing in `core/src/type-inheritance.test.ts`). Operator-controlled precedence is therefore "first-in-`parent_names`-array wins" — a tag's earlier parents outrank its later parents.
+
+A subtype that declares a parent's field again replaces the whole declaration, rules and default included. That is allowed, and never silent: conflicts (the same field declared twice with diverging `type`, `enum` or `target_types`, or where the declaration that wins leaves out the other's `strict`, `required`, `unique` or `cardinality`) surface as advisory `schema_conflict` warnings on the response's `validation_status.warnings`. The warning carries:
 
 - `field` — the contested field name
 - `schema` — the tag whose declaration won
 - `loser_schema` — the tag whose declaration was overridden (set only on `schema_conflict`)
 - `reason: "schema_conflict"`
-- `message` — human-readable
+- `message` — human-readable; names the rules left out, if any
+
+**`unique` holds across the family.** A value of a field declared `unique` on a type is taken once among the records of that type and all its subtypes, both ways (`409 unique_conflict`). A subtype that declares the field again without `unique` leaves the family, with what lies only beneath it; one that keeps `unique` stays in. Records that already shared a value when the rule reached them stay editable: only a write that brings a record to a taken value (a create, a changed value, a type given) is refused. So is a restore, unless the two already shared the value when the record was deleted and the other hasn't changed since (its own delete and restore count as a change): the record then comes back without the type, with a `types_left_off` warning over REST. An import lands as written, with its old dates, so a restore counts what was imported since as unchanged. On an edit, records carrying the very type that declares the rule are always compared, as before.
+
+**`default` passes down.** A subtype's record that lacks the field gets the default of the declaration that decides the field. If that one has no default, the next declaration no subtype on the record overrides may give its own; a parent's default that a subtype dropped stays dropped, also on a record that names both. A field any of the record's types holds `unique` is never filled, not even by the type that declares both: the second record would be refused after it was saved. Giving a type to a record never fills a field with another default than the deciding type's. A default that a strict rule of the record's types refuses is left out, so filling it can't make the record's next edit fail. `_default`'s fields give no defaults and no uniqueness to other types' records.
+
+**A subtype's records don't redeclare what it inherits.** Fields read off a new type's records (write-defines-types.md) leave out every field an ancestor declares.
 
 `schema_conflict` joins the existing `type_mismatch` and `enum_mismatch` warning reasons. `schema_conflict` itself is always advisory — a resolver-precedence disagreement between ancestors describes operator schema state, not a note's data, so it's never enforced even on a `strict` field.
 
