@@ -16,7 +16,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `scoped_tags` is passed.
 
 ### Fixed
-- A `path` that isn't text, on a create or a move over REST, answers `400 invalid_path`. Before, it was a server error.
+- A `path` that isn't text, on a create, a move or an `if_missing: create`, answers `400 invalid_path`. Before, it was a server error.
 - `GET /api/unresolved-wikilinks` told a narrowed key which broken links were to a hidden record: by the row's shape and place, and
   because other records' broken links used up `limit`. It now reads only the records the key can see.
 - MCP `vault-info` answers `grant`, as `GET /api/vault` does.

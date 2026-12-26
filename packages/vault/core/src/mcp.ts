@@ -2774,7 +2774,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   ? validateExtension(item.extension)
                   : undefined;
                 // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
-                validatePath(explicitPath ?? (idLooksLikePath ? idOrPath : undefined));
+                validatePath(item.path ?? (idLooksLikePath ? idOrPath : undefined));
                 const createTags = item.tags && Array.isArray((item.tags as any).add)
                   ? (item.tags as any).add as string[]
                   : Array.isArray(item.tags) ? item.tags as string[] : undefined;

@@ -937,13 +937,14 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect((await store.getTagRecord("person"))!.fields!.email).toEqual(text);
   });
 
-  test("a path that isn't text is refused with invalid_path, on a create and on a move, and writes nothing", async () => {
+  test("a path that isn't text is refused with invalid_path, on a create, a move and an upsert, and writes nothing", async () => {
     const store = new SqliteStore(new Database(":memory:"));
     const made = await store.createNote("a", { path: "A", skillAuthority: "owner" });
     const send = (method: string, sub: string, body: unknown) =>
       handleNotes(new Request(`http://localhost/api/notes${sub}`, { method, body: JSON.stringify(body) }), sub, makeCtx(store, { host: makeMemoryHost() }));
     for (const path of [5, ["B"], { a: 1 }, true]) {
-      for (const res of [await send("POST", "", { content: "x", path }), await send("PATCH", `/${made.id}`, { path, force: true })]) {
+      for (const res of [await send("POST", "", { content: "x", path }), await send("PATCH", `/${made.id}`, { path, force: true }),
+        await send("PATCH", "/New%2FOne", { content: "x", path, if_missing: "create" })]) {
         expect(res.status).toBe(400);
         expect(await res.json()).toMatchObject({ error_type: "invalid_path" });
       }
