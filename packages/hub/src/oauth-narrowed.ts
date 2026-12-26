@@ -66,9 +66,13 @@ export interface NarrowedDeps {
   issuer: string;
   /** The hub's own vault proxy (vault-grants.ts). */
   forward?: (req: Request) => Promise<Response | undefined>;
+  /** `VAULT_ANSWERS_MS`, for a test. */
+  vaultAnswersMs?: number;
   now?: () => Date;
 }
-const vaultDeps = (db: Database, deps: NarrowedDeps): VaultGrantsDeps => ({ db, issuer: deps.issuer, ...(deps.forward ? { forward: deps.forward } : {}) });
+/** An Allow waits for the vault, and the app's next Allow waits for that one. Well under the minute a code lasts. */
+const VAULT_ANSWERS_MS = 15_000;
+const vaultDeps = (db: Database, deps: NarrowedDeps): VaultGrantsDeps => ({ db, issuer: deps.issuer, vaultAnswersMs: deps.vaultAnswersMs ?? VAULT_ANSWERS_MS, ...(deps.forward ? { forward: deps.forward } : {}) });
 
 /** The stored `permissions` as the claim to sign, whole and unread; null when it isn't an object (nothing is minted). */
 export function storedPermissions(text: string): Record<string, unknown> | null {
@@ -103,7 +107,9 @@ export async function fileAppGrant(
   const id = newGrantId(ask.clientName);
   const verbs = ask.scopes.includes(`vault:${ask.vault}:write`) ? [...GRANT_VERBS_WRITE] : [...GRANT_VERBS_READ];
   // a vault name just freed by a rename is still reserved, and signing for it throws
-  const filed = await callVaultGrants(vaultDeps(db, deps), FILED_BY, ask.vault, "PUT", id, {
+  // no answer in time, and taken after all: nobody holds it
+  const late = (status: number) => void ((status === 200 || status === 201) && endAppGrants(db, deps, [{ vault: ask.vault, id }]));
+  const filed = await callVaultGrants({ ...vaultDeps(db, deps), late }, FILED_BY, ask.vault, "PUT", id, {
     grantee: `key:${id}`,
     types: Object.fromEntries(ask.types.map((t) => [t, verbs])),
     expires_at: grantEnd(deps.now?.() ?? new Date()).toISOString(),
@@ -115,7 +121,7 @@ export async function fileAppGrant(
   console.warn(`[grants] ${ask.vault} didn't take an app's grant (${filed ? `${filed.status} ${(await filed.text().catch(() => "")).slice(0, 200)}` : "unreachable"})`);
   if (filed?.status === 400) return { error: "types_refused" };
   // no clear answer: it may have been kept
-  await endAppGrants(db, deps, [{ vault: ask.vault, id }]);
+  void endAppGrants(db, deps, [{ vault: ask.vault, id }]);
   return { error: "grant_failed" };
 }
 
@@ -174,9 +180,10 @@ export interface AppGrant {
 }
 /** End grants at their vaults. Their tokens are already dead at the hub, so a vault that can't be reached is only logged. */
 export async function endAppGrants(db: Database, deps: NarrowedDeps, grants: readonly AppGrant[]): Promise<void> {
-  for (const g of grants) {
-    await endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`));
-  }
+  // at once: a vault that doesn't answer is waited for one time, not once for each
+  await Promise.all(
+    grants.map((g) => endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
+  );
 }
 
 const list = (scopes: string): string[] => scopes.split(" ").filter(Boolean);

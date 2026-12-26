@@ -10,10 +10,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProvisionVaultResult } from "../admin-vaults.ts";
-import { getClient, registerClient } from "../clients.ts";
+import { issueAuthCode } from "../auth-codes.ts";
+import { deleteClient, getClient, registerClient } from "../clients.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
-import { findGrant, recordGrant } from "../grants.ts";
-import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { findGrant, recordGrant, revokeGrant } from "../grants.ts";
+import { ensureNarrowedApps, hubDbPath, openHubDb } from "../hub-db.ts";
 import { setSetting } from "../hub-settings.ts";
 import { findRefreshToken, validateAccessToken } from "../jwt-sign.ts";
 import { type OAuthDeps, handleAuthorizeGet, handleAuthorizePost, handleRevoke, handleToken } from "../oauth-handlers.ts";
@@ -22,7 +23,7 @@ import { CARD_ERRORS, type CardError } from "../oauth-ui.ts";
 import { buildSessionCookie, createSession } from "../sessions.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
 import { createUser, setUserVaults } from "../users.ts";
-import { recordVaultOwner } from "../vault-owners.ts";
+import { recordVaultMadeFor, recordVaultOwner, recordVaultsGiven, renameVaultOwner, vaultsMadeFor } from "../vault-owners.ts";
 
 const ISSUER = "https://hub.example";
 const HOME = "https://app.example/cb";
@@ -96,16 +97,18 @@ const asks = (clientId: string, over: Record<string, string> = {}) => ({
 });
 const get = (params: Record<string, string>) =>
   handleAuthorizeGet(db, new Request(`${ISSUER}/oauth/authorize?${new URLSearchParams(params)}`, { headers: { cookie } }), deps);
-const allow = (params: Record<string, string>, form: [string, string][]) =>
+const allow = (params: Record<string, string>, form: [string, string][], approve = "yes") =>
   handleAuthorizePost(
     db,
     new Request(`${ISSUER}/oauth/authorize`, {
       method: "POST",
-      body: new URLSearchParams([...Object.entries(params), ["__action", "consent"], ["__csrf", "t"], ["approve", "yes"], ...form]),
+      body: new URLSearchParams([...Object.entries(params), ["__action", "consent"], ["__csrf", "t"], ["approve", approve], ...form]),
       headers: { "content-type": "application/x-www-form-urlencoded", cookie, origin: ISSUER },
     }),
     deps,
   );
+/** The id the hub put on the page it drew: what tells a second press of one page from another page. */
+const pageId = (html: string): [string, string] => ["page_id", /name="page_id" value="([^"]+)"/.exec(html)?.[1] ?? ""];
 const token = (fields: Record<string, string>) => handleToken(db, new Request(`${ISSUER}/oauth/token`, { method: "POST", body: new URLSearchParams(fields) }), deps);
 const redeem = async (clientId: string, res: Response) => {
   const code = new URL(res.headers.get("location") ?? "").searchParams.get("code") ?? "";
@@ -127,7 +130,12 @@ const nothingKept = (clientId: string) => {
   expect(db.prepare("SELECT count(*) AS n FROM tokens WHERE client_id = ?").get(clientId)).toEqual({ n: 0 });
   expect(findGrant(db, userId, clientId)).toBeNull();
 };
+const until = async (is: () => boolean) => {
+  for (let i = 0; i < 200 && !is(); i++) await Bun.sleep(25);
+  expect(is()).toBe(true);
+};
 const WORK: [string, string][] = [["vault_pick", "work"], ["granted_type", "task"]];
+const NEW = (name: string): [string, string][] => [["vault_pick", ":new:"], ["new_vault", name], ["granted_type", "task"]];
 
 describe("what an app may ask to be held to", () => {
   const RW = ["vault:read", "vault:write"];
@@ -189,7 +197,7 @@ describe("Allow, for an app held to types", () => {
     };
     expect((await allow(asks(id, { types: "task" }), WORK)).status).toBe(403);
     expect(getClient(db, id)?.status).toBe("pending");
-    expect(grants.size).toBe(0);
+    await until(() => grants.size === 0);
     nothingKept(id);
   });
 
@@ -258,7 +266,7 @@ describe("Allow, for an app held to types", () => {
     const kept = [...grants.keys()][1] as string;
     db.prepare("UPDATE auth_codes SET expires_at = '2020-01-01T00:00:00.000Z'").run();
     await allow(asks(app("Third"), { types: "task" }), WORK);
-    expect(grants.has(left)).toBe(false);
+    await until(() => !grants.has(left));
     expect(grants.has(kept)).toBe(true);
   });
 
@@ -448,7 +456,6 @@ describe("an app that names no types (Claude, ChatGPT), held to some by the pers
 });
 
 describe("a vault of the app's own, made at Allow", () => {
-  const NEW = (name: string): [string, string][] => [["vault_pick", ":new:"], ["new_vault", name], ["granted_type", "task"]];
 
   test.each([
     ["an existing vault's name", "work", "vault_taken"],
@@ -481,31 +488,687 @@ describe("a vault of the app's own, made at Allow", () => {
     const id = app();
     const made = create;
     create = (name) => (db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id), made(name));
-    expect((await allow(asks(id), NEW("fresh"))).status).toBe(403);
+    const res = await allow(asks(id), NEW("fresh"));
+    expect(res.status).toBe(403);
+    expect(await res.text()).toMatch(/fresh[^<]* was made for this app, and nothing was granted/);
     nothingKept(id);
+  });
+
+  test("an app deleted while its vault was being made: the page says which vault was left", async () => {
+    const id = app();
+    const made = create;
+    create = async (name) => {
+      const r = await made(name);
+      deleteClient(db, id);
+      return r;
+    };
+    const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("The vault <code>fresh</code> was made for this app, and nothing was granted.");
+    expect(grants.size).toBe(0);
+    nothingKept(id);
+  });
+
+  test("made again under the name of a vault the app had and the owner deleted: it is still said to be left", async () => {
+    const id = app();
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    vaults = ["default", "work"];
+    db.prepare("DELETE FROM vault_owners WHERE vault_name = 'fresh'").run();
+    await Bun.sleep(2);
+    putStatus = 503;
+    const html = await saysAgain(await allow(asks(id, { types: "task" }), NEW("fresh")), "grant_failed");
+    expect(created).toEqual(["fresh", "fresh"]);
+    expect(html).toContain("The vault <code>fresh</code> was made for this app");
+    expect(box(html, "vault_pick", "fresh")).toBe(true);
+    // another app given the whole account doesn't make it less so
+    issueAuthCode(db, { clientId: app("Other"), userId, redirectUri: HOME, scopes: ["account:self:vaults"], codeChallenge: "x", codeChallengeMethod: "S256" });
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).toContain("was made for this app");
+    // given with the whole account since: it is the app's, not left behind
+    issueAuthCode(db, { clientId: id, userId, redirectUri: HOME, scopes: ["account:self:vaults"], codeChallenge: "x", codeChallengeMethod: "S256" });
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).not.toContain("was made for this app");
+  });
+
+  test("a new vault named like one this app has: refused right after too, and the one it has isn't picked for the person", async () => {
+    const id = app();
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    // the app asks again: another request, so not a second press of the first
+    const next = () => asks(id, { types: "task", code_challenge: randomBytes(32).toString("base64url") });
+    for (const [form, why] of [[NEW("fresh"), "vault_taken"], [NEW("fresh").slice(0, 2), "types_none"]] as [[string, string][], CardError][]) {
+      const html = await saysAgain(await allow(next(), form), why);
+      expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")], why).toEqual([false, true]);
+      expect(html).not.toContain("was made for this app");
+      expect(html).toContain('name="new_vault" value="fresh"');
+    }
+    expect(grants.size).toBe(1);
+    // picked by name it is the app's own, not one left behind
+    putStatus = 503;
+    expect(await saysAgain(await allow(next(), [["vault_pick", "fresh"], ["granted_type", "task"]]), "grant_failed")).not.toContain("was made for this app");
+    putStatus = 201;
+    // nor is the app's first request sent again, word for word, with no page id or one the app made up
+    for (const extra of [[], [["page_id", ""]], [["page_id", "x"]]] as [string, string][][])
+      await saysAgain(await allow(asks(id, { types: "task" }), [...NEW("fresh"), ...extra]), "vault_taken");
+  });
+
+  test("only one page's Allow pressed again gets the vault it made: not the same address opened again, nor more ticked", async () => {
+    const id = app();
+    const ask = asks(id, { types: "task diary" });
+    const first = pageId(await get(ask).text());
+    const press = (page: [string, string], ...more: [string, string][]) => allow(ask, [...NEW("fresh"), ...more, page]);
+    expect((await press(first)).status).toBe(302);
+    expect((await press(first)).status).toBe(302);
+    const drawn = get(ask);
+    expect(drawn.headers.get("cache-control")).toBe("no-store"); // or the browser could show the first page for it
+    const second = pageId(await drawn.text());
+    expect(second[1]).not.toBe(first[1]);
+    await saysAgain(await press(second), "vault_taken");
+    await saysAgain(await press(first, ["granted_type", "diary"]), "vault_taken");
+    // the page an error brings back is another page too
+    expect(pageId(await saysAgain(await press(second), "vault_taken"))[1]).not.toBe(second[1]);
+  });
+
+  test("an Allow that made its vault and failed, pressed again: the same answer, naming the vault, and nothing is tried", async () => {
+    const id = app();
+    const ask = asks(id, { types: "task" });
+    const form = [...NEW("fresh"), pageId(await get(ask).text())];
+    putStatus = 503;
+    await saysAgain(await allow(ask, form), "grant_failed");
+    putStatus = 201;
+    const html = await saysAgain(await allow(ask, form), "grant_failed");
+    expect(html).toContain("The vault <code>fresh</code> was made for this app");
+    expect(box(html, "vault_pick", "fresh")).toBe(true);
+    nothingKept(id);
+    expect(grants.size).toBe(0);
+    // much later the page is no longer known, and the name is just in use
+    deps.now = () => new Date(Date.now() + 16 * 60_000);
+    await saysAgain(await allow(ask, form), "vault_taken");
+    expect(created).toEqual(["fresh"]);
+  });
+
+  test("a failed page can't reach the vault once another app has it, nor after the hub went back a release and came forward", async () => {
+    const failed = async (name: string) => {
+      const id = app();
+      const ask = asks(id, { types: "task" });
+      const form = [...NEW(name), pageId(await get(ask).text())];
+      putStatus = 503;
+      await saysAgain(await allow(ask, form), "grant_failed");
+      putStatus = 201;
+      return { id, again: () => allow(ask, form) };
+    };
+    const a = await failed("theirs");
+    expect((await allow(asks(app("Other")), [["vault_pick", "theirs"]])).status).toBe(302);
+    const spent = await saysAgain(await a.again(), "page_used");
+    expect(spent).not.toContain("was made for this app");
+    expect(box(spent, "vault_pick", "theirs")).toBe(false);
+    expect(findGrant(db, userId, a.id)).toBeNull();
+    expect(grants.size).toBe(0);
+    // an older hub gives the app the vault and takes it back, and knows nothing of `given_at`
+    const b = await failed("older");
+    db.close();
+    db = openHubDb(hubDbPath(dir));
+    recordGrant(db, userId, b.id, ["vault:older:read"], new Date());
+    revokeGrant(db, userId, b.id);
+    await saysAgain(await b.again(), "vault_taken");
+    expect(grants.size).toBe(0);
+  });
+
+  test("two Allows of one app in the same instant: each page is answered with its own code, and never the other's", async () => {
+    const id = app();
+    const at = new Date();
+    deps.now = () => at;
+    const press = async (name: string) => {
+      const ask = asks(id);
+      const form = [...NEW(name), pageId(await get(ask).text())];
+      return { again: () => allow(ask, form), first: await allow(ask, form) };
+    };
+    const [a, b] = [await press("one"), await press("two")];
+    for (const p of [a, b]) expect((await p.again()).headers.get("location")).toBe(p.first.headers.get("location"));
+    expect((await redeem(id, a.first)).status).toBe(200);
+    await saysAgain(await a.again(), "page_used");
+    expect((await b.again()).headers.get("location")).toBe(b.first.headers.get("location"));
+  });
+
+  test("an app whose own address carries `code` and `error` is answered twice alike too", async () => {
+    const at = "https://app.example/cb?code=theirs&error=0";
+    const id = registerClient(db, { redirectUris: [at], clientName: "Odd" }).client.clientId;
+    const ask = asks(id, { redirect_uri: at });
+    const form = [...NEW("fresh"), pageId(await get(ask).text())];
+    const first = await allow(ask, form);
+    expect(first.status).toBe(302);
+    expect((await allow(ask, form)).headers.get("location")).toBe(first.headers.get("location"));
+  });
+
+  test("a vault that never answers doesn't hold the app's next Allow up for good", async () => {
+    const id = app();
+    const forward = deps.forward!;
+    let asked = 0;
+    deps.vaultAnswersMs = 1000;
+    // as the hub's own way to a vault: nothing comes back until the call is given up, then 499
+    let ending: Request | undefined;
+    deps.forward = (req) => {
+      asked++;
+      if (req.method === "DELETE") ending = req;
+      return new Promise((done) => req.signal.addEventListener("abort", () => done(new Response(null, { status: 499 }))));
+    };
+    const stuck = allow(asks(id, { types: "task" }), WORK);
+    while (asked === 0) await Bun.sleep(5);
+    const next = allow(asks(id), [["vault_pick", "work"]]);
+    await saysAgain(await stuck, "grant_failed");
+    expect((await next).status).toBe(302);
+    // the grant it may have kept is still being ended: waiting stopped, not the call
+    await until(() => ending !== undefined);
+    expect(ending!.signal.aborted).toBe(false);
+    // nor one that starts its answer and stops
+    deps.forward = async (req) =>
+      new Response(new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode("[")), req.signal.addEventListener("abort", () => c.error(req.signal.reason))) }));
+    await saysAgain(await allow(asks(id, { only_types: "1" }), [["vault_pick", "work"]]), "types_unknown");
+    deps.forward = forward;
+  }, 60_000);
+
+  test("a second press makes nothing: it is answered without asking for the vault again, and not at all once the app is unapproved", async () => {
+    const id = app();
+    const form = [...NEW("fresh"), pageId(await get(asks(id)).text())];
+    const first = await allow(asks(id), form);
+    create = () => Promise.reject(new Error("asked again"));
+    expect((await allow(asks(id), form)).headers.get("location")).toBe(first.headers.get("location"));
+    db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id);
+    expect((await allow(asks(id), form)).status).toBe(403);
+  });
+
+  test("less given on another page while the vault is being made: that later answer stands", async () => {
+    const id = app();
+    const made = create;
+    let less: Promise<Response> | undefined;
+    create = async (name) => {
+      const res = await made(name);
+      less = allow(asks(id, { types: "task" }), [["vault_pick", name], ["granted_type", "task"]]);
+      await Bun.sleep(100); // it could be answered meanwhile
+      return res;
+    };
+    const whole = await allow(asks(id), [...NEW("fresh"), pageId(await get(asks(id)).text())]);
+    expect((await redeem(id, await less!)).status).toBe(200);
+    expect((await redeem(id, whole)).status).toBe(400);
+    expect(findGrant(db, userId, id)).toBeNull();
+  });
+
+  test("a vault the app was given and never came back for isn't said to be left, once its code is cleaned up", async () => {
+    const id = app();
+    expect((await allow(asks(id, { types: "task" }), NEW("fresh"))).status).toBe(302);
+    db.prepare("UPDATE auth_codes SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
+    putStatus = 503;
+    const onIt: [string, string][] = [["vault_pick", "fresh"], ["granted_type", "task"]];
+    const html = await saysAgain(await allow(asks(id, { types: "task" }), onIt), "grant_failed");
+    expect(db.prepare("SELECT count(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
+    expect(html).not.toContain("was made for this app");
+  });
+
+  test("what counts as given: access that reaches that vault, another app's by its name, kept through a rename; and any vault from before this was kept", async () => {
+    const id = app();
+    const given = (name: string) => vaultsMadeFor(db, userId, id).find((v) => v.name === name)?.given;
+    const other = (await createUser(db, "other", "pw", { allowMulti: true })).id;
+    const give = (scope: string, clientId = id, user = userId) => recordVaultsGiven(db, { clientId, userId: user, scopes: [scope], at: new Date().toISOString() });
+    const make = (name: string) => (recordVaultOwner(db, name, userId), recordVaultMadeFor(db, name, id));
+    for (const [scope, reaches] of [
+      ["vault:one:read", true],
+      ["account:self:vaults:one:write", true],
+      ["account:self:vaults", true],
+      ["account:vaults", true],
+      ["account:self:vaults:*:read", true],
+      ["account:self:admin", true], // mints for any vault
+      ["account:self:vaults:one", true], // the older form, a vault's name and no level
+      ["account:self:read", false], // names and settings, nothing in a vault
+      ["account:self:vaults:create", false],
+      ["vault:read", false],
+      ["account:self:vaults:read", false],
+      ["vault:one-more:write", false],
+      ["account:self:vaults:other:write", false],
+      ["profile", false],
+    ] as [string, boolean][]) {
+      make("one"); // made again: starts over
+      expect(given("one")).toBe(false);
+      give(scope, app("Other")); // another app: only the vault by its name
+      expect(given("one"), `${scope}, another app`).toBe(reaches && scope.includes(":one"));
+      make("one");
+      give(scope);
+      expect(given("one"), scope).toBe(reaches);
+    }
+    // "every vault" is every vault of the person who said so
+    make("one");
+    give("account:self:vaults", id, other);
+    expect(given("one")).toBe(false);
+    give("vault:one:read", id, other);
+    expect(given("one")).toBe(true);
+    renameVaultOwner(db, "one", "two");
+    expect(given("two")).toBe(true);
+
+    make("older");
+    db.exec("ALTER TABLE vault_owners DROP COLUMN given_at");
+    ensureNarrowedApps(db);
+    expect(given("older")).toBe(true);
+    make("newer");
+    ensureNarrowedApps(db); // at the next start: nothing to add, nothing marked
+    expect(given("newer")).toBe(false);
   });
 
   test("pressed twice, one vault is made and both answers are for it", async () => {
     const id = app();
-    const both = await Promise.all([allow(asks(id, { types: "task" }), NEW("fresh")), allow(asks(id, { types: "task" }), NEW("fresh"))]);
+    const form = [...NEW("fresh"), pageId(await get(asks(id, { types: "task" })).text())];
+    const both = await Promise.all([allow(asks(id, { types: "task" }), form), allow(asks(id, { types: "task" }), form)]);
     expect(both.map((r) => r.status)).toEqual([302, 302]);
     expect(created).toEqual(["fresh"]);
-    const redeemed = await Promise.all(both.map((r) => redeem(id, r)));
-    expect(redeemed.some((r) => r.status === 200)).toBe(true);
-    for (const r of redeemed.filter((x) => x.status === 200)) expect(r.body.scope).toBe("vault:fresh:read vault:fresh:write");
+    // one answer, given twice: one code, one grant at the vault
+    expect(both[0]!.headers.get("location")).toBe(both[1]!.headers.get("location"));
+    expect(grants.size).toBe(1);
+    expect((await redeem(id, both[1]!)).body.scope).toBe("vault:fresh:read vault:fresh:write");
+  });
+
+  test("pressed again after the app used its answer, or after the owner took the access back or gave less: nothing is given", async () => {
+    const pressed = async (id: string, name: string, more: Record<string, string> = {}, ticked: [string, string][] = []) => {
+      const ask = asks(id, more);
+      const form = [...NEW(name), ...ticked, pageId(await get(ask).text())];
+      return { again: () => allow(ask, form), first: await allow(ask, form) };
+    };
+    const count = () => (db.prepare("SELECT count(*) AS n FROM auth_codes WHERE used_at IS NULL").get() as { n: number }).n;
+    for (const more of [{}, { types: "task" }] as Record<string, string>[]) {
+      const id = app();
+      const p = await pressed(id, `used-${more.types ?? "all"}`, more);
+      const got = await redeem(id, p.first);
+      expect(got.status).toBe(200);
+      await saysAgain(await p.again(), "page_used");
+      await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+      await saysAgain(await p.again(), "page_used");
+    }
+    // consent taken back while the code is still out
+    const id = app();
+    const back = await pressed(id, "back");
+    expect(revokeGrant(db, userId, id)).toBe(true);
+    await saysAgain(await back.again(), "page_used");
+    // nor does saying yes again, on a later page, bring the first page back
+    expect((await allow(asks(id), [["vault_pick", "back"]])).status).toBe(302);
+    await saysAgain(await back.again(), "page_used");
+    // less given on a later page, with no types; of another vault, it leaves the page as it was
+    const both = await pressed(id, "both");
+    expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "work"], ["extra_scope", "account:self:read"]])).status).toBe(302);
+    expect((await both.again()).status).toBe(302);
+    expect((await allow(asks(id, { scope: "vault:read" }), [["vault_pick", "both"]])).status).toBe(302);
+    await saysAgain(await both.again(), "page_used");
+    // fewer types given on a later page: the first code is dead too
+    const less = await pressed(id, "less", { types: "task diary" }, [["granted_type", "diary"]]);
+    expect((await allow(asks(id, { types: "task" }), [["vault_pick", "less"], ["granted_type", "task"]])).status).toBe(302);
+    const out = count();
+    await saysAgain(await less.again(), "page_used");
+    expect(count()).toBe(out);
+    expect((await redeem(id, less.first)).status).toBe(400);
+  });
+
+  test("a page id the hub didn't give this session for this ask is no page, on the first press too", async () => {
+    const id = app();
+    const ask = asks(id, { types: "task" });
+    const theirs = pageId(await get(asks(app("Other"), { types: "task" })).text());
+    const own = cookie;
+    cookie = `${CSRF_COOKIE_NAME}=t; ${buildSessionCookie(createSession(db, { userId }).id, 86400)}`;
+    const elsewhere = pageId(await get(ask).text());
+    cookie = own;
+    for (const [i, page] of ([["page_id", "x"], ["page_id", "x.y"], theirs, elsewhere] as [string, string][]).entries()) {
+      const form = [...NEW(`made-up-${i}`), page];
+      expect((await allow(ask, form)).status).toBe(302);
+      await saysAgain(await allow(ask, form), "vault_taken");
+    }
   });
 
   test("made, but the vault didn't take the grant: Allow again uses the vault just made", async () => {
     const id = app();
     putStatus = 503;
-    const res = await allow(asks(id, { types: "task" }), NEW("fresh"));
-    await saysAgain(res, "grant_failed");
+    const form = [...NEW("fresh"), pageId(await get(asks(id, { types: "task" })).text())];
+    const res = await allow(asks(id, { types: "task" }), form);
+    const html = await saysAgain(res, "grant_failed");
     nothingKept(id);
+    // the page says the vault is there now, and starts on it, so nobody finds an empty vault they can't place
+    const says = "The vault <code>fresh</code> was made for this app";
+    expect(html).toContain(says);
+    expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")]).toEqual([true, false]);
+    // and again when the next try, on that vault, fails too; not of a vault that was there before
+    const onIt: [string, string][] = [["vault_pick", "fresh"], ["granted_type", "task"]];
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), onIt), "grant_failed")).toContain(says);
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"]]), "types_none")).toContain(says);
+    vaults = ["default", "work"]; // removed outside the hub: not said to be there to pick
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), [["vault_pick", "fresh"]]), "types_none")).not.toContain("was made for this app");
+    vaults.push("fresh");
+    expect(await saysAgain(await allow(asks(id, { types: "task" }), WORK), "grant_failed")).not.toContain("was made for this app");
     putStatus = 201;
-    expect((await redeem(id, await allow(asks(id, { types: "task" }), NEW("fresh")))).status).toBe(200);
+    expect((await redeem(id, await allow(asks(id, { types: "task" }), onIt))).status).toBe(200);
+    // the page that failed can't go on with it now: the vault was given on another
+    await saysAgain(await allow(asks(id, { types: "task" }), form), "page_used");
     expect(created).toEqual(["fresh"]);
     // another app can't take it by naming it
     await saysAgain(await allow(asks(app("Other"), { types: "task" }), NEW("fresh")), "vault_taken");
+  });
+});
+
+describe("Allow, while something else happens", () => {
+  const TYPED = { types: "task diary" };
+  /** One page, drawn by the hub, and the ways to answer it. */
+  const page = async (id: string, more: Record<string, string>, form: [string, string][]) => {
+    const ask = asks(id, more);
+    const all = [...form, pageId(await get(ask).text())];
+    return { allow: () => allow(ask, all), deny: () => allow(ask, all, "no") };
+  };
+  /** The vault stops at the next `method` until `go`, and then does it. */
+  const hold = (method: string, vault = "") => {
+    const forward = deps.forward!;
+    let go = () => {};
+    let at = () => {};
+    const reached = new Promise<void>((r) => (at = r));
+    const held = new Promise<void>((r) => (go = r));
+    deps.forward = async (req) => {
+      if (req.method !== method || !req.url.includes(`/vault/${vault}`)) return forward(req);
+      at();
+      await held;
+      return forward(req);
+    };
+    return { reached, go: () => (deps.forward = forward, go()) };
+  };
+  const denied = (res: Response) => expect(back(res).searchParams.get("error")).toBe("access_denied");
+  const later = (ms = 0) => Bun.sleep(ms);
+
+  test("Deny on the same page stops an Allow that is still at the vault, or waiting its turn, and the page is spent", async () => {
+    const id = app();
+    const p = await page(id, TYPED, WORK);
+    const q = await page(id, {}, [["vault_pick", "work"]]);
+    const vault = hold("PUT");
+    const first = p.allow();
+    await vault.reached;
+    const waiting = q.allow();
+    await later(10); // in the queue
+    denied(await p.deny()); // at once: it doesn't wait for the vault
+    denied(await q.deny());
+    vault.go();
+    await saysAgain(await first, "page_used");
+    await saysAgain(await waiting, "page_used");
+    nothingKept(id);
+    await until(() => grants.size === 0);
+    await saysAgain(await p.allow(), "page_used");
+    nothingKept(id);
+  });
+
+  test("an Allow is answered without waiting for what the app had before to end at the vault, which goes on", async () => {
+    const id = app();
+    await redeem(id, await allow(asks(id, TYPED), [["vault_pick", "work"], ["granted_type", "diary"]]));
+    const vault = hold("DELETE");
+    const res = await allow(asks(id, TYPED), WORK);
+    expect(res.status).toBe(302);
+    expect(grants.size).toBe(2);
+    vault.go();
+    await until(() => grants.size === 1);
+    expect((await redeem(id, res)).status).toBe(200);
+  });
+
+  test("nor for what other apps left behind, and a read is cut off as soon as nobody waits for it", async () => {
+    const id = app();
+    await allow(asks(app("Other"), TYPED), WORK);
+    db.prepare("UPDATE auth_codes SET expires_at = '2020-01-01T00:00:00.000Z'").run();
+    const vault = hold("DELETE");
+    expect((await allow(asks(id, TYPED), WORK)).status).toBe(302);
+    expect(grants.size).toBe(2);
+    vault.go();
+    await until(() => grants.size === 1);
+
+    deps.vaultAnswersMs = 100;
+    let read: Request | undefined;
+    deps.forward = (req) => ((read = req), new Promise(() => {}));
+    await saysAgain(await allow(asks(id, { only_types: "1" }), [["vault_pick", "work"]]), "types_unknown");
+    await later(50);
+    expect(read!.signal.aborted).toBe(true);
+  });
+
+  test("a vault made in time and left behind isn't picked for the person when they ask for a new one of that name", async () => {
+    const id = app();
+    putStatus = 503;
+    await saysAgain(await (await page(id, TYPED, NEW("fresh"))).allow(), "grant_failed");
+    const html = await saysAgain(await (await page(id, TYPED, NEW("fresh"))).allow(), "vault_taken");
+    expect([box(html, "vault_pick", "fresh"), box(html, "vault_pick", ":new:")]).toEqual([false, true]);
+  });
+
+  test("a new vault isn't made for an Allow that was stopped while it waited, for its turn or for the name", async () => {
+    const id = app();
+    await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+    const vault = hold("PUT");
+    const first = allow(asks(id, TYPED), [["vault_pick", "default"], ["granted_type", "task"]]);
+    await vault.reached;
+    const next = allow(asks(id), NEW("fresh"));
+    await later(10); // in the queue
+    revokeGrant(db, userId, id);
+    vault.go();
+    await saysAgain(await first, "grant_failed");
+    await saysAgain(await next, "grant_failed");
+
+    // another app is making a vault of that name, and that fails
+    let fail = () => {};
+    const made = create;
+    let making = false;
+    create = () => new Promise((_, no) => ((making = true), (fail = () => no(new Error("no")))));
+    const other = allow(asks(app("Other")), NEW("fresh"));
+    await until(() => making);
+    create = made;
+    const p = await page(app(), {}, NEW("fresh"));
+    const waiting = p.allow();
+    await later(50);
+    const unapproved = app("Third");
+    const third = allow(asks(unapproved), NEW("fresh"));
+    await later(50);
+    denied(await p.deny());
+    db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(unapproved);
+    fail();
+    expect((await third).status).toBe(403);
+    await saysAgain(await other, "vault_failed");
+    await saysAgain(await waiting, "page_used");
+    expect(created).toEqual([]);
+  });
+
+  test("Deny while the new vault is being made: nothing is granted, and the page names the vault", async () => {
+    const id = app();
+    const p = await page(id, TYPED, NEW("fresh"));
+    const made = create;
+    create = async (name) => (denied(await p.deny()), made(name));
+    expect(await saysAgain(await p.allow(), "page_used")).toContain("The vault <code>fresh</code> was made for this app");
+    nothingKept(id);
+    expect(grants.size).toBe(0);
+  });
+
+  test("Deny answers its own page: an Allow of another page goes on, and one already answered isn't taken back", async () => {
+    const id = app();
+    const p = await page(id, TYPED, WORK);
+    const vault = hold("PUT");
+    const first = p.allow();
+    await vault.reached;
+    denied(await (await page(id, TYPED, WORK)).deny());
+    denied(await allow(asks(id, TYPED), [...WORK, ["page_id", "x"]], "no"));
+    vault.go();
+    const res = await first;
+    expect(res.status).toBe(302);
+    denied(await p.deny());
+    expect((await redeem(id, res)).status).toBe(200);
+  });
+
+  test("access the owner takes back while the vault is asked, or while an Allow waits its turn, isn't given again by it", async () => {
+    // a remembered consent, and a sign-in, each ended while the grant is on its way
+    const ends: ((id: string, refresh: string) => unknown)[] = [
+      (id) => revokeGrant(db, userId, id),
+      (id, refresh) => handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: refresh, client_id: id }) }), deps),
+      (_id, refresh) => db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ?").run(new Date().toISOString(), findRefreshToken(db, refresh)!.jti),
+    ];
+    for (const end of ends) {
+      const id = app();
+      const had = await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+      const vault = hold("PUT");
+      const typed = allow(asks(id, TYPED), [["vault_pick", "default"], ["granted_type", "task"]]);
+      await vault.reached;
+      const whole = allow(asks(id), [["vault_pick", "work"]]);
+      await later(10); // in the queue
+      await end(id, had.body.refresh_token);
+      vault.go();
+      await saysAgain(await typed, "grant_failed");
+      await saysAgain(await whole, "grant_failed");
+      await until(() => grants.size === 0);
+      expect(db.prepare("SELECT count(*) AS n FROM auth_codes WHERE used_at IS NULL").get()).toEqual({ n: 0 });
+      // asked anew, it can be given
+      expect((await allow(asks(id), [["vault_pick", "work"]])).status).toBe(302);
+      db.exec("DELETE FROM auth_codes");
+    }
+  });
+
+  test("a sign-in that starts and is ended while an Allow is at the vault stops it too", async () => {
+    const id = app();
+    const code = await allow(asks(id, TYPED), WORK);
+    const vault = hold("PUT");
+    const wider = allow(asks(id, TYPED), [...WORK, ["granted_type", "diary"]]);
+    await vault.reached;
+    const got = await redeem(id, code);
+    await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+    vault.go();
+    await saysAgain(await wider, "grant_failed");
+    await until(() => grants.size === 0);
+  });
+
+  test("holding one registration of an app to types doesn't stop an Allow of another that is waiting", async () => {
+    const [a, b] = [app("Claude"), app("Claude")];
+    await redeem(b, await allow(asks(b), [["vault_pick", "work"]]));
+    const vault = hold("PUT", "default");
+    const waiting = allow(asks(b, TYPED), [["vault_pick", "default"], ["granted_type", "task"]]);
+    await vault.reached;
+    expect((await allow(asks(a, TYPED), WORK)).status).toBe(302); // ends b's remembered consent on that vault too
+    expect(findGrant(db, userId, b)).toBeNull();
+    vault.go();
+    expect((await waiting).status).toBe(302);
+  });
+
+  test("access taken back while a new vault is being made isn't given again", async () => {
+    const id = app();
+    await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+    const made = create;
+    create = async (name) => (revokeGrant(db, userId, id), made(name));
+    await saysAgain(await allow(asks(id), NEW("fresh")), "grant_failed");
+    expect(findGrant(db, userId, id)).toBeNull();
+  });
+
+  test("the app's own refresh, and what an Allow before it ended, stop nothing", async () => {
+    const id = app();
+    const had = await redeem(id, await allow(asks(id), [["vault_pick", "work"]]));
+    const vault = hold("PUT");
+    const typed = allow(asks(id, TYPED), WORK); // ends the whole-vault consent and sign-in
+    await vault.reached;
+    const next = allow(asks(id), [["vault_pick", "default"]]);
+    await later(10); // in the queue
+    expect((await token({ grant_type: "refresh_token", refresh_token: had.body.refresh_token, client_id: id })).status).toBe(200);
+    vault.go();
+    expect([(await typed).status, (await next).status]).toEqual([302, 302]);
+  });
+
+  test("an Allow on a vault that is there, pressed twice: one code and one grant, and the app can use it", async () => {
+    for (const [more, form] of [[{}, [["vault_pick", "work"]]], [TYPED, WORK]] as [Record<string, string>, [string, string][]][]) {
+      const id = app();
+      const p = await page(id, more, form);
+      const [a, b] = await Promise.all([p.allow(), p.allow()]);
+      expect(a.status).toBe(302);
+      expect(b.headers.get("location")).toBe(a.headers.get("location"));
+      expect(grants.size).toBe(form.length - 1);
+      expect((await redeem(id, a)).status).toBe(200);
+      await saysAgain(await p.allow(), "page_used");
+      expect(grants.size).toBe(form.length - 1);
+    }
+  });
+
+  test("a page answered before less was given on another can't bring the wider access back, whether it went through or failed", async () => {
+    for (const fails of [false, true]) {
+      const id = app();
+      const wide = await page(id, TYPED, [...WORK, ["granted_type", "diary"]]);
+      putStatus = fails ? 503 : 201;
+      expect((await wide.allow()).status).toBe(fails ? 400 : 302);
+      putStatus = 201;
+      expect((await allow(asks(id, TYPED), WORK)).status).toBe(302);
+      await saysAgain(await wide.allow(), "page_used");
+      await until(() => grants.size === 1); // the wider one ends just after
+      expect([...grants.values()].map((g) => Object.keys(g.types))).toEqual([["task"]]);
+      grants.clear();
+    }
+    // one that failed, with nothing given since, may be sent again: nothing was made or given
+    const id = app();
+    const p = await page(id, TYPED, WORK);
+    putStatus = 503;
+    await saysAgain(await p.allow(), "grant_failed");
+    putStatus = 201;
+    expect((await p.allow()).status).toBe(302);
+  });
+
+  test("a vault, or the making of one, that never answers and can't be stopped: the Allow is given up all the same", async () => {
+    const forward = deps.forward!;
+    deps.vaultAnswersMs = 500;
+    deps.vaultMadeMs = 500;
+    const id = app();
+    let answers = async () => {};
+    // never, and deaf to being given up
+    deps.forward = (req) => (req.method === "PUT" ? new Promise((r) => (answers = async () => {
+      const res = await forward(req);
+      expect(grants.size).toBe(1);
+      r(res);
+    })) : forward(req));
+    await saysAgain(await allow(asks(id, TYPED), WORK), "grant_failed");
+    // it took the grant after all: ended again, for nobody holds it
+    await answers();
+    await until(() => grants.size === 0);
+    // it took the grant and never finished saying so
+    deps.forward = async (req) => {
+      const res = await forward(req);
+      return req.method === "PUT" ? new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")) }), { status: 201 }) : res;
+    };
+    await saysAgain(await allow(asks(id, TYPED), WORK), "grant_failed");
+    await until(() => grants.size === 0);
+    deps.forward = forward;
+
+    const made = create;
+    let finish = () => {};
+    create = (name) => new Promise((r) => (finish = () => r(made(name))));
+    const late = await page(id, {}, NEW("fresh"));
+    await saysAgain(await late.allow(), "vault_failed");
+    // one waiting for that name isn't made once its own Allow was given up
+    let asked = 0;
+    const slow = create;
+    create = (name) => (asked++, slow(name));
+    await saysAgain(await allow(asks(id), NEW("fresh")), "vault_failed");
+    finish();
+    await until(() => vaultsMadeFor(db, userId, id).length === 1);
+    await later(50);
+    expect(asked).toBe(0);
+    nothingKept(id);
+    create = made;
+    // on another page, too: that name is in use, by the vault made for it
+    expect(await saysAgain(await allow(asks(id), NEW("fresh")), "vault_taken")).toContain("The vault <code>fresh</code> was made for this app");
+    // made after all: its page names it now, and the app's next one starts on it
+    expect(await saysAgain(await late.allow(), "grant_failed")).toContain("The vault <code>fresh</code> was made for this app");
+    expect(created).toEqual(["fresh"]);
+    expect(vaultsMadeFor(db, userId, id)).toEqual([{ name: "fresh", given: false }]);
+    expect((await allow(asks(id), [["vault_pick", "work"]])).status).toBe(302);
+  }, 20_000);
+
+  test("a grant's end is given up too, much later than the Allow that asked for it", async () => {
+    deps.vaultAnswersMs = 250;
+    const id = app();
+    const got = await redeem(id, await allow(asks(id, TYPED), WORK));
+    let ending: Request | undefined;
+    deps.forward = (req) => ((ending = req), new Promise(() => {}));
+    await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+    expect(ending!.signal.aborted).toBe(false);
+    await later(2200);
+    expect(ending!.signal.aborted).toBe(true);
+  });
+
+  test("a vault made while its app was unapproved: pressed again once approved, the page says the same thing twice over", async () => {
+    const id = app();
+    const p = await page(id, {}, NEW("fresh"));
+    const made = create;
+    create = async (name) => (db.prepare("UPDATE clients SET status = 'pending' WHERE client_id = ?").run(id), made(name));
+    expect((await p.allow()).status).toBe(403);
+    db.prepare("UPDATE clients SET status = 'approved' WHERE client_id = ?").run(id);
+    expect(await saysAgain(await p.allow(), "grant_failed")).toContain("The vault <code>fresh</code> was made for this app");
   });
 });
 

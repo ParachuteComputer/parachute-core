@@ -47,6 +47,10 @@ export interface VaultGrantsDeps {
   knownIssuers?: readonly string[];
   /** Send a request to the vault through the hub's own vault proxy (its path is already the vault's). */
   forward?: (req: Request) => Promise<Response | undefined>;
+  /** Wait this long for the vault's whole answer (a PUT or DELETE itself goes on for `CALL_WAITS` times that); absent: until it comes. */
+  vaultAnswersMs?: number;
+  /** A call nobody waited for any more was answered after all, with this status. */
+  late?: (status: number) => void;
   now?: () => Date;
 }
 
@@ -249,6 +253,19 @@ async function vaultAdminBearer(deps: VaultGrantsDeps, sub: string, vault: strin
 export const callVaultGrants = (deps: VaultGrantsDeps, sub: string, vault: string, method: "PUT" | "DELETE", id: string, body?: unknown) =>
   callVault(deps, sub, vault, method, `grants/${encodeURIComponent(id)}`, body);
 
+/** What `work` comes to, or null when that takes longer than `ms`: then it goes on by itself, whatever it does. */
+export async function within<T>(ms: number, work: Promise<T>): Promise<{ done: T } | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work.then((done) => ({ done })), new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Two minutes, for an Allow's 15 seconds. A change isn't cut off sooner: a slow vault may still make it, and then we hear of it. */
+const CALL_WAITS = 8;
+
 /** The same for any of the vault's `/api/<path>`, as its admin. */
 export async function callVault(deps: VaultGrantsDeps, sub: string, vault: string, method: "GET" | "PUT" | "DELETE", path: string, body?: unknown): Promise<Response | null> {
   if (!deps.forward) return null;
@@ -257,9 +274,22 @@ export async function callVault(deps: VaultGrantsDeps, sub: string, vault: strin
     method,
     headers: { authorization: `Bearer ${await vaultAdminBearer(deps, sub, vault)}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(deps.vaultAnswersMs ? { signal: AbortSignal.timeout(deps.vaultAnswersMs * (method === "GET" ? 1 : CALL_WAITS)) } : {}),
   });
   try {
-    return (await deps.forward(req)) ?? null;
+    if (!deps.vaultAnswersMs) return (await deps.forward(req)) ?? null;
+    let status = 0;
+    const whole = deps.forward(req).then(async (res) => {
+      if (!res) return null;
+      status = res.status;
+      const read = await res.arrayBuffer(); // it has answered once all of it is here
+      return new Response(read.byteLength > 0 ? read : null, { status, headers: res.headers });
+    });
+    const got = await within(deps.vaultAnswersMs, whole);
+    if (got) return got.done;
+    const late = () => status !== 0 && deps.late?.(status);
+    void whole.then(late, late);
+    return null;
   } catch {
     return null;
   }

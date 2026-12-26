@@ -99,6 +99,8 @@ export interface ConsentViewProps {
   clientId: string;
   scopes: string[];
   csrfToken: string;
+  /** This drawing of the page, made by the hub: a second press sends the same one, a page drawn anew has another. */
+  pageId?: string;
   /**
    * Set when the request includes one or more unnamed `vault:<verb>` scopes.
    * The consent screen renders a vault selector; on submit, the picked vault
@@ -222,6 +224,8 @@ export interface ConsentViewProps {
   onlyTypes?: { on: boolean };
   /** Allow couldn't go through and granted nothing: why, above the form. */
   cardError?: CardError;
+  /** The vault picked, when it was made for this app and the app never got it: said beside the error, so an empty vault isn't a surprise. */
+  madeVault?: string;
   /** The boxes the person had left ticked (`scopes` null: the page drew none). */
   ticked?: { scopes: readonly string[] | null; extras: readonly string[]; types: readonly string[] };
 }
@@ -239,6 +243,7 @@ export const CARD_ERRORS = {
   types_refused: "The vault can't hold an app to one of these types, so nothing was granted.",
   vault_name: "A vault's name is 2 to 32 lowercase letters, digits, - or _, and a few names are taken by Parachute itself. Nothing was granted.",
   vault_taken: "That vault name is in use, so nothing was granted. Choose another name, or pick that vault if it is listed.",
+  page_used: "This page was answered already, so nothing more was granted. To give this app access again, pick its vault below or name another, then Approve.",
   vault_failed: "The vault couldn't be made, so nothing was granted. Try again.",
   grant_failed: "The vault didn't take this, so nothing was granted. Try again in a few minutes.",
 } as const;
@@ -462,6 +467,7 @@ export function renderConsent(props: ConsentViewProps): string {
     scopes,
     vaultPicker,
     csrfToken,
+    pageId,
     displayVault,
     staleAssignedVault,
     blockApproveForStaleAssignment,
@@ -475,6 +481,7 @@ export function renderConsent(props: ConsentViewProps): string {
     types,
     onlyTypes,
     cardError,
+    madeVault,
     ticked,
   } = props;
   // Substitute unnamed `vault:<verb>` rows with the resolved named form so
@@ -667,7 +674,7 @@ export function renderConsent(props: ConsentViewProps): string {
         ${drawnUnticked ? `<input type="hidden" name="drawn_unticked" value="1" />` : ""}
         ${nothingTicked ? `<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted. Tick what this app may do, then Approve, or Deny.</p>` : ""}
         ${types?.pickIn && !cardError ? `<p class="pick-types-note" role="status">Tick what this app may reach in <code>${escapeHtml(types.pickIn.vault)}</code>, then Approve.</p>` : ""}
-        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}</p>` : ""}
+        ${cardError ? `<p class="error-banner" role="alert">${CARD_ERRORS[cardError]}${madeVault ? ` The vault <code>${escapeHtml(madeVault)}</code> was made for this app and is picked below: Approve here to try again with it.` : ""}</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
           <ul class="scope-list">${scopeRows}</ul>
@@ -675,6 +682,7 @@ export function renderConsent(props: ConsentViewProps): string {
         </section>
         <input type="hidden" name="__action" value="consent" />
         ${renderCsrfHiddenInput(csrfToken)}
+        ${pageId ? `<input type="hidden" name="page_id" value="${escapeHtml(pageId)}" autocomplete="off" />` : ""}
         ${renderHiddenInputs(params)}
         ${types?.pickIn ? `<input type="hidden" name="types_of" value="${escapeHtml(types.pickIn.vault)}" />
         <input type="hidden" name="types_unnamable" value="${types.pickIn.unnamable}" />` : ""}
@@ -1222,6 +1230,8 @@ export function renderNotFoundPage(pathname: string): string {
 }
 
 export interface UnknownClientViewProps {
+  /** The vault an Allow had just made for this app when its registration went: said, so nobody finds it unexplained. */
+  madeVault?: string;
   /** The unknown client_id the request carried. Surfaced verbatim for debugging. */
   clientId: string;
   /**
@@ -1327,7 +1337,8 @@ export function renderUnknownClient(props: UnknownClientViewProps): string {
           This <code>client_id</code> is not registered with this hub:
           <code>${safeClientId}</code>.
         </p>
-      </div>
+      </div>${props.madeVault ? `
+      <p>The vault <code>${escapeHtml(props.madeVault)}</code> was made for this app, and nothing was granted.</p>` : ""}
       ${resetSection}
     </div>`;
   return baseDocument("Unknown application", body);

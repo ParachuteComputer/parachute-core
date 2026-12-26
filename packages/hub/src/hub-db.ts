@@ -1211,6 +1211,8 @@ export function ensureVaultOwners(db: Database): void {
  *   auth_codes.permissions        the `permissions` claim the code's tokens will carry, as text
  *   auth_codes.grant_types        JSON array of the types, for the app's key
  *   vault_owners.made_for_client  the client_id whose Allow made this vault
+ *   vault_owners.given_at         when that app was first given access to it; a vault from before this column counts as
+ *                                 given, so it is never taken for one an Allow left behind
  *
  * Idempotent at every open: checked with a read, then the write lock (IMMEDIATE), as `ensureKeys` does.
  */
@@ -1221,10 +1223,14 @@ export function ensureNarrowedApps(db: Database): void {
         ["auth_codes", "permissions"],
         ["auth_codes", "grant_types"],
         ["vault_owners", "made_for_client"],
+        ["vault_owners", "given_at"],
       ] as const
     ).filter(([table, col]) => !(db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col));
   if (missing().length === 0) return;
   db.transaction(() => {
-    for (const [table, col] of missing()) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
+    for (const [table, col] of missing()) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
+      if (col === "given_at") db.exec("UPDATE vault_owners SET given_at = created_at");
+    }
   }).immediate();
 }

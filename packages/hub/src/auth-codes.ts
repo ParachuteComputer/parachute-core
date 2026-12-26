@@ -18,6 +18,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { currentGrantGeneration } from "./grant-generation.ts";
+import { isCoveredByGrant } from "./grants.ts";
+import { recordVaultsGiven } from "./vault-owners.ts";
 
 export const AUTH_CODE_TTL_SECONDS = 60;
 
@@ -127,6 +129,16 @@ export interface IssueAuthCodeOpts {
   now?: () => Date;
 }
 
+/** Whether a code just given can still be redeemed and the consent behind it stands. An app held to types has no consent; ending its grant drops the code. */
+export function codeStillOut(db: Database, code: string, now: Date): boolean {
+  const row = db
+    .query<Pick<Row, "user_id" | "client_id" | "scopes" | "permissions">, [string, string]>(
+      "SELECT user_id, client_id, scopes, permissions FROM auth_codes WHERE code = ? AND used_at IS NULL AND expires_at > ?",
+    )
+    .get(code, now.toISOString());
+  return row !== null && (row.permissions !== null || isCoveredByGrant(db, row.user_id, row.client_id, row.scopes.split(" ")));
+}
+
 export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
   const code = randomBytes(32).toString("base64url");
   const now = opts.now?.() ?? new Date();
@@ -156,6 +168,7 @@ export function issueAuthCode(db: Database, opts: IssueAuthCodeOpts): AuthCode {
     permissions,
     grantTypes ? JSON.stringify(grantTypes) : null,
   );
+  recordVaultsGiven(db, { clientId: opts.clientId, userId: opts.userId, scopes: opts.scopes, at: createdAt });
   return {
     code,
     clientId: opts.clientId,

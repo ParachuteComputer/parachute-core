@@ -38,8 +38,24 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   whole vault. `POST /oauth/revoke` ends the grant at the vault too.
 - The consent page's vault picker offers the hub's owner a new vault for the app. It is made before anything is
   granted; a name in use, a bad name or a failure brings the page back with the reason and grants nothing.
-- Three nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
-  `vault_owners.made_for_client`. Older releases ignore them.
+  If the vault was made and then didn't take the app's types, the page names that vault and starts on it.
+  A failed ask for a new vault never comes back with a vault the app already has picked, and an app deleted while its
+  vault was being made gets a page that names the vault.
+  A new vault's name is taken once it is made, for the same app too; only a second press of the same page, with the
+  same choices, gets the first press's answer again: its code while that can still be used, or the page that names the
+  vault made. It never makes or gives anything more, and is
+  spent once the app is given that vault on another page. One app's Allows by one person are handled one at a time.
+  The consent page is no longer kept in the browser's cache.
+- A consent page is good for one answer, on a vault that is there too: Allow pressed twice with the same choices gives
+  one code and one grant, where the second used to end the first's. Deny is heard at once: an Allow of the same page
+  that is still waiting gives nothing, and the page is spent. An Allow under way when the app's consent or a sign-in of
+  it is taken back gives nothing either.
+- An Allow gives up on a vault that hasn't answered in full in 15 seconds, as if it couldn't be reached, and on making a
+  vault after 90. The call that files a grant goes on for up to two minutes, and a grant the vault took late is ended.
+  A vault made late is named on the page that asked for it, or the next that asks for one of that name.
+  `POST /oauth/revoke` waits 15 seconds at most for the vault to end a grant; an Allow doesn't wait for that.
+- Four nullable columns, added at start: `auth_codes.permissions`, `auth_codes.grant_types`,
+  `vault_owners.made_for_client`, `vault_owners.given_at`. Older releases ignore them.
 
 ### Added ("Only some types" on the consent page, for an app that names none; hub.db stays at 24)
 - When `GET /oauth/authorize` carries no `types` and asks for `vault:read` / `vault:write`, the page has a checkbox,

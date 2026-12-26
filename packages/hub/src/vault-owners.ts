@@ -5,12 +5,15 @@
  * says they own and nobody else is a member of; a vault with no row (made before this table, or by the CLI with no
  * person behind it) is never erased on its own: an admin names it with `--also-vault`.
  *
- * `made_for_client` names the app whose Allow made it, when one did (BYOP slice 1).
+ * `made_for_client` names the app whose Allow made it, when one did (BYOP slice 1), and `given_at`
+ * when an app, that one or another, was first given access to it.
  *
  * Keyed by vault name, like `vault_caps`, with no FK (vaults live in services.json). The table is created at start-up
  * (`ensureVaultOwners` in hub-db.ts), so hub.db stays at schema 24 and an older hub simply ignores it.
  */
 import type { Database } from "bun:sqlite";
+import { ACCOUNT_VAULTS_UNNARROWED, accountVaultsGrant, composedAccountGrant } from "@openparachute/door-contract";
+import { ACCOUNT_SELF_ADMIN_SCOPE, vaultScopeName } from "./scope-explanations.ts";
 
 /** Record the owner of a vault just made. A row already there (a re-made name) is replaced. */
 export function recordVaultOwner(
@@ -21,7 +24,8 @@ export function recordVaultOwner(
 ): void {
   db.prepare(
     `INSERT INTO vault_owners (vault_name, owner_user_id, created_at) VALUES (?, ?, ?)
-     ON CONFLICT (vault_name) DO UPDATE SET owner_user_id = excluded.owner_user_id, created_at = excluded.created_at, made_for_client = NULL`,
+     ON CONFLICT (vault_name) DO UPDATE SET owner_user_id = excluded.owner_user_id, created_at = excluded.created_at, made_for_client = NULL,
+       given_at = NULL`,
   ).run(vaultName, ownerUserId, now.toISOString());
 }
 
@@ -30,13 +34,43 @@ export function recordVaultMadeFor(db: Database, vaultName: string, clientId: st
   db.prepare("UPDATE vault_owners SET made_for_client = ? WHERE vault_name = ?").run(clientId, vaultName);
 }
 
-/** The vaults this person made for this app at Allow, newest first, each with when. */
-export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: string): { name: string; at: string }[] {
+/** The vaults this person made for this app at Allow, newest first; `given`: an app was given access to it since, whether or not it ever used it. */
+export function vaultsMadeFor(db: Database, ownerUserId: string, clientId: string): { name: string; given: boolean }[] {
   return db
-    .query<{ name: string; at: string }, [string, string]>(
-      "SELECT vault_name AS name, created_at AS at FROM vault_owners WHERE owner_user_id = ? AND made_for_client = ? ORDER BY created_at DESC, vault_name",
+    .query<{ name: string; given_at: string | null }, [string, string]>(
+      "SELECT vault_name AS name, given_at FROM vault_owners WHERE owner_user_id = ? AND made_for_client = ? ORDER BY created_at DESC, vault_name",
     )
-    .all(ownerUserId, clientId);
+    .all(ownerUserId, clientId)
+    .map((v) => ({ name: v.name, given: v.given_at !== null }));
+}
+
+/** The vaults these scopes reach by name, and whether they reach every vault of the person who gave them. */
+export function vaultsReached(scopes: readonly string[]): { all: boolean; named: Set<string> } {
+  const door = composedAccountGrant(scopes, "self");
+  const older = accountVaultsGrant(scopes, "self");
+  const named = new Set([...door.vaults.keys(), ...(older && "vaults" in older ? older.vaults : [])]);
+  for (const s of scopes) {
+    const name = vaultScopeName(s);
+    if (name) named.add(name);
+  }
+  // account admin mints a token for any vault
+  const all = door.wildcard !== null || (older !== null && "blanket" in older) || scopes.includes(ACCOUNT_VAULTS_UNNARROWED) || scopes.includes(ACCOUNT_SELF_ADMIN_SCOPE);
+  return { all, named };
+}
+
+/**
+ * Note that an app was given these scopes, on the vaults they reach (issueAuthCode, which every giving passes). An app
+ * that reaches every vault of the person, as their own Parachute does, counts only for a vault made for it. Kept on the vault's own row: codes and tokens are cleaned up, and keep an old name when the vault is
+ * renamed. It only says whether the page may call the vault left behind; no access is decided by it.
+ */
+export function recordVaultsGiven(db: Database, to: { clientId: string; userId: string; scopes: readonly string[]; at: string }): void {
+  const { all, named } = vaultsReached(to.scopes);
+  const rows = db
+    .query<{ name: string; owner: string; app: string | null }, []>("SELECT vault_name AS name, owner_user_id AS owner, made_for_client AS app FROM vault_owners WHERE given_at IS NULL")
+    .all();
+  for (const v of rows) {
+    if (named.has(v.name) || (all && v.owner === to.userId && v.app === to.clientId)) db.prepare("UPDATE vault_owners SET given_at = ? WHERE vault_name = ?").run(to.at, v.name);
+  }
 }
 
 /** The owner's user id, or null for an unowned vault. */
