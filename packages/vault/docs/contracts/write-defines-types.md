@@ -43,7 +43,7 @@ types that single connection created):
    another type names as its parent. On a type write may not bind, letting another
    declaration decide a field it inherits with `required`, `strict`, `unique`, a `default` or `indexed`, without that rule (or, when strict, allowing other values),
    is admin's too, for the type and every type under it: a field declared again on the type, or a parent placed before the
-   one with the rule. Taking a parent off a type, and with it all it passed down, is admin's too, on any type, the caller's
+   one with the rule, or a type renamed onto the name of such a parent. (A record's own declaration, call 4, leaves such a field out.) Taking a parent off a type, and with it all it passed down, is admin's too, on any type, the caller's
    own included (Aaron, 2026-12-25): `parent_names` replaces the list, so write sends the parents the type has and any new
    ones. Still write's: a field on a
    type that shares records with the one with the rule but neither is under the other (tag-data-model.md, "Walk semantics"). In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `unique`, `default`, `indexed`, or `cardinality` on an
@@ -58,7 +58,9 @@ types that single connection created):
    resolves cleanly to an existing record matching `target_types` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
 5. **Rename, merge, and migrate**: `manage-types {action: "rename" | "merge" | "migrate"}` (and `POST /api/types/:name/rename`,
    `POST /api/types/merge`, `POST /api/types/:name/migrate`) are allowed for lossless/reversible transforms (dry-run and
-   `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from
+   `apply: true`), except on a merge that takes away a type another type names as its parent (unless that one goes in the
+   same merge; decided by Uni for Aaron, 2026-12-25: it takes off all the parent passed down, as taking the parent off does; merging the type *under* it into another stays
+   write's, and its records then follow that type's rules), `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from
    a reserved name (`capture`, `guide`, `applet`, `view`, `component`, `publish`, `parachute…`), `published`/`_` fields, lossy
    `remap` to null, or when a rename/merge/reparent hits a live scoped-key, `private_tags`, or `publish` fence
    (`force: true` never bypasses fences for non-admin). A write caller's migrate keeps every strict rule: each new

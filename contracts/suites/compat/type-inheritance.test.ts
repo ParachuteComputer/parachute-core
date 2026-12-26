@@ -6,7 +6,7 @@
 //   - `unique` holds across a type and its subtypes; `default` fills a subtype's record.
 //   - Duplicates across subtypes that were there before the rule stay editable: only a write that makes one is refused.
 //   - So `unique` binds records as `strict` does: write access can't put it on a type that holds others' records.
-//   - Taking a parent off a type takes its rules off too: it needs admin.
+//   - Taking a parent off a type, or merging the parent away, takes its rules off too: it needs admin.
 //   - An applet that opens a type opens its subtypes' records.
 //   - On a record carrying a type and its subtype the subtype's field decides, on create and on edit, whatever the
 //     types' names or order.
@@ -185,6 +185,71 @@ describe("compat/type-inheritance: a write key can't bind others' records with u
     expect((await w.put(`/types/${enc(contact)}`, { fields: { [note]: { type: "string", description: "x" }, [field("new")]: { type: "string" } } })).status).toBe(200);
     // and so is a stricter type's field on a type nobody has records of
     expect((await w.put(`/types/${enc(mine)}`, { fields: { [email]: { type: "string" } } })).status).toBe(200);
+  });
+});
+
+describe("compat/type-inheritance: merging a parent away needs admin", () => {
+  test("a write key can't, over REST or MCP; nothing moves, and it may merge the types under it", async () => {
+    const write = await pass({ level: "write" });
+    const w = rest(s.vaultViaHub, write);
+    const [person, contact, other] = [runId("person"), runId("contact"), runId("other")];
+    const f = field("f");
+    await type(person, { fields: { [f]: { type: "string", enum: ["a"], strict: true } } });
+    await type(contact, { parent_names: [person] });
+    await type(other, { description: "Another" });
+    // `#contact` names no type here, so the merge would leave contact where it is
+    for (const sources of [[person], [person, `#${contact}`]]) {
+      const r = await w.post("/types/merge", { sources, target: other });
+      expect([sources, r.status, r.body?.error_type]).toEqual([sources, 403, "insufficient_scope"]);
+    }
+    const c = await mcp(`${s.vaultViaHub}/mcp`, write);
+    try {
+      await expect(c.call("manage-types", { action: "merge", sources: [person], target: other })).rejects.toThrow("needs admin");
+    } finally {
+      await c.close();
+    }
+    expect((await make([contact], { [f]: "zzz" })).status).toBe(422);
+    expect((await w.post("/types/merge", { sources: [contact], target: other })).status).toBe(200);
+    // no type names it now
+    expect((await w.post("/types/merge", { sources: [person], target: other })).status).toBe(200);
+  });
+});
+
+describe("compat/type-inheritance: a parent with nothing in it yet can't be filled so that it loosens the types under it", () => {
+  // A child that lists such a parent before the one with the rules.
+  async function family() {
+    const [strictp, child, gap] = [runId("strictp"), runId("child"), runId("gap")];
+    const [f, note] = [field("f"), field("note")];
+    await type(strictp, { fields: { [f]: { type: "string", enum: ["a"], strict: true } } });
+    await type(gap, { description: "Nothing in it yet" });
+    await type(child, { parent_names: [gap, strictp] });
+    const holds = async (when: string) => expect((await make([child], { [f]: "zzz" })).status, when).toBe(422);
+    await holds("before");
+    return { gap, f, note, holds };
+  }
+
+  test("by renaming a type onto its name, once it is gone", async () => {
+    const w = rest(s.vaultViaHub, await pass({ level: "write" }));
+    const { gap, f, note, holds } = await family();
+    const [into, loose, fine] = [runId("into"), runId("loose"), runId("fine")];
+    await type(into, { description: "x" });
+    // The owner merges the parent away; the child still lists its name.
+    expect((await api.post("/types/merge", { sources: [gap], target: into })).status).toBe(200);
+    expect((await w.put(`/types/${enc(loose)}`, { fields: { [f]: { type: "string" } } })).status).toBe(200);
+    const r = await w.post(`/types/${enc(loose)}/rename`, { new_name: gap });
+    expect([r.status, r.body?.error_type]).toEqual([403, "insufficient_scope"]);
+    await holds("after the rename");
+    // One that takes no rule off is still write's to rename.
+    expect((await w.put(`/types/${enc(fine)}`, { fields: { [note]: { type: "string" } } })).status).toBe(200);
+    expect((await w.post(`/types/${enc(fine)}/rename`, { new_name: gap })).status).toBe(200);
+    await holds("after the other rename");
+  });
+
+  test("nor by its first record, whose fields it would declare", async () => {
+    const { gap, f, note, holds } = await family();
+    expect((await make([gap], { [f]: "anything", [note]: "x" })).status).toBe(201);
+    await holds("after the parent's first record");
+    expect(Object.keys((await api.get(`/types/${enc(gap)}`)).body.fields)).toEqual([note]);
   });
 });
 

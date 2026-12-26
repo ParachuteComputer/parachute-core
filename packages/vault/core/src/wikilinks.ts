@@ -477,6 +477,8 @@ export function setLinkScopeResolver(db: Database, resolver: LinkScopeResolver |
 export const UNKNOWN_SCOPE = "unknown:two-keys";
 /** Before the JSON list of the keys that share a row. */
 const SHARED = "both:";
+/** Before the name of a key that is no writer of the row, but renamed its record (`renamedBy`). */
+const RENAMED = "renamed:";
 
 /**
  * The scope of a row that links of two writers share: it heals only onto a record both can see. Which records each
@@ -485,10 +487,18 @@ const SHARED = "both:";
 export function sharedScope(a: string | null, b: string | null): string | null {
   if (!a || !b || a === b) return a || b;
   if (a === UNKNOWN_SCOPE || b === UNKNOWN_SCOPE) return UNKNOWN_SCOPE;
-  return SHARED + JSON.stringify([...new Set([...scopeKeys(a), ...scopeKeys(b)])].sort());
+  const all = new Set([...scopeKeys(a), ...scopeKeys(b)]);
+  const keys = [...all].filter((k) => !k.startsWith(RENAMED) || !all.has(k.slice(RENAMED.length))).sort();
+  return keys.length === 1 ? keys[0]! : SHARED + JSON.stringify(keys);
 }
 
-/** The keys a scope names. */
+/**
+ * The mark of a key whose rename gave a link its words, without having written the link. Where the words go when they are
+ * resolved again is up to it too: they are text it chose. Whether the link goes back to the record it was bound to is not.
+ */
+export const renamedBy = (scope: string | null): string | null => (scope === null ? null : RENAMED + scope);
+
+/** The keys a scope names, a renamer with its mark. */
 function scopeKeys(scope: string): string[] {
   if (!scope.startsWith(SHARED)) return [scope];
   try {
@@ -498,23 +508,34 @@ function scopeKeys(scope: string): string[] {
   return [UNKNOWN_SCOPE];
 }
 
-/** Whether the key named `key` is a writer of a row with `scope`. */
+/** Whether the key named `key` is a writer of a row with `scope` (not only a renamer of its record). */
 export const isScopeOf = (scope: string | null, key: string): boolean => scope !== null && scopeKeys(scope).includes(key);
 
-/** What each key `scope` names can see; null for one that can't be placed. */
-function keyViews(db: Database, scope: string): (((noteId: string) => boolean) | null)[] {
+/** The keys that wrote the links of a row with `scope`; none when only the owner did. */
+const writersOf = (scope: string): string[] => scopeKeys(scope).filter((k) => !k.startsWith(RENAMED));
+
+/** Whether a key renamed the record a row with `scope` goes to without being a writer of the link. */
+export const hasRenamer = (scope: string): boolean => scopeKeys(scope).some((k) => k.startsWith(RENAMED));
+
+/** What each of `keys` can see; null for one that can't be placed. */
+function keyViews(db: Database, keys: string[]): (((noteId: string) => boolean) | null)[] {
   const resolver = SCOPE_RESOLVERS.get(db);
-  return scopeKeys(scope).map((key) => (key === UNKNOWN_SCOPE ? null : resolver?.(key) ?? null));
+  return keys.map((k) => (k.startsWith(RENAMED) ? k.slice(RENAMED.length) : k)).map((key) => (key === UNKNOWN_SCOPE ? null : resolver?.(key) ?? null));
 }
 
-/** Whether every key of `scope` that isn't gone can see `noteId`: a link bound to it may stay so. */
+/** Whether every writer in `scope` that isn't gone can see `noteId`: a link bound to it may stay so. */
 function mayStay(db: Database, scope: string, noteId: string): boolean {
-  return keyViews(db, scope).every((sees) => !sees || sees(noteId));
+  return keyViews(db, writersOf(scope)).every((sees) => !sees || sees(noteId));
+}
+
+/** Whether every writer in `scope` is known and can see `noteId`: a link that was bound to it goes back to it. */
+function goesBack(db: Database, scope: string, noteId: string): boolean {
+  return keyViews(db, writersOf(scope)).every((sees) => sees?.(noteId) === true);
 }
 
 /** What every key `scope` names can see; null when one of them can't be placed. */
 function placeScope(db: Database, scope: string): ((noteId: string) => boolean) | null {
-  const views = keyViews(db, scope);
+  const views = keyViews(db, scopeKeys(scope));
   return views.every((v) => v !== null) ? (id) => views.every((sees) => sees(id)) : null;
 }
 
@@ -535,16 +556,17 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
 
 /**
  * `restoreLinkScope` for each of a record's saved links in turn. Two that now have the same words share a row, and so
- * both keys' scope (`sharedScope`). `given`: the rows' scopes so far.
+ * both keys' scope (`sharedScope`), and stay bound if both were. `given`: the rows' scopes and records so far.
  */
-export function giveScope(db: Database, given: Map<string, string>, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+export function giveScope(db: Database, given: Map<string, { scope: string; bound?: string }>, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string, bound?: string): void {
   const now = currentWords(db, sourceId, via, words);
   const row = `${via}\u0000${relationship}\u0000${linkTextKey(now)}`;
   const has = given.get(row);
-  const shared = has === undefined ? scope : sharedScope(has, scope)!;
-  if (shared === has) return;
-  given.set(row, shared);
-  restoreLinkScope(db, sourceId, via, relationship, now, shared);
+  const shared = has === undefined ? scope : sharedScope(has.scope, scope)!;
+  const was = has === undefined || has.bound === bound ? bound : undefined;
+  if (has && shared === has.scope && was === has.bound) return;
+  given.set(row, { scope: shared, bound: was });
+  restoreLinkScope(db, sourceId, via, relationship, now, shared, was);
 }
 
 /** Give a row another scope and leave the rest: a link stays bound to what it is bound to. */
@@ -556,18 +578,24 @@ export function setScope(db: Database, row: Pick<LinkRow, "source_id" | "via" | 
 /**
  * Put a body or field link back in the view of the key that wrote it (a restore import: the text was re-read as the
  * importer). The row takes `scope` and is resolved again in that view: a link bound to a record the key can't see
- * waits again, and one that view can bind is bound.
+ * waits again, and one that view can bind is bound. `bound`: the record it was bound to when it was saved. A link that
+ * goes to it now stays, if its writers see it, whatever a key that only renamed the record sees; and one that waits while
+ * that record is gone goes back to it with it, as an orphan does.
  */
-export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string, bound?: string): void {
   const row = db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   ).get(sourceId, via, relationship, linkTextKey(currentWords(db, sourceId, via, words))) as LinkRow | null;
   if (!row || row.state === "external") return;
   setScope(db, row, scope);
   const view = scopeView(db, scope);
-  if (row.state === "bound" && row.target_id && view(row.target_id)) return;
+  if (row.state === "bound" && row.target_id && (view(row.target_id) || (row.target_id === bound && goesBack(db, scope, bound)))) return;
   if (row.state === "orphaned") return;
   const d = decide(db, row.via, row.written, view);
+  if (d.state === "missing" && awaits(db, scope, bound)) {
+    setState(db, { ...row, was_id: bound }, { state: "orphaned" });
+    return;
+  }
   if (d.state === row.state && (d.state !== "bound" || d.target === row.target_id)) return;
   // A body link never points at its own record (the syncs drop such a row too).
   if (d.state === "bound" && row.via === "body" && d.target === row.source_id) {
@@ -575,6 +603,11 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
     return;
   }
   setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
+}
+
+/** Whether a row with `scope` waits for `was`, its record, which is gone: by the words alone a renaming key's view decides. */
+function awaits(db: Database, scope: string | null, was: string | null | undefined): was is string {
+  return !!was && !!scope && hasRenamer(scope) && !db.prepare("SELECT 1 FROM notes WHERE id = ?").get(was);
 }
 
 /** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
@@ -1089,15 +1122,14 @@ export function resolveUnresolvedWikilinks(db: Database, notePath: string | null
   return bound;
 }
 
-/** Bind every orphan that pointed at `noteId` (D7: its record is back). Scoped orphans only for a key that sees it. */
+/** Bind every orphan that pointed at `noteId` (D7: its record is back). A key's only when that key sees it. */
 export function healOrphansOf(db: Database, noteId: string): number {
   const rows = db.prepare(
     `SELECT ${ROW_COLS} FROM links WHERE was_id = ? AND state = 'orphaned'`,
   ).all(noteId) as LinkRow[];
   let n = 0;
   for (const row of rows) {
-    const view = rowView(db, row);
-    if (view === null || (view && !view(noteId))) continue;
+    if (row.scope && !goesBack(db, row.scope, noteId)) continue;
     // A body orphan whose words now name another record stays for its words to decide (a re-save or a sweep).
     if (row.via === "body") {
       const detail = resolveFor(db, "body", row.written);
@@ -1633,7 +1665,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       const scope = sharedScope(have.scope, s.scope);
       if (scope && scope !== have.scope && have.state !== "external" && s.via !== "direct") {
         if (s.scope && s.bound && s.target && s.target === have.target_id && mayStay(db, s.scope, s.target)) setScope(db, have, scope);
-        else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope);
+        else restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, scope, s.target ?? undefined);
       }
       continue;
     }
@@ -1649,7 +1681,7 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     let state: LinkState = "missing";
     let target: string | null = null;
     const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
-    if (back && (own ? own(back.id) : !s.scope || (s.bound && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
+    if (back && (!s.scope || goesBack(db, s.scope, back.id) || (s.bound && mayStay(db, s.scope, back.id))) && sees(back.id) && !(s.via === "body" && back.id === sourceId)) {
       state = "bound";
       target = back.id;
     } else if (own !== null) {
@@ -1659,9 +1691,10 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
       if (d.state === "bound") { state = "bound"; target = d.target; }
       else if (d.state === "ambiguous") state = "ambiguous";
     }
+    if (state === "missing" && awaits(db, s.scope, s.target)) state = "orphaned";
     insertRow(db, {
       source_id: sourceId, via: s.via, relationship: s.relationship, written: s.written, text_key: key, state,
-      target_id: target, scope: sharedScope(s.scope, writer?.visible ? writer.scope ?? null : null),
+      target_id: target, was_id: state === "orphaned" ? s.target : null, scope: sharedScope(s.scope, writer?.visible ? writer.scope ?? null : null),
       bound_at: state === "bound" ? created : null, metadata: JSON.stringify(s.metadata ?? {}), created_at: created,
     });
   }

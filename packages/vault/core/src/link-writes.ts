@@ -178,7 +178,7 @@ export function planLinkEdits(
     const targetId = resolveTargetForWriter(db, item.target.trim(), visible);
     const key = linkTextKey(item.target);
     // A row matches by the record it points at (visible to the writer), or by its words. Words bound to a record the
-    // writer can't see match only when the writer wrote them (its own scope), a rename of its own included: someone else's link to a hidden record
+    // writer can't see match only when the writer wrote them (its own scope): someone else's link to a hidden record
     // is no link here (D1), and removing its own says nothing about the record.
     // A body link's words are in text the writer reads, so they're its words too.
     const wordsMay = (r: LinkRow) =>

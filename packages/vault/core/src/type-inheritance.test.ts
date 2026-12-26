@@ -89,6 +89,17 @@ describe("a new subtype's fields from its records", () => {
     await make(["pal"], { relation: "friend", lang: "en", nick: "Bo" });
     expect(fieldsFromRecords(store.db, "pal")).toEqual({ nick: { type: "string" } });
   });
+
+  it("nor a parent a field that a type under it has with its rules from another parent", async () => {
+    await store.upsertTagRecord("person", { fields: { email: str({ strict: true, enum: ["a"] }) } });
+    await store.upsertTagRecord("gap", { kind: "type" } as any);
+    await store.upsertTagRecord("both", { parent_names: ["gap", "person"] });
+    await store.upsertTagRecord("last", { kind: "type" } as any);
+    await store.upsertTagRecord("both2", { parent_names: ["person", "last"] });
+    for (const t of ["gap", "last"]) await make([t], { email: "x", nick: "y" });
+    expect(Object.keys(fieldsFromRecords(store.db, "gap"))).toEqual(["nick"]);
+    expect(Object.keys(fieldsFromRecords(store.db, "last")).sort()).toEqual(["email", "nick"]); // the one with the rules comes first
+  });
 });
 
 describe("unique across subtypes", () => {

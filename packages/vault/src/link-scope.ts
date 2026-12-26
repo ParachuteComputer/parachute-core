@@ -43,7 +43,8 @@ export function linkScopeView(store: Store, db: Database, scope: string): ((note
   } catch {
     return null;
   }
-  // An import can bring any JSON. A part that isn't as we write it leaves the name unread: without it the view would be wider.
+  // An import can bring any JSON. A part we don't write, or not as we write it, leaves the name unread: without it the view would be wider.
+  if (parsed && Object.keys(parsed).some((k) => k !== "tags" && k !== "pin" && !(k === "folders" && prefix === FOLDERS_PREFIX))) return null;
   const { tags: rawTags = null, pin: rawPin = null } = parsed ?? {};
   if (rawTags !== null && !(Array.isArray(rawTags) && rawTags.every((t) => typeof t === "string"))) return null;
   if (rawPin !== null && typeof rawPin !== "string") return null;
@@ -51,7 +52,7 @@ export function linkScopeView(store: Store, db: Database, scope: string): ((note
   const pin = rawPin as string | null;
   if (!tags && !pin) return null;
   const folders = prefix === FOLDERS_PREFIX ? parsed?.folders : null;
-  if (prefix === FOLDERS_PREFIX ? !tags || foldersProblem(folders) : parsed && "folders" in parsed) return null;
+  if (prefix === FOLDERS_PREFIX && (!tags || foldersProblem(folders))) return null;
   // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
   // A root (`dev.example.app`) needs no type of its own: the key reaches what is named under it.
   const names = db.prepare("SELECT 1 FROM (SELECT name FROM tags UNION ALL SELECT name FROM types) WHERE name = ?1 OR instr(name, ?2) = 1 LIMIT 1");

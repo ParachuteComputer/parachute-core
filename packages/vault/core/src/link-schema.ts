@@ -20,7 +20,8 @@
  *
  * `scope` names the narrow key (a tag-scoped or skills-pinned key's `via`) that introduced the row; NULL for any
  * other writer. A scoped row heals only onto a record that key can see (see `setLinkScopeResolver`). A row two keys
- * share names both, and heals onto what both see (wikilinks.ts `sharedScope`).
+ * share names both, and heals onto what both see (wikilinks.ts `sharedScope`). `renamed:<key>` is a key that renamed the
+ * record and so chose the words, without writing the link (`renamedBy`).
  */
 import type { Database } from "bun:sqlite";
 import { transaction } from "./txn.js";

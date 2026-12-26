@@ -8,7 +8,7 @@ import type { Database } from "bun:sqlite";
 import { linkPipe } from "./markdown-ranges.js";
 import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia } from "./link-schema.js";
 import {
-  giveScope, insertRow, parseWikilinks, readOne, readRows, resolveLinkTarget, resolveWikilink, restoreLinkScope, setScope, sharedScope, syncWikilinks,
+  giveScope, insertRow, parseWikilinks, readOne, readRows, renamedBy, resolveLinkTarget, resolveWikilink, restoreLinkScope, setScope, sharedScope, syncWikilinks,
   UNKNOWN_SCOPE, type LinkRow, type LinkWriter, type ParsedWikilink,
 } from "./wikilinks.js";
 
@@ -23,8 +23,9 @@ const renamerScope = (renamer?: LinkWriter): string | null => (renamer?.visible 
  * again, for the next sync or heal to bind it in its own writer's view.
  *
  * `renamer`: who brought the new words. They are text it chose, and may name another record now (a path like
- * `Other]] [[x` or `Other#x`, another record's id) or once the renamed one is gone. So a narrow renamer's words are its
- * link too: it goes only where both it and the link's writer can see.
+ * `Other]] [[x` or `Other#x`, another record's id) or once the renamed one is gone. So they go only where both a narrow
+ * renamer and the link's writer can see; but it is no writer of the link, which goes back to its own record without it
+ * (`renamedBy`).
  */
 export function moveLinkRows(
   db: Database,
@@ -35,7 +36,7 @@ export function moveLinkRows(
   kept: Iterable<string> = [],
   renamer?: LinkWriter,
 ): void {
-  const brings = renamerScope(renamer);
+  const brings = renamedBy(renamerScope(renamer));
   const rows = new Map(readRows(db, sourceId, via, relationship).map((r) => [r.text_key, r]));
   const stay = new Set([...kept].map((w) => linkTextKey(w)));
   const moving = new Map<string, { to: string; row: LinkRow }>();
@@ -177,7 +178,7 @@ export function restoreLinkScopes(
   db: Database,
   sourceId: string,
   content: string,
-  entries: readonly { via: "body" | "field"; relationship: string; words: string; scope: string }[],
+  entries: readonly { via: "body" | "field"; relationship: string; words: string; scope: string; target?: string }[],
 ): void {
   const byRow = new Map<string, (typeof entries)[number]>();
   for (const e of entries) {
@@ -190,15 +191,15 @@ export function restoreLinkScopes(
   const plain = new Set(links.filter((l) => !readOtherwise(l)).map((l) => linkTextKey(l.target)));
   const read = new Set(links.map((l) => linkTextKey(l.target)));
   const escaped = escapedTargets(links);
-  const given = new Map<string, string>();
-  for (const { via, relationship, words, scope } of all) {
+  const given = new Map<string, { scope: string; bound?: string }>();
+  for (const { via, relationship, words, scope, target: bound } of all) {
     const now = via === "body" ? newReading(words) : null;
-    if (now === null || read.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope);
+    if (now === null || read.has(linkTextKey(words))) giveScope(db, given, sourceId, via, relationship, words, scope, bound);
     if (now === null) continue;
     const key = linkTextKey(now);
     const beside = read.has(linkTextKey(words));
     const free = body.has(key) ? !beside : !plain.has(key);
-    if (escaped.has(key) && free) giveScope(db, given, sourceId, via, relationship, now, beside ? UNKNOWN_SCOPE : scope);
+    if (escaped.has(key) && free) giveScope(db, given, sourceId, via, relationship, now, beside ? UNKNOWN_SCOPE : scope, beside ? undefined : bound);
   }
 }
 
