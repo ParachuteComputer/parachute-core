@@ -12,12 +12,22 @@ import {
   UNKNOWN_SCOPE, type LinkRow, type LinkWriter, type ParsedWikilink,
 } from "./wikilinks.js";
 
+/** The record a rename gave a new path, and who renamed it. */
+export type Renamed = { id: string; writer?: LinkWriter };
+
+/** Whose the words a rename wrote are; a narrow writer with no name is no key we know. */
+const renamerScope = ({ writer }: Renamed): string | null => (writer?.visible ? writer.scope ?? UNKNOWN_SCOPE : null);
+
 /**
  * Move `sourceId`'s rows under (`via`, `relationship`) from old words to new ones. `kept` are the old words still
  * written there as well: they keep a row of their own. Rows that come to the same words become one, which binds only
  * where every writer of theirs can see (`sharedScope`); one the owner already had under the new words stays the owner's.
  * It stays bound if both were bound to the record the new words name, or one was and the other adds no writer. A row bound to another record than that waits
  * again, for the next sync or heal to bind it in its own writer's view.
+ *
+ * `renamed`: the rename of one record that brought the new words, which are text its writer chose. Where they don't
+ * name that record (a path like `Other]] [[x` or `Other#x`, or another record's id), they are that writer's link too,
+ * so it goes only where both writers can see.
  */
 export function moveLinkRows(
   db: Database,
@@ -26,6 +36,7 @@ export function moveLinkRows(
   relationship: string,
   moves: Iterable<readonly [from: string, to: string]>,
   kept: Iterable<string> = [],
+  renamed?: Renamed,
 ): void {
   const rows = new Map(readRows(db, sourceId, via, relationship).map((r) => [r.text_key, r]));
   const stay = new Set([...kept].map((w) => linkTextKey(w)));
@@ -50,10 +61,11 @@ export function moveLinkRows(
       WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
   );
   const brought = new Set<string>();
-  for (const { to, row } of moving.values()) {
+  for (const { to, row: from } of moving.values()) {
     const key = linkTextKey(to);
     const at = { source_id: sourceId, via, relationship, text_key: key };
     const names = (via === "body" ? resolveWikilink : resolveLinkTarget)(db, to);
+    const row = renamed && names !== renamed.id ? { ...from, scope: sharedScope(from.scope, renamerScope(renamed)) } : from;
     const right = (r: LinkRow) => r.state === "bound" && (!names || r.target_id === names);
     const was = row.target_id ?? row.was_id;
     const moved: LinkRow = { ...row, written: to, text_key: key };
@@ -82,7 +94,7 @@ export function moveLinkRows(
 
 /**
  * Bring a record's body rows to `after`, the body the vault just wrote over `before`. `reword` gives a link's words as
- * the rewrite left them. Words the rewrite brought in are `writer`'s. Words that were there with no row (they named the
+ * the rewrite left them. Words the rewrite brought in are the renamer's. Words that were there with no row (they named the
  * record itself) stay without one until the record is saved: whose they are isn't known.
  */
 export function resyncRewrittenBody(
@@ -91,7 +103,7 @@ export function resyncRewrittenBody(
   before: string,
   after: string,
   reword: (words: string) => string,
-  writer?: LinkWriter,
+  renamed?: Renamed,
 ): void {
   carryEscapedPipeRows(db, sourceId, before, before, reword);
   const moves: [string, string][] = [];
@@ -102,9 +114,9 @@ export function resyncRewrittenBody(
     if (to !== undefined && to !== target) moves.push([target, to]);
     old.add(linkTextKey(to ?? target));
   }
-  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target));
+  if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target), renamed);
   for (const r of readRows(db, sourceId, "body")) old.delete(r.text_key);
-  syncWikilinks(db, sourceId, after, writer?.visible, writer?.scope);
+  syncWikilinks(db, sourceId, after, renamed?.writer?.visible, renamed?.writer?.scope);
   const del = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'body' AND relationship = ? AND text_key = ?");
   for (const key of old) del.run(sourceId, WIKILINK_RELATIONSHIP, key);
 }
