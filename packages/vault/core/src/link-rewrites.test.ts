@@ -1014,6 +1014,22 @@ describe("the owner's link after a scoped key's rename comes back", () => {
       expect(brief(src)).toEqual(bound());
     });
 
+    test(`${how}: both records are deleted and restored, in any order`, async () => {
+      await change();
+      const back = async (id: string) => store.restoreNoteVersion(id, (await store.listNoteVersions(id))[0]!.version_ix, own);
+      for (const gone of [[src, target], [target, src]]) for (const order of [[src, target], [target, src]]) {
+        for (const id of gone) await store.deleteNote(id, own);
+        for (const id of order) await back(id);
+        expect([gone, order, brief(src)]).toEqual([gone, order, bound()]);
+      }
+      // or an import comes between
+      await store.deleteNote(target, own);
+      await exported();
+      expect(links(src).map((r) => [r.state, r.was_id])).toEqual([["orphaned", target]]);
+      await back(target);
+      expect(brief(src)).toEqual(bound());
+    });
+
     test(`${how}: an export and an import`, async () => {
       await change();
       await exported();
@@ -1028,10 +1044,25 @@ describe("the owner's link after a scoped key's rename comes back", () => {
     await store.updateNote(src, { content: "[[New]] .", ...own });
     expect(links(src).map((r) => r.target_id)).not.toContain(hidden.id);
     await exported();
-    expect(brief(src)).toEqual([{ words: "New", state: "missing", target: null, scope: "renamed:key-a" }]);
+    expect(brief(src)).toEqual([{ words: "New", state: "orphaned", target: null, scope: "renamed:key-a" }]);
     await store.deleteNote(hidden.id, own);
     const seen = await store.createNote("seen", { path: "New", tags: ["mine"], ...own });
     expect(brief(src)).toEqual([{ words: "New", state: "bound", target: seen.id, scope: "renamed:key-a" }]);
+  });
+
+  test("a link the key wrote itself doesn't go back to a record it can't see, or once the key is gone", async () => {
+    const back = async (id: string) => store.restoreNoteVersion(id, (await store.listNoteVersions(id))[0]!.version_ix, own);
+    for (const change of [retag, gone]) {
+      setLinkScopeResolver(db, (s) => (s === "key-a" ? sees : null));
+      await store.tagNote(target, ["mine"], own);
+      const n = await store.createNote("[[New]]", { tags: ["mine"], ...narrow });
+      expect(brief(n.id)).toMatchObject([{ state: "bound", target }]);
+      await change();
+      await store.deleteNote(target, own);
+      await back(target);
+      expect(brief(n.id)).toEqual([{ words: "New", state: "orphaned", target: null, scope: "key-a" }]);
+      expect(brief(src)).toEqual(bound());
+    }
   });
 
   test("and a link another key wrote still comes back only where that key sees", async () => {

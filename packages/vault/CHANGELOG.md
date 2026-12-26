@@ -44,7 +44,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - A link whose words a scoped key's rename changes keeps that key's name beside its writer's (`renamed:<key>` in its scope): it
   stays bound, and when its words are resolved again it goes only where both can see. The new path is text the key chose. Kept as the owner's alone, the link could go to a record the
   key can't see: at once with a path like `Other]] [[x` or `Other#x`, or after the renamed record is deleted. An owner's rename
-  changes no scope. The link itself is still its writer's: when it or its record is deleted and restored, or the vault is exported and imported
+  changes no scope. The link itself is still its writer's: when it or its record (or both, in any order) is deleted and restored, or the vault is exported and imported
   into the same vault, it goes back to the record it was bound to, whether or not the renaming key sees that or still exists
   (`parachute.link_scopes` carries that record's id as `target`). But after a key's rename the owner's link never goes to
   another record that key can't see; to make it the owner's alone again, take the link out, save, and write it again. A host that gives no `linkScopeName` for a scoped key leaves such links waiting for good once they lose their record.
