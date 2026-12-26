@@ -109,6 +109,18 @@ describe("a rename keeps each link's writer", () => {
     expect(links(src.id).map((r) => r.target_id)).not.toContain(hidden.id);
   });
 
+  test("nor a record's link to itself, which had no row: the words a narrow rename puts there are that key's", async () => {
+    const hidden = await store.createNote("secret", { path: "Hidden", tags: ["theirs"], ...own });
+    for (const path of ["Hidden#x", "Hidden|x", "Hidden]] [[x"]) {
+      const self = await store.createNote("me [[Old]]", { path: "Old", tags: ["mine"], ...own });
+      await store.updateNote(self.id, { path, ...narrow });
+      await store.updateNote(self.id, { content: `${await body(self.id)} .`, ...own });
+      expect(brief(self.id).find((r) => r.words === "Hidden")).toEqual({ words: "Hidden", state: "missing", target: null, scope: "key-a" });
+      expect(links(self.id).map((r) => r.target_id)).not.toContain(hidden.id);
+      await store.deleteNote(self.id, own);
+    }
+  });
+
   test("an owner's rename leaves each link its writer's", async () => {
     const target = await store.createNote("t", { path: "Old", tags: ["mine"], ...own });
     const src = await store.createNote("[[Old]]", { path: "Src", tags: ["mine"], ...own });

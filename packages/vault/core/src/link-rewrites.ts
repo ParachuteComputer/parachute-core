@@ -91,7 +91,8 @@ export function moveLinkRows(
 /**
  * Bring a record's body rows to `after`, the body the vault just wrote over `before`. `reword` gives a link's words as
  * the rewrite left them. Words the rewrite brought in are the renamer's. Words that were there with no row (they named the
- * record itself) stay without one until the record is saved: whose they are isn't known.
+ * record itself) stay without one until the record is saved: whose they are isn't known, unless a narrow renamer changed
+ * them.
  */
 export function resyncRewrittenBody(
   db: Database,
@@ -108,7 +109,8 @@ export function resyncRewrittenBody(
     // As the parser reads the new words: a path holding `#` or brackets isn't read whole.
     const to = parseWikilinks(`[[${reword(target)}]]`)[0]?.target;
     if (to !== undefined && to !== target) moves.push([target, to]);
-    old.add(linkTextKey(to ?? target));
+    // A narrow renamer's new words are its own: the row the sync makes for them says so.
+    if (!renamer?.visible || to === undefined || to === target) old.add(linkTextKey(to ?? target));
   }
   if (moves.length > 0) moveLinkRows(db, sourceId, "body", WIKILINK_RELATIONSHIP, moves, parseWikilinks(after).map((l) => l.target), renamer);
   for (const r of readRows(db, sourceId, "body")) old.delete(r.text_key);
