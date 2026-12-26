@@ -328,6 +328,16 @@ describe("T-581 review round 2: rename and merge can't bind the person's records
     expect(writeRenameProblem(db, "loose", "gone", me, false)?.message).toMatch(/"loose" to "gone".*"f" of "child" \(strict would be lost\)/);
     expect(writeRenameProblem(db, "under", "gone", me, false)?.needsAdmin).toBe(true); // through its own parent
     expect(writeRenameProblem(db, "box", "gone3", me, false)?.needsAdmin).toBe(true); // a sub-type moves with it
+    // all that moves lands together: a parent of one new name is another
+    add.run("crate/a", "{}", JSON.stringify(["gone4/b"]));
+    add.run("crate/b", JSON.stringify({ f: { type: "string" } }), "[]");
+    add.run("child4", "{}", JSON.stringify(["gone4/a", "strictp"]));
+    expect(writeRenameProblem(db, "crate", "gone4", me, false)?.message).toContain('"f" of "child4"');
+    // and leaves its old name: what overrode it still does
+    add.run("src5", JSON.stringify({ f: { type: "string" } }), "[]");
+    add.run("over5", JSON.stringify({ f: { type: "string", enum: ["a"], strict: true } }), JSON.stringify(["src5"]));
+    add.run("child5", "{}", JSON.stringify(["gone5", "over5"]));
+    expect(writeRenameProblem(db, "src5", "gone5", me, false)).toBeNull();
     expect(writeRenameProblem(db, "loose", "gone2", me, false)).toBeNull(); // the parent with the rule comes first
     expect(writeRenameProblem(db, "soft", "gone", me, false)).toBeNull(); // no field in common
   });

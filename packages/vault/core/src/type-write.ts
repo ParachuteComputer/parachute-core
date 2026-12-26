@@ -40,7 +40,7 @@ import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-typ
 import { chunkForInClause } from "./sql-in.js";
 import { historyCapOf } from "./history.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
-import { filledDefault, inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
+import { filledDefault, inheritHistoryCaps, loadSchemaConfig, parseFieldsJson, resolveNoteSchemas, tagsSatisfyTargets, valueMatchesType, type ResolvedSchemas, type SchemaField } from "./schema-defaults.js";
 import { resolveLinkTargetDetailed } from "./wikilinks.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
@@ -362,7 +362,7 @@ const enforced = ({ type, enum: values, cardinality, target_types, fields, open,
  * under it: a new field of the type's own, or a new or re-ordered parent, that has the field without the rule (or, for
  * a strict one, with other values allowed). Taking a parent off is refused before this.
  */
-export function loosens(db: Database, name: string, change: TypeChange): { type: string; field: string; lost: string[]; by: string } | null {
+export function loosens(db: Database, name: string, change: TypeChange): ReturnType<typeof firstLoss> {
   if (!change.fields && change.parent_names === undefined) return null;
   const now = loadSchemaConfig(db);
   const then = { ...now, tagToFields: new Map(now.tagToFields), tagToParents: new Map(now.tagToParents) };
@@ -372,8 +372,29 @@ export function loosens(db: Database, name: string, change: TypeChange): { type:
     const parents = ((change.parent_names ?? []) as unknown[]).filter((p): p is string => typeof p === "string").map(stripTagHash).filter(Boolean);
     then.tagToParents.set(name, parents);
   }
-  for (const type of getTagDescendants(loadTagHierarchy(db), name)) {
-    const after = resolveNoteSchemas(then, { tags: [type] }).mergedFields;
+  return firstLoss(now, then, getTagDescendants(loadTagHierarchy(db), name));
+}
+
+/** The first inherited rule a rename takes off a type, with every name in `moved` (old to new) changed at once. */
+function renameLoosens(db: Database, moved: ReadonlyMap<string, string>): ReturnType<typeof firstLoss> {
+  const hierarchy = loadTagHierarchy(db);
+  const under = new Set([...moved.values()].filter((to) => namedAsParent(db, to)).flatMap((to) => [...getTagDescendants(hierarchy, to)]));
+  if (under.size === 0) return null;
+  const now = loadSchemaConfig(db);
+  const name = (n: string) => moved.get(n) ?? n;
+  const then = {
+    ...now,
+    allTags: new Set([...now.allTags].map(name)),
+    tagToFields: new Map([...now.tagToFields].map(([n, fields]) => [name(n), fields])),
+    tagToParents: new Map([...now.tagToParents].map(([n, parents]) => [name(n), parents.map(name)])),
+  };
+  return firstLoss(now, then, under, name);
+}
+
+/** The first rule one of `types` has in `now` and not in `then`, where it is called `renamed(type)`. */
+function firstLoss(now: ResolvedSchemas, then: ResolvedSchemas, types: Iterable<string>, renamed = (type: string) => type): { type: string; field: string; lost: string[]; by: string } | null {
+  for (const type of types) {
+    const after = resolveNoteSchemas(then, { tags: [renamed(type)] }).mergedFields;
     for (const [field, was] of resolveNoteSchemas(now, { tags: [type] }).mergedFields) {
       const is = after.get(field);
       if (!is) continue;
@@ -682,15 +703,14 @@ export function writeRenameProblem(
         " That would bind their records.",
       );
     }
-    // `dst` becomes a parent with what `src` declares and inherits: it may now decide a field over a parent with the rule.
-    const type = getTypeRecord(db, src);
-    const loosened = type && loosens(db, dst, { fields: type.fields ?? undefined, parent_names: type.parent_names ?? undefined });
-    if (loosened) {
-      return needs(
-        `Renaming "${src}" to "${dst}", which would decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost),`,
-        " That would take inherited rules off records of a type that names it as a parent.",
-      );
-    }
+  }
+  // A new name others name as a parent brings its own fields and parents: one may now decide a field over the parent with the rule.
+  const loosened = renameLoosens(db, new Map(moves.filter((m) => isType(db, m.src)).map((m) => [m.src, m.dst])));
+  if (loosened) {
+    return needs(
+      `Renaming "${from}" to "${to}", which would have "${loosened.by}" decide the field "${loosened.field}" of "${loosened.type}" (${loosened.lost.join(", ")} would be lost),`,
+      " That would take inherited rules off records of a type that names it as a parent.",
+    );
   }
   const skills = skillTypeNames(db);
   const prefix = `${from.toLowerCase()}/`;
