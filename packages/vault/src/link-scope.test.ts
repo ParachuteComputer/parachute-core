@@ -10,6 +10,9 @@ const store = new SqliteStore(db);
 test.each(["null", "5", '"x"', "[]", "{}", "{", '{"tags":null,"pin":null}', '{"tags":"work","pin":"p"}', '{"tags":[1],"pin":"p"}', '{"tags":["work"],"pin":5}', '{"tags":["work"],"pin":null,"deny":["x"]}'])(
   "a link scope of %s can't be placed", async (json) => {
     await store.createNote("w", { tags: ["work"], skillAuthority: "owner" });
-    expect(linkScopeView(store, db, linkScopeName(["work"], null)!)).toBeFunction();
+    expect(linkScopeView(store, db, linkScopeName(["work"], null, null)!)).toBeFunction();
+    expect(linkScopeView(store, db, linkScopeName(["work"], null, ["Todo/"])!)).toBeFunction();
     expect(linkScopeView(store, db, `view:${json}`)).toBeNull();
+    expect(linkScopeView(store, db, `view+folders:${json}`)).toBeNull();
+    expect(linkScopeView(store, db, 'view:{"tags":["work"],"pin":null,"folders":["Todo/"]}')).toBeNull();
   });

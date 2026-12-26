@@ -98,6 +98,7 @@ import {
 } from "./jwt-sign.ts";
 import {
   type AppGrant,
+  askedPaths,
   askedTypes,
   endAppGrants,
   fileAppGrant,
@@ -107,6 +108,7 @@ import {
   MAX_TYPES,
   narrowApp,
   narrowedUntil,
+  pathsAskProblem,
   storedPermissions,
   takeAbandoned,
   typedLevels,
@@ -183,7 +185,7 @@ import {
 } from "./users.ts";
 import { validateVaultName } from "./vault-name.ts";
 import { listVaultNames } from "./vault-names.ts";
-import { within } from "./vault-grants.ts";
+import { grantPermissions, within } from "./vault-grants.ts";
 import { recordVaultMadeFor, vaultsMadeFor, vaultsReached } from "./vault-owners.ts";
 import { isVaultEntry, shortName, vaultInstanceNameFor } from "./well-known.ts";
 import { familyKeyName, keyClaim, nextKeyName } from "./keys.ts";
@@ -971,13 +973,14 @@ function parseAuthorizeFormParams(url: URL): AuthorizeFormParams | { error: stri
     // RFC 8707 resource indicator (optional). When present and resolvable to
     // a per-vault MCP resource, drives the narrow-consent + named-scope path.
     resource: url.searchParams.get("resource"),
-    types: oneTypesParam(url.searchParams.getAll("types")),
+    types: oneParam(url.searchParams.getAll("types")),
+    paths: oneParam(url.searchParams.getAll("paths")),
     onlyTypes: url.searchParams.get("only_types") === "1",
   };
 }
 
-/** The `types` ask as sent. Sent twice, it is not one ask: the empty list, which `typesAskProblem` refuses. */
-const oneTypesParam = (all: readonly unknown[]): string | null => (all.length === 0 ? null : all.length === 1 ? String(all[0]) : "");
+/** The `types` or `paths` ask as sent. Sent twice, it is not one ask: the empty list, which is refused. */
+const oneParam = (all: readonly unknown[]): string | null => (all.length === 0 ? null : all.length === 1 ? String(all[0]) : "");
 
 /**
  * "App not yet approved" page (#74) for /oauth/authorize. When the request
@@ -1341,6 +1344,9 @@ interface CardAgain {
   scopes: readonly string[] | null;
   extras: readonly string[];
   types: readonly string[];
+  paths: readonly string[];
+  /** On the page to pick types from: "anywhere in this vault instead" of the folders it was held to. */
+  anyFolder?: boolean;
   /** The person ticked "Only some types". */
   onlyTypes: boolean;
   /** The vault an Allow of this app made and left behind, which the page starts on. */
@@ -1486,6 +1492,8 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
   // An app that asks to be held to types (oauth-narrowed.ts): an ask that can't be held is refused here, before the
   // client is approved, and one that can is always shown to the person (the skips below).
   const typesAsked = parsed.types != null;
+  const pathsProblem = pathsAskProblem(parsed.paths, parsed.types);
+  if (pathsProblem) return oauthErrorRedirect(parsed.redirectUri, "invalid_request", pathsProblem, parsed.state);
   const mustShow = typesAsked || parsed.onlyTypes === true || again !== undefined;
   if (typesAsked) {
     // the list a person picks from (`again`) may be longer than an app may ask for
@@ -1854,9 +1862,9 @@ function authorizePage(db: Database, req: Request, deps: OAuthDeps, again?: Card
         userIsAdmin && deps.createVault ? ownVaultOffer(db, session.userId, client, vaultNames, again) : undefined,
         again?.pick,
       ),
-      ...(typesAsked ? { types: { names: askedTypes(parsed.types), until: grantEnd(deps.now?.() ?? new Date()), ...(again?.pickIn ? { pickIn: again.pickIn } : {}) } } : {}),
+      ...(typesAsked ? { types: { names: askedTypes(parsed.types), ...(parsed.paths != null ? { paths: askedPaths(parsed.paths) } : {}), until: grantEnd(deps.now?.() ?? new Date()), ...(again?.pickIn ? { pickIn: again.pickIn } : {}) } } : {}),
       ...(offerTypes ? { onlyTypes: { on: again ? again.onlyTypes : parsed.onlyTypes || lastHeldTo(db, session.userId, client.clientId, vaultOf(levels)) !== null } } : {}),
-      ...(again ? { ...(again.error ? { cardError: again.error } : {}), ...(again.madeVault ? { madeVault: again.madeVault } : {}), ticked: { scopes: again.scopes, extras: again.extras, types: again.types } } : {}),
+      ...(again ? { ...(again.error ? { cardError: again.error } : {}), ...(again.madeVault ? { madeVault: again.madeVault } : {}), ticked: { scopes: again.scopes, extras: again.extras, types: again.types, paths: again.paths, anyFolder: again.anyFolder === true } } : {}),
     }),
     again?.error ? 400 : 200,
     // never a kept copy: it would carry the id of a page drawn before
@@ -2622,22 +2630,22 @@ function codeRedirect(params: AuthorizeFormParams, code: string): Response {
 async function allowHeldToTypes(
   db: Database,
   deps: OAuthDeps,
-  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[]; stopped: () => boolean },
+  ask: { params: AuthorizeFormParams; client: OAuthClient; userId: string; scopes: readonly string[]; types: readonly string[]; paths: readonly string[] | null; stopped: () => boolean },
 ): Promise<Given | { error: CardError }> {
-  const { params, client, userId, types } = ask;
+  const { params, client, userId, types, paths } = ask;
   const cap = () => [...new Set(capScopesToUserAuthority(db, userId, ask.scopes, { userIsAdmin: isHubAdmin(db, userId) }))];
   const scopes = cap();
   const vault = scopes[0]?.split(":")[1];
   if (!vault) return { res: oauthErrorRedirect(params.redirectUri, "invalid_scope", "You can grant only the access you hold on this vault.", params.state), scopes: [] };
   void endAppGrants(db, deps, takeAbandoned(db, deps.now?.() ?? new Date()));
-  const filed = await fileAppGrant(db, deps, { clientName: client.clientName, vault, scopes, types });
+  const filed = await fileAppGrant(db, deps, { clientName: client.clientName, vault, scopes, types, paths });
   if ("error" in filed) return filed;
   let ended: AppGrant[];
   let code: string;
   try {
     const give = db.transaction((): [AppGrant[], string] => {
       if (ask.stopped() || getClient(db, client.clientId)?.status !== "approved" || cap().join(" ") !== scopes.join(" ")) throw new GrantChangedError();
-      const was = narrowApp(db, { userId, clientId: client.clientId, vault, scopes, types }, deps.now?.() ?? new Date());
+      const was = narrowApp(db, { userId, clientId: client.clientId, vault, scopes, types, paths }, deps.now?.() ?? new Date());
       const issued = issueAuthCode(db, {
         clientId: client.clientId,
         userId,
@@ -2645,7 +2653,7 @@ async function allowHeldToTypes(
         scopes,
         codeChallenge: params.codeChallenge,
         codeChallengeMethod: params.codeChallengeMethod,
-        narrowed: { permissions: JSON.stringify({ grant: filed.id }), types },
+        narrowed: { permissions: JSON.stringify(grantPermissions(filed.id, paths)), types, paths },
         now: deps.now,
       });
       return [was, issued.code];
@@ -2851,11 +2859,11 @@ async function handleConsentSubmit(
   const sessionId = parseSessionCookie(req.headers.get("cookie"));
   const session = sessionId ? findSession(db, sessionId) : null;
   if (!session) {
-    // Session expired between login and consent submit. Send back to login. The types a person was picking from aren't the
-    // app's ask: after the sign-in they start at the first page again, "Only some types" ticked.
+    // Session expired between login and consent submit. Send back to login. The types a person was picking from, and
+    // the folders beside them, aren't the app's ask: after the sign-in they start at the first page again, "Only some types" ticked.
     return htmlResponse(
       renderLogin({
-        params: form.get("types_of") !== null ? { ...params, types: null, onlyTypes: true } : params,
+        params: form.get("types_of") !== null ? { ...params, types: null, paths: null, onlyTypes: true } : params,
         csrfToken,
         errorMessage: "Your session expired — please sign in again.",
       }),
@@ -2960,7 +2968,7 @@ async function handleConsentSubmit(
   // nobody should find it unexplained. "A new vault" that wasn't made stays just that, also when the name typed is one
   // this app has already: that one has things in it, and the person asked for an empty one.
   // `pick`: no error; the person asked to pick types, and the page lists that vault's.
-  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: readonly string[] }): Response => {
+  const cardAgain = (error: CardError | { pickIn: { vault: string; unnamable: number }; scopes: readonly string[]; types: readonly string[]; held: { types: readonly string[]; paths: readonly string[] | null } | null }): Response => {
     const pick = String(form.get("vault_pick") ?? "");
     const made = pickedVaultLeft();
     // drawing the page approves a pending app; one unapproved while this Allow ran stays so
@@ -2968,9 +2976,11 @@ async function handleConsentSubmit(
     if (gone) return gone;
     if (answer && typeof error === "string") answer.failed = error;
     if (typeof error !== "string") {
-      const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" ") };
+      // held to folders before, it is offered the same ones again: picking types never drops them unsaid
+      const folders = error.held?.paths ?? null;
+      const ask = { ...paramsFromForm(form), scope: error.scopes.join(" "), types: error.types.join(" "), ...(folders ? { paths: folders.join(" ") } : {}) };
       return authorizePage(db, new Request(new URL(buildAuthorizeReturnUrl(ask), req.url).href, { headers: req.headers }), deps, {
-        pickIn: error.pickIn, pick: "", newVault: "", scopes: error.scopes, extras: [], types: error.held, onlyTypes: true,
+        pickIn: error.pickIn, pick: "", newVault: "", scopes: error.scopes, extras: [], types: error.held?.types ?? [], paths: folders ?? [], onlyTypes: true,
       });
     }
     const boxes = form.getAll("granted_scope").flatMap((v) => String(v).split(" ")).filter(Boolean);
@@ -2983,6 +2993,8 @@ async function handleConsentSubmit(
       scopes: String(form.get("granted_scope_present") ?? "") === "1" ? boxes : null,
       extras: form.getAll("extra_scope").map(String),
       types: form.getAll("granted_type").map(String),
+      paths: form.getAll("granted_path").map(String),
+      anyFolder: form.get("any_folder") === "1",
       onlyTypes: form.get("only_types") === "1",
     });
   };
@@ -3097,6 +3109,18 @@ async function handleConsentSubmit(
     if (ticked.length === 0) return cardAgain("types_none");
     if (ticked.length > MAX_TYPES) return cardAgain("types_many");
     types = ticked;
+  }
+  // The same for the folders it asked for beside them (S15). In the app's order: a record it makes with no path goes in the first.
+  // Folders the page to pick types from kept from last time (`types_of`) are the person's own: they may let them go.
+  let paths: string[] | null = null;
+  if (params.paths != null && !(form.get("types_of") !== null && form.get("any_folder") === "1")) {
+    const problem = pathsAskProblem(params.paths, params.types);
+    if (problem) return htmlError("Access not allowed", `${problem}.`, 400);
+    const asked = askedPaths(params.paths);
+    const ticked = new Set(form.getAll("granted_path").map(String));
+    if ([...ticked].some((f) => !asked.includes(f))) return htmlError("Access not allowed", "This app didn't ask for one of these folders.", 400);
+    if (ticked.size === 0) return cardAgain("paths_none");
+    paths = asked.filter((f) => ticked.has(f));
   }
   // The person holds an app that asked for no types to some of them: the page comes back with the vault's to pick from,
   // as if the app had asked for them all, and nothing is granted yet. Checked before a vault could be made below.
@@ -3393,14 +3417,14 @@ async function handleConsentSubmit(
     const has = await vaultTypes(db, deps, vault);
     if (!has) return cardAgain("types_unknown");
     if (has.names.length === 0) return cardAgain(has.unnamable ? "types_unnamable" : "types_empty");
-    return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) ?? [] });
+    return cardAgain({ pickIn: { vault, unnamable: has.unnamable }, scopes: levels, types: has.names, held: lastHeldTo(db, session.userId, client.clientId, vault) });
   }
   if (answer) answer.reached = vaultsReached(scopes);
   // checked again as a grant that has to be filed first is recorded
   const why = stopped();
   if (why) return cardAgain(why);
   if (types) {
-    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types, stopped: () => stopped() !== undefined });
+    const allowed = await allowHeldToTypes(db, deps, { params, client, userId: session.userId, scopes, types, paths, stopped: () => stopped() !== undefined });
     return "error" in allowed ? cardAgain(pending?.stopped ?? allowed.error) : answered(allowed);
   }
   return answered(giveCode(db, params, scopes, session.userId, deps, askedHere));
@@ -3613,7 +3637,8 @@ function paramsFromForm(form: Awaited<ReturnType<Request["formData"]>>): Authori
     codeChallengeMethod: String(form.get("code_challenge_method") ?? "S256"),
     state: (form.get("state") as string | null) ?? null,
     resource: (form.get("resource") as string | null) ?? null,
-    types: oneTypesParam(form.getAll("types")),
+    types: oneParam(form.getAll("types")),
+    paths: oneParam(form.getAll("paths")),
     onlyTypes: form.get("only_types") === "1",
   };
 }
@@ -3659,6 +3684,7 @@ function authorizeParamsToQuery(p: AuthorizeFormParams): Record<string, string> 
   // /oauth/authorize with the original params).
   if (p.resource) q.resource = p.resource;
   if (p.types != null) q.types = p.types;
+  if (p.paths != null) q.paths = p.paths;
   if (p.onlyTypes) q.only_types = "1";
   return q;
 }
@@ -3911,7 +3937,7 @@ async function handleTokenAuthorizationCode(
           clientId: redeemed.clientId,
           scopes: redeemed.scopes,
           ...("key" in appKey ? { keyName: appKeyName } : {}),
-          ...(redeemed.permissions !== null ? { permissions: redeemed.permissions, types: redeemed.grantTypes ?? [] } : {}),
+          ...(redeemed.permissions !== null ? { permissions: redeemed.permissions, types: redeemed.grantTypes ?? [], paths: redeemed.grantPaths } : {}),
           // Re-read from the code's row after signing: a narrowing that landed meanwhile has bumped the generation
           // (and left this code behind unless the new choice covers it), so nothing is inserted or returned.
           artifactGeneration: () => authCodeGeneration(db, code),

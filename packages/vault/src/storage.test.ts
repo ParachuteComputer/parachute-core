@@ -61,7 +61,7 @@ function uploadRequest(filename: string, mimeType: string): Request {
 async function tagScopeCtx(store: Store, scopedTags: string[] | null): Promise<TagScopeCtx> {
   // Unbound in-memory store: pass private_tags explicitly (an unbound store
   // fails closed for scoped tokens — vault#766).
-  return { allowed: await expandTokenTagScope(store, scopedTags, []), raw: scopedTags };
+  return { allowed: await expandTokenTagScope(store, scopedTags, null, []), raw: scopedTags };
 }
 
 beforeAll(() => {

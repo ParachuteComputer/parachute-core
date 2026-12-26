@@ -428,7 +428,7 @@ describe("must-fix 2: private_tags parsing", () => {
     const store = new BunStore(new Database(":memory:"));
     const allowed = await expandTokenTagScope(store, ["project"]);
     expect(allowed instanceof TagScopeSet && allowed.denyAll).toBe(true);
-    const explicit = await expandTokenTagScope(store, ["project"], []);
+    const explicit = await expandTokenTagScope(store, ["project"], null, []);
     expect(explicit instanceof TagScopeSet && explicit.denyAll).toBe(false);
     expect(await expandTokenTagScope(store, null)).toBeNull();
   });
@@ -555,7 +555,7 @@ describe("private_tags: near / expand_links / aggregate / versions / semantic", 
       ).run(n.id, encodeVector(normalize(new Float32Array([1, 0, 0, 0]))), 4, "mock-model", "h", new Date().toISOString());
     }
     const get = async (scoped: string[] | null, priv: string[]) => {
-      const ctx: TagScopeCtx = { allowed: await expandTokenTagScope(store, scoped, priv), raw: scoped };
+      const ctx: TagScopeCtx = { allowed: await expandTokenTagScope(store, scoped, null, priv), raw: scoped };
       const res = await handleNotes(new Request(`http://localhost/api/notes?semantic=true&near_text=x`), store, "", V, ctx);
       return paths(await res.json());
     };

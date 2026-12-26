@@ -531,6 +531,23 @@ describe("LiveSink fan-out", () => {
     expect((rec.frames[0]!.note as { id: string }).id).toBe(m2.id);
   });
 
+  test("a subscription held to folders without a grant row stays in them, and a deleted record's path is the one it had", async () => {
+    const prepared = await prepareLiveSubscription({ store, queryOpts: {}, includeContent: true, snapshotNone: true, tagScopeRaw: ["task"], scopedPaths: ["Todo/"], privateTags: [] });
+    const hub = new LiveHub();
+    const rec = makeTestSink();
+    hub.register({ vaultName: "v", matcher: prepared.matcher, tagScopeAllowed: prepared.tagScopeAllowed, tagScopeRaw: ["task"], sink: rec.sink, lean: false, tracksFlush: false, countsTowardCap: false });
+    const ctx = { vaultName: "v", privateTags: [] };
+    // the private tags can't be read for one event: nothing is sent, and the folders are kept after it
+    hub.dispatchNoteEvent("created", await store.createNote("early", { path: "Todo/early", tags: ["task"], ...OWNER }), store, { vaultName: "v", privateTags: { vaultName: "v", privateTags: () => ({ state: "invalid", reason: "made up" }) } });
+    const inside = await store.createNote("in", { path: "Todo/a", tags: ["task"], ...OWNER });
+    for (const [content, path] of [["out", "Work/a"], ["none", undefined]] as const) hub.dispatchNoteEvent("created", await store.createNote(content, { ...(path ? { path } : {}), tags: ["task"], ...OWNER }), store, ctx);
+    // deleted when it had no path; a record of that id is in the folder by the time it is told
+    hub.dispatchNoteEvent("deleted", { id: inside.id, tags: ["task"] }, store, ctx);
+    expect(rec.frames).toEqual([]);
+    hub.dispatchNoteEvent("created", inside, store, ctx);
+    expect(rec.frames.map((f) => f.type)).toEqual(["upsert"]);
+  });
+
   test("delivers attachment.transcribed to matching in-scope subscribers and withholds from out-of-scope/non-matching ones", async () => {
     const voiceNote = await store.createNote("voice memo", { tags: ["work/eng", "voice"], ...OWNER });
 

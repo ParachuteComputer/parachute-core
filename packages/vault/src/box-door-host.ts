@@ -148,8 +148,8 @@ export function createBoxDoorHost(store: Store, opts: BoxDoorHostOptions = {}): 
       return findTokensReferencingTag(store.db, tag);
     },
 
-    linkScopeName(rawTags, skillsPin) {
-      return linkScopeName(rawTags, skillsPin);
+    linkScopeName(rawTags, skillsPin, folders) {
+      return linkScopeName(rawTags, skillsPin, folders);
     },
 
     logStrictBypass(event) {

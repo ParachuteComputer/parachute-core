@@ -230,11 +230,12 @@ export interface DoctorScanOpts {
   /**
    * Per-note visibility predicate over a note's FULL tag set (vault#766).
    * The server layer builds it from `noteWithinTagScope`, so a note hidden
-   * by a private co-tag (deny wins) is out of scope here too. When omitted,
+   * by a private co-tag (deny wins) is out of scope here too. The note's
+   * id rides along, for a scope that also depends on where the note is. When omitted,
    * a scoped run falls back to "any tag in `allowedTags`" (core callers
    * without a server-layer scope). Ignored when `allowedTags` is null.
    */
-  noteTagsInScope?: (tags: string[]) => boolean;
+  noteTagsInScope?: (tags: string[], noteId?: string) => boolean;
   deep?: boolean;
   history_after?: string;
   history_max_blobs?: number;
@@ -351,7 +352,7 @@ interface ScopeAndTypes {
 function loadScopeAndTypes(
   db: Database,
   allowedTags: Set<string> | null,
-  noteTagsInScope: ((tags: string[]) => boolean) | undefined,
+  noteTagsInScope: ((tags: string[], noteId?: string) => boolean) | undefined,
   allowedTypeNames: Set<string>,
 ): ScopeAndTypes {
   const noteTypes = new Map<string, string[]>();
@@ -415,7 +416,7 @@ function loadScopeAndTypes(
   const admitted = new Set<string>();
   const denied = new Set<string>();
   for (const [noteId, tags] of tagsByNote) {
-    if (!noteTagsInScope(tags)) {
+    if (!noteTagsInScope(tags, noteId)) {
       denied.add(noteId);
       continue;
     }

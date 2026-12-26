@@ -2,7 +2,8 @@
  * An app held to some types at consent (BYOP slice 1; docs/SPEC-1.0-grants.md §7.3). It asks for them on the authorize
  * request (`types`, space-separated, beside `vault:read`/`vault:write`) and the person may only narrow that; or it
  * asks for the vault, as Claude and ChatGPT do, and the person ticks "Only some types" and picks them (S14: the page
- * comes back as if the app had asked for every type the vault has, none ticked). Either way Allow files a door grant at the vault exactly as a typed key does (account-keys.ts). The app's tokens carry the grant's id
+ * comes back as if the app had asked for every type the vault has, none ticked). Beside `types` an app may ask for some
+ * folders (`paths`, S15), which the person may likewise only narrow. Either way Allow files a door grant at the vault exactly as a typed key does (account-keys.ts). The app's tokens carry the grant's id
  * (`permissions.grant`) and are signed with its name as their key; the vault reads the rules from its own row.
  *
  * What the hub keeps must never turn into a plain whole-vault token, on this release, a later one, or an earlier one:
@@ -20,12 +21,13 @@ import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { AuthCode } from "./auth-codes.ts";
 import { redirectHome } from "./clients.ts";
+import { folderWithin, foldersProblem } from "./folders.ts";
 import { revokeFamily } from "./jwt-sign.ts";
 import { scopedBuiltinProblem } from "./permissions-claim.ts";
 import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, type VaultGrantsDeps, callVault, callVaultGrants, endFiledGrant } from "./vault-grants.ts";
 
-/** A type an app may be held to: printable ASCII with no space, not `*` (vault core grants.ts holds the same rule). */
-const TYPE_NAME_RE = /^[!-~]{1,128}$/;
+/** A type an app may be held to: printable ASCII with no space, not `*` or `__proto__` (vault core grants.ts holds the same rule). */
+export const TYPE_NAME_RE = /^(?!__proto__$)[!-~]{1,128}$/;
 export const MAX_TYPES = 64;
 /** A narrowed app is asked again after a year (the vault holds a grant 366 days at most). */
 const GRANT_MS = 365 * 86_400_000;
@@ -51,6 +53,17 @@ export function typesListProblem(raw: string, scopes: readonly string[]): string
   if (types.some((t) => !TYPE_NAME_RE.test(t) || t === "*")) return "types: type names, printable and not *; leave it out for the whole vault";
   if (scopedBuiltinProblem({ scoped_tags: types })) return "types: one of these is Parachute's own and can't be granted";
   return typedScopesProblem(scopes);
+}
+
+/** The `paths` ask as folders. They are separated by a space, and a folder may hold one, so only a space after a `/` parts two. */
+export const askedPaths = (raw: string | null | undefined): string[] => (raw ? raw.split(/(?<=\/) /) : []);
+
+/** Why an app can't be held to these folders, in words; null when it can, or asked for none. Refused, never widened to anywhere. */
+export function pathsAskProblem(raw: string | null | undefined, types: string | null | undefined): string | null {
+  if (raw == null) return null;
+  if (types == null) return "paths: folders go with types; ask for the types too";
+  const problem = foldersProblem(askedPaths(raw));
+  return problem ? `paths: ${problem}` : null;
 }
 
 /** Types narrow read and write of one vault, nothing else: an admin or account scope beside them would reach past them. */
@@ -102,7 +115,7 @@ function newGrantId(clientName: string | null): string {
 export async function fileAppGrant(
   db: Database,
   deps: NarrowedDeps,
-  ask: { clientName: string | null; vault: string; scopes: readonly string[]; types: readonly string[] },
+  ask: { clientName: string | null; vault: string; scopes: readonly string[]; types: readonly string[]; paths: readonly string[] | null },
 ): Promise<{ id: string } | { error: "grant_failed" | "types_refused" }> {
   const id = newGrantId(ask.clientName);
   const verbs = ask.scopes.includes(`vault:${ask.vault}:write`) ? [...GRANT_VERBS_WRITE] : [...GRANT_VERBS_READ];
@@ -112,6 +125,7 @@ export async function fileAppGrant(
   const filed = await callVaultGrants({ ...vaultDeps(db, deps), late }, FILED_BY, ask.vault, "PUT", id, {
     grantee: `key:${id}`,
     types: Object.fromEntries(ask.types.map((t) => [t, verbs])),
+    ...(ask.paths ? { paths: ask.paths } : {}),
     expires_at: grantEnd(deps.now?.() ?? new Date()).toISOString(),
   }).catch((e) => {
     console.warn(`[grants] no call to ${ask.vault}: ${e instanceof Error ? e.message : String(e)}`);
@@ -154,22 +168,22 @@ function sameAppIds(db: Database, clientId: string): Set<string> {
 }
 
 /**
- * The types this person last held this app to, in `vault`, or in any vault when the ask names none: what the page
+ * The types this person last held this app to, and the folders beside them (null: anywhere), in `vault`, or in any vault when the ask names none: what the page
  * starts from when the app asks again, so signing in again doesn't quietly give it the rest. Null when it last had the
  * whole vault, or nothing.
  */
-export function lastHeldTo(db: Database, userId: string, clientId: string, vault: string | null): string[] | null {
+export function lastHeldTo(db: Database, userId: string, clientId: string, vault: string | null): { types: string[]; paths: string[] | null } | null {
   const ids = [...sameAppIds(db, clientId)];
   const rows = db
-    .prepare(`SELECT k.types AS types, t.scopes AS scopes FROM keys k JOIN tokens t ON t.jti = k.jti WHERE t.user_id = ? AND t.client_id IN (${ids.map(() => "?").join(", ")}) ORDER BY k.created_at DESC, k.rowid DESC`)
-    .all(userId, ...ids) as { types: string | null; scopes: string }[];
+    .prepare(`SELECT k.types AS types, k.paths AS paths, t.scopes AS scopes FROM keys k JOIN tokens t ON t.jti = k.jti WHERE t.user_id = ? AND t.client_id IN (${ids.map(() => "?").join(", ")}) ORDER BY k.created_at DESC, k.rowid DESC`)
+    .all(userId, ...ids) as { types: string | null; paths: string | null; scopes: string }[];
   const seen = new Set<string>();
   for (const r of rows) {
     const vaults = list(r.scopes).flatMap((s) => /^vault:([^:]+):/.exec(s)?.[1] ?? []);
     // only the last in each vault counts
     const last = vaults.some((v) => (vault === null || v === vault) && !seen.has(v));
     for (const v of vaults) seen.add(v);
-    if (last && r.types) return JSON.parse(r.types) as string[];
+    if (last && r.types) return { types: JSON.parse(r.types) as string[], paths: r.paths ? (JSON.parse(r.paths) as string[]) : null };
   }
   return null;
 }
@@ -190,7 +204,7 @@ const list = (scopes: string): string[] => scopes.split(" ").filter(Boolean);
 /** The vault these scopes name; null when they leave it to the person. */
 export const vaultOf = (scopes: readonly string[]): string | null => scopes.map((s) => VAULT_LEVEL_RE.exec(s)?.[1]).find(Boolean) ?? null;
 const keyOf = (db: Database, familyId: string) =>
-  db.prepare("SELECT k.name AS name, k.types AS types FROM keys k JOIN tokens t ON t.jti = k.jti WHERE t.family_id = ? LIMIT 1").get(familyId) as { name: string; types: string | null } | null;
+  db.prepare("SELECT k.name AS name, k.types AS types, k.paths AS paths FROM keys k JOIN tokens t ON t.jti = k.jti WHERE t.family_id = ? LIMIT 1").get(familyId) as { name: string; types: string | null; paths: string | null } | null;
 
 /** The grant behind a narrowed app's token row (its key's name is the grant's id); null for any other row. */
 export function grantOfRow(db: Database, row: { familyId: string | null; scopes: readonly string[]; permissions: string | null }): AppGrant | null {
@@ -206,7 +220,7 @@ function grantOfCode(c: { scopes: string; permissions: string | null }): AppGran
 }
 
 /**
- * Hold this app to `types` of `vault` for this person, in the caller's transaction, before the new code is written. What
+ * Hold this app to `types` of `vault` (in `paths`, or anywhere) for this person, in the caller's transaction, before the new code is written. What
  * it held of that vault that the new grant doesn't cover ends: its refresh families (one that also reached other vaults
  * whole goes too; the app asks again there), its codes (a used one may be a redeem still signing: gone, the mint stops),
  * and every remembered consent a hub could skip the page on: its own, that of an app of the same name it shares a
@@ -214,13 +228,14 @@ function grantOfCode(c: { scopes: string; permissions: string | null }): AppGran
  * page on it for everyone, so it goes whoever pressed Allow; that only takes trust away). Returns the
  * grants to end at the vault.
  */
-export function narrowApp(db: Database, app: { userId: string; clientId: string; vault: string; scopes: readonly string[]; types: readonly string[] }, now: Date): AppGrant[] {
+export function narrowApp(db: Database, app: { userId: string; clientId: string; vault: string; scopes: readonly string[]; types: readonly string[]; paths: readonly string[] | null }, now: Date): AppGrant[] {
   const reaches = (s: string) => {
     const [kind, name, level] = s.split(":");
     return kind === "account" || (kind === "vault" && (level === undefined || name === "*" || name === app.vault));
   };
-  const covered = (scopes: readonly string[], types: string | null) => {
+  const covered = (scopes: readonly string[], types: string | null, paths: string | null) => {
     if (!types || !scopes.every((s) => app.scopes.includes(s))) return false;
+    if (app.paths !== null && !(paths && (JSON.parse(paths) as string[]).every((f) => folderWithin(f, app.paths!)))) return false;
     return (JSON.parse(types) as string[]).every((t) => app.types.includes(t));
   };
   const ended: AppGrant[] = [];
@@ -229,20 +244,22 @@ export function narrowApp(db: Database, app: { userId: string; clientId: string;
     .all(app.userId, app.clientId) as { family_id: string; scopes: string; permissions: string | null }[];
   for (const r of rows) {
     const scopes = list(r.scopes);
-    if (!scopes.some(reaches) || (r.permissions && covered(scopes, keyOf(db, r.family_id)?.types ?? null))) continue;
+    const key = keyOf(db, r.family_id);
+    if (!scopes.some(reaches) || (r.permissions && covered(scopes, key?.types ?? null, key?.paths ?? null))) continue;
     const grant = grantOfRow(db, { familyId: r.family_id, scopes, permissions: r.permissions });
     if (grant) ended.push(grant);
     revokeFamily(db, r.family_id, now);
   }
-  const codes = db.prepare("SELECT code, scopes, permissions, grant_types FROM auth_codes WHERE user_id = ? AND client_id = ?").all(app.userId, app.clientId) as {
+  const codes = db.prepare("SELECT code, scopes, permissions, grant_types, grant_paths FROM auth_codes WHERE user_id = ? AND client_id = ?").all(app.userId, app.clientId) as {
     code: string;
     scopes: string;
     permissions: string | null;
     grant_types: string | null;
+    grant_paths: string | null;
   }[];
   for (const c of codes) {
     const scopes = list(c.scopes);
-    if (!scopes.some(reaches) || (c.permissions && covered(scopes, c.grant_types))) continue;
+    if (!scopes.some(reaches) || (c.permissions && covered(scopes, c.grant_types, c.grant_paths))) continue;
     const grant = grantOfCode(c);
     if (grant) ended.push(grant);
     db.prepare("DELETE FROM auth_codes WHERE code = ?").run(c.code);

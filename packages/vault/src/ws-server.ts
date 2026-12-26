@@ -89,6 +89,8 @@ export interface SubscribeWsData {
    *  tag-scope is frozen at initial auth, so a re-auth that changes this is
    *  refused (4403) rather than silently keeping the old scope. */
   grantedTagScope: string[] | null;
+  /** The grant's folders recorded at auth, held to the same way. Absent or null: anywhere. */
+  grantedPaths?: string[] | null;
   /** `permissions.skills_pin` recorded at auth (T-641 K2). Frozen in the subscription like the tag scope, so a
    *  re-auth that changes it is refused (4403) and the client reconnects under the new pin. Absent = unpinned. */
   grantedSkillsPin?: string | null;
@@ -284,7 +286,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     source: "re-auth" | "recheck",
   ): void {
     const reauth = source === "re-auth";
-    const { vaultName, grantedScopes, grantedTagScope, grantedSkillsPin } = ws.data;
+    const { vaultName, grantedScopes, grantedTagScope, grantedPaths, grantedSkillsPin } = ws.data;
     if ("error" in auth) {
       closeWs(ws, closeCodeForAuthError(auth.error), reauth ? "re-auth failed" : "token no longer valid");
       return;
@@ -297,7 +299,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       closeWs(ws, WS_CLOSE.FORBIDDEN, reauth ? "re-auth widens scope" : "scope changed");
       return;
     }
-    if (!sameTagScope(auth.scoped_tags, grantedTagScope)) {
+    if (!sameTagScope(auth.scoped_tags, grantedTagScope) || !sameTagScope(auth.scoped_paths ?? null, grantedPaths ?? null)) {
       closeWs(ws, WS_CLOSE.FORBIDDEN, reauth ? "re-auth changes tag scope" : "tag scope changed");
       return;
     }
@@ -422,6 +424,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
         includeContent: validated.includeContent,
         snapshotNone: validated.snapshotNone,
         tagScopeRaw: auth.scoped_tags,
+        scopedPaths: auth.scoped_paths ?? null,
         skillsPin: auth.skills_pin ?? null,
         privateTags: boxPrivateTagsHost(store),
         maxFullSnapshotRecords,
@@ -441,6 +444,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     ws.data.state = "ready";
     ws.data.grantedScopes = auth.scopes;
     ws.data.grantedTagScope = auth.scoped_tags;
+    ws.data.grantedPaths = auth.scoped_paths ?? null;
     ws.data.grantedSkillsPin = auth.skills_pin ?? null;
     ws.data.token = token;
     ws.data.jti = auth.caller_jti ?? null;

@@ -187,7 +187,9 @@ import {
   tagScopeForbidden,
   tagsWithinScope,
   tagVisibleInScope,
+  scopeFolders,
 } from "./scope.js";
+import { NotGrantedError, assertMoveInFolders, assertNewPathInFolders } from "../folders.js";
 import {
   ambiguityVisibilityFor,
   ambiguousPathResponse,
@@ -195,6 +197,7 @@ import {
   gateStrictWrite,
   invalidIfSkillsRevResponse,
   linkOptFor,
+  notGrantedResponse,
   NotFoundError,
   resolveForErase,
   resolveNote,
@@ -1804,6 +1807,14 @@ async function handleNotesInner(
           }
         }
       }
+      // Then the folders (S15), before any id or path is looked up.
+      const folders = scopeFolders(tagScope.allowed);
+      try {
+        for (const item of items) assertNewPathInFolders(folders, item.path);
+      } catch (e) {
+        if (e instanceof NotGrantedError) return notGrantedResponse(e);
+        throw e;
+      }
 
       // T-679: a device may choose a record's `id` (a ULID) and `created_at`, so a queued create sent twice can
       // never make two records. Malformed ones are refused (400); an id a record (or the history of a deleted one)
@@ -1983,7 +1994,10 @@ async function handleNotesInner(
           // T-668: a notification is placed by the engine (Notifications/<for>/<source>/<name>), so its `if_exists`
           // looks there; only "ignore" applies, and only to the same person's notification.
           const notice = notificationCreatePlan(item, ifExists, writeCtx?.standing);
-          if (notice) item.path = notice.path;
+          if (notice) {
+            item.path = notice.path;
+            assertNewPathInFolders(folders, item.path);
+          }
           const sameNotice = (n: Note): Note => {
             if (notice && !notice.matches(n)) throw new PathConflictError(n.path ?? "");
             return n;
@@ -2150,7 +2164,7 @@ async function handleNotesInner(
       try {
         await (mayTouchSkillCreate ? withSerializedAsyncTxn(db, runCreateAll) : batched ? transactionAsync(db, runCreateAll) : runCreateAll());
       } catch (e: any) {
-        if (e && e.code === "SKILLS_CHANGED") return conflictResponse(e)!;
+        if (e && (e.code === "SKILLS_CHANGED" || e.code === "NOT_GRANTED")) return conflictResponse(e)!;
         const idRefusal = createFieldResponse(e);
         if (idRefusal) return idRefusal;
         // T-476 / T-685: a write key making a skill or applet (core skills.ts) — the same 403 as an update's (conflictResponse).
@@ -3123,13 +3137,14 @@ async function handleNotesInner(
           }
           const idLooksLikePath = idOrPathStr.includes("/") || !/^[A-Za-z0-9_-]+$/.test(idOrPathStr);
           const explicitPath = typeof body.path === "string" ? body.path as string : undefined;
+          // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
+          // Covers both the explicit `path` and the idOrPath-as-path shape.
+          validatePath(body.path ?? (idLooksLikePath ? idOrPathStr : undefined));
+          assertNewPathInFolders(scopeFolders(tagScope.allowed), explicitPath ?? (idLooksLikePath ? idOrPathStr : undefined));
           // Validate extension before reaching the Store (vault#328).
           const createExt = body.extension !== undefined
             ? validateExtension(body.extension)
             : undefined;
-          // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
-          // Covers both the explicit `path` and the idOrPath-as-path shape.
-          validatePath(explicitPath ?? (idLooksLikePath ? idOrPathStr : undefined));
           // T-679: `created_at` is checked as POST checks it. The id here is the URL's (any note-id shape, as
           // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
           const upsertCreatedAt = validateCreatedAt(body.createdAt ?? body.created_at);
@@ -3462,6 +3477,7 @@ async function handleNotesInner(
         // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
         // Throws PathValidationError → 400 in the outer catch.
         validatePath(body.path);
+        assertMoveInFolders(scopeFolders(tagScope.allowed), body.path);
         updates.path = body.path;
       }
       if (body.extension !== undefined) {

@@ -418,7 +418,7 @@ async function viewAccess(
   if (!hasScopeForVault(auth.scopes, vaultConfig.name, "read")) return { authenticated: false };
   if (!auth.scoped_tags && !auth.skills_pin) return { authenticated: true };
   const rawTags = auth.scoped_tags;
-  const allowed = rawTags ? await expandTokenTagScope(store, rawTags) : null;
+  const allowed = rawTags ? await expandTokenTagScope(store, rawTags, auth.scoped_paths ?? null) : null;
   const skillsPin = auth.skills_pin ?? null;
   return { authenticated: true, visible: (note) => noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin) };
 }
@@ -913,7 +913,7 @@ export async function route(
     }
     // A scoped or skills-pinned caller's stats count only the notes it can see (vault#766, T-419, T-641 K2).
     const stats = await store.getVaultStats(
-      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags), auth.skills_pin),
+      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags, auth.scoped_paths ?? null), auth.skills_pin),
     );
     return Response.json({
       name: vaultName,
@@ -949,7 +949,7 @@ export async function route(
     }
     const fresh = new URL(req.url).searchParams.get("fresh") === "1";
     const stats = await store.getVaultStats(
-      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags), auth.skills_pin),
+      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags, auth.scoped_paths ?? null), auth.skills_pin),
     );
     return Response.json(buildUsageReport(vaultName, stats, { fresh }));
   }
@@ -1339,7 +1339,7 @@ export async function route(
       );
     }
     const briefTagScope: TagScopeCtx = {
-      allowed: await expandTokenTagScope(store, auth.scoped_tags),
+      allowed: await expandTokenTagScope(store, auth.scoped_tags, auth.scoped_paths ?? null),
       raw: auth.scoped_tags,
       ...(auth.grant || auth.skills_pin ? { noHistory: true } : {}),
       skillsPin: auth.skills_pin ?? null,
@@ -1349,6 +1349,7 @@ export async function route(
       via: auth.via,
       scopes: auth.scopes,
       scopedTags: auth.scoped_tags,
+      scopedPaths: auth.scoped_paths ?? null,
       skillsPin: auth.skills_pin ?? null,
       admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
       write: hasScopeForVault(auth.scopes, vaultName, "write"),
@@ -1444,7 +1445,7 @@ export async function route(
       );
     }
     const doctorTagScope: TagScopeCtx = {
-      allowed: await expandTokenTagScope(store, auth.scoped_tags),
+      allowed: await expandTokenTagScope(store, auth.scoped_tags, auth.scoped_paths ?? null),
       raw: auth.scoped_tags,
       skillsPin: auth.skills_pin ?? null,
     };
@@ -1552,7 +1553,7 @@ export async function route(
   // for unscoped tokens — the no-op fast path leaves the pre-tag-scope
   // behavior identical.
   const tagScope: TagScopeCtx = {
-    allowed: await expandTokenTagScope(store, auth.scoped_tags),
+    allowed: await expandTokenTagScope(store, auth.scoped_tags, auth.scoped_paths ?? null),
     raw: auth.scoped_tags,
     // a grant sees no version whose types weren't recorded (all of them, until versions carry types): routes.ts.
     // Nor does a skills pin (T-641 K2): any version may hold skill text the member never read, a note's that was once

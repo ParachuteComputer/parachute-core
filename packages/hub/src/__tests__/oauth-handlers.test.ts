@@ -7040,11 +7040,9 @@ describe("handleAuthorizeGet — resolved scope display (approval-UX rc.19)", ()
       });
       expect(res.status).toBe(200);
       const html = await res.text();
-      // Resolved form rendered in the scope-row code block.
-      expect(html).toContain('<code class="scope-name">vault:default:read</code>');
-      // Raw unnamed form must NOT appear inside a scope row (it still
-      // appears in the hidden form-roundtrip inputs as `name="scope" value="vault:read"`).
-      expect(html).not.toContain('<code class="scope-name">vault:read</code>');
+      // The row names the vault; the scope is in Technical details, in its resolved form.
+      expect(html).toContain("Vault: <code>default</code>");
+      expect(html).toContain("<dd><code>vault:default:read</code></dd>");
     } finally {
       cleanup();
     }
@@ -7079,9 +7077,9 @@ describe("handleAuthorizeGet — resolved scope display (approval-UX rc.19)", ()
       expect(res.status).toBe(200);
       const html = await res.text();
       // Free picker defaults to whole-account, so the scope row stays
-      // unresolved (`<TBD>`) rather than pretending Approve mints
-      // `vault:default:read`.
-      expect(html).toContain('<code class="scope-name">vault:&lt;TBD&gt;:read</code>');
+      // unresolved rather than pretending Approve mints `vault:default:read`.
+      expect(html).not.toContain("Vault: <code>default</code>");
+      expect(html).toContain("A specific vault is picked below");
       expect(html).toContain('data-testid="vault-pick-account"');
     } finally {
       cleanup();

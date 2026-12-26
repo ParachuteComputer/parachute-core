@@ -22,6 +22,7 @@ import { applyTagScopeWrappers, filterProjectionByScope, wrapReadTool } from "..
 import { countName } from "./name-usage.ts";
 import { getNoteTags } from "../core/src/notes.ts";
 import { linkScopeName } from "./link-scope.ts";
+import { callerGrant } from "../core/src/rest/vault.ts";
 import type { Note } from "../core/src/types.ts";
 import {
   buildVaultProjection,
@@ -40,6 +41,7 @@ import { KEY_NAME_RE, ON_BEHALF_PARAM, resolveBy } from "../core/src/write-stamp
 import {
   buildNoteVisibility,
   expandTokenTagScope,
+  scopeFolders,
   scopedCountFilterWithSkillsPin,
   noteVisibleWithSkillsPin,
   tagScopeVisibility,
@@ -113,6 +115,7 @@ export async function getServerInstruction(
           reach: connectionReach(
             hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read",
             auth.scoped_tags,
+            auth.scoped_paths ?? null,
           ),
         }
       : {}),
@@ -163,7 +166,7 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
   const docsOrigin = boxDocs().origin;
   const skillsPin = auth?.skills_pin ?? null;
   if (auth?.scoped_tags && auth.scoped_tags.length > 0) {
-    const allowed = await expandTokenTagScope(store, auth.scoped_tags);
+    const allowed = await expandTokenTagScope(store, auth.scoped_tags, auth.scoped_paths ?? null);
     // vault#766 + T-641 K2: the brief's counts (stats line, map) must not include notes
     // a private tag or withheld skills_pin hides from this token — build them scope-aware.
     const countScope = scopedCountFilterWithSkillsPin(store, allowed, skillsPin);
@@ -249,6 +252,7 @@ export function generateScopedMcpTools(
   const hasVisibility = scoped || Boolean(skillsPin);
   const allowedHolder: { value: Set<string> | null } = { value: null };
   const rawTags = scoped ? auth!.scoped_tags : null;
+  const folders = scoped ? (auth!.scoped_paths ?? null) : null;
   const expandVisibility = hasVisibility
     ? (note: Note) => noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)
     : undefined;
@@ -276,6 +280,8 @@ export function generateScopedMcpTools(
             }
             return base;
           };
+          // with byTag it is the whole rule in SQL (core notes.ts tagRuleSql): the folders of the grant too
+          pred.folders = () => scopeFolders(allowedHolder.value);
         }
         return pred;
       })()
@@ -370,7 +376,7 @@ export function generateScopedMcpTools(
   // predicates above do).
   const ticketNoteVisible = hasVisibility
     ? async (note: Note) => {
-        const allowed = scoped ? await expandTokenTagScope(store, rawTags) : null;
+        const allowed = scoped ? await expandTokenTagScope(store, rawTags, folders) : null;
         return noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin);
       }
     : undefined;
@@ -409,7 +415,7 @@ export function generateScopedMcpTools(
     declareTypeFields: !scoped,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
     ...(auth?.member ? { member: true } : {}),
-    ...(ambiguityVisible ? { ambiguityVisible, linkScope: linkScopeName(rawTags, skillsPin) ?? "view:{}" } : {}),
+    ...(ambiguityVisible ? { ambiguityVisible, linkScope: linkScopeName(rawTags, skillsPin, folders) ?? "view:{}", folders } : {}),
     ...(writeContext ? { writeContext } : {}),
     ...(strictBypass ? { strictBypass } : {}),
     ...(onStrictBypass ? { onStrictBypass } : {}),
@@ -441,7 +447,7 @@ export function generateScopedMcpTools(
   });
 
   const isAdmin = !auth || hasScopeForVault(auth.scopes, vaultName, "admin");
-  overrideVaultInfo(tools, vaultName);
+  overrideVaultInfo(tools, vaultName, auth);
   overrideUpdateVault(tools, vaultName, auth);
   applyTagDependencyGuards(tools, vaultName, scoped, isAdmin);
   // Tag scope, deny by default (core mcp-scope.ts, one copy for every door): a tool it has no wrapper for is refused
@@ -450,6 +456,7 @@ export function generateScopedMcpTools(
     applyTagScopeWrappers(tools, {
       store,
       scopedTags: auth.scoped_tags,
+      scopedPaths: folders,
       skillsPin,
       grant: Boolean(auth.grant),
       privateTags: boxPrivateTagsHost(store),
@@ -476,7 +483,7 @@ export function generateScopedMcpTools(
     ...(scoped
       ? {
           tagVisible: async () => {
-            const allowed = await expandTokenTagScope(store, rawTags);
+            const allowed = await expandTokenTagScope(store, rawTags, folders);
             return (t: string) => tagVisibleInScope(t, allowed, rawTags);
           },
         }
@@ -644,6 +651,7 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
 function overrideVaultInfo(
   tools: McpToolDef[],
   vaultName: string,
+  auth: AuthResult | undefined,
 ): void {
   const vaultInfo = tools.find((t) => t.name === "vault-info");
   if (!vaultInfo) return;
@@ -700,6 +708,10 @@ function overrideVaultInfo(
     if (projection.stats) {
       result.stats = projection.stats;
     }
+
+    // what a caller under a grant was given, as GET /api/vault says it
+    const grant = callerGrant(store.db, auth?.grant);
+    if (grant) result.grant = grant;
 
     return result;
   };

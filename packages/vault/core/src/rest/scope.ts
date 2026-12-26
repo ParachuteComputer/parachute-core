@@ -35,6 +35,7 @@ import { BUILTINS, LEGACY_SCOPE_ALIASES, OLD_PLAIN_PLATFORM_NAMES } from "../bui
 import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "../skills-rev.js";
 import type { PrivateTagsHost } from "./host.js";
 import { json } from "./json.js";
+import { foldersParam, foldersProblem, inFolders, inFoldersSql } from "../folders.js";
 
 /** Underlying SQLite handle type derived from `Store` without importing `bun:sqlite`. */
 type ScopeDb = Store["db"];
@@ -72,6 +73,17 @@ export class TagScopeSet extends Set<string> {
    * TagScopeSet, so they are unaffected.
    */
   denyAll = false;
+  /**
+   * The folders a grant holds the token to (S15; core/src/folders.ts), beside its types: a record must carry one of the
+   * types AND be in one of these. Null: anywhere. They ride on this object for the same reason the private tags do:
+   * every read path already threads it into the one check.
+   */
+  paths: readonly string[] | null = null;
+}
+
+/** The folders `allowed` holds its token to; null when it may be anywhere. */
+export function scopeFolders(allowed: Set<string> | null): readonly string[] | null {
+  return allowed instanceof TagScopeSet ? allowed.paths : null;
 }
 
 /** Outcome of resolving a vault's private tags for enforcement. */
@@ -100,6 +112,9 @@ function warnFailClosed(vault: string, reason: string): void {
  * `private_tags`, vault#766) or an explicit list (tests, stores not opened
  * via `getVaultStore`). Required: the box wrapper in `src/tag-scope.ts`
  * supplies the vault.yaml reader.
+ *
+ * `scoped_paths`: the grant's folders beside its types (S15), null for none. Required, so a caller can't leave them out
+ * by not knowing of them.
  */
 function expandLegacyScopeAliases(names: readonly string[], opts?: { expandParachuteRoot?: boolean; ownType?: (name: string) => boolean }): string[] {
   const out = new Set<string>();
@@ -134,11 +149,12 @@ function resolvePrivInput(hostOrPrivateTags: PrivateTagsHost | readonly string[]
 export async function expandTokenTagScope(
   store: Store,
   scoped_tags: string[] | null,
+  scoped_paths: readonly string[] | null,
   hostOrPrivateTags: PrivateTagsHost | readonly string[],
 ): Promise<TagScopeSet | null> {
-  if (!scoped_tags || scoped_tags.length === 0) return null;
+  if (!foldersFit(scoped_tags, scoped_paths)) return null;
   const priv = resolvePrivInput(hostOrPrivateTags);
-  if (priv === null) return deniedScope();
+  if (priv === null) return deniedScope(scoped_paths);
   const ownType = (name: string) => store.db.prepare("SELECT 1 FROM types WHERE name = ?").get(name) != null;
   const aliasedScoped = expandLegacyScopeAliases(scoped_tags, { ownType });
   const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
@@ -148,6 +164,7 @@ export async function expandTokenTagScope(
     await store.expandTagsWithDescendants(aliasedScoped),
     aliasedPriv.length > 0 ? await store.expandTagsWithDescendants(aliasedPriv) : new Set(),
     store.getTagHierarchy(),
+    scoped_paths,
   );
 }
 
@@ -155,11 +172,12 @@ export async function expandTokenTagScope(
 export function expandTokenTagScopeNow(
   store: Store,
   scoped_tags: string[] | null,
+  scoped_paths: readonly string[] | null,
   hostOrPrivateTags: PrivateTagsHost | readonly string[],
 ): TagScopeSet | null {
-  if (!scoped_tags || scoped_tags.length === 0) return null;
+  if (!foldersFit(scoped_tags, scoped_paths)) return null;
   const priv = resolvePrivInput(hostOrPrivateTags);
-  if (priv === null) return deniedScope();
+  if (priv === null) return deniedScope(scoped_paths);
   const ownType = (name: string) => store.db.prepare("SELECT 1 FROM types WHERE name = ?").get(name) != null;
   const aliasedScoped = expandLegacyScopeAliases(scoped_tags, { ownType });
   const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
@@ -169,17 +187,32 @@ export function expandTokenTagScopeNow(
     for (const t of tags) for (const x of getTagExpansion(hierarchy, t, "subtypes")) out.add(x);
     return out;
   };
-  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv), hierarchy);
+  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv), hierarchy, scoped_paths);
 }
 
-function deniedScope(): TagScopeSet {
+/**
+ * Is there a scope to build? No tags is no scope, as before. Folders are a limit on it, so folders with no tags, or that
+ * can't be read, are a caller's bug that must not come out as "no limit": it throws.
+ */
+function foldersFit(scoped_tags: string[] | null, scoped_paths: readonly string[] | null): scoped_tags is string[] {
+  const tagged = !!scoped_tags && scoped_tags.length > 0;
+  if (scoped_paths !== null && scoped_paths !== undefined) {
+    const problem = tagged ? foldersProblem(scoped_paths) : "folders go with types";
+    if (problem) throw new Error(`scoped_paths: ${problem}`);
+  }
+  return tagged;
+}
+
+function deniedScope(paths: readonly string[] | null): TagScopeSet {
   const denied = new TagScopeSet();
+  denied.paths = paths ? [...paths] : null; // still its folders, for a subscription that goes on after this
   denied.denyAll = true;
   return denied;
 }
 
-function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>, hierarchy: TagHierarchy): TagScopeSet {
+function buildScope(scoped_tags: string[], priv: string[], expanded: Set<string>, privExpanded: Set<string>, hierarchy: TagHierarchy, paths: readonly string[] | null): TagScopeSet {
   const out = new TagScopeSet(expanded);
+  out.paths = paths ? [...paths] : null;
   // Records of `recipe/soup` or `dev.example.app/thing` are in scope for `recipe` or `dev.example.app` by their first
   // part alone (`noteWithinTagScope`), so those names are too: the type list and one type's fields name them. Not one
   // under a parent this key can't see: reading the type would name that parent and its fields.
@@ -251,7 +284,7 @@ export function deniedTagNamesInUse(store: Store, allowed: Set<string> | null): 
 export function scopedStatsFilter(
   store: Store,
   allowed: Set<string> | null,
-): { tagFilter?: string[]; excludeTags?: string[] } | undefined {
+): { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] } | undefined {
   if (!allowed) return undefined;
   return scopedCountFilter(store, allowed);
 }
@@ -267,7 +300,7 @@ export function scopedStatsFilter(
 export function scopedCountFilter(
   store: Store,
   allowed: Set<string> | null,
-): { tagFilter: string[]; excludeTags: string[] } {
+): { tagFilter: string[]; excludeTags: string[]; folders?: readonly string[] } {
   if (!allowed || scopeDeniesAll(allowed)) return { tagFilter: [], excludeTags: [] };
   const roots = allowed instanceof TagScopeSet ? allowed.scopedRoots : [];
   const tagFilter = new Set(allowed);
@@ -278,7 +311,8 @@ export function scopedCountFilter(
     if (root && roots.includes(root)) tagFilter.add(t);
     if (tagDeniedByPrivateTags(t, allowed)) excludeTags.push(t);
   }
-  return { tagFilter: [...tagFilter], excludeTags };
+  const folders = scopeFolders(allowed);
+  return { tagFilter: [...tagFilter], excludeTags, ...(folders ? { folders } : {}) };
 }
 
 /**
@@ -307,11 +341,12 @@ const tagsHiddenFromScope = (tags: string[], allowed: TagScopeSet): boolean =>
   tags.some((t) => tagDeniedByPrivateTags(t, allowed)) || !tags.some((t) => tagReachedByScope(t, allowed));
 
 /**
- * Scoped `list-tags` counts under private tags (vault#766). Core's counts are
- * vault-wide; once a private tag hides a co-tagged note, an in-scope tag's
+ * Scoped `list-tags` counts under private tags (vault#766) and under a grant's folders (S15). Core's counts are
+ * vault-wide; once a private tag hides a co-tagged note, or a note of the type is outside the folders, an in-scope tag's
  * `count` / `expanded_count` would still include it and leak its existence.
  * Subtract the notes the caller can't see. So with a subtype outside the scope, under a type the scope reaches only by
- * its name (`broth` under `recipe/soup`, for `recipe`). No-op when nothing is private and every subtype is in scope.
+ * its name (`broth` under `recipe/soup`, for `recipe`). No-op when nothing is private, every subtype is in scope and the
+ * grant has no folders.
  */
 export async function scrubTagCountsForPrivateTags<T extends { name: string; count: number; expanded_count?: number }>(
   store: Store,
@@ -319,7 +354,8 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
   allowed: Set<string> | null,
 ): Promise<T[]> {
   if (!(allowed instanceof TagScopeSet)) return tags;
-  if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) {
+  const outside = idsOutsideFolders(store.db, allowed);
+  if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0 && !outside) {
     const under = await store.expandTagsWithDescendants(tags.map((t) => t.name));
     if ([...under].every((t) => tagReachedByScope(t, allowed))) return tags;
   }
@@ -330,7 +366,7 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
     if (l) l.push(r.tag_name);
     else byNote.set(r.note_id, [r.tag_name]);
   }
-  const hidden = [...byNote.values()].filter((ts) => tagsHiddenFromScope(ts, allowed));
+  const hidden = [...byNote].filter(([id, ts]) => outside?.has(id) || tagsHiddenFromScope(ts, allowed)).map(([, ts]) => ts);
   if (hidden.length === 0) return tags;
   const out: T[] = [];
   for (const t of tags) {
@@ -346,6 +382,13 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
   return out;
 }
 
+/** The ids of every record outside the grant's folders; null when it has none. */
+function idsOutsideFolders(db: ScopeDb, allowed: Set<string> | null): Set<string> | null {
+  const folders = scopeFolders(allowed);
+  if (!folders) return null;
+  return new Set((db.prepare(`SELECT id FROM notes n WHERE NOT ${inFoldersSql("n.path")}`).all(foldersParam(folders)) as { id: string }[]).map((r) => r.id));
+}
+
 /**
  * Return true iff the note's tag set intersects the expanded allowlist OR
  * — fail-open per docs/contracts/tag-scoped-tokens.md §Storage — any of the
@@ -359,6 +402,9 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
  * Deny wins (vault#766): a note carrying ANY private tag the token did not
  * explicitly name is invisible, even when another of its tags is in scope.
  *
+ * Under a grant with folders (S15) the note must also be in one of them. A caller that has no path to give (`undefined`)
+ * gets a no here; `noteVisibleWithSkillsPin` reads it from the note's row first.
+ *
  * Pass `null` for both when the token is unscoped (always permitted).
  */
 export function noteWithinTagScope(
@@ -369,6 +415,8 @@ export function noteWithinTagScope(
   if (rawRoots === null) return true;
   if (scopeDeniesAll(allowed)) return false;
   if (!note.tags || note.tags.length === 0) return false;
+  const folders = scopeFolders(allowed);
+  if (folders && !inFolders(note.path, folders)) return false;
   let admitted = false;
   for (const t of note.tags) {
     if (tagDeniedByPrivateTags(t, allowed)) return false;
@@ -589,6 +637,7 @@ export function tagScopeVisibility(scope: () => { allowed: Set<string> | null; r
     const { allowed, rawRoots } = scope();
     return { admits: tagVisibleInScope(tag, allowed, rawRoots), denies: tagDeniedByPrivateTags(tag, allowed) };
   };
+  visible.folders = () => scopeFolders(scope().allowed);
   return visible;
 }
 
@@ -917,6 +966,10 @@ export function noteVisibleWithSkillsPin(
   rawRoots: string[] | null,
   skillsPin?: string | null,
 ): boolean {
+  // many callers know a record by its id and tags alone: its path decides too, so read it
+  if (note?.path === undefined && note?.id && rawRoots !== null && scopeFolders(allowed)) {
+    note = { ...note, path: (db.prepare("SELECT path FROM notes WHERE id = ?").get(note.id) as { path: string | null } | null)?.path ?? undefined };
+  }
   if (!noteWithinTagScope(note, allowed, rawRoots)) return false;
   if (skillsPin && noteHiddenBySkillsPin(db, note, skillsPin)) return false;
   return true;
@@ -954,6 +1007,7 @@ export function buildNoteVisibility(
         tagDeniedByPrivateTags(tag, allowed) ||
         (Boolean(skillsPin) && skillsHiddenForPin(db, skillsPin) && isSkillTypeName(db, tag)),
     });
+    visible.folders = () => scopeFolders(allowed);
   }
   return visible;
 }
@@ -963,7 +1017,7 @@ export function scopedCountFilterWithSkillsPin(
   store: Store,
   allowed: Set<string> | null,
   skillsPin?: string | null,
-): { tagFilter?: string[]; excludeTags?: string[] } | undefined {
+): { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] } | undefined {
   const hideSkills = Boolean(skillsPin && skillsHiddenForPin(store.db, skillsPin));
   if (!allowed && !hideSkills) return undefined;
   const skillExcludes = hideSkills ? skillTypeNamesInUse(store.db) : [];
@@ -972,12 +1026,12 @@ export function scopedCountFilterWithSkillsPin(
   }
   const base = scopedCountFilter(store, allowed);
   if (skillExcludes.length === 0) return base;
-  return { tagFilter: base.tagFilter, excludeTags: [...new Set([...base.excludeTags, ...skillExcludes])] };
+  return { ...base, excludeTags: [...new Set([...base.excludeTags, ...skillExcludes])] };
 }
 
 /**
  * Subtract hidden skill notes from `list-tags` counts when `skillsPin` withholds skills. Runs after
- * {@link scrubTagCountsForPrivateTags}, so a note that one already took off is not taken off twice.
+ * {@link scrubTagCountsForPrivateTags}, so a note that one already took off (its tags hide it, or it is outside the grant's folders) is not taken off twice.
  */
 export async function scrubTagCountsForHiddenSkills<T extends { name: string; count: number; expanded_count?: number }>(
   store: Store,
@@ -999,7 +1053,9 @@ export async function scrubTagCountsForHiddenSkills<T extends { name: string; co
     if (l) l.push(r.tag_name);
     else byNote.set(r.note_id, [r.tag_name]);
   }
-  const hidden = [...byNote.values()].filter((ts) => ts.some((t) => skillSet.has(t)) && !(allowed instanceof TagScopeSet && tagsHiddenFromScope(ts, allowed)));
+  const outside = idsOutsideFolders(store.db, allowed);
+  const takenOff = (id: string, ts: string[]) => outside?.has(id) || (allowed instanceof TagScopeSet && tagsHiddenFromScope(ts, allowed));
+  const hidden = [...byNote].filter(([id, ts]) => ts.some((t) => skillSet.has(t)) && !takenOff(id, ts)).map(([, ts]) => ts);
   if (hidden.length === 0) return tags;
   const out: T[] = [];
   for (const t of tags) {
@@ -1025,7 +1081,7 @@ export function doctorScopeWithSkillsPin(
   allowed: Set<string> | null,
   rawRoots: string[] | null,
   skillsPin?: string | null,
-): { allowedTags: Set<string>; noteTagsInScope: (tags: string[]) => boolean } | null {
+): { allowedTags: Set<string>; noteTagsInScope: (tags: string[], noteId?: string) => boolean } | null {
   const hidden = Boolean(skillsPin && skillsHiddenForPin(db, skillsPin));
   if (allowed === null && !hidden) return null;
   const noteTagsInScope = doctorNoteTagsPredicateWithSkillsPin(db, allowed, rawRoots, skillsPin)!;
@@ -1044,7 +1100,13 @@ export function doctorNoteTagsPredicateWithSkillsPin(
   allowed: Set<string> | null,
   rawRoots: string[] | null,
   skillsPin?: string | null,
-): ((tags: string[]) => boolean) | undefined {
+): ((tags: string[], noteId?: string) => boolean) | undefined {
   if (rawRoots === null && !skillsPin) return undefined;
-  return (tags: string[]) => noteVisibleWithSkillsPin(db, { tags } as Note, allowed, rawRoots, skillsPin);
+  if (!scopeFolders(allowed)) return (tags: string[]) => noteVisibleWithSkillsPin(db, { tags } as Note, allowed, rawRoots, skillsPin);
+  // the scan asks of every record: its path, read once for all of them
+  let paths: Map<string, string | null> | null = null;
+  return (tags: string[], noteId?: string) => {
+    paths ??= new Map((db.prepare("SELECT id, path FROM notes").all() as { id: string; path: string | null }[]).map((r) => [r.id, r.path]));
+    return noteVisibleWithSkillsPin(db, { tags, path: (noteId && paths.get(noteId)) || undefined } as Note, allowed, rawRoots, skillsPin);
+  };
 }

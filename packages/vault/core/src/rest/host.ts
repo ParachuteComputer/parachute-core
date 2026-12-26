@@ -100,6 +100,8 @@ export interface RestAuth {
   readonly via: string | null;
   readonly scopes: readonly string[];
   readonly scopedTags: string[] | null;
+  /** The folders a grant holds the caller to, beside its types; null or absent: anywhere. */
+  readonly scopedPaths?: string[] | null;
   readonly skillsPin?: string | null;
   readonly admin: boolean;
   readonly write: boolean;
@@ -244,7 +246,7 @@ export interface DoorHost extends PrivateTagsHost {
   findTokensReferencingTag?(tag: string): TagTokenReference[] | Promise<TagTokenReference[]>;
 
   /** Encode a narrow writer's view into a `links.scope` label for deferred link healing. */
-  linkScopeName?(rawTags: string[] | null | undefined, skillsPin?: string | null): string | null;
+  linkScopeName?(rawTags: string[] | null | undefined, skillsPin: string | null | undefined, folders: readonly string[] | null): string | null;
 
   /** Audit log hook for `vault:migrate` strict-schema bypasses. */
   logStrictBypass?(event: StrictBypassEvent): void;

@@ -28,6 +28,7 @@ import {
   expandTokenTagScope,
   filterNotesByVisibility,
   scopeDeniesAll,
+  scopeFolders,
   scopeQueryTags,
   scrubNotesTagsByScope,
   tagDeniedByPrivateTags,
@@ -75,9 +76,11 @@ export function buildVisibilitySqlFilter(
     }
   }
 
+  const folders = scopeFolders(tagScopeAllowed);
   return {
     ...(tagScopeRaw !== null ? { tagFilter: admits } : {}),
     ...(denies.length > 0 ? { excludeTags: denies } : {}),
+    ...(folders ? { folders } : {}),
   };
 }
 
@@ -148,6 +151,8 @@ export interface PrepareLiveSubscriptionArgs {
   includeContent: boolean;
   snapshotNone: boolean;
   tagScopeRaw: string[] | null;
+  /** The folders of the token's grant, null for none (S15). Required: a door that forgets them doesn't compile. */
+  scopedPaths: readonly string[] | null;
   skillsPin?: string | null;
   /** Host `private_tags` provider or explicit list (same contract as `expandTokenTagScope`). */
   privateTags: PrivateTagsHost | readonly string[];
@@ -183,12 +188,13 @@ export async function prepareLiveSubscription(
     includeContent,
     snapshotNone,
     tagScopeRaw,
+    scopedPaths,
     privateTags,
   } = args;
   const skillsPin = args.skillsPin ?? null;
   const lean = !includeContent;
 
-  const tagScopeAllowed = await expandTokenTagScope(store, tagScopeRaw, privateTags);
+  const tagScopeAllowed = await expandTokenTagScope(store, tagScopeRaw, scopedPaths, privateTags);
   const scopedOpts = scopeQueryTags(queryOpts, tagScopeAllowed, tagScopeRaw);
   const matcher = await buildLiveMatcher(store, scopedOpts);
   const holdsIds = tagScopeRaw !== null || Boolean(skillsPin);

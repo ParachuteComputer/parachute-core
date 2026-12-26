@@ -31,7 +31,7 @@ describe("core/src/rest/scope.ts host callback", () => {
     };
 
     expect(resolvePrivateTags(host)).toEqual({ ok: true, tags: [] });
-    const allowed = await expandTokenTagScope(store, ["project"], host);
+    const allowed = await expandTokenTagScope(store, ["project"], null, host);
     expect(allowed).not.toBeNull();
     expect(scopeDeniesAll(allowed)).toBe(false);
     expect(noteWithinTagScope({ id: "1", content: "", createdAt: "", tags: ["project", "capture"] }, allowed, ["project"])).toBe(true);
@@ -45,8 +45,8 @@ describe("core/src/rest/scope.ts host callback", () => {
     };
 
     for (const allowed of [
-      await expandTokenTagScope(store, ["project"], host),
-      expandTokenTagScopeNow(store, ["project"], host),
+      await expandTokenTagScope(store, ["project"], null, host),
+      expandTokenTagScopeNow(store, ["project"], null, host),
     ]) {
       expect(allowed).not.toBeNull();
       expect(scopeDeniesAll(allowed)).toBe(false);
@@ -60,8 +60,8 @@ describe("core/src/rest/scope.ts host callback", () => {
     for (const name of ["dev.example.app/thing", "dev.example.apple/thing", "dev.example.app/secret"]) await store.upsertTagRecord(name, { kind: "type" });
     const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
     for (const allowed of [
-      await expandTokenTagScope(store, ["dev.example.app"], host),
-      expandTokenTagScopeNow(store, ["dev.example.app"], host),
+      await expandTokenTagScope(store, ["dev.example.app"], null, host),
+      expandTokenTagScopeNow(store, ["dev.example.app"], null, host),
     ]) {
       expect([...allowed!].sort()).toEqual(["dev.example.app", "dev.example.app/secret", "dev.example.app/thing"]);
     }
@@ -73,7 +73,7 @@ describe("core/src/rest/scope.ts host callback", () => {
       await store.upsertTagRecord(name!, { kind: "type", ...(parent && { parent_names: [parent] }) });
     }
     const host: PrivateTagsHost = { vaultName: "demo", privateTags: () => ({ state: "none" }) };
-    expect([...(await expandTokenTagScope(store, ["recipe"], host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
+    expect([...(await expandTokenTagScope(store, ["recipe"], null, host))!].sort()).toEqual(["recipe", "recipe/base", "recipe/soup"]);
   });
 
   test("a count leaves out records of a subtype the key can't reach", async () => {
@@ -83,10 +83,17 @@ describe("core/src/rest/scope.ts host callback", () => {
     await store.createNote("a", { tags: ["recipe/soup"] });
     await store.createNote("b", { tags: ["broth"] });
     await store.createNote("c", { tags: ["broth", "recipe/stew"] }); // reached by its other name
-    const allowed = await expandTokenTagScope(store, ["recipe"], { vaultName: "demo", privateTags: () => ({ state: "none" }) });
+    const allowed = await expandTokenTagScope(store, ["recipe"], null, { vaultName: "demo", privateTags: () => ({ state: "none" }) });
     const listed = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
     expect(listed).toMatchObject([{ count: 1, expanded_count: 3 }]);
     expect(await scrubTagCountsForPrivateTags(store, listed, allowed)).toMatchObject([{ count: 1, expanded_count: 2 }]);
+    // Held to a folder too, a type reached by its name counts only what is in it.
+    await store.createNote("d", { tags: ["recipe/soup"], path: "Food/d" });
+    await store.createNote("e", { tags: ["broth", "recipe/stew"], path: "Food/e" });
+    await store.createNote("f", { tags: ["broth"], path: "Food/f" });
+    const inFood = await expandTokenTagScope(store, ["recipe"], ["Food/"], { vaultName: "demo", privateTags: () => ({ state: "none" }) });
+    const now = (await store.listTypes()).filter((t) => t.name === "recipe/soup");
+    expect(await scrubTagCountsForPrivateTags(store, now, inFood)).toMatchObject([{ count: 1, expanded_count: 2 }]);
   });
 
   test("state: invalid fails closed for both async and sync expansion", async () => {
@@ -98,8 +105,8 @@ describe("core/src/rest/scope.ts host callback", () => {
 
     expect(resolvePrivateTags(host).ok).toBe(false);
     for (const allowed of [
-      await expandTokenTagScope(store, ["project"], host),
-      expandTokenTagScopeNow(store, ["project"], host),
+      await expandTokenTagScope(store, ["project"], null, host),
+      expandTokenTagScopeNow(store, ["project"], null, host),
     ]) {
       expect(scopeDeniesAll(allowed)).toBe(true);
       expect(noteWithinTagScope({ id: "1", content: "", createdAt: "", tags: ["project"] }, allowed, ["project"])).toBe(false);

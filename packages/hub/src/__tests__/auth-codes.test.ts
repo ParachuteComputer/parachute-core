@@ -9,6 +9,7 @@ import {
   AuthCodePkceMismatchError,
   AuthCodeRedirectMismatchError,
   AuthCodeUsedError,
+  codeStillOut,
   issueAuthCode,
   redeemAuthCode,
   verifyPkce,
@@ -36,6 +37,23 @@ async function makeDb() {
 function s256(verifier: string): string {
   return createHash("sha256").update(verifier).digest("base64url");
 }
+
+describe("codeStillOut", () => {
+  test("two codes made for one app and person in the same millisecond are told apart", async () => {
+    const { db, userId, clientId, cleanup } = await makeDb();
+    try {
+      const now = new Date();
+      const verifier = "v".repeat(43);
+      const make = () => issueAuthCode(db, { clientId, userId, redirectUri: "https://example.com/cb", scopes: ["vault:work:read"], codeChallenge: s256(verifier), codeChallengeMethod: "S256", narrowed: { permissions: '{"grant":"g"}', types: ["task"], paths: ["Todo/"] }, now: () => now });
+      const [first, second] = [make(), make()];
+      expect(first.createdAt).toBe(second.createdAt);
+      redeemAuthCode(db, { code: first.code, clientId, redirectUri: "https://example.com/cb", codeVerifier: verifier, now: () => now });
+      expect([codeStillOut(db, first.code, now), codeStillOut(db, second.code, now)]).toEqual([false, true]);
+    } finally {
+      cleanup();
+    }
+  });
+});
 
 describe("issueAuthCode", () => {
   test("inserts a row with all fields populated", async () => {

@@ -30,7 +30,7 @@ export const reservedType = (type: string) => {
  *  ignorable code points, the braille blank, the Unicode line separators. A name or folder holding one is refused. */
 export const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u2028\u2029]/u;
 /** A plain folder ending in `/`: no empty, `.` or `..` part, nothing invisible, no backslash or `%`. */
-const folder = (raw: unknown): raw is string =>
+export const isFolder = (raw: unknown): raw is string =>
   typeof raw === "string" && raw.length >= 2 && raw.length <= 300 && raw.endsWith("/") && !raw.startsWith("/") && !HIDDEN.test(raw) && !/[\\%]/.test(raw) && !raw.slice(0, -1).split("/").some((p) => p === "" || p === "." || p === "..");
 const SCREEN_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const plainObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
@@ -60,7 +60,7 @@ export function opensOf(applet: { metadata?: Record<string, unknown> | null }): 
     if (!plainObject(e) || Object.keys(e).some((k) => !["type", "path", "screen"].includes(k))) return [];
     const { type, path, screen } = e;
     if (typeof type !== "string" || !openable(type) || reservedType(type)) return [];
-    if (!folder(path) || RESERVED_FOLDERS.some((f) => path.toLowerCase().startsWith(f))) return [];
+    if (!isFolder(path) || RESERVED_FOLDERS.some((f) => path.toLowerCase().startsWith(f))) return [];
     if (!reads.some((r) => path.startsWith(r))) return [];
     if (screen !== undefined && (typeof screen !== "string" || !screens.includes(screen))) return [];
     if (out.some((o) => o.type === type && o.path === path)) return [];

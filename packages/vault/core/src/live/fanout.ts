@@ -12,7 +12,7 @@
  * Cloud calls these same primitives inside a Durable Object.
  */
 
-import { getGrant, grantState } from "../grants.js";
+import { getGrant, grantState, type DoorGrant } from "../grants.js";
 import type {
   AttachmentTranscribedEvent,
   DeletedNoteRef,
@@ -25,6 +25,7 @@ import type { PrivateTagsHost } from "../rest/host.js";
 import {
   expandTokenTagScopeNow,
   noteVisibleWithSkillsPin,
+  scopeFolders,
   scrubNoteTagsByScope,
 } from "../rest/scope.js";
 import type { Note, NoteIndex, Store } from "../types.js";
@@ -90,7 +91,7 @@ export function decideNoteEvent(
       Boolean(held?.has(ref.id)) ||
       noteVisibleWithSkillsPin(
         db,
-        { id: ref.id, tags: ref.tags ?? [] } as Note,
+        { id: ref.id, path: ref.path ?? null, tags: ref.tags ?? [] } as unknown as Note, // no path: none, never read from a row made since
         sub.tagScopeAllowed,
         sub.tagScopeRaw,
         sub.skillsPin,
@@ -314,21 +315,24 @@ export class LiveHub {
    */
   private *liveSubsFor(store: Store, ctx: DispatchContext): Generator<LiveSubscription> {
     const scopes = new Map<string, Set<string> | null>();
-    const grants = new Map<string, boolean>();
+    const grants = new Map<string, DoorGrant | null>();
     for (const sub of [...this.subs]) {
       if (sub.closed) continue;
       if (sub.vaultName !== ctx.vaultName) continue;
       if (sub.grant !== null) {
         if (!grants.has(sub.grant)) grants.set(sub.grant, grantInForce(store, sub.grant));
-        if (!grants.get(sub.grant)) {
+        if (grants.get(sub.grant) === null) {
           this.remove(sub, WS_CLOSE.UNAUTHORIZED, "grant ended");
           continue;
         }
       }
       if (sub.tagScopeRaw !== null) {
-        const key = JSON.stringify(sub.tagScopeRaw);
+        // a grant's folders are read from its own row, with its state: a subscription can't miss them. With no grant to
+        // read, it keeps those it was opened with
+        const folders = sub.grant === null ? scopeFolders(sub.tagScopeAllowed) : (grants.get(sub.grant)?.paths ?? null);
+        const key = JSON.stringify([sub.tagScopeRaw, folders]);
         if (!scopes.has(key)) {
-          scopes.set(key, expandTokenTagScopeNow(store, sub.tagScopeRaw, ctx.privateTags));
+          scopes.set(key, expandTokenTagScopeNow(store, sub.tagScopeRaw, folders, ctx.privateTags));
         }
         sub.tagScopeAllowed = scopes.get(key)!;
       }
@@ -384,13 +388,14 @@ export class LiveHub {
   }
 }
 
-function grantInForce(store: Store, id: string): boolean {
+/** The grant while it is in force; null once it isn't, or can't be read. */
+function grantInForce(store: Store, id: string): DoorGrant | null {
   const db = (store as { db?: Parameters<typeof getGrant>[0] }).db;
-  if (!db) return false;
+  if (!db) return null;
   try {
     const g = getGrant(db, id);
-    return !!g && grantState(g) === "in_force";
+    return g && grantState(g) === "in_force" ? g : null;
   } catch {
-    return false;
+    return null;
   }
 }

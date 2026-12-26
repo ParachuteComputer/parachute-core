@@ -124,6 +124,8 @@ const saysAgain = async (res: Response, why: CardError): Promise<string> => {
   return html;
 };
 const box = (html: string, name: string, value: string) => new RegExp(`name="${name}" value="${value}"( checked)?`).exec(html)?.[1] === " checked";
+/** The page as a person reads it. */
+const seen = (html: string) => html.replace(/<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").replace(/ \./g, ".");
 /** Nothing granted: no code, no token, no remembered consent. */
 const nothingKept = (clientId: string) => {
   expect(db.prepare("SELECT count(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
@@ -351,6 +353,48 @@ describe("an app that names no types (Claude, ChatGPT), held to some by the pers
     await redeem(id, await allow(claude(id), ONLY.slice(1)));
     db.prepare("DELETE FROM grants").run();
     expect(box(await get(claude(id)).text(), "only_types", "1")).toBe(false);
+  });
+
+  test("held to types in a folder, then asked for no types: the page offers the same folder with them, and Approve keeps it", async () => {
+    const id = app("Task board");
+    await redeem(id, await allow({ ...claude(id), types: "task", paths: "Todo/" }, [...ONLY.slice(1), ["granted_type", "task"], ["granted_path", "Todo/"]]));
+    const page = await pick(id);
+    expect(page.html).not.toContain("anywhere in this vault");
+    expect(page.html).toContain('name="granted_path" value="Todo/"');
+    await redeem(id, await allow({ ...page.next, paths: hidden(page.html, "paths") }, [...ONLY.slice(1), ["granted_type", "task"], ["granted_path", "Todo/"]]));
+    expect([...grants.values()].at(-1)).toMatchObject({ types: { task: expect.any(Array) }, paths: ["Todo/"] });
+    // signed out while picking: the sign-in goes back to the first page, not to an ask of folders with no types
+    const signedIn = cookie;
+    cookie = cookie.split("; ").filter((c) => c.includes("csrf")).join("; ");
+    const login = await allow({ ...page.next, paths: hidden(page.html, "paths") }, [["types_of", "work"], ["granted_type", "task"]]);
+    cookie = signedIn;
+    expect(login.status).toBe(401);
+    const form = await login.text();
+    expect([hidden(form, "types"), hidden(form, "paths"), hidden(form, "only_types")]).toEqual(["", "", "1"]);
+  });
+
+  test("the page to pick from names the folder it keeps, also when it comes back; the person may let the types be anywhere instead", async () => {
+    const id = app("Task board");
+    const folders = async (paths: string) => redeem(id, await allow({ ...claude(id), types: "task", paths }, [...ONLY.slice(1), ["granted_type", "task"], ...paths.split(/(?<=\/) /).map((f): [string, string] => ["granted_path", f])]));
+    await folders("Todo/");
+    const page = await pick(id);
+    const ask = { ...page.next, paths: hidden(page.html, "paths") };
+    const here: [string, string][] = [...ONLY.slice(1), ["types_of", "work"], ["granted_path", "Todo/"]];
+    expect(seen(page.html)).toContain("Only in Todo/ and the folders inside, as last time.");
+    const back = await saysAgain(await allow(ask, here), "types_none");
+    expect(seen(back)).toContain("Only in Todo/ and the folders inside, as last time.");
+    expect(box(back, "any_folder", "1")).toBe(false);
+    expect(box(await saysAgain(await allow(ask, [...here, ["any_folder", "1"]]), "types_none"), "any_folder", "1")).toBe(true);
+    await redeem(id, await allow(ask, [...here, ["granted_type", "task"], ["any_folder", "1"]]));
+    expect("paths" in [...grants.values()].at(-1)!).toBe(false);
+    // two folders are there to untick
+    await folders("Todo/ Work/");
+    expect(seen((await pick(id)).html)).toContain("Only in these folders and the folders inside, as last time.");
+    // the app's own ask for a folder is not the person's to widen by a field the page never drew
+    const own = await get({ ...claude(id), types: "task", paths: "Todo/" }).text();
+    expect(own).not.toContain('name="any_folder"');
+    await redeem(id, await allow({ ...claude(id), types: "task", paths: "Todo/" }, [...ONLY.slice(1), ["granted_type", "task"], ["granted_path", "Todo/"], ["any_folder", "1"]]));
+    expect([...grants.values()].at(-1)).toMatchObject({ paths: ["Todo/"] });
   });
 
   test("held to some types in one vault and given all of another since: an ask that names no vault still starts ticked", async () => {
@@ -888,6 +932,43 @@ describe("Allow, while something else happens", () => {
     await until(() => grants.size === 0);
     await saysAgain(await p.allow(), "page_used");
     nothingKept(id);
+  });
+
+  test("the same for an app that asks for folders: a stopped Allow gives none of them, one pressed twice gives them once, and an older page can't bring the wider ones back", async () => {
+    const id = app();
+    const ASK = { types: "task", paths: "Todo/ Work/" };
+    const ticked = (...folders: string[]): [string, string][] => [...WORK, ...folders.map((f): [string, string] => ["granted_path", f])];
+    const held = () => [...grants.values()].map((g) => (g as { paths?: string[] }).paths);
+    const p = await page(id, ASK, ticked("Todo/", "Work/"));
+    const vault = hold("PUT");
+    const first = p.allow();
+    await vault.reached;
+    denied(await p.deny());
+    vault.go();
+    await saysAgain(await first, "page_used");
+    nothingKept(id);
+    await until(() => grants.size === 0);
+
+    const wide = await page(id, ASK, ticked("Todo/", "Work/"));
+    const [a, b] = await Promise.all([wide.allow(), wide.allow()]);
+    expect(b.headers.get("location")).toBe(a.headers.get("location"));
+    expect(held()).toEqual([["Todo/", "Work/"]]);
+    const less = await (await page(id, ASK, ticked("Todo/"))).allow();
+    await until(() => grants.size === 1);
+    expect(held()).toEqual([["Todo/"]]);
+    await saysAgain(await wide.allow(), "page_used");
+    expect(held()).toEqual([["Todo/"]]);
+    const got = await redeem(id, less);
+    expect((await validateAccessToken(db, got.body.access_token, ISSUER)).payload.permissions).toEqual({ grant: expect.any(String), needs: ["paths"] });
+
+    // a wider Allow under way when the owner takes the app's access back
+    const again = hold("PUT");
+    const under = (await page(id, ASK, ticked("Todo/", "Work/"))).allow();
+    await again.reached;
+    await handleRevoke(db, new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: got.body.refresh_token, client_id: id }) }), deps);
+    again.go();
+    await saysAgain(await under, "grant_failed");
+    await until(() => grants.size === 0);
   });
 
   test("an Allow is answered without waiting for what the app had before to end at the vault, which goes on", async () => {

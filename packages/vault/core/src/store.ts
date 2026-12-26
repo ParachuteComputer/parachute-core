@@ -48,6 +48,7 @@ import {
 } from "./wikilinks.js";
 import { moveLinkRows, resyncRewrittenBody } from "./link-rewrites.js";
 import { normalizePath } from "./paths.js";
+import { assertMoveInFolders, assertNewPathInFolders, folderPlace } from "./folders.js";
 import { chunkForInClause } from "./sql-in.js";
 import { timestampToMs } from "./cursor.js";
 import { afterCommit, afterTxnEnd, transaction, txnState } from "./txn.js";
@@ -939,7 +940,7 @@ export class BunSqliteStore implements Store {
    * `syncWikilinks` recomputes a note's wikilink rows, unresolved and ambiguous
    * rows from scratch, so the final pass gives the same result.
    */
-  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; newTypes?: readonly string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; folders?: readonly string[] | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
     const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
@@ -960,6 +961,14 @@ export class BunSqliteStore implements Store {
       // One source for the place, the stamp and the limits: the write's via, else the caller's.
       const via = notificationSource(opts.via, opts.standing?.via);
       opts = { ...opts, metadata, via, path: notificationPath(String(metadata.for), via, opts.path, now) };
+    }
+    // A writer held to folders (folders.ts): checked where every create passes, before the path is looked up.
+    if (opts?.folders) {
+      assertNewPathInFolders(opts.folders, opts.path);
+      if (normalizePath(opts.path) === null) {
+        const id = opts.id ?? noteOps.generateId();
+        opts = { ...opts, id, path: folderPlace(opts.folders, id) };
+      }
     }
     this.assertBuiltinWriteRules({
       op: "create",
@@ -1159,8 +1168,15 @@ export class BunSqliteStore implements Store {
       linkVisible?: (noteId: string) => boolean;
       /** The narrow writer's key (its `via`), kept on the link rows its write introduces (D1). */
       linkScope?: string | null;
+      /** The folders the writer is held to (folders.ts): a path outside them is refused. Never reaches SQL. */
+      folders?: readonly string[] | null;
     },
   ): Promise<Note> {
+    if (updates.path !== undefined) assertMoveInFolders(updates.folders, updates.path);
+    if (updates.folders !== undefined) {
+      const { folders: _folders, ...rest } = updates;
+      updates = rest;
+    }
     const maySkills = allowsSkillWrite(updates?.skillAuthority);
     if (!maySkills) {
       this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
@@ -1909,7 +1925,7 @@ export class BunSqliteStore implements Store {
 
   async listMatchingNoteIds(
     opts: QueryOpts,
-    visibility?: { tagFilter?: string[]; excludeTags?: string[] },
+    visibility?: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] },
   ): Promise<string[]> {
     return noteOps.listMatchingNoteIds(this.db, this.expandQueryTags(this.normalizeQueryTags(opts)), visibility);
   }
@@ -2423,7 +2439,7 @@ export class BunSqliteStore implements Store {
 
   // ---- Vault Stats ----
 
-  async getVaultStats(opts?: { topTagsLimit?: number; tagFilter?: string[]; excludeTags?: string[] }) {
+  async getVaultStats(opts?: { topTagsLimit?: number; tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[] }) {
     return noteOps.getVaultStats(this.db, opts);
   }
 

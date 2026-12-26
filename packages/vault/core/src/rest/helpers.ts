@@ -19,7 +19,9 @@ import {
   buildNoteVisibility,
   noteVisibleWithSkillsPin,
   tagVisibleInScope,
+  scopeFolders,
 } from "./scope.js";
+import type { NotGrantedError } from "../folders.js";
 import {
   NO_TAG_SCOPE,
   type DoorHost,
@@ -157,13 +159,22 @@ export function linkOptFor(
   db: RestDb,
   host: DoorHost,
   tagScope: TagScopeCtx,
-): { linkVisible?: (noteId: string) => boolean; linkScope?: string | null } {
+): { linkVisible?: (noteId: string) => boolean; linkScope?: string | null; folders?: readonly string[] } {
   const linkVisible = ambiguityVisibilityFor(db, tagScope);
   // T-655 Phase 2 (D1): the rows this writer makes carry its view by name, so they heal only onto what it can see.
-  return linkVisible ? { linkVisible, linkScope: host.linkScopeName?.(tagScope.raw, tagScope.skillsPin) ?? null } : {};
+  // The writer's folders go the same way (S15): the store refuses a path outside them and places a record with none.
+  const folders = scopeFolders(tagScope.allowed);
+  return linkVisible
+    ? { linkVisible, linkScope: host.linkScopeName?.(tagScope.raw, tagScope.skillsPin, folders) ?? null, ...(folders ? { folders } : {}) }
+    : {};
 }
 
+/** A path outside the key's folders (core folders.ts): 403, in the same words whether or not the path is taken. */
+export const notGrantedResponse = (e: NotGrantedError): Response =>
+  json({ error: "Forbidden", error_type: e.error_type, field: e.field, path: e.path, folders: e.folders, message: e.message, hint: e.hint }, e.status);
+
 export function conflictResponse(e: any): Response | null {
+  if (e?.code === "NOT_GRANTED") return notGrantedResponse(e);
   if (e instanceof NotFoundError) return json({ error: e.message, error_type: "not_found" }, 404);
   // Duck-type on `code` rather than `instanceof ConflictError`: this
   // error originates in the core package and survives any future

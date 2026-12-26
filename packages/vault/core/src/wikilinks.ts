@@ -1239,14 +1239,9 @@ function bracketWordsOf(db: Database, sourceIds: string[]): Map<string, Set<stri
   return out;
 }
 
-/**
- * List broken links (missing or orphaned) across the vault. `narrow` (a tag-scoped or skills-pinned reader) leaves
- * out orphaned direct links: their words may name the deleted record, which that reader may never have been able to
- * see, and before schema 35 such a link went with its record. A body or field link's words are in its source's text
- * or value, which the reader sees anyway.
- */
-export function listUnresolvedWikilinks(db: Database, limit = 50, opts: { narrow?: boolean } = {}): { unresolved: UnresolvedWikilink[]; count: number } {
-  const where = `state IN ('missing', 'orphaned')${opts.narrow ? " AND NOT (state = 'orphaned' AND via = 'direct')" : ""}`;
+/** List broken links (missing or orphaned) across the vault, for a reader of all of it. Any other: {@link listUnresolvedFor}. */
+export function listUnresolvedWikilinks(db: Database, limit = 50): { unresolved: UnresolvedWikilink[]; count: number } {
+  const where = "state IN ('missing', 'orphaned')";
   const total = (db.prepare(`SELECT COUNT(*) AS c FROM links WHERE ${where}`).get() as { c: number }).c;
   const rows = db.prepare(
     `SELECT source_id, written, relationship FROM links WHERE ${where} ORDER BY source_id, relationship, text_key LIMIT ?`,
@@ -1265,49 +1260,34 @@ export function listUnresolvedWikilinks(db: Database, limit = 50, opts: { narrow
 }
 
 /**
- * The ambiguous rows that are BROKEN in a tag-scoped reader's own sub-vault — every candidate invisible to it —
- * shaped for `/unresolved-wikilinks` (vault#239). Callers apply their own source-note scope filter afterwards.
+ * The same list for a narrow (tag-scoped, folder-held or skills-pinned) reader: the broken links of the records it can
+ * see, each as {@link getUnresolvedLinksForNotes} reads it, so a link to a hidden record and one to nothing are told
+ * alike (vault#239, #714). Only its own records are walked and counted against `limit`: nothing outside its view
+ * changes what comes back.
  */
-export function listZeroVisibleAmbiguousAsUnresolved(
-  db: Database,
-  visible: (noteId: string) => boolean,
-  limit = 50,
-): UnresolvedWikilink[] {
-  const rows = db.prepare(
-    `SELECT ${ROW_COLS} FROM links WHERE state = 'ambiguous' ORDER BY source_id LIMIT ?`,
-  ).all(limit) as LinkRow[];
-  const out = rows.filter((r) => candidateCount(db, r, visible) === 0);
-  const paths = sourcePaths(db, out.map((r) => r.source_id));
-  return out.map((r) => ({ source_id: r.source_id, source_path: paths.get(r.source_id) ?? undefined, target_path: r.written, relationship: r.relationship }));
-}
-
-/**
- * Bound body and field links whose target a scoped reader can't see, shaped for its unresolved listing (vault#714):
- * in its sub-vault they match nothing. Reported by their own words (the source's text or value, which the reader
- * can see), never the hidden target's path; direct links are left out (their words may name the hidden record).
- * Bounded: at most 2,000 rows scanned.
- */
-export function listResolvedToInvisibleAsUnresolved(
-  db: Database,
-  visible: (noteId: string) => boolean,
-  limit = 50,
-): UnresolvedWikilink[] {
-  if (limit <= 0) return [];
-  const rows = db.prepare(
-    `SELECT source_id, via, written, relationship, target_id FROM links
-      WHERE target_id IS NOT NULL AND via IN ('body', 'field') ORDER BY source_id, relationship, text_key LIMIT ?`,
-  ).all(Math.min(2000, Math.max(200, limit * 20))) as { source_id: string; written: string; relationship: string; target_id: string }[];
-  const hidden = rows.filter((r) => !visible(r.target_id));
-  const words = bracketWordsOf(db, hidden.filter((r) => r.relationship === WIKILINK_REL).map((r) => r.source_id));
+export function listUnresolvedFor(db: Database, canSee: (noteId: string) => boolean, limit = 50): UnresolvedWikilink[] {
   const out: UnresolvedWikilink[] = [];
-  for (const row of hidden) {
-    if (row.relationship === WIKILINK_REL && !words.get(row.source_id)?.has(linkTextKey(row.written))) continue;
-    out.push({ source_id: row.source_id, target_path: row.written, relationship: row.relationship });
-    if (out.length >= limit) break;
+  // many links go to the same few records: each is asked about once
+  const asked = new Map<string, boolean>();
+  const visible = (id: string): boolean => {
+    let yes = asked.get(id);
+    if (yes === undefined) asked.set(id, (yes = canSee(id)));
+    return yes;
+  };
+  const next = db.prepare("SELECT DISTINCT source_id FROM links WHERE source_id > ? AND state <> 'external' ORDER BY source_id LIMIT 500");
+  let after = "";
+  while (out.length < limit) {
+    const page = (next.all(after) as { source_id: string }[]).map((r) => r.source_id);
+    if (page.length === 0) break;
+    after = page[page.length - 1]!;
+    const ids = page.filter(visible);
+    const broken = getUnresolvedLinksForNotes(db, ids, visible);
+    const paths = sourcePaths(db, ids);
+    for (const id of ids) {
+      for (const b of broken.get(id) ?? []) out.push({ source_id: id, source_path: paths.get(id) ?? undefined, target_path: b.target, relationship: b.relationship });
+    }
   }
-  const paths = sourcePaths(db, out.map((r) => r.source_id));
-  for (const r of out) r.source_path = paths.get(r.source_id) ?? undefined;
-  return out;
+  return out.slice(0, Math.max(0, limit));
 }
 
 /** One note's dangling outbound link, as surfaced on a note read (vault#555). */
@@ -1322,7 +1302,8 @@ export interface BrokenLink {
  *
  * `visible` (vault#239, #714), for a TAG-SCOPED reader, adds what is broken in its own sub-vault: ambiguous rows none
  * of whose candidates it can see, and bound body/field links whose target it can't see (by the words the source's
- * own text or value used); it leaves out orphaned direct links (see listUnresolvedWikilinks). An unscoped reader
+ * own text or value used); it leaves out orphaned direct links: their words may name the deleted record, which that reader may never have been able to
+ * see, and before schema 35 such a link went with its record. An unscoped reader
  * does no extra work.
  */
 export function getUnresolvedLinksForNotes(
@@ -1340,7 +1321,7 @@ export function getUnresolvedLinksForNotes(
     : [];
   const words = hiddenBody.length > 0 ? bracketWordsOf(db, hiddenBody) : new Map<string, Set<string>>();
   for (const row of rows) {
-    // A narrow reader isn't told of someone's direct link to a deleted record (see listUnresolvedWikilinks).
+    // A narrow reader isn't told of someone's direct link to a deleted record (above).
     if (visible && row.state === "orphaned" && row.via === "direct") continue;
     let broken = row.state === "missing" || row.state === "orphaned";
     if (!broken && visible) {

@@ -9,6 +9,7 @@ import { deleteNotesByRef, parseDeleteIds, parseEraseHistory } from "./delete-no
 import * as noteOps from "./notes.js";
 import { filterMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, validatePath } from "./notes.js";
 import { normalizePath } from "./paths.js";
+import { assertMoveInFolders, assertNewPathInFolders } from "./folders.js";
 import { ULID_REGEX } from "./ulid.js";
 import { countNoteVersions } from "./history.js";
 import { QueryError } from "./query-operators.js";
@@ -846,6 +847,8 @@ export interface GenerateMcpToolsOpts {
    * records that key can see. Defaults to the write's `via` (`key:<name>`). Only used with `ambiguityVisible`.
    */
   linkScope?: string;
+  /** The folders a grant holds this session to (folders.ts): its writes go nowhere else. */
+  folders?: readonly string[] | null;
   /**
    * Where the person's Parachute app is (T-476, app-links.ts). Given, each write's reply carries `link`, the
    * record's (or applet's) ready address there, and `open_in` when an applet of the vault opens its kind. Omitted
@@ -1006,7 +1009,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const problem = fieldLinkProblem(db, noteId, tags, links, field, tagSeen);
     if (problem) throw structuredError(problem.message, { error_type: "link_is_field", field: problem.field, hint: problem.hint, ...(index !== undefined ? { index } : {}) });
   };
-  const linkOpt = linkVisible ? { linkVisible, linkScope } : {};
+  const folders = opts?.folders ?? null;
+  const linkOpt = linkVisible ? { linkVisible, linkScope, ...(folders ? { folders } : {}) } : {};
   /** The view a reply's links are read in (D5, D11): far ends this session can see, and only types it can see. */
   const linkView: linkReads.LinkReadView = { ...(ambiguityVisible ? { visible: ambiguityVisible } : {}), ...(tagSeen ? { typeSeen: tagSeen } : {}) };
   const includeLinksForm = (raw: unknown) => {
@@ -2333,6 +2337,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // looks there; only "ignore" applies, and only to the same person's notification.
             const notice = notificationCreatePlan(item, ifExists, writeStanding);
             if (notice) item.path = notice.path;
+            // A path outside the session's folders, before the vault looks what is there (folders.ts).
+            assertNewPathInFolders(folders, item.path);
             const sameNotice = (n: Note): Note => {
               if (notice && !notice.matches(n)) throw new noteOps.PathConflictError(n.path ?? "");
               return n;
@@ -2768,7 +2774,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   ? validateExtension(item.extension)
                   : undefined;
                 // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
-                validatePath(explicitPath ?? (idLooksLikePath ? idOrPath : undefined));
+                validatePath(item.path ?? (idLooksLikePath ? idOrPath : undefined));
                 const createTags = item.tags && Array.isArray((item.tags as any).add)
                   ? (item.tags as any).add as string[]
                   : Array.isArray(item.tags) ? item.tags as string[] : undefined;
@@ -3014,6 +3020,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             if (item.path !== undefined) {
               // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
               validatePath(item.path);
+              assertMoveInFolders(folders, item.path as string | null);
               updates.path = item.path;
             }
             if (item.extension !== undefined) {

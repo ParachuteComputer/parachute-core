@@ -288,7 +288,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
 
     // Scoped to ["work"] cannot hop through "personal" note B
     const host = makeMemoryHost();
-    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const allowed = await expandTokenTagScope(store, ["work"], null, host);
     const scoped = await handleFindPath(
       new Request(`http://localhost/api/find-path?source=${a.id}&target=${c.id}`),
       makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } }),
@@ -514,7 +514,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     const mine = [];
     for (let i = 0; i < 3; i++) mine.push((await store.createNote(`recipe ${i}`, { path: `Recipes/${i}`, tags: ["recipe"] })).id);
     const host = makeMemoryHost();
-    const allowed = await expandTokenTagScope(store, ["recipe"], host);
+    const allowed = await expandTokenTagScope(store, ["recipe"], null, host);
     const ctx = makeCtx(store, { host, tagScope: { allowed, raw: ["recipe"] } });
     const list = async (q: string) => {
       const r = await handleNotes(new Request(`http://localhost/api/notes?${q}`), "", ctx);
@@ -632,7 +632,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     // 6. Tag-scoped key: invisible user type stays blocked with zero leak; visible user type auto-files
     await store.upsertTagRecord("work/note", { fields: { project: { type: "string" } } });
     const host = makeMemoryHost();
-    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const allowed = await expandTokenTagScope(store, ["work"], null, host);
     const scopedCtx = makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } });
 
     const scopedHiddenType = await post({ path: "Scoped/1", body: "x", tags: ["work", "journal"] }, scopedCtx);
@@ -806,7 +806,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
       skillAuthority: "caller-may",
     });
 
-    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const allowed = await expandTokenTagScope(store, ["work"], null, host);
     const scopedCtx = makeCtx(store, {
       host,
       tagScope: { allowed, raw: ["work"] },
@@ -937,6 +937,28 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect((await store.getTagRecord("person"))!.fields!.email).toEqual(text);
   });
 
+  test("a path that isn't text is refused with invalid_path, on a create, a move and an upsert, and writes nothing", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const made = await store.createNote("a", { path: "A", skillAuthority: "owner" });
+    const send = (method: string, sub: string, body: unknown) =>
+      handleNotes(new Request(`http://localhost/api/notes${sub}`, { method, body: JSON.stringify(body) }), sub, makeCtx(store, { host: makeMemoryHost() }));
+    for (const path of [5, ["B"], { a: 1 }, true]) {
+      for (const res of [await send("POST", "", { content: "x", path }), await send("PATCH", `/${made.id}`, { path, force: true }),
+        await send("PATCH", "/New%2FOne", { content: "x", path, if_missing: "create" })]) {
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error_type: "invalid_path" });
+      }
+    }
+    expect((await store.queryNotes({})).map((n) => n.path)).toEqual(["A"]);
+    // The same for a key held to folders: not "outside your folders", of a path it didn't send.
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["task"], ["Todo/"], host);
+    const res = await handleNotes(
+      new Request("http://localhost/api/notes/Other%2FX", { method: "PATCH", body: JSON.stringify({ content: "x", path: 5, tags: ["task"], if_missing: "create" }) }),
+      "/Other%2FX", makeCtx(store, { host, tagScope: { allowed, raw: ["task"] } }));
+    expect([res.status, (await res.json() as any).error_type]).toEqual([400, "invalid_path"]);
+  });
+
   test("a conformance check counts and shows a limited key only the records it can see: none of a subtype outside its scope, nor a private tag's", async () => {
     const store = new SqliteStore(new Database(":memory:"));
     await store.upsertTagRecord("recipe/soup", { kind: "type" });
@@ -946,7 +968,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     await store.createNote("c", { path: "Hidden/private", tags: ["recipe/soup", "secret"] });
     const host = makeMemoryHost({ privateTags: () => ({ state: "ok", tags: ["secret"] }) });
     const check = async (scoped: string[] | null, fields: unknown) => {
-      const tagScope = scoped ? { allowed: await expandTokenTagScope(store, scoped, host), raw: scoped } : NO_TAG_SCOPE;
+      const tagScope = scoped ? { allowed: await expandTokenTagScope(store, scoped, null, host), raw: scoped } : NO_TAG_SCOPE;
       const req = new Request("http://localhost/api/types/recipe%2Fsoup/conformance", { method: "POST", body: JSON.stringify({ fields }) });
       TYPES_SPACE_REQUESTS.add(req);
       return (await (await handleTags(req, "/recipe%2Fsoup/conformance", makeCtx(store, { host, tagScope }))).json()) as any;

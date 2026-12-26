@@ -478,7 +478,7 @@ export const APPLET_ACCESS_HINT = '[{ "vault": "here", "allow": [{ "path": "<Fol
  * Returns an error string when forbidden/invalid, or `"needs_slash"` when a normal folder path lacks a trailing `/`,
  * or `null` when allowed.
  */
-function accessPathIssue(p: unknown, own: readonly unknown[] = []): { kind: "forbidden"; message: string } | { kind: "needs_slash" } | null {
+export function accessPathIssue(p: unknown, own: readonly unknown[] = []): { kind: "forbidden"; message: string } | { kind: "needs_slash" } | null {
   if (typeof p !== "string" || p.length === 0) return { kind: "needs_slash" };
   if (p.startsWith("/") || p.includes("\\") || /[\x00-\x1f\x7f]/.test(p) || p.includes("//")) {
     return {

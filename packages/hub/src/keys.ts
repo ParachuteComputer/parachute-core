@@ -31,6 +31,8 @@ export interface KeyRow {
   owner_kind: KeyOwnerKind;
   /** Type scope (§8a). Empty until 0.9.1 mints scope by type; the vault knows which tags are types. */
   types: string | null;
+  /** The folders those types are held to (S15); null: anywhere. */
+  paths: string | null;
   denies: string | null;
   created_via: string | null;
   created_at: string;
@@ -49,6 +51,7 @@ export interface KeyView {
   /** Today's tag scope (`permissions.scoped_tags`) as an explicit allow list, read live: it behaves exactly as today. */
   allow_tags: string[] | null;
   types: string[] | null;
+  paths: string[] | null;
   denies: string[] | null;
   status: "active" | "revoked" | "expired";
   created_via: string | null;
@@ -206,6 +209,7 @@ export function listKeys(db: Database, now: Date = new Date()): KeyView[] {
       levels,
       allow_tags: list(allowTags(r.permissions)),
       types: list(r.types),
+      paths: list(r.paths),
       denies: list(r.denies),
       status: r.revoked_at ? "revoked" : r.expires_at && r.expires_at <= now.toISOString() ? "expired" : "active",
       created_via: r.created_via,

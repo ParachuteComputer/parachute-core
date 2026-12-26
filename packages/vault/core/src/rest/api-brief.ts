@@ -31,7 +31,7 @@ import {
   VAULT_GET_QUERY_PARAMS,
   VERSIONS_QUERY_PARAMS,
 } from "./params.js";
-import { scopedCountFilterWithSkillsPin } from "./scope.js";
+import { scopeFolders, scopedCountFilterWithSkillsPin } from "./scope.js";
 
 export interface ApiEndpointEntry {
   method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -519,7 +519,8 @@ export async function handleApiBrief(
     }
   }
 
-  const reach = connectionReach(level, tagScope.raw);
+  const folders = scopeFolders(tagScope.allowed);
+  const reach = connectionReach(level, tagScope.raw, folders);
   // T-797 H2: the vault in REST's words. MCP's connect-time brief (projectionToMarkdown) names tools an HTTP caller
   // can't call (`query-records`, `docs {search}`, `add-attachment`), so it isn't sent here.
   const vaultBrief = restVaultBrief(projection, description);
@@ -563,6 +564,7 @@ export async function handleApiBrief(
         alt_header: "X-API-Key: <key>",
         level,
         scoped_tags: tagScope.raw,
+        ...(folders ? { scoped_paths: folders } : {}),
         reach,
       },
       ...(docsOrigin

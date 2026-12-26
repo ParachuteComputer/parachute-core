@@ -22,8 +22,7 @@ import {
 } from "../core/src/transcription/segments.ts";
 import {
   listUnresolvedWikilinks,
-  listZeroVisibleAmbiguousAsUnresolved,
-  listResolvedToInvisibleAsUnresolved,
+  listUnresolvedFor,
   readRows,
 } from "../core/src/wikilinks.ts";
 import { linkTextKey, WIKILINK_RELATIONSHIP } from "../core/src/link-schema.ts";
@@ -195,49 +194,11 @@ export function handleUnresolvedWikilinks(
   const limitStr = url.searchParams.get("limit");
   const limit = limitStr ? parseInt(limitStr, 10) : 50;
   const db = store.db;
-  const narrow = tagScope.raw !== null || Boolean(tagScope.skillsPin);
-  const result = listUnresolvedWikilinks(db, limit, { narrow });
-
-  // Unscoped and unpinned token → return as-is (unchanged behavior).
-  if (!narrow) return Response.json(result);
-
-  // Tag-scope confidentiality (security review): each unresolved row carries
-  // a `source_id` (+ `source_path`) plus the raw `target_path` wikilink
-  // string. For a tag-scoped token, surface ONLY rows whose SOURCE note is
-  // within the token's tag scope — otherwise we'd leak out-of-scope note IDs
-  // and the wikilink target strings those notes contain. Filter the page and
-  // recompute `count` from the filtered set so the aggregate total of
-  // out-of-scope rows doesn't leak either. (T-641 K2: a skills_pin's withheld
-  // skills count as out of scope too.)
-  const inScope = (row: { source_id: string }): boolean => {
-    const note = getNote(db, row.source_id);
-    return note !== null && noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
-  };
-  const filtered = result.unresolved.filter(inScope);
-
-  // vault#239: a reference whose only candidates are OUT OF SCOPE is broken
-  // in this reader's sub-vault, but its row stays `ambiguous`
-  // until the last of those candidates is deleted. Reporting it only after
-  // that deletion makes this listing a timing oracle for a cross-scope naming
-  // collision — the same one `getAmbiguousLinksForNotes` narrows away on the
-  // note surfaces. Fold those rows in so the answer is stable across the
-  // delete. Deduped against the base listing by (source, relationship,
-  // target); the two tables are disjoint by construction, so this only
-  // guards against a stale row.
-  const seen = new Set(filtered.map((r) => `${r.source_id}\u0000${r.relationship}\u0000${r.target_path.toLowerCase()}`));
-  const visible = ambiguityVisibilityFor(db, tagScope)!;
-  const collapsed = [
-    ...listZeroVisibleAmbiguousAsUnresolved(db, visible, limit),
-    ...listResolvedToInvisibleAsUnresolved(db, visible, limit),
-  ].filter((row) => {
-    const key = `${row.source_id}\u0000${row.relationship}\u0000${row.target_path.toLowerCase()}`;
-    if (!inScope(row) || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  const merged = [...filtered, ...collapsed].slice(0, limit);
-  return Response.json({ unresolved: merged, count: merged.length });
+  // A narrowed key reads its own records' broken links only, and their count (vault#239, #714).
+  const visible = ambiguityVisibilityFor(db, tagScope);
+  if (!visible) return Response.json(listUnresolvedWikilinks(db, limit));
+  const unresolved = listUnresolvedFor(db, visible, limit);
+  return Response.json({ unresolved, count: unresolved.length });
 }
 
 // ---------------------------------------------------------------------------
