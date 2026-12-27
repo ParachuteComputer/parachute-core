@@ -4417,26 +4417,16 @@ function getScopedVaultStats(
   }
   const tf = tagFilter ?? [];
   const inPh = tf.map(() => "?").join(",");
-  const exPh = excludeTags.map(() => "?").join(",");
-  const base = tagFilter !== undefined
-    ? `SELECT DISTINCT note_id AS id FROM record_names WHERE name IN (${inPh})`
-    : `SELECT id FROM notes WHERE 1`;
-  const idCol = tagFilter !== undefined ? "note_id" : "id";
-  const cte =
-    `WITH visible AS (${base}` +
-    (excludeTags.length > 0 ? ` AND ${idCol} NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))` : "") +
-    (folders ? ` AND ${idCol} IN (SELECT id FROM notes fn WHERE ${inFoldersSql("fn.path")})` : "") +
-    `), vn AS (SELECT n.* FROM notes n JOIN visible v ON v.id = n.id)`;
-  const a = [...tf, ...excludeTags, ...(folders ? [foldersParam(folders)] : [])];
+  const { cte, args: a } = visibleNotesCte({ tagFilter, excludeTags, folders: folders ?? undefined }, "id, created_at, content");
   const tagClause = tagFilter !== undefined ? `WHERE nt.name IN (${inPh})` : "";
   const one = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).get(...(a as any[]), ...(extra as any[])) as T;
   const all = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).all(...(a as any[]), ...(extra as any[])) as T[];
 
-  const totalNotes = one<{ c: number }>("SELECT COUNT(*) as c FROM vn").c;
-  const earliest = one<{ id: string; created_at: string } | null>("SELECT id, created_at FROM vn ORDER BY created_at ASC, id ASC LIMIT 1");
-  const latest = one<{ id: string; created_at: string } | null>("SELECT id, created_at FROM vn ORDER BY created_at DESC, id DESC LIMIT 1");
+  const summary = one<{ c: number; b: number }>("SELECT COUNT(*) as c, COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) as b FROM visible");
+  const earliest = one<{ id: string; created_at: string } | null>("SELECT id, created_at FROM visible ORDER BY created_at ASC, id ASC LIMIT 1");
+  const latest = one<{ id: string; created_at: string } | null>("SELECT id, created_at FROM visible ORDER BY created_at DESC, id DESC LIMIT 1");
   const notesByMonth = all<{ month: string; count: number }>(
-    `SELECT strftime('%Y-%m', created_at) AS month, COUNT(*) AS count FROM vn WHERE created_at IS NOT NULL GROUP BY month ORDER BY month ASC`,
+    `SELECT strftime('%Y-%m', created_at) AS month, COUNT(*) AS count FROM visible WHERE created_at IS NOT NULL GROUP BY month ORDER BY month ASC`,
   );
   const topTags = all<{ tag: string; count: number }>(
     `SELECT nt.name AS tag, COUNT(*) AS count FROM record_names nt JOIN visible v ON v.id = nt.note_id
@@ -4449,11 +4439,10 @@ function getScopedVaultStats(
   ).c;
   const attachmentCount = one<{ c: number }>("SELECT COUNT(*) as c FROM attachments at JOIN visible v ON v.id = at.note_id").c;
   const linkCount = one<{ c: number }>(
-    "SELECT COUNT(*) as c FROM (SELECT DISTINCT l.source_id, l.target_id, l.relationship FROM links l WHERE l.source_id IN (SELECT id FROM visible) AND l.target_id IN (SELECT id FROM visible))",
+    "SELECT COUNT(*) as c FROM (SELECT DISTINCT l.source_id, l.target_id, l.relationship FROM links l JOIN visible s ON s.id = l.source_id JOIN visible t ON t.id = l.target_id)",
   ).c;
-  const contentBytes = one<{ b: number }>("SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) as b FROM vn").b;
   return {
-    totalNotes,
+    totalNotes: summary.c,
     earliestNote: earliest ? { id: earliest.id, createdAt: earliest.created_at } : null,
     latestNote: latest ? { id: latest.id, createdAt: latest.created_at } : null,
     notesByMonth,
@@ -4461,7 +4450,7 @@ function getScopedVaultStats(
     tagCount,
     attachmentCount,
     linkCount,
-    contentBytes,
+    contentBytes: summary.b,
   };
 }
 
@@ -4583,8 +4572,11 @@ export function getVaultMap(
   };
 }
 
-/** `WITH visible AS (…)`: the ids {@link getVaultMap}'s options leave, each once, and the values it binds. */
-function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[]; withoutHidden?: boolean }): { cte: string; args: string[] } {
+/** `WITH visible AS (…)`: the rows {@link getVaultMap} and {@link getVaultStats}'s options leave, each once, and the values it binds. */
+function visibleNotesCte(
+  opts: { tagFilter?: string[]; excludeTags?: string[]; folders?: readonly string[]; withoutHidden?: boolean },
+  cols = "id",
+): { cte: string; args: string[] } {
   const named = (names: string[]) => `SELECT note_id FROM record_names WHERE name IN (${names.map(() => "?").join(",")})`;
   const excluded = opts.excludeTags ?? [];
   const where = [
@@ -4594,7 +4586,7 @@ function visibleNotesCte(opts: { tagFilter?: string[]; excludeTags?: string[]; f
     ...(opts.withoutHidden ? [`id NOT IN (SELECT note_id FROM record_types WHERE type_name IN (${PERSON_HIDDEN_TYPES_SQL}))`] : []),
   ];
   return {
-    cte: `WITH visible AS (SELECT id FROM notes${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""})`,
+    cte: `WITH visible AS (SELECT ${cols} FROM notes${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""})`,
     args: [...(opts.tagFilter ?? []), ...excluded, ...(opts.folders ? [foldersParam(opts.folders)] : [])],
   };
 }

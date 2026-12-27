@@ -17,6 +17,8 @@ import { join } from "node:path";
 import { SCHEMA_SQL, SCHEMA_VERSION, initSchema, unnumberedStepsDone } from "./schema.ts";
 import { SqliteStore } from "./store.ts";
 import { generateMcpTools } from "./mcp.ts";
+import { getVaultMap, getVaultStats } from "./notes.ts";
+import { expandTokenTagScope, scopedCountFilter } from "./rest/scope.ts";
 import type { EmbeddingProvider, EmbedInput, EmbedResult } from "./embedding/provider.ts";
 import { decodeVector, dot, encodeVector, normalize } from "./embedding/vector-codec.ts";
 
@@ -681,4 +683,83 @@ describe("a meaning search holds one batch of vectors at a time", () => {
       db.close();
     }, 120_000);
   }
+});
+
+// Issue #354: a scoped caller's stats joined `record_names` (a UNION ALL view) to a `SELECT DISTINCT` over the same
+// view. SQLite built that set as a table with no index and compared every name row with every visible record: 5 s and
+// more on 33,000 records. A plan is checked, not a time, so a busy machine can't fail it.
+describe("a scoped caller's vault stats look records up by index (#354)", () => {
+  test("no statement builds the visible records as a table, and every count is exact", async () => {
+    const db = new Recording(file);
+    const store = new SqliteStore(db);
+    await store.upsertTagRecord("entry", { description: "made up type", fields: {} } as any);
+    await store.upsertTagRecord("secret", { description: "made up private type", fields: {} } as any);
+    await store.upsertTagRecord("entry/filed", { description: "sub-tag under hidden parent", parents: ["secret"], fields: {} } as any);
+
+    const a = await store.createNote("alpha body", { path: "keep/a", tags: ["entry"], created_at: "2026-01-10T00:00:00.000Z" });
+    const b = await store.createNote("beta links [[keep/a]] and [[secret/s1]]", { path: "keep/b", tags: ["entry"], created_at: "2026-02-10T00:00:00.000Z" });
+    const sub = await store.createNote("sub body", { path: "other/sub", tags: ["entry/sub"], created_at: "2026-03-10T00:00:00.000Z" });
+    const filed = await store.createNote("filed body", { path: "other/filed", tags: ["entry/filed"], created_at: "2026-04-10T00:00:00.000Z" });
+    const coTagged = await store.createNote("co-tagged private", { path: "keep/co", tags: ["entry", "secret"], created_at: "2026-05-10T00:00:00.000Z" });
+    const hidden = await store.createNote("hidden body", { path: "secret/s1", tags: ["secret"], created_at: "2026-06-10T00:00:00.000Z" });
+    await store.addAttachment(a.id, "files/a.txt", "text/plain");
+    await store.addAttachment(coTagged.id, "files/co.txt", "text/plain");
+    await store.addAttachment(hidden.id, "files/h.txt", "text/plain");
+
+    const allowed = await expandTokenTagScope(store, ["entry"], null, ["secret"]);
+    const scope = scopedCountFilter(store, allowed);
+
+    db.seen.clear();
+    const stats = getVaultStats(db, scope);
+    const statements = [...db.seen];
+    expect(statements.length).toBeGreaterThan(0);
+
+    const materialized: string[] = [];
+    for (const sql of statements) {
+      const plan = (db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
+      if (plan.some((d) => /MATERIALIZE visible\b/.test(d))) materialized.push(`${sql.replace(/\s+/g, " ").trim().slice(0, 140)} => ${plan.join(" | ")}`);
+    }
+    expect(materialized).toEqual([]);
+
+    // Counts: a, b, sub, filed (4 visible; coTagged and hidden denied by private tag `secret`).
+    const map = getVaultMap(db, scope);
+    expect(stats.totalNotes).toBe(4);
+    expect(map.total_notes).toBe(4);
+    expect(stats.tagCount).toBe(3);
+    expect(stats.topTags).toEqual([
+      { tag: "entry", count: 2 },
+      { tag: "entry/filed", count: 1 },
+      { tag: "entry/sub", count: 1 },
+    ]);
+    expect(stats.earliestNote).toEqual({ id: a.id, createdAt: "2026-01-10T00:00:00.000Z" });
+    expect(stats.latestNote).toEqual({ id: filed.id, createdAt: "2026-04-10T00:00:00.000Z" });
+    expect(stats.notesByMonth).toEqual([
+      { month: "2026-01", count: 1 },
+      { month: "2026-02", count: 1 },
+      { month: "2026-03", count: 1 },
+      { month: "2026-04", count: 1 },
+    ]);
+    expect(stats.attachmentCount).toBe(1);
+    expect(stats.linkCount).toBe(1); // only b -> a; b -> hidden is excluded
+    const wantBytes = [a, b, sub, filed].reduce((n, r) => n + Buffer.byteLength(r.content, "utf8"), 0);
+    expect(stats.contentBytes).toBe(wantBytes);
+
+    // Folder-scoped stats agree with getVaultMap and count only notes inside `keep`.
+    const folderAllowed = await expandTokenTagScope(store, ["entry"], ["keep/"], ["secret"]);
+    const folderScope = scopedCountFilter(store, folderAllowed);
+    const folderStats = getVaultStats(db, folderScope);
+    expect(folderStats.totalNotes).toBe(2);
+    expect(getVaultMap(db, folderScope).total_notes).toBe(2);
+    expect(folderStats.tagCount).toBe(1);
+    expect(folderStats.attachmentCount).toBe(1);
+    expect(folderStats.linkCount).toBe(1);
+
+    // Exclude-only (no tagFilter) excludes `secret` and counts the 4 non-secret notes.
+    const exOnly = getVaultStats(db, { excludeTags: ["secret"] });
+    expect(exOnly.totalNotes).toBe(4);
+    expect(exOnly.attachmentCount).toBe(1);
+    expect(exOnly.linkCount).toBe(1);
+
+    db.close();
+  });
 });
