@@ -13,7 +13,8 @@
 // - L3-10 #5: stats (the bare vault root, `/.parachute/usage`, `GET /api/vault?include_stats`, MCP `vault-info`
 //   and the connect-time brief) were vault-wide for a scoped pass and named hidden tags and note ids. Now they count
 //   only the notes the pass can see, like `map` already did. Both now also count a note whose only tag is an
-//   undeclared string-form sub-tag of the pass's tag (`<tag>/sub`), which reads already admit.
+//   undeclared string-form sub-tag of the pass's tag (`<tag>/sub`), which reads already admit, and one whose only tag
+//   is a sub-tag declared under a parent the pass can't see: reads admit it by its first part, so counts must too.
 // - L3-10 #4: a tag-scoped admin pass reached triggers (a webhook trigger sends any note anywhere), the mirror
 //   and import routes (which export or replace the whole vault), and the vault's and host's settings
 //   (`/.parachute/config`, `embeddings`, `transcription`). Now it gets 403 tag_scope_violation.
@@ -29,6 +30,7 @@ const R = runId("vs").replace(/-/g, "");
 const MINE = `${R}mine`;
 const SECRET = `${R}secret`;
 const SUB = `${MINE}/sub`; // a string-form sub-tag, never declared as MINE's child
+const FILED = `${MINE}/filed`; // a string-form sub-tag declared under SECRET, a parent a pass for MINE can't see
 let before: { description: string | null; retention: string };
 let mineIds: string[] = [];
 
@@ -71,9 +73,12 @@ beforeAll(async () => {
     await note(`${R}/mine/a`, "made up note one", [MINE]),
     await note(`${R}/mine/b`, "made up note two, co-tagged", [MINE, SECRET]),
     await note(`${R}/mine/c`, "made up note three, under a sub-tag only", [SUB]),
+    await note(`${R}/mine/d`, "made up note four, under a sub-tag of a hidden parent", [FILED]),
   ];
   await note(`${R}/Secret/s1`, "made up hidden one", [SECRET]);
   await note(`${R}/Secret/s2`, "made up hidden two", [SECRET]);
+  expect((await op.put(`/types/${encodeURIComponent(FILED)}`, { parent_names: [SECRET] })).status).toBe(200);
+  expect((await op.get(`/types/${encodeURIComponent(FILED)}`)).body.parent_names).toEqual([SECRET]);
 });
 
 afterAll(async () => {
@@ -205,14 +210,14 @@ describe("stats count only what a tag-scoped pass can see (L3-10 #5)", () => {
   function checkStats(where: string, stats: any) {
     const tags = (stats.topTags ?? []).map((t: any) => t.tag);
     must(!tags.includes(SECRET), `${where}: stats name a tag outside the pass's scope`);
-    must(stats.totalNotes === 3, `${where}: stats count notes outside the pass's scope, or miss ones it can read (totalNotes ${stats.totalNotes}, can see 3)`);
+    must(stats.totalNotes === 4, `${where}: stats count notes outside the pass's scope, or miss ones it can read (totalNotes ${stats.totalNotes}, can see 4)`);
     expect(mineIds).toContain(stats.earliestNote?.id);
     expect(mineIds).toContain(stats.latestNote?.id);
-    expect([...tags].sort()).toEqual([MINE, SUB].sort());
-    expect(stats.tagCount).toBe(2);
+    expect([...tags].sort()).toEqual([MINE, SUB, FILED].sort());
+    expect(stats.tagCount).toBe(3);
   }
 
-  test("setup: the pass reads exactly the three notes, the sub-tag one included", async () => {
+  test("setup: the pass reads exactly the four notes, both sub-tag ones included", async () => {
     const r = await rest(s.vaultViaHub, await pass({ level: "read", tags: [MINE] })).get(`/notes?path_prefix=${R}/`);
     expect(r.body.map((n: any) => n.id).sort()).toEqual([...mineIds].sort());
   });
@@ -229,16 +234,16 @@ describe("stats count only what a tag-scoped pass can see (L3-10 #5)", () => {
     checkStats("GET /api/vault?include_stats", r.body.stats);
   });
 
-  test("GET /api/vault map counts the sub-tag note too", async () => {
+  test("GET /api/vault map counts the sub-tag notes too", async () => {
     const map = (await rest(s.vaultViaHub, await pass({ level: "read", tags: [MINE] })).get("/vault")).body.map;
-    must(map.total_notes === 3, `GET /api/vault map misses a note the pass can read (total_notes ${map.total_notes}, can see 3)`);
+    must(map.total_notes === 4, `GET /api/vault map misses a note the pass can read (total_notes ${map.total_notes}, can see 4)`);
   });
 
   test("/.parachute/usage", async () => {
     const r = await raw(await pass({ level: "read", tags: [MINE] }), "GET", "/.parachute/usage");
     expect(r.status).toBe(200);
-    must(r.body.counts.notes === 3, `/.parachute/usage counts notes outside the pass's scope (${r.body.counts.notes}, can see 3)`);
-    expect(r.body.counts.tags).toBe(2);
+    must(r.body.counts.notes === 4, `/.parachute/usage counts notes outside the pass's scope (${r.body.counts.notes}, can see 4)`);
+    expect(r.body.counts.tags).toBe(3);
   });
 
   test("MCP vault-info and the connect-time brief", async () => {
@@ -251,7 +256,7 @@ describe("stats count only what a tag-scoped pass can see (L3-10 #5)", () => {
     }
     const brief = await instructions(token);
     // 0.9 words it in records (T-407); the count is what's checked.
-    must(/- 3 (?:notes|records), 2 tags total/.test(brief), `the connect-time brief counts notes outside the pass's scope: ${brief.match(/- \d+ (?:notes?|records?), \d+ tags? total/)?.[0]}`);
+    must(/- 4 (?:notes|records), 3 tags total/.test(brief), `the connect-time brief counts notes outside the pass's scope: ${brief.match(/- \d+ (?:notes?|records?), \d+ tags? total/)?.[0]}`);
   });
 });
 
