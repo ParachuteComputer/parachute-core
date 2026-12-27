@@ -709,17 +709,18 @@ describe("a scoped caller's vault stats look records up by index (#354)", () => 
     const allowed = await expandTokenTagScope(store, ["entry"], null, ["secret"]);
     const scope = scopedCountFilter(store, allowed);
 
-    db.seen.clear();
-    const stats = getVaultStats(db, scope);
-    const statements = [...db.seen];
-    expect(statements.length).toBeGreaterThan(0);
-
-    const materialized: string[] = [];
-    for (const sql of statements) {
-      const plan = (db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
-      if (plan.some((d) => /MATERIALIZE visible\b/.test(d))) materialized.push(`${sql.replace(/\s+/g, " ").trim().slice(0, 140)} => ${plan.join(" | ")}`);
-    }
-    expect(materialized).toEqual([]);
+    /** The stats, once no statement behind them is seen to build `visible` as a table. */
+    const statsByIndex = (opts: Parameters<typeof getVaultStats>[1]) => {
+      db.seen.clear();
+      const got = getVaultStats(db, opts);
+      const statements = [...db.seen];
+      expect(statements.length).toBeGreaterThan(0);
+      const asTable = statements.filter((sql) =>
+        (db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).some((r) => /MATERIALIZE visible\b/.test(r.detail)));
+      expect(asTable).toEqual([]);
+      return got;
+    };
+    const stats = statsByIndex(scope);
 
     // Counts: a, b, sub, filed (4 visible; coTagged and hidden denied by private tag `secret`).
     const map = getVaultMap(db, scope);
@@ -747,7 +748,7 @@ describe("a scoped caller's vault stats look records up by index (#354)", () => 
     // Folder-scoped stats agree with getVaultMap and count only notes inside `keep`.
     const folderAllowed = await expandTokenTagScope(store, ["entry"], ["keep/"], ["secret"]);
     const folderScope = scopedCountFilter(store, folderAllowed);
-    const folderStats = getVaultStats(db, folderScope);
+    const folderStats = statsByIndex(folderScope);
     expect(folderStats.totalNotes).toBe(2);
     expect(getVaultMap(db, folderScope).total_notes).toBe(2);
     expect(folderStats.tagCount).toBe(1);
@@ -755,7 +756,7 @@ describe("a scoped caller's vault stats look records up by index (#354)", () => 
     expect(folderStats.linkCount).toBe(1);
 
     // Exclude-only (no tagFilter) excludes `secret` and counts the 4 non-secret notes.
-    const exOnly = getVaultStats(db, { excludeTags: ["secret"] });
+    const exOnly = statsByIndex({ excludeTags: ["secret"] });
     expect(exOnly.totalNotes).toBe(4);
     expect(exOnly.attachmentCount).toBe(1);
     expect(exOnly.linkCount).toBe(1);

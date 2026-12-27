@@ -4439,7 +4439,7 @@ function getScopedVaultStats(
   ).c;
   const attachmentCount = one<{ c: number }>("SELECT COUNT(*) as c FROM attachments at JOIN visible v ON v.id = at.note_id").c;
   const linkCount = one<{ c: number }>(
-    "SELECT COUNT(*) as c FROM (SELECT DISTINCT l.source_id, l.target_id, l.relationship FROM links l JOIN visible s ON s.id = l.source_id JOIN visible t ON t.id = l.target_id)",
+    "SELECT COUNT(*) as c FROM (SELECT DISTINCT l.source_id, l.target_id, l.relationship FROM links l WHERE l.source_id IN (SELECT id FROM visible) AND l.target_id IN (SELECT id FROM visible))",
   ).c;
   return {
     totalNotes: summary.c,
