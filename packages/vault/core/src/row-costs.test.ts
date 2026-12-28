@@ -17,6 +17,9 @@ import { join } from "node:path";
 import { SCHEMA_SQL, SCHEMA_VERSION, initSchema, unnumberedStepsDone } from "./schema.ts";
 import { SqliteStore } from "./store.ts";
 import { generateMcpTools } from "./mcp.ts";
+import { getVaultMap, getVaultStats } from "./notes.ts";
+import { getTagRecord } from "./tag-schemas.ts";
+import { expandTokenTagScope, scopedCountFilter } from "./rest/scope.ts";
 import type { EmbeddingProvider, EmbedInput, EmbedResult } from "./embedding/provider.ts";
 import { decodeVector, dot, encodeVector, normalize } from "./embedding/vector-codec.ts";
 
@@ -681,4 +684,95 @@ describe("a meaning search holds one batch of vectors at a time", () => {
       db.close();
     }, 120_000);
   }
+});
+
+// Issue #354: a scoped caller's stats joined `record_names` (a UNION ALL view) to a `SELECT DISTINCT` over the same
+// view. SQLite built that set as a table with no index and compared every name row with every visible record: 5 s and
+// more on 33,000 records. A plan is checked, not a time, so a busy machine can't fail it.
+describe("a scoped caller's vault stats look records up by index (#354)", () => {
+  test("no statement builds the visible records as a table, and every count is exact", async () => {
+    const db = new Recording(file);
+    const store = new SqliteStore(db);
+    // Three types and one plain tag, so both halves of `record_names` hold rows. `entry/filed` is declared under `team`, a
+    // parent the caller can't see: it is counted by its first part, as reads admit it (#360).
+    await store.upsertTagRecord("entry", { kind: "type" });
+    await store.upsertTagRecord("secret", { kind: "type" });
+    await store.upsertTagRecord("entry/filed", { parent_names: ["team"] });
+    expect(getTagRecord(db, "entry/filed")?.parent_names).toEqual(["team"]);
+
+    const by = { skillAuthority: "owner-below-door" as const };
+    const a = await store.createNote("alpha body, é日本", { ...by, path: "keep/a", tags: ["entry"], created_at: "2026-01-10T00:00:00.000Z" });
+    const hidden = await store.createNote("hidden body", { ...by, path: "secret/s1", tags: ["secret"], created_at: "2026-06-10T00:00:00.000Z" });
+    const b = await store.createNote("beta links [[keep/a]] and [[secret/s1]]", { ...by, path: "keep/b", tags: ["entry"], created_at: "2026-02-10T00:00:00.000Z" });
+    const sub = await store.createNote("sub body", { ...by, path: "other/sub", tags: ["entry/sub"], created_at: "2026-03-10T00:00:00.000Z" });
+    const filed = await store.createNote("filed body", { ...by, path: "other/filed", tags: ["entry/filed"], created_at: "2026-04-10T00:00:00.000Z" });
+    const coTyped = await store.createNote("also private", { ...by, path: "keep/co", tags: ["entry", "secret"], created_at: "2026-05-10T00:00:00.000Z" });
+    for (const n of [a, coTyped, hidden]) await store.addAttachment(n.id, `files/${n.id}.txt`, "text/plain", {}, by);
+    expect(db.query("SELECT space, name, COUNT(*) AS n FROM record_names GROUP BY space, name ORDER BY space, name").all()).toEqual([
+      { space: "tag", name: "entry/sub", n: 1 },
+      { space: "type", name: "entry", n: 3 },
+      { space: "type", name: "entry/filed", n: 1 },
+      { space: "type", name: "secret", n: 2 },
+    ]);
+    expect((db.query("SELECT COUNT(*) AS n FROM links WHERE target_id IS NOT NULL").get() as { n: number }).n).toBe(2);
+
+    const allowed = await expandTokenTagScope(store, ["entry"], null, ["secret"]);
+    const scope = scopedCountFilter(store, allowed);
+
+    /** The stats, once no statement behind them is seen to build `visible` as a table. */
+    const statsByIndex = (opts: Parameters<typeof getVaultStats>[1]) => {
+      db.seen.clear();
+      const got = getVaultStats(db, opts);
+      const statements = [...db.seen];
+      expect(statements.length).toBeGreaterThan(0);
+      const asTable = statements.filter((sql) =>
+        (db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).some((r) => /MATERIALIZE visible\b/.test(r.detail)));
+      expect(asTable).toEqual([]);
+      return got;
+    };
+    const stats = statsByIndex(scope);
+
+    // Counts: a, b, sub, filed (4 visible; coTyped and hidden denied by the private type `secret`).
+    const map = getVaultMap(db, scope);
+    expect(stats.totalNotes).toBe(4);
+    expect(map.total_notes).toBe(4);
+    expect(stats.tagCount).toBe(3);
+    expect(stats.topTags).toEqual([
+      { tag: "entry", count: 2 },
+      { tag: "entry/filed", count: 1 },
+      { tag: "entry/sub", count: 1 },
+    ]);
+    expect(stats.earliestNote).toEqual({ id: a.id, createdAt: "2026-01-10T00:00:00.000Z" });
+    expect(stats.latestNote).toEqual({ id: filed.id, createdAt: "2026-04-10T00:00:00.000Z" });
+    expect(stats.notesByMonth).toEqual([
+      { month: "2026-01", count: 1 },
+      { month: "2026-02", count: 1 },
+      { month: "2026-03", count: 1 },
+      { month: "2026-04", count: 1 },
+    ]);
+    expect(stats.attachmentCount).toBe(1);
+    expect(stats.linkCount).toBe(1); // only b -> a; b -> hidden is excluded
+    const wantBytes = [a, b, sub, filed].reduce((n, r) => n + Buffer.byteLength(r.content, "utf8"), 0);
+    expect(stats.contentBytes).toBe(wantBytes);
+
+    // Folder-scoped stats agree with getVaultMap and count only notes inside `keep`.
+    const folderAllowed = await expandTokenTagScope(store, ["entry"], ["keep/"], ["secret"]);
+    const folderScope = scopedCountFilter(store, folderAllowed);
+    const folderStats = statsByIndex(folderScope);
+    expect(folderStats.totalNotes).toBe(2);
+    expect(getVaultMap(db, folderScope).total_notes).toBe(2);
+    expect(folderStats.tagCount).toBe(1);
+    expect(folderStats.attachmentCount).toBe(1);
+    expect(folderStats.linkCount).toBe(1);
+
+    // Exclude-only (no tagFilter) excludes `secret` and counts the 4 non-secret notes.
+    const exOnly = statsByIndex({ excludeTags: ["secret"] });
+    expect(exOnly.totalNotes).toBe(4);
+    expect(exOnly.tagCount).toBe(3);
+    expect(exOnly.topTags).toEqual(stats.topTags);
+    expect(exOnly.attachmentCount).toBe(1);
+    expect(exOnly.linkCount).toBe(1);
+
+    db.close();
+  });
 });
