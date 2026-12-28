@@ -353,7 +353,7 @@ export function checkDatabases(configDir: string, hubBackedUp: boolean, lost = l
     out.push({
       ...hubCheck,
       status: "fail",
-      detail: `${hub} is ${lost.hub === "missing" ? "missing (a backup of this home holds one)" : `damaged (${lost.hub.damaged})`}. ${RESTORE_HINT}.${vaults ? " Vaults are lost too: read what is said of them below before restoring." : ""}`,
+      detail: `${hub} is ${lost.hub === "missing" ? "missing (a backup of this home holds one)" : `damaged (${lost.hub.damaged})`}. ${RESTORE_HINT}.${lost.hub === "missing" ? "" : " What was revoked since the snapshot can't be read from it, so the restore stops and says when to add `--forget-revocations` (keys, sessions and apps revoked since then work again)."}${vaults ? " Vaults are lost too: read what is said of them below before restoring." : ""}`,
       fix: vaults ? lost.wholeHome : `${lost.wholeHome} --yes`,
     });
   }

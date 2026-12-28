@@ -174,7 +174,7 @@ function wayBack(vault: string): { command: string; how: string } {
   const named = commandName(vault);
   // A backup copies attachments by the vault's database, and `vault rm` deletes the folder: so its folder is copied first.
   const first = `first copy its folder aside, since a backup doesn't copy the attachments of a vault whose database is lost or damaged${named ? `: \`cp -a "\${PARACHUTE_HOME:-$HOME/.parachute}/vault/data/${vault}" "$HOME/${vault}-kept-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "")}"\`` : ""}. Then`;
-  const more = "If more than one vault is lost, run `parachute doctor` and do what it says for all of them.";
+  const more = "If more than one vault is lost, or you restored this one already, run `parachute doctor` first and do what it says.";
   const ways = restoreWays(vault);
   if (named && ways?.as) {
     const command = `parachute restore <snapshot> --vault ${vault} --as ${ways.as}`;

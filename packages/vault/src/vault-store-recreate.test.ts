@@ -189,7 +189,7 @@ describe("the way back core says is refused, or can't be asked about", () => {
       for (const body of await both("lost", "lost")) {
         const copy = /`(cp -a [^`]*)`/.exec(body.message)![1]!;
         expect(body.message.indexOf(copy)).toBeLessThan(body.message.indexOf("restore the whole home") + 1 || body.message.indexOf("restore it beside"));
-        expect(body.message).toContain("If more than one vault is lost, run `parachute doctor`");
+        expect(body.message).toContain("If more than one vault is lost, or you restored this one already, run `parachute doctor`");
         expect(copy).not.toContain(home);
         const r = Bun.spawnSync(["bash", "-c", copy], { env: { PATH: process.env.PATH, HOME: user, PARACHUTE_HOME: home } });
         expect(r.exitCode, r.stderr.toString()).toBe(0);

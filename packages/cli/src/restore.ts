@@ -1332,13 +1332,12 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
   // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
   // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
-  // backup, or, when its vault.db is gone or SQLite refuses it (a backup leaves it out), by a copy beside the home; a bad page the
-  // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
+  // backup, or, when its vault.db is gone or damaged (a backup leaves it out), by a copy beside the home. With no vault of
+  // that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
   if (!reclaim.length) say(`  Its old name, ${asText(vault)}, isn't one a vault can be given now, so it keeps the name ${name}.`);
   else say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
-  if (live && reclaim[0] === "parachute backup now") say(`  If the backup exits 1 saying ${vault}'s vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: join(home, "vault", "data", name), attachments_backed_up: snap.v2, attachments: { restored: got.restored }, reclaim };
 }
@@ -1349,8 +1348,9 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
   const rename = `parachute vault rename ${name} ${vault} --yes`;
   const dir = join(home, "vault", "data", vault);
   if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
-  // A backup copies attachments by the vault's database: with that gone or damaged, only a copy keeps the folder.
-  const keep = existsSync(dir) && (!existsSync(join(dir, "vault.db")) || refusedDb(join(dir, "vault.db")))
+  // A backup copies attachments by the vault's database: with that gone or damaged, only a copy keeps the folder. The whole
+  // file is read to tell (one bad page stops the backup of it): a script may run these without looking at how each ends.
+  const keep = existsSync(dir) && (!existsSync(join(dir, "vault.db")) || integrity(join(dir, "vault.db")) !== null)
     ? copyAside(home, vault)
     : "parachute backup now";
   return [keep, `parachute vault rm ${vault} --yes`, rename];
@@ -1358,8 +1358,8 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
 
 /**
  * Whether SQLite refuses a database outright (SQLITE_NOTADB / SQLITE_CORRUPT on opening and reading its schema): a
- * damaged header. Cheap on purpose, no full scan of a live vault. A bad page further in shows only when the backup
- * reads it, so the restore's words say what to do then. A busy or read-only-recovery open is not damage.
+ * damaged header. Cheap: `backup status` asks it of hub.db; doctor reads the whole file. A busy or
+ * read-only-recovery open is not damage.
  */
 export function refusedDb(path: string): boolean {
   try {

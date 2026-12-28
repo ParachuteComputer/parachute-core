@@ -350,8 +350,9 @@ export function sameDisk(home: string, dir: string): boolean {
  * What `restore` would accept for the lost vaults `lost`, by its own check (restore.ts refusesOneVault): each beside the
  * others under a name of its own, or, where one of them (or a lost hub.db) needs the whole home's restore, that one for
  * all: it moves the home aside, and with it any vault restored beside the others first. `dir` holds the snapshots.
+ * `forAnyone`: for a vault's 503, answered before the caller is known: nothing of a copy already here.
  */
-export function restoreWays(home: string, lost: string[], o: { hubLost?: boolean; env?: NodeJS.ProcessEnv; dir?: string; what?: string } = {}): RestoreWays {
+export function restoreWays(home: string, lost: string[], o: { hubLost?: boolean; forAnyone?: boolean; env?: NodeJS.ProcessEnv; dir?: string; what?: string } = {}): RestoreWays {
   const { refusesOneVault, wholeHome } = restoreHalf();
   const { hubLost = false, env = process.env, what = "it" } = o;
   const whole = wholeHome(home, env);
@@ -359,11 +360,11 @@ export function restoreWays(home: string, lost: string[], o: { hubLost?: boolean
   const names = recoveredNames(home, lost);
   const invalid = lost.filter((v) => !commandName(v));
   const refused = lost.filter((v) => commandName(v) && refusesOneVault(home, names.get(v)!, env));
-  if (!hubLost && !invalid.length && !refused.length) return { wholeHome: whole, vaults: new Map(lost.map((v) => [v, { as: names.get(v)!, after: afterRestore(home, v, names.get(v)!) }])) };
+  if (!hubLost && !invalid.length && !refused.length) return { wholeHome: whole, vaults: new Map(lost.map((v) => [v, { as: names.get(v)!, after: afterRestore(home, v, names.get(v)!, o.forAnyone) }])) };
   const list = (vs: string[]) => vs.map((v) => asText(v)).join(", ");
   if (hubLost || lost.length > 1) {
     const why = [
-      ...(hubLost ? ["hub.db comes back no other way"] : []),
+      ...(hubLost ? [`hub.db comes back no other way${existsSync(join(home, "hub.db")) ? "; it is damaged, so the restore stops and says when to add `--forget-revocations`" : ""}`] : []),
       ...(refused.length ? [`${list(refused)} can't be restored beside the others, since it wouldn't keep its attachments to itself (ASSETS_DIR, or a link, leads elsewhere)`] : []),
       ...(invalid.length ? [`no command is given for ${list(invalid)} alone, since that isn't a valid vault name`] : []),
     ];
@@ -384,13 +385,13 @@ export function restoreWays(home: string, lost: string[], o: { hubLost?: boolean
  * rm` revokes them; a copy holds none). `vault rm` deletes the old folder, so the step before all of these copies it
  * aside (hub shell-word.ts keepFirst). No path of the home: a vault's 503 says this too.
  */
-function afterRestore(home: string, v: string, as: string): string {
+function afterRestore(home: string, v: string, as: string, forAnyone = false): string {
   // Someone who has restored once and asks again. The copy is named only when its name holds the whole of
   // `v`: a cut one may be another vault's.
   const n = Number(/-recovered-(\d+)$/.exec(as)?.[1] ?? 1) - 1;
   const copies = Array.from({ length: n }, (_, i) => copyName(v, i + 1)).filter((c) => existsSync(join(home, "vault", "data", c, "vault.db")));
   const which = copies.at(-1)?.startsWith(v) ? `If ${copies.at(-1)} is already that copy` : `If a copy of ${v} is here already (look inside: a long name is cut, so another vault's copy can have a name like it)`;
-  const again = (use: string) => (copies.length ? `${which}, don't restore again${use}. ` : "");
+  const again = (use: string) => (copies.length && !forAnyone ? `${which}, don't restore again${use}. ` : "");
   if (!validateVaultName(v).ok) return `${again("")}The copy keeps its own name, since ${v} is a reserved name now. Once it holds what you need, and the old folder is copied aside, remove the lost one: \`parachute vault rm ${v} --yes\`; keys and app connections made for ${v} must then be issued again for the copy`;
   return `${again(": use its name in the steps below")}To give the copy the name ${v}, once the old folder is copied aside: \`parachute vault rm ${v} --yes\` (it deletes that folder), then \`parachute vault rename ${as} ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
 }

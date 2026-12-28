@@ -473,7 +473,7 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if (serving) {
     const { setRestoreWaysProbe } = await import("@openparachute/vault/src/backup-health.ts");
     const { restoreWays } = await import("./backup.ts");
-    setRestoreWaysProbe((vault) => restoreWays(home, [vault]).vaults.get(vault)!);
+    setRestoreWaysProbe((vault) => restoreWays(home, [vault], { forAnyone: true }).vaults.get(vault)!);
   }
   if (r.cli === "hub" && r.argv[0] === "serve") {
     const { processModel, serveInProcess } = await import("./serve.ts");
