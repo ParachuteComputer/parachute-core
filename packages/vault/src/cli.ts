@@ -2738,7 +2738,7 @@ async function describeProcess(pid: number): Promise<string | null> {
 
 function importUsage(): string {
   return [
-    "Usage: parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]",
+    "Usage: parachute vault import <path> [--vault <name>] [--blow-away [--expect-vault-id <id>]] [--include-shell] [--yes] [--dry-run]",
     "",
     "Imports a portable-md export directory OR a legacy Obsidian vault. Format is",
     "autodetected by the presence of `.parachute/vault.yaml` in the input dir.",
@@ -2752,6 +2752,8 @@ function importUsage(): string {
     "  --include-shell  Into a vault that has records, import the export's settings, applet",
     "                   settings, pointers and receipts over the vault's own (by default the",
     "                   vault keeps its own and the summary lists each one it kept).",
+    "  --expect-vault-id <id>  With --blow-away, to restore into a new vault: stop if the export's",
+    "                   vault id is another, or the vault isn't new and empty.",
     "  --yes, -y        Skip the destructive-action confirm prompt.",
     "  --dry-run        Show what would be imported without writing.",
   ].join("\n");
@@ -2768,6 +2770,7 @@ async function cmdImport(args: string[]) {
   let sourcePath = "";
   let dryRun = false;
   let blowAway = false;
+  let expectVaultId: string | undefined;
   let includeShell = false;
   let assumeYes = false;
   // `--format <name>` / `--obsidian` retained as no-op hints — autodetect
@@ -2791,6 +2794,12 @@ async function cmdImport(args: string[]) {
       dryRun = true;
     } else if (arg === "--obsidian") {
       // no-op; autodetect.
+    } else if (arg === "--expect-vault-id") {
+      expectVaultId = args[++i];
+      if (!expectVaultId || expectVaultId.startsWith("--")) {
+        console.error("--expect-vault-id requires a vault id.");
+        process.exit(1);
+      }
     } else if (arg === "--blow-away") {
       blowAway = true;
     } else if (arg === "--include-shell") {
@@ -2802,6 +2811,10 @@ async function cmdImport(args: string[]) {
     }
   }
   sourcePath = positional[0] ?? "";
+  if (expectVaultId !== undefined && !blowAway) {
+    console.error("--expect-vault-id goes with --blow-away: only that import takes the export's vault id.");
+    process.exit(1);
+  }
 
   if (!sourcePath) {
     console.error(importUsage());
@@ -2859,10 +2872,18 @@ async function cmdImport(args: string[]) {
     }
   }
 
-  // Autodetect: portable-md export → `.parachute/vault.yaml` present.
-  const isPortableMd = existsSync(join(fullPath, ".parachute", "vault.yaml"));
+  // Autodetect: portable-md export → `.parachute/vault.yaml` present. Read as the import reads it, so a link out of the
+  // export, or a pipe, is refused here, before anything is opened.
+  const { readExportFormat, readExportManifest } = await import("../core/src/portable-md.ts");
+  let manifest: string | null;
+  try {
+    manifest = readExportManifest(fullPath);
+  } catch (err) {
+    console.error(`error: ${err instanceof Error ? err.message : String(err)}. Nothing was imported.`);
+    process.exit(1);
+  }
 
-  if (isPortableMd) {
+  if (manifest !== null) {
     // New lossless path. Supports --blow-away for disaster recovery.
     const { importPortableVault } = await import("../core/src/portable-md.ts");
     const { INDEXED_FIELD_LIMIT } = await import("../core/src/indexed-fields.ts");
@@ -2870,8 +2891,7 @@ async function cmdImport(args: string[]) {
     const { assetsDir } = await import("./routes.ts");
 
     // The export's format first, before any prompt, before the vault is opened or anything is read (T-700 P1-5).
-    const { readExportFormat } = await import("../core/src/portable-md.ts");
-    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
+    const fmt = readExportFormat(manifest);
     if ("problem" in fmt) {
       console.error(`error: ${fmt.problem} Nothing was imported.`);
       process.exit(1);
@@ -2908,6 +2928,7 @@ async function cmdImport(args: string[]) {
       stats = await importPortableVault(store, {
         inDir: fullPath,
         blowAway,
+        ...(expectVaultId !== undefined ? { expectVaultId } : {}),
         includeShell,
         assetsDir: assetsDir(vaultName),
         dryRun,
@@ -4631,7 +4652,7 @@ Keys & MCP:
                                            Emit JSON config for \`claude -p --mcp-config '<json>'\`
 
 Import/Export:
-  parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]
+  parachute vault import <path> [--vault <name>] [--blow-away [--expect-vault-id <id>]] [--include-shell] [--yes] [--dry-run]
                                            Import a portable-md export dir OR legacy Obsidian vault
                                            (for a .tar archive, use \`parachute restore <file> --as <name>\`)
   parachute vault export <dir> [--vault <name>] [--since <iso>] [--format 1|2|3|4]

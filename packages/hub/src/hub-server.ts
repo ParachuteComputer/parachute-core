@@ -87,6 +87,9 @@
  *   /account/delete               (POST)       → erase the caller's own account and solely-owned vaults
  *                                                ({confirm: <username>}; account:self:admin / host:admin Bearer, or
  *                                                session cookie + CSRF; refused for the box's only admin; T-751)
+ *   /account/vaults/<name>/membership (DELETE) → a person the vault is shared with leaves it, ended as the owner ends it
+ *                                                (api-share-invites.ts; by their key, Parachute's own sign-in or their browser
+ *                                                session; never the maker or a hub admin, T-1137)
  *   /account/keys                 (GET/POST)   → named app keys: list (with last use) / mint one vault
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
@@ -295,7 +298,7 @@ import { handleAccountSetupGet, handleAccountSetupPost } from "./account-setup.t
 import { handleAccountToken } from "./account-token.ts";
 import { handleAccountVaultAdminTokenPost } from "./account-vault-admin-token.ts";
 import { handleAccountVaultTokenPost } from "./account-vault-token.ts";
-import { handleVaultNames, routeShareInvites } from "./api-share-invites.ts";
+import { handleVaultLeave, handleVaultNames, routeShareInvites } from "./api-share-invites.ts";
 import {
   type AgentGrantsDeps,
   handleAgentGrants,
@@ -2578,6 +2581,15 @@ export function hubFetch(
         return db;
       }
     : undefined;
+  /** The hub's origins as set by its owner or its host, never one taken from the request's Host. */
+  const setOrigins = (req: Request): readonly string[] =>
+    linkageBoundOrigins({
+      issuerSource: resolveIssuerSource(getDb?.(), configuredIssuer, loadExposeHubOrigin),
+      issuer: resolveIssuer(req, getDb?.(), configuredIssuer, loadExposeHubOrigin),
+      loopbackPort,
+      exposeHubOrigin: loadExposeHubOrigin(),
+      platformOrigin: process.env.RENDER_EXTERNAL_URL ?? flyDefaultOrigin(process.env),
+    });
   const oauthDeps = (req: Request) => {
     // Embedded: the issuer serve decided, exactly (v0.8 PLAN §3 "Issuer").
     const issuer =
@@ -2647,6 +2659,10 @@ export function hubFetch(
     // `server` is absent when a unit test calls this fn directly; `peerAddr`
     // is then null and `layerOf` fails closed to `public`.
     const peerAddr = server?.requestIP(req)?.address ?? null;
+    // The hub's own call to a vault, ending the grants kept for a person's typed keys once their place there has ended
+    // (vault-grants.ts endFiledGrants), so made from this machine whoever asked: a vault hidden from other machines
+    // (`publicExposure: "loopback"`) must hear it too.
+    const endsGrants = (fwd: Request) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, "127.0.0.1"));
     // hub#915: NIP-98 `requestAbsoluteUrl` consults the same peer `layerOf`
     // used for the publicExposure cloak, without threading `peerAddr` through
     // every auth call site. Bind the Request object handlers will authenticate.
@@ -3977,13 +3993,7 @@ export function hubFetch(
           // we drop the request-sourced (Host-derived) issuer via
           // `linkageBoundOrigins` — an attacker who controls Host must not be
           // able to choose the origin a stored proof commits to.
-          hubBoundOrigins: linkageBoundOrigins({
-            issuerSource: resolveIssuerSource(getDb(), configuredIssuer, loadExposeHubOrigin),
-            issuer: resolveIssuer(req, getDb(), configuredIssuer, loadExposeHubOrigin),
-            loopbackPort,
-            exposeHubOrigin: loadExposeHubOrigin(),
-            platformOrigin: process.env.RENDER_EXTERNAL_URL ?? flyDefaultOrigin(process.env),
-          }),
+          hubBoundOrigins: setOrigins(req),
         });
       }
 
@@ -4199,13 +4209,7 @@ export function hubFetch(
         const subpath = pathname.slice("/api/auth/nostr".length);
         return handleNostrLogin(req, subpath, {
           db: getDb(),
-          hubBoundOrigins: linkageBoundOrigins({
-            issuerSource: resolveIssuerSource(getDb(), configuredIssuer, loadExposeHubOrigin),
-            issuer: resolveIssuer(req, getDb(), configuredIssuer, loadExposeHubOrigin),
-            loopbackPort,
-            exposeHubOrigin: loadExposeHubOrigin(),
-            platformOrigin: process.env.RENDER_EXTERNAL_URL ?? flyDefaultOrigin(process.env),
-          }),
+          hubBoundOrigins: setOrigins(req),
         });
       }
 
@@ -4759,6 +4763,8 @@ export function hubFetch(
           issuer: oauthDeps(req).issuer,
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
           manifestPath,
+          // revoke-access ends the vault's grants for typed keys through the key door, as the statements route does
+          forward: endsGrants,
         });
       }
       // Sharing a vault with a friend (T-476; api-share-invites.ts): the friend reads and accepts an invite; every
@@ -4793,7 +4799,7 @@ export function hubFetch(
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
       // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin. /account/delete is here
       // for its bearer path; its cookie path gets no CORS headers (below) and checks same-origin and CSRF itself.
-      const bearerOnly = pathname === "/account/delete" || pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
+      const bearerOnly = pathname === "/account/delete" || pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief|membership)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4829,6 +4835,33 @@ export function hubFetch(
         });
         return withBearerCors(res);
       }
+      // DELETE /account/vaults/<v>/membership — guest self-leave (api-share-invites.ts).
+      // Exact segment match so a vault named "membership" still reaches its own routes.
+      const membershipOf = /^\/account\/vaults\/([^/]+)\/membership$/.exec(pathname);
+      if (membershipOf) {
+        if (!getDb) return dbNotConfigured();
+        let name: string;
+        try {
+          name = decodeURIComponent(membershipOf[1]!);
+        } catch {
+          return new Response(
+            JSON.stringify({ error: "invalid_request", message: "the path is not valid percent-encoding" }),
+            { status: 400, headers: { "content-type": "application/json", "cache-control": "no-store" } },
+          );
+        }
+        if (!name || name.includes("/")) return new Response("not found", { status: 404 });
+        const res = await handleVaultLeave(req, name, {
+          db: getDb(),
+          issuer: oauthDeps(req).issuer,
+          knownIssuers: oauthDeps(req).hubBoundOrigins(),
+          // embedded: the origins serve gave, exactly; none of them comes from the request
+          setOrigins: embedded && configuredIssuer ? oauthDeps(req).hubBoundOrigins() : setOrigins(req),
+          manifestPath,
+          // the vault's own grants for their typed keys end too, through the key door (as the statements route)
+          forward: endsGrants,
+        });
+        return withBearerCors(res);
+      }
       // /account/push/* — a person's push devices and mutes (T-668 Phase 2.3, push-routes.ts).
       if (pathname.startsWith("/account/push/")) {
         if (!getDb) return dbNotConfigured();
@@ -4855,7 +4888,7 @@ export function hubFetch(
           db: getDb(),
           issuer: oauthDeps(req).issuer,
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
-          forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
+          forward: endsGrants,
         });
         if (handled) return withBearerCors(handled);
       }
@@ -5089,6 +5122,7 @@ export function hubFetch(
             issuer: oauthDeps(req).issuer,
             knownIssuers: oauthDeps(req).hubBoundOrigins(),
             manifestPath,
+            forward: endsGrants,
           });
         }
         // The key door (T-414) on the root MCP door too: a vault key spent here is refused at once once revoked.

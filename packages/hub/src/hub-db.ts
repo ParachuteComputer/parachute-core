@@ -1002,8 +1002,9 @@ export function migrate(db: Database): void {
  *
  *   share_invites        one invite to one vault, for one person the owner named; single use, accepted with a key
  *     id                 sha256 of the code (the code is shown once and never kept)
- *     vault_name         the vault it lets into, as a `member`
+ *     vault_name         the vault it lets into
  *     invitee_name       the name the owner gave the friend: their name on that vault
+ *     role               the role granted on accept ('read' | 'member' | 'write'); older rows read 'member'
  *     created_by         the owner's users.id
  *     expires_at, used_at, redeemed_user_id, revoked_at, created_at
  *   users.display_name   the name a person goes by on this hub, shown beside their writes; shown, never checked
@@ -1012,14 +1013,16 @@ export function migrate(db: Database): void {
  */
 export function ensureSharing(db: Database): void {
   const hasTable = !!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'share_invites'").get();
+  const hasRole = hasTable && (db.query("PRAGMA table_info(share_invites)").all() as { name: string }[]).some((c) => c.name === "role");
   const hasName = (db.query("PRAGMA table_info(users)").all() as { name: string }[]).some((c) => c.name === "display_name");
-  if (hasTable && hasName) return;
+  if (hasTable && hasRole && hasName) return;
   db.transaction(() => {
     db.exec(`
       CREATE TABLE IF NOT EXISTS share_invites (
         id TEXT PRIMARY KEY,
         vault_name TEXT NOT NULL,
         invitee_name TEXT NOT NULL,
+        role TEXT DEFAULT 'member',
         created_by TEXT,
         expires_at TEXT NOT NULL,
         used_at TEXT,
@@ -1029,6 +1032,10 @@ export function ensureSharing(db: Database): void {
       );
       CREATE INDEX IF NOT EXISTS share_invites_vault ON share_invites (vault_name);
     `);
+    const shareCols = db.query("PRAGMA table_info(share_invites)").all() as { name: string }[];
+    if (!shareCols.some((c) => c.name === "role")) {
+      db.exec("ALTER TABLE share_invites ADD COLUMN role TEXT DEFAULT 'member'");
+    }
     const cols = db.query("PRAGMA table_info(users)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "display_name")) db.exec("ALTER TABLE users ADD COLUMN display_name TEXT");
   }).immediate();

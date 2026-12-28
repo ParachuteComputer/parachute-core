@@ -33,6 +33,7 @@ import { join } from "path";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync, rmSync } from "fs";
 import crypto from "node:crypto";
 import { currentStarterDescription } from "../core/src/seed-packs.ts";
+import { parseEnvFile } from "./env-file.ts";
 
 import {
   // vault#400: only the PARSE side is used here now — to detect a legacy
@@ -166,8 +167,8 @@ export function vaultConfigPath(name: string): string {
  * and `usage.ts` (footprint dir-walk) import without a cycle. `routes.ts`
  * re-exports it for the existing callers (mirror-deps, server, triggers, …).
  */
-export function assetsDir(name: string): string {
-  return process.env.ASSETS_DIR ?? join(vaultDir(name), "assets");
+export function assetsDir(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  return env.ASSETS_DIR ?? join(vaultDir(name), "assets");
 }
 
 // ---------------------------------------------------------------------------
@@ -2028,26 +2029,12 @@ export function generateApiKey(): { fullKey: string; keyId: string } {
  * Read the .env file as key-value pairs.
  */
 export function readEnvFile(): Record<string, string> {
-  const env: Record<string, string> = {};
   try {
     const p = envFilePath();
-    if (!existsSync(p)) return env;
-    const content = readFileSync(p, "utf-8");
-    for (const line of content.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const eqIdx = trimmed.indexOf("=");
-      if (eqIdx === -1) continue;
-      const key = trimmed.slice(0, eqIdx).trim();
-      let val = trimmed.slice(eqIdx + 1).trim();
-      // Strip surrounding quotes
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      env[key] = val;
-    }
-  } catch {}
-  return env;
+    return existsSync(p) ? parseEnvFile(readFileSync(p, "utf-8")) : {};
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -2097,13 +2084,13 @@ export function unsetEnvVar(key: string): void {
 }
 
 /**
- * Load .env file into process.env (for server startup).
+ * Load .env file into process.env (for server startup), or into `into`: a restore asks what a server would read.
  */
-export function loadEnvFile(): void {
+export function loadEnvFile(into: NodeJS.ProcessEnv = process.env): void {
   const env = readEnvFile();
   for (const [key, val] of Object.entries(env)) {
-    if (process.env[key] === undefined) {
-      process.env[key] = val;
+    if (into[key] === undefined) {
+      into[key] = val;
     }
   }
 }

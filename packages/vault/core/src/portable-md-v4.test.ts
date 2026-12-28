@@ -10,7 +10,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { SqliteStore } from "./store.js";
-import { exportVaultToDir, importPortableVault, SIDECAR_DIR } from "./portable-md.js";
+import { exportVaultToDir, importPortableVault, readExportVaultId, SIDECAR_DIR } from "./portable-md.js";
 import { addDirectLink, setLinkScopeResolver } from "./wikilinks.js";
 import { getNoteTags } from "./notes.js";
 import { vaultId, storedVaultId } from "./vault-id.js";
@@ -380,5 +380,31 @@ describe("a link to a record whose first line holds brackets or a bar (R4-P0-03)
     const got = direct(db, "Plans/Field");
     expect(got.every((l) => l.state === "bound")).toBe(true);
     expect(got).toEqual(direct(before, "Plans/Field"));
+  });
+});
+
+describe("readExportVaultId", () => {
+  const id = "11111111-2222-4333-8444-555555555555";
+  it("reads a vault id of the shape a vault makes (a UUID), and nothing else", () => {
+    expect(readExportVaultId(`export_format_version: 4\nvault_id: ${id}\n`)).toBe(id);
+    expect(readExportVaultId(`export_format_version: 4\nvault_id: ${id.toUpperCase()}`)).toBe(id.toUpperCase());
+    expect(readExportVaultId("export_format_version: 3\n")).toBeNull();
+    for (const bad of ["''", "42", "1234-5678", "../../etc/passwd", `"${id}' OR 1=1"`, `"${id}\\n"`, `"x${id}"`, `[${id}]`]) {
+      expect(readExportVaultId(`export_format_version: 4\nvault_id: ${bad}\n`), bad).toBeNull();
+    }
+  });
+
+  it("an export whose vault_id isn't one a vault makes restores without taking it, and keeps no link scope", async () => {
+    const { store } = await source();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const yamlPath = join(dir, SIDECAR_DIR, "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    expect(yaml).toMatch(/vault_id: [0-9a-f-]{36}/);
+    writeFileSync(yamlPath, yaml.replace(/vault_id: .*/, 'vault_id: "../not-a-vault-id"'));
+    const fresh = new SqliteStore(new Database(":memory:"));
+    await importPortableVault(fresh, { inDir: dir, blowAway: true });
+    expect(storedVaultId(fresh.db)).toBeNull();
+    const freshDoc = byPath(fresh.db, "Projects/Doc");
+    expect(rows(fresh.db, freshDoc.id).find((r) => r.written === "People/Later")!.scope).toBeNull();
   });
 });

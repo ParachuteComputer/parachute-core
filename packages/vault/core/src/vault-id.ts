@@ -4,6 +4,11 @@
  * do its links keep `scope` (the narrow view they were written in), which names that vault's own keys' types.
  */
 import type { Database } from "bun:sqlite";
+import { forgetLinkScopes } from "./wikilinks.js";
+import { transaction } from "./txn.js";
+
+/** A vault's id as this file makes it: a random UUID. */
+export const VAULT_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function vaultId(db: Database): string {
   db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
@@ -23,4 +28,27 @@ export function storedVaultId(db: Database): string | null {
  */
 export function vaultHasBeenUsed(db: Database): boolean {
   return !!(db.prepare("SELECT 1 FROM notes LIMIT 1").get() || db.prepare("SELECT 1 FROM note_versions LIMIT 1").get());
+}
+
+/**
+ * Whether a blow-away import into the vault wipes nothing and may take an id back: no records, live or deleted, no id of
+ * its own, and no types, fields or tags but the built-in ones.
+ */
+export function vaultIsNew(db: Database): boolean {
+  return !vaultHasBeenUsed(db)
+    && storedVaultId(db) === null
+    && !db.prepare("SELECT 1 FROM types WHERE origin <> 'builtin' OR fields <> '{}' LIMIT 1").get()
+    && !db.prepare("SELECT 1 FROM tags LIMIT 1").get();
+}
+
+/**
+ * Make a copy of a vault, restored beside it, a vault of its own: a new id, and no link held to the view of one of the
+ * other vault's keys, as when an export is imported into another vault.
+ */
+export function newVaultIdentity(db: Database): void {
+  transaction(db, () => {
+    if (storedVaultId(db) !== null) db.exec("DELETE FROM vault_meta WHERE key = 'vault_id'");
+    vaultId(db);
+    forgetLinkScopes(db);
+  });
 }

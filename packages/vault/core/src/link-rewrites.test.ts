@@ -15,6 +15,7 @@ import { SqliteStore } from "./store.ts";
 import { getNoteTags } from "./notes.ts";
 import { getTagDescendants } from "./tag-hierarchy.ts";
 import { moveLinkRows, restoreLinkScopes } from "./link-rewrites.ts";
+import { newVaultIdentity, storedVaultId, vaultId } from "./vault-id.ts";
 import { planLinkEdits, applyLinkRemovals, type LinkPointItem, type LinkRemoveItem } from "./link-writes.ts";
 import { parseExternalLinks, parseWikilinks, restoreLinkScope, restoreSavedLinks, rewriteWikilinkTargets, setLinkScopeResolver, sharedScope, snapshotLinks, type LinkRow } from "./wikilinks.ts";
 
@@ -1369,4 +1370,25 @@ test("long bodies are read in linear time: unclosed fences, many spans on one li
   planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "- > [[w]] | b\n  > --- | ---\n".repeat(20_000));
   planLinkEdits(db, src, { point: [{ words: "w", target: "Target" }] }, "[[w]] | b\n".repeat(50_000));
   expect(performance.now() - t0).toBeLessThan(6_000);
+});
+
+test("a copy made a vault of its own: a new id, every link the owner's, a deleted record's saved links too", async () => {
+  const hidden = await store.createNote("made up", { path: "Hidden/Plan", ...own });
+  await store.createNote("see [[Hidden/Plan]] and [[Not/There]]", { id: "a", path: "A", tags: ["mine"], ...narrow });
+  await store.createNote("see [[Hidden/Plan]]", { id: "gone", path: "Gone", tags: ["mine"], ...narrow });
+  await store.deleteNote("gone", own);
+  expect(brief("a").map((l) => [l.state, l.scope])).toEqual([["missing", "key-a"], ["missing", "key-a"]]);
+  const was = vaultId(db);
+
+  newVaultIdentity(db);
+
+  expect(storedVaultId(db)).toMatch(/^[0-9a-f-]{36}$/);
+  expect(storedVaultId(db)).not.toBe(was);
+  expect(brief("a")).toEqual([
+    { words: "Hidden/Plan", state: "bound", target: hidden.id, scope: null },
+    { words: "Not/There", state: "missing", target: null, scope: null },
+  ]);
+  const last = db.prepare("SELECT MAX(version_ix) AS ix FROM note_versions WHERE note_id = 'gone'").get() as { ix: number };
+  await store.restoreNoteVersion("gone", last.ix, own);
+  expect(brief("gone")).toEqual([{ words: "Hidden/Plan", state: "bound", target: hidden.id, scope: null }]);
 });

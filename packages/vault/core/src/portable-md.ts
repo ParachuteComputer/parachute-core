@@ -103,7 +103,7 @@ import type { BuiltinWriteStanding } from "./store.js";
 import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
-import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
+import { VAULT_ID_SHAPE, vaultId, storedVaultId, vaultHasBeenUsed, vaultIsNew } from "./vault-id.js";
 import { restoreLinkScopes } from "./link-rewrites.js";
 import { hasRenamer, isExternalUri, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
@@ -2694,6 +2694,13 @@ export interface ImportOptions {
    * (`parachute/allowed`) are ALWAYS skipped on every import.
    */
   includeShell?: boolean;
+  /**
+   * With `blowAway`: the only vault id this import may take back from the export. A caller that has checked the id
+   * against other vaults (`parachute restore`) names it, and an export that says another, or none, stops the import with
+   * nothing written, rather than give two vaults one id. Only a new vault takes an id back, so a vault that isn't new
+   * and empty stops the import too, before the wipe: nothing written there since it was made is lost.
+   */
+  expectVaultId?: string;
 }
 
 export interface ImportStats {
@@ -2918,6 +2925,28 @@ export class FsImportSource implements ImportSource {
   }
 }
 
+/**
+ * An export folder's `.parachute/vault.yaml`, read as the import reads every file of an export ({@link FsImportSource}):
+ * only a regular file really inside the folder. Null when there is none; throws, having opened nothing, when it is a link
+ * out of the export (or to nowhere), or a pipe or anything else that is no file. For what checks an export before
+ * importing it.
+ */
+export function readExportManifest(inDir: string): string | null {
+  const rel = `${SIDECAR_DIR}/vault.yaml`;
+  const isLink = (p: string) => {
+    try {
+      return lstatSync(p).isSymbolicLink();
+    } catch (e) {
+      if (["ENOENT", "ENOTDIR"].includes((e as { code?: string }).code ?? "")) return false; // nothing there
+      throw e;
+    }
+  };
+  // existsSync follows links, so one that leads nowhere is asked after by itself: it isn't "no manifest".
+  const side = join(inDir, SIDECAR_DIR);
+  if (!existsSync(join(inDir, rel)) && !(isLink(side) && !existsSync(side)) && !isLink(join(inDir, rel))) return null;
+  return new FsImportSource({ inDir }).readContentFile(rel);
+}
+
 /** Engine-level import options — the subset of `ImportOptions` that isn't
  *  fs-source-specific (`inDir`/`assetsDir` are owned by `FsImportSource`). */
 export interface ImportEngineOptions {
@@ -2926,6 +2955,8 @@ export interface ImportEngineOptions {
   /** Import shell records over the vault's own on a merge (default false: a merge into a vault with records keeps the
    *  vault's own and reports the import's; T-700 F5). Always true on blowAway. */
   includeShell?: boolean;
+  /** As {@link ImportOptions.expectVaultId}. */
+  expectVaultId?: string;
   /**
    * Awaited while the import replays: after each wipe batch, every
    * {@link IMPORT_CHECKPOINT_NOTES} notes and attachments, every
@@ -3063,6 +3094,14 @@ async function importVaultReplay(
   // T-700 F5: a merge into a vault that has records keeps the vault's own shell records (settings and the like) where
   // the import carries one too; into a vault with none, nothing clashes and every one is imported.
   const keepOwnShell = !opts.blowAway && !opts.includeShell && store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() != null;
+  // Read once, before anything is written: what is checked here is what step 4b takes back.
+  const exportedVaultId = exportVaultIdOf(source);
+  if (opts.blowAway && opts.expectVaultId !== undefined && exportedVaultId !== opts.expectVaultId) {
+    throw new Error("the export's vault id isn't the one expected (it may have changed while it was being read); run this again once nothing is writing the export");
+  }
+  if (opts.blowAway && opts.expectVaultId !== undefined && !vaultIsNew(store.db)) {
+    throw new Error("the vault isn't new and empty, so it can't take the export's vault id back, and what it holds was left alone");
+  }
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
@@ -3786,7 +3825,6 @@ async function importVaultReplay(
   // 4b. Format 4 (T-655 D10): a record's own links, by their words — a record's path resolves to it, a waiting link
   // waits again — so none is skipped. Its `scope` (the narrow view it was written in) is kept only on an import into
   // the vault the export came from (D3): another vault's keys aren't this one's.
-  const exportedVaultId = exportVaultIdOf(source);
   // A blow-away import into a fresh vault is a restore: the vault takes back the id it was exported with, so its links
   // keep their scope and a re-export reads the same.
   const adopt = !!(opts.blowAway && exportedVaultId && freshVault);
@@ -3924,7 +3962,7 @@ export async function importPortableVault(
     );
   }
   const source = new FsImportSource({ inDir: opts.inDir, assetsDir: opts.assetsDir });
-  return importVault(store, source, { blowAway: opts.blowAway, dryRun: opts.dryRun, includeShell: opts.includeShell });
+  return importVault(store, source, { blowAway: opts.blowAway, dryRun: opts.dryRun, includeShell: opts.includeShell, expectVaultId: opts.expectVaultId });
 }
 
 // ---------------------------------------------------------------------------
@@ -4037,9 +4075,7 @@ function exportScalarReading(source: ImportSource): ScalarReading {
 /** The exporting vault's id, from a Format 4 export's `.parachute/vault.yaml` (null before Format 4). */
 function exportVaultIdOf(source: ImportSource): string | null {
   try {
-    const text = source.readContentFile(`${SIDECAR_DIR}/vault.yaml`);
-    const id = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.vault_id;
-    return typeof id === "string" ? id : null;
+    return readExportVaultId(source.readContentFile(`${SIDECAR_DIR}/vault.yaml`));
   } catch {
     return null;
   }
@@ -4130,6 +4166,16 @@ export function readExportFormat(vaultYaml: string): { format: number } | { prob
     };
   }
   return { format: version };
+}
+
+/**
+ * The `vault_id` declared in an export's `.parachute/vault.yaml`, or null when there is none or it isn't one a vault
+ * makes (a random UUID, vault-id.ts). An id of any other shape was written by hand or tampered with: an import reads
+ * it as no id, so the vault never takes it and the export's link scopes aren't kept.
+ */
+export function readExportVaultId(vaultYaml: string): string | null {
+  const id = parseFrontmatter(`---\n${vaultYaml}${vaultYaml.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.vault_id;
+  return typeof id === "string" && VAULT_ID_SHAPE.test(id) ? id : null;
 }
 
 function exportFormatOf(source: ImportSource): number {

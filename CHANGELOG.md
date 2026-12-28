@@ -6,6 +6,45 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: leave a shared vault, invite at a role, and restores that keep a vault's id (no vault schema change)
+
+- **Someone you shared a vault with can leave it** (`DELETE /account/vaults/<name>/membership`), signed by their own
+  key, in Parachute's web app or in their browser session on the hub. Another app or AI they signed in to can't do it
+  for them, nor a key made for an app or an agent, nor a token minted for a script. Leaving ends what you removing them
+  ends: their role, their sign-ins and keys for that vault (a key that also reaches another vault stops there too), and
+  their consent. The vault's maker and the hub's admins can't leave; someone let in by a channel leaves the channel
+  instead. Someone who joined by invite and is also in a channel bound to the vault leaves both, or the channel lets
+  them back in.
+- **`invite-to-vault` takes a `role`**: `read`, `member` (read and write, as before; the default) or `write` (runs the
+  vault with you). `list-access` shows each open invite's role.
+- **`revoke-access` also ends the vault's own grants for that person's keys held to types.** They used to stay behind,
+  unused.
+- **Restoring a portable export (Format 4) into a new home keeps the vault's id**, so links a limited key wrote stay held to what
+  that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
+  says so; those links are then no longer held to that. A second restore of one vault is refused while one runs. An id that isn't one Parachute makes is now ignored, by `import` too.
+- **A portable export is imported out of sight, and its vault appears only once it is whole.** A restore that stops
+  leaves no vault; before, a half-imported one could stay.
+- **An export, or one vault out of a snapshot, is no longer restored into a home where vaults share one folder of
+  attachments** (`ASSETS_DIR`). Vaults there could show, or delete, each other's files. The restore says so and changes
+  nothing: restore the whole home, or restore the vault into a home of its own.
+- **Restoring the whole home stops at a different file in a shared `ASSETS_DIR`, and names it.** It used to keep that file and
+  show it in the restored vault. It no longer writes or reads through a link below that folder, and one that is killed no
+  longer leaves half a file there.
+- **A whole-home snapshot whose own `vault/.env` sets `ASSETS_DIR` to a folder outside the home, or to no full path, is refused** unless you
+  set it yourself: `ASSETS_DIR=<that folder> parachute restore <snapshot>`. If your home is set up that way, this is now how you
+  restore it.
+- **`restore`, `backup verify` and `backup decrypt` read no `.env` or `bunfig.toml` in the folder you run them in**, which may be
+  the backup's own.
+- **One vault restored out of a snapshot beside its original gets a vault id of its own**, and links a limited key wrote are no
+  longer held to that key's view, as for an export. Before, both vaults had one id.
+- **`parachute backup status` and `backup now` no longer suggest a one-vault restore where it would be refused**; they
+  name what works.
+- **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,
+  and hung on a pipe.
+- **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**
+  They used to read it, and hung on a pipe.
+- **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.
+
 ## Unreleased: hold a key or an app to some folders (no vault schema change)
 
 - **A key held to types can be held to folders too.** `POST /account/keys` takes `paths: ["Todo/"]` beside `types`: the

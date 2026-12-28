@@ -3,7 +3,7 @@
 // full disk. Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -22,8 +22,9 @@ import {
   runBackup,
   snapshotName,
   sweepFiles,
+  recoveredName,
 } from "./backup.ts";
-import { verifySnapshot, findSnapshot, listRestorable, restoreCommand, restoreVault } from "./restore.ts";
+import { type HomeRestored, sayHomeRestored, verifySnapshot, findSnapshot, listRestorable, restoreCommand, restoreVault } from "./restore.ts";
 import { takeFileLock } from "./file-lock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-backup-"));
@@ -874,6 +875,48 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     backupCommand(["status", "--json"], h.home, withHook, (l) => st2.push(l));
     expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();
   }, 60_000); // the restore registers the copy through a child process
+
+  test("a lost vault: status and `backup now` suggest a one-vault restore only where it wouldn't be refused", () => {
+    const h = makeHome();
+    const shared = join(dirname(h.home), "shared");
+    runBackup(h.home, { env: h.env });
+    renameSync(join(h.vault, "vault.db"), join(dirname(h.home), "lost.db"));
+    const said = (env: NodeJS.ProcessEnv) => ["now", "status"].map((verb) => {
+      const lines: string[] = [];
+      expect(backupCommand([verb], h.home, env, (s) => lines.push(s), (s) => lines.push(s))).toBe(verb === "now" ? 0 : 1);
+      return lines.join("\n");
+    });
+    for (const text of said({})) expect(text).toContain("`parachute restore <snapshot> --vault notes --as notes-recovered`");
+    const refused = () => {
+      writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
+      return said({});
+    };
+    for (const text of [...said({ ASSETS_DIR: shared }), ...refused()]) {
+      expect(text).toContain("vault/data/notes/vault.db is missing");
+      expect(text).not.toContain("`parachute restore <snapshot> --vault");
+      expect(text).toContain(`PARACHUTE_HOME=<a new folder> parachute restore ${h.dir}/snapshots/<snapshot> --vault notes --as notes-recovered`);
+    }
+    // A name it says to restore as is one a vault can have, and free.
+    const long = "a-made-up-name-of-32-characters-";
+    expect(recoveredName(h.home, long)).toBe("a-made-up-name-of-32-c-recovered");
+    mkdirSync(join(h.home, "vault", "data", "notes-recovered"));
+    expect(recoveredName(h.home, "notes")).toBe("notes-recovered-2");
+    rmdirSync(join(h.home, "vault", "data", "notes-recovered"));
+    // A home that is a link: the backups are beside the link, not where it leads.
+    const link = join(dirname(h.home), "linked", ".parachute");
+    mkdirSync(dirname(link));
+    symlinkSync(h.home, link);
+    const told: string[] = [];
+    sayHomeRestored({ home: h.home, snapshot: "s", lacks: [{ vault: "notes", why: "missing" }] } as unknown as HomeRestored, (s) => told.push(s), { ASSETS_DIR: shared }, link);
+    expect(told.join("\n")).toContain(`parachute restore ${dirname(link)}/.parachute-backups/snapshots/<snapshot>`);
+    // What it says instead works: with only vault/.env naming the folder, the whole home needs it said.
+    for (const text of refused()) expect(text).toContain(`(\`ASSETS_DIR=${shared} parachute restore <snapshot>\`, with Parachute stopped)`);
+    for (const text of said({ ASSETS_DIR: shared })) expect(text).toContain("(`parachute restore <snapshot>`, with Parachute stopped)");
+    const snap = findSnapshot(h.home, {}, join(h.dir, "snapshots", listSnapshots(h.dir)[0]!));
+    const apart = join(dirname(h.home), "apart", ".parachute");
+    restoreVault(apart, snap, "notes", "notes-recovered", {});
+    expect(existsSync(join(apart, "vault", "data", "notes-recovered", "vault.db"))).toBe(true);
+  }, 60_000);
 
   test("a damaged hub.db, or every vault damaged, still fails the backup loudly", () => {
     const h = makeHome();

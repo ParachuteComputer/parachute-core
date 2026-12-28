@@ -122,6 +122,17 @@ describe("what a person says of their vaults", () => {
     }
   });
 
+  test("an open invite to read only is shared, and says nobody else writes there", async () => {
+    const h = await harness();
+    try {
+      const owner = { userId: h.owner, isHubAdmin: true, authKind: "nostr", via: "mcp", grant: null } as never;
+      inviteToVault(h.db, owner, { vault: "ari", name: "Teo", role: "read" }, new Set(VAULTS), ISSUER);
+      expect(sharedWith(h.db, h.owner, "ari")).toEqual({ shared: true, othersWrite: false });
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("only the person says it: an AI's connection, a narrowed token and a stranger are refused", async () => {
     const h = await harness();
     try {
@@ -203,6 +214,22 @@ describe("what a person says of their vaults", () => {
       const b = await brief(h, ai);
       expect(b).toContain("- podcast: shared with them (others read and write it).");
       expect(b).not.toContain("theirs, shared");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("an open share invite at `write` would let someone run the vault, so it isn't told as theirs; one at `member` is (T-1137)", async () => {
+    const h = await harness();
+    try {
+      const ai = await mint(h, h.owner, ["account:self:vaults:*:write"], "account");
+      const owner = { userId: h.owner, isHubAdmin: true, authKind: "nostr" as const, grant: null };
+      inviteToVault(h.db, owner, { vault: "ari", name: "Cleo" }, new Set(["ari"]), "https://hub.test");
+      expect(await brief(h, ai)).toContain("- ari: theirs, shared");
+      inviteToVault(h.db, owner, { vault: "ari", name: "Dov", role: "write" }, new Set(["ari"]), "https://hub.test");
+      const b = await brief(h, ai);
+      expect(b).toContain("- ari: shared with them");
+      expect(b).not.toContain("- ari: theirs, shared");
     } finally {
       h.cleanup();
     }

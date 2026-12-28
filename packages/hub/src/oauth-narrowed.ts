@@ -24,15 +24,13 @@ import { redirectHome } from "./clients.ts";
 import { folderWithin, foldersProblem } from "./folders.ts";
 import { revokeFamily } from "./jwt-sign.ts";
 import { scopedBuiltinProblem } from "./permissions-claim.ts";
-import { GRANT_VERBS_READ, GRANT_VERBS_WRITE, type VaultGrantsDeps, callVault, callVaultGrants, endFiledGrant } from "./vault-grants.ts";
+import { FILED_BY, GRANT_VERBS_READ, GRANT_VERBS_WRITE, VAULT_ANSWERS_MS, type VaultGrantsDeps, callVault, callVaultGrants, endFiledGrants } from "./vault-grants.ts";
 
 /** A type an app may be held to: printable ASCII with no space, not `*` or `__proto__` (vault core grants.ts holds the same rule). */
 export const TYPE_NAME_RE = /^(?!__proto__$)[!-~]{1,128}$/;
 export const MAX_TYPES = 64;
 /** A narrowed app is asked again after a year (the vault holds a grant 366 days at most). */
 const GRANT_MS = 365 * 86_400_000;
-/** The door's own name on the calls that file and end these grants: a member who allows an app is no vault admin. */
-const FILED_BY = "hub-internal";
 const VAULT_LEVEL_RE = /^vault:(?:([a-z0-9_-]+):)?(read|write)$/;
 
 /** The `types` ask as names; empty when the app asked for none. */
@@ -83,8 +81,6 @@ export interface NarrowedDeps {
   vaultAnswersMs?: number;
   now?: () => Date;
 }
-/** An Allow waits for the vault, and the app's next Allow waits for that one. Well under the minute a code lasts. */
-const VAULT_ANSWERS_MS = 15_000;
 const vaultDeps = (db: Database, deps: NarrowedDeps): VaultGrantsDeps => ({ db, issuer: deps.issuer, vaultAnswersMs: deps.vaultAnswersMs ?? VAULT_ANSWERS_MS, ...(deps.forward ? { forward: deps.forward } : {}) });
 
 /** The stored `permissions` as the claim to sign, whole and unread; null when it isn't an object (nothing is minted). */
@@ -194,10 +190,7 @@ export interface AppGrant {
 }
 /** End grants at their vaults. Their tokens are already dead at the hub, so a vault that can't be reached is only logged. */
 export async function endAppGrants(db: Database, deps: NarrowedDeps, grants: readonly AppGrant[]): Promise<void> {
-  // at once: a vault that doesn't answer is waited for one time, not once for each
-  await Promise.all(
-    grants.map((g) => endFiledGrant(vaultDeps(db, deps), FILED_BY, g.vault, g.id).catch((e) => console.warn(`[grants] the grant ${g.id} in ${g.vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
-  );
+  await Promise.all(grants.map((g) => endFiledGrants(vaultDeps(db, deps), g.vault, [g.id])));
 }
 
 const list = (scopes: string): string[] => scopes.split(" ").filter(Boolean);

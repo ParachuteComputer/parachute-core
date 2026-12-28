@@ -75,14 +75,13 @@ export function sharedWith(db: Database, userId: string, vault: string, now: Dat
   if (!isHubAdmin(db, userId)) return all;
   if (db.query("SELECT 1 FROM users WHERE hub_role = 'admin' AND id <> ? LIMIT 1").get(userId)) return all;
   if (db.query("SELECT 1 FROM channel_vaults WHERE vault = ? LIMIT 1").get(vault)) return all;
-  if (openInvites(db, vault, now).length > 0) return all;
   const legacy = db
     .query<{ role: string }, [string, string]>(
       "SELECT role FROM invites WHERE vault_name = ? AND provision_vault = 0 AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses",
     )
     .all(vault, now.toISOString());
   const others = db.query<{ role: string }, [string, string]>("SELECT role FROM user_vaults WHERE vault_name = ? AND user_id <> ?").all(vault, userId);
-  const rows = [...legacy, ...others];
+  const rows = [...openInvites(db, vault, now), ...legacy, ...others];
   return { shared: rows.length > 0, othersWrite: rows.some((r) => r.role !== "read") };
 }
 
@@ -90,7 +89,7 @@ export function sharedWith(db: Database, userId: string, vault: string, now: Dat
  * Is a shared `vault` still `userId`'s own (T-641: "your shared vault", `BriefVault.owned`)? Its skills steer their AI
  * only if nobody else can write a skill there, so erring the other way from `sharedWith`: owned only when they are the
  * box's one hub admin, no one else holds a role that may mint admin on it (`write` does, vaultVerbsForRole; `member`
- * and `read` don't), no open older invite would hand one out, and it is bound to no channel (whose roster the hub
+ * and `read` don't), no open invite of either kind would hand one out, and it is bound to no channel (whose roster the hub
  * doesn't rule). A vault theirs alone is owned without asking.
  */
 export function ownsShared(db: Database, userId: string, vault: string, now: Date = new Date()): boolean {
@@ -103,7 +102,9 @@ export function ownsShared(db: Database, userId: string, vault: string, now: Dat
       "SELECT role FROM invites WHERE vault_name = ? AND provision_vault = 0 AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses",
     )
     .all(vault, now.toISOString());
-  return ![...others, ...legacy].some((r) => vaultVerbsForRole(r.role).includes("admin"));
+  // an open share invite at `write` would hand out admin too, as an older invite would (T-1137)
+  const shared = openInvites(db, vault, now);
+  return ![...others, ...legacy, ...shared].some((r) => vaultVerbsForRole(r.role).includes("admin"));
 }
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -115,6 +116,18 @@ const MADE_FOR_ANOTHER = new Set(["app_key", "agent_grant", "connection_credenti
 
 /** Token fields that narrow nothing (vault-grants.ts keeps the same two). */
 const NOT_NARROWING = new Set(["acts_for", "principal_pubkey"]);
+
+/**
+ * Why a valid credential isn't the person's own sign-in: a key made for an app or an agent, or one held to part of
+ * the vault; null when it is theirs. A guest leaving a vault (api-share-invites.ts) asks the same.
+ */
+export function notThePersonsOwn(db: Database, payload: Record<string, unknown>): string | null {
+  const via = typeof payload.jti === "string" ? (db.query<{ created_via: string | null }, [string]>("SELECT created_via FROM tokens WHERE jti = ?").get(payload.jti)?.created_via ?? null) : null;
+  if (via !== null && MADE_FOR_ANOTHER.has(via)) return "this is a key made for an app or an agent";
+  const perms = payload.permissions;
+  const narrowed = perms !== undefined && perms !== null && (typeof perms !== "object" || Array.isArray(perms) || Object.keys(perms as object).some((k) => !NOT_NARROWING.has(k)));
+  return narrowed ? "this credential is held to part of the vault" : null;
+}
 
 /** The person a request is from, when it carries a credential that may say their words for `vault`; else the refusal. */
 async function personFor(req: Request, db: Database, vault: string, issuers: readonly string[], saying: boolean): Promise<{ sub: string } | Response> {
@@ -133,9 +146,6 @@ async function personFor(req: Request, db: Database, vault: string, issuers: rea
   if (person === null) return err(404, "vault_not_found", `you have no vault named "${vault}"`);
   // the owner's own account token (POST /account/token: a browser session or the owner's key)
   if (scopes.includes(HOST_ADMIN_SCOPE)) return { sub };
-  const via = typeof payload.jti === "string" ? (db.query<{ created_via: string | null }, [string]>("SELECT created_via FROM tokens WHERE jti = ?").get(payload.jti)?.created_via ?? null) : null;
-  const perms = payload.permissions;
-  const narrowed = perms !== undefined && perms !== null && (typeof perms !== "object" || Array.isArray(perms) || Object.keys(perms as object).some((k) => !NOT_NARROWING.has(k)));
   const writes = scopes.includes(`vault:${vault}:write`) || scopes.includes(`vault:${vault}:admin`);
   const why =
     // anything that opens the account door is what an AI holds on the one address, whatever else it carries
@@ -143,15 +153,12 @@ async function personFor(req: Request, db: Database, vault: string, issuers: rea
     scopes.some((s) => s.startsWith("account:"))
       ? "this is a connection to the account door"
       : // an OAuth sign-in is a key row too, the person's Parachute among them, so the test is how the token was made
-        via !== null && MADE_FOR_ANOTHER.has(via)
-        ? "this is a key made for an app or an agent"
-        : narrowed
-          ? "this credential is held to part of the vault"
-          : // reading the words back takes any sign-in for the vault; saying them takes all the person may do there
-            // (write, unless they were only given read)
-            !(writes || scopes.includes(`vault:${vault}:read`)) || (saying && !writes && person !== "read")
-            ? "this needs your own sign-in for the vault, at the level you hold there"
-            : null;
+        (notThePersonsOwn(db, payload) ??
+        // reading the words back takes any sign-in for the vault; saying them takes all the person may do there
+        // (write, unless they were only given read)
+        (!(writes || scopes.includes(`vault:${vault}:read`)) || (saying && !writes && person !== "read")
+          ? "this needs your own sign-in for the vault, at the level you hold there"
+          : null));
   if (why) return err(403, "insufficient_scope", `${why}: what an AI is told about your vaults is said by you, in Parachute, with your own sign-in for ${vault}`);
   return { sub };
 }

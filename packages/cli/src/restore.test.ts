@@ -2,18 +2,19 @@
 // each home is made by the real program (`vault create`, `auth set-password`, `auth mint-token`, `auth revoke-token`),
 // backed up by the real backup, and restored for real. Notes and attachment rows go in by SQL on the vault's own schema.
 // Made-up data only.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
-import { findSnapshot, renamedVaultYaml, restoreCommand, untar, verifySnapshot } from "./restore.ts";
+import { addWhole, copyChecked, findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, restoreVault, untar, verifySnapshot } from "./restore.ts";
 import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSync(root, { recursive: true, force: true }), 60_000);
 const CORE = join(import.meta.dir, "parachute-core.ts");
 let seq = 0;
 
@@ -547,4 +548,1005 @@ describe("parachute restore", () => {
     expect(Bun.spawnSync(["tar", "-cf", linked, "-C", join(dir, "src"), "link"]).exitCode).toBe(0);
     expect(() => untar(linked, join(dir, "out2"))).toThrow(/not a file or folder/);
   });
+
+  test("Format 4 link_scopes and link.scope survive restore into a fresh home, without colliding on the same home", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const dbPath = join(h.home, "vault", "data", "journal", "vault.db");
+    const db = new Database(dbPath);
+    // Record vault_id + a body link row and direct link row carrying Format 4 scope metadata.
+    const exportedId = "11111111-2222-4333-8444-555555555555";
+    db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(exportedId);
+    db.run("INSERT OR REPLACE INTO notes (id, content, path, created_at, updated_at) VALUES ('n-scoped', 'See [[Target/Later]].', 'Work/Scoped', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')");
+    db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n-scoped', 'body', 'wikilink', 'Target/Later', 'target/later', 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01T00:00:00.000Z')", [scope]);
+    db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n-scoped', 'direct', 'cites', 'Other/Later', 'other/later', 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01T00:00:00.000Z')", [scope]);
+    db.close();
+
+    const folder = join(h.base, "v4-export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    expect(readFileSync(join(folder, ".parachute", "vault.yaml"), "utf8")).toContain(`vault_id: ${exportedId}`);
+    const tar = join(h.base, "v4.tar");
+    expect(Bun.spawnSync(["tar", "--format=pax", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);
+
+    // 1. Fresh home (no vault holds exportedId): vault_id is adopted and both direct + body link scopes survive.
+    const freshBase = join(root, `h${++seq}`);
+    const freshHome = join(freshBase, ".parachute");
+    mkdirSync(join(freshHome, "vault"), { recursive: true });
+    writeFileSync(join(freshHome, "vault", "config.yaml"), `port: ${20000 + Math.floor(Math.random() * 20000)}\n`);
+    const freshEnv = { ...process.env, HOME: join(freshBase, "user") };
+    const restored = run((o, e) => restoreCommand([tar, "--as", "restored", "--json"], freshHome, freshEnv, o, e));
+    expect(restored.code, restored.err).toBe(0);
+    const rv = new Database(join(freshHome, "vault", "data", "restored", "vault.db"), { readonly: true });
+    expect((rv.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value).toBe(exportedId);
+    const rLinks = rv.query("SELECT via, relationship, written, scope FROM links WHERE source_id = 'n-scoped' ORDER BY via, written").all() as { via: string; relationship: string; written: string; scope: string | null }[];
+    rv.close();
+    expect(rLinks).toEqual([
+      { via: "body", relationship: "wikilink", written: "Target/Later", scope },
+      { via: "direct", relationship: "cites", written: "Other/Later", scope },
+    ]);
+
+    // 2. Same home (journal already holds exportedId): restore succeeds without colliding or carrying scopes.
+    const sibling = run((o, e) => restoreCommand([tar, "--as", "journal-copy", "--json"], h.home, env, o, e));
+    expect(sibling.code, sibling.err).toBe(0);
+    expect(sibling.err).toContain("already has this export's vault id; restoring without it");
+    const sv = new Database(join(h.home, "vault", "data", "journal-copy", "vault.db"), { readonly: true });
+    const hasMeta = sv.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get();
+    const siblingId = hasMeta ? (sv.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null : null;
+    const sLinks = sv.query("SELECT via, written, scope FROM links WHERE source_id = 'n-scoped' ORDER BY via, written").all() as { via: string; written: string; scope: string | null }[];
+    sv.close();
+    expect(siblingId).not.toBe(exportedId);
+    expect(sLinks).toEqual([
+      { via: "body", written: "Target/Later", scope: null },
+      { via: "direct", written: "Other/Later", scope: null },
+    ]);
+  }, 120_000);
+
+  test("a restore takes only the vault id it checked, one restore at a time, and reads a busy vault beside the home", () => {
+    const h = makeHome();
+    const [checked, held] = ["11111111-2222-4333-8444-777777777777", "11111111-2222-4333-8444-888888888888"];
+    const setId = (path: string, id: string) => {
+      const db = new Database(path);
+      db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(id);
+      return db;
+    };
+    const journal = join(h.home, "vault", "data", "journal", "vault.db");
+    setId(journal, checked).close();
+    const folder = join(h.base, "export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    expect(yaml).toContain(`vault_id: ${checked}`);
+    // journal now holds another id and is being written to: its last change is in its WAL, which stays open here
+    const busy = setId(journal, "11111111-2222-4333-8444-999999999999");
+    busy.exec("PRAGMA journal_mode = WAL");
+    busy.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(held);
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const idOf = (name: string) => {
+      const db = new Database(join(h.home, "vault", "data", name, "vault.db"), { readonly: true });
+      const id = (db.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value;
+      db.close();
+      return id;
+    };
+    const snap = findSnapshot(h.home, env, runBackup(h.home, { env }).snapshot!);
+    const tmp = process.env.TMPDIR;
+    try {
+      // the export's id changes to journal's once it has been checked: not taken, and no vault stays behind
+      const swap = (s: string) => {
+        if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(checked, held));
+      };
+      expect(() => restorePortable(h.home, folder, "swapped", env, swap)).toThrow("Nothing was changed");
+      expect(existsSync(join(h.home, "vault", "data", "swapped"))).toBe(false);
+      // nor when it goes away: the restore said the vault takes it back
+      const drop = (s: string) => {
+        if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(`vault_id: ${checked}\n`, ""));
+      };
+      writeFileSync(yamlPath, yaml);
+      expect(() => restorePortable(h.home, folder, "dropped", env, drop)).toThrow("Nothing was changed");
+      writeFileSync(yamlPath, yaml);
+
+      // an export that isn't there, or isn't one, leaves nothing: not even a home
+      const none = join(h.base, "no-home");
+      mkdirSync(join(h.base, "not-an-export"));
+      for (const src of ["no-such-export", "not-an-export"]) expect(() => restorePortable(none, join(h.base, src), "x", env)).toThrow();
+      expect(existsSync(none)).toBe(false);
+
+      // a second restore of the same export while the first is between its check and its import: refused, no vault made.
+      // The system's temp folder is of no use here, so journal is read in a scratch folder beside the home.
+      process.env.TMPDIR = join(h.base, "no-such-folder");
+      let second: unknown;
+      const both = (s: string) => {
+        if (!s.startsWith("Importing ")) return;
+        try {
+          restorePortable(h.home, folder, "second", env);
+        } catch (e) {
+          second = e;
+        }
+        // one vault out of a snapshot brings its id along too, so it waits its turn as well
+        expect(() => restoreVault(h.home, snap, "journal", "third", env)).toThrow("another restore is running on this home");
+      };
+      restorePortable(h.home, folder, "first", env, both);
+      expect(String(second)).toContain("another restore is running on this home");
+      expect(existsSync(join(h.home, "vault", "data", "second"))).toBe(false);
+      expect(idOf("first")).toBe(checked);
+    } finally {
+      if (tmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = tmp;
+      busy.close();
+    }
+  }, 120_000);
+
+  /** An export of a home's journal, saying it is another vault's when `id` is given (so a restore takes the id back). */
+  const exportJournal = (h: { base: string; home: string }, id?: string) => {
+    const folder = join(h.base, `export-${++seq}`);
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    if (id) writeFileSync(yamlPath, readFileSync(yamlPath, "utf8").replace(/^vault_id: .*$/m, `vault_id: ${id}`));
+    return { folder, yamlPath, yaml: readFileSync(yamlPath, "utf8") };
+  };
+  const OTHER_ID = "11111111-2222-4333-8444-555555555555";
+  /** Every name in vault/data, the hidden ones too: a restore's staging that stayed behind shows here. */
+  const dataOf = (home: string) => readdirSync(join(home, "vault", "data")).sort();
+
+  test("an export is imported out of sight: the vault is there whole or not at all, and a failed import leaves nothing", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const before = dataOf(h.home);
+    const config = () => readFileSync(join(h.home, "vault", "config.yaml"), "utf8");
+    const was = config();
+    for (const id of [undefined, OTHER_ID]) {
+      const { folder, yamlPath, yaml } = exportJournal(h, id);
+      let seen: string[] | undefined;
+      let listed = "";
+      const during = (s: string) => {
+        if (!s.startsWith("Importing ")) return;
+        seen = dataOf(h.home).filter((n) => !n.startsWith("."));
+        listed = core(h.home, ["vault", "list"]).stdout;
+        writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+      };
+      expect(() => restorePortable(h.home, folder, "private", env, during)).toThrow("Nothing was changed");
+      expect(seen).toEqual(before);
+      expect(listed).not.toContain("private");
+      expect(dataOf(h.home)).toEqual(before);
+      expect(config()).toBe(was);
+
+      // the same export, whole: published, registered, with nothing of its staging left in it or beside it
+      writeFileSync(yamlPath, yaml);
+      const name = id ? "with-id" : "without-id";
+      let done: string[] = [];
+      let copied: string[] = [];
+      // the import's report comes when the whole vault is in its staging folder, before it is moved into place
+      restorePortable(h.home, folder, name, env, (s) => {
+        if (!s.trim().startsWith("created ")) return;
+        done = dataOf(h.home);
+        copied = Object.keys(findSnapshot(h.home, env, runBackup(h.home, { env }).snapshot!).manifest.files);
+      });
+      expect(done.filter((n) => !n.startsWith("."))).toEqual(before);
+      expect(done.filter((n) => n.startsWith(`.restoring-${name}-`)).length).toBe(1);
+      expect(copied).toContain("vault/data/journal/vault.db");
+      expect(copied.filter((rel) => rel.includes(".restoring-"))).toEqual([]); // no backup takes a restore's staging
+      before.push(name);
+      before.sort();
+      expect(dataOf(h.home)).toEqual(before);
+      const dir = join(h.home, "vault", "data", name);
+      expect(Bun.spawnSync(["grep", "-rlF", ".restoring-", dir]).stdout.toString()).toBe("");
+      expect(statSync(dir).mode & 0o077).toBe(0);
+      expect(readFileSync(join(h.home, "services.json"), "utf8")).toContain(`/vault/${name}`);
+      const db = new Database(join(dir, "vault.db"), { readonly: true });
+      expect(db.query("SELECT count(*) AS n FROM notes").get()).toEqual({ n: 1 });
+      db.close();
+      expect(readFileSync(join(dir, "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    }
+  }, 120_000);
+
+  test("whatever takes the new vault's name while an export is imported is kept as it is, whether the import works or fails", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const at = (name: string) => join(h.home, "vault", "data", name);
+    let writer: Database | undefined;
+    const takers: [string, (dir: string) => void, (dir: string) => void][] = [
+      ["committed", (dir) => {
+        mkdirSync(dir);
+        const db = new Database(join(dir, "vault.db"));
+        db.run("CREATE TABLE theirs (v TEXT)");
+        db.run("INSERT INTO theirs VALUES ('theirs')");
+        db.close();
+      }, (dir) => {
+        const db = new Database(join(dir, "vault.db"), { readonly: true });
+        expect(db.query("SELECT v FROM theirs").all()).toEqual([{ v: "theirs" }]);
+        db.close();
+      }],
+      ["writing", (dir) => {
+        mkdirSync(dir);
+        writer = new Database(join(dir, "vault.db"));
+        writer.exec("BEGIN IMMEDIATE; CREATE TABLE theirs (v TEXT)");
+      }, (dir) => {
+        writer!.exec("COMMIT");
+        writer!.close();
+        expect(statSync(join(dir, "vault.db")).size).toBeGreaterThan(0);
+      }],
+      ["empty", (dir) => mkdirSync(dir), (dir) => expect(readdirSync(dir)).toEqual([])],
+      ["link", (dir) => symlinkSync(join(h.base, "no-such-disk"), dir), (dir) => expect(lstatSync(dir).isSymbolicLink()).toBe(true)],
+    ];
+    for (const fails of [false, true]) {
+      for (const [kind, take, kept] of takers) {
+        const { folder, yamlPath, yaml } = exportJournal(h, OTHER_ID);
+        const name = `${kind}-${fails ? "fails" : "works"}`;
+        const during = (s: string) => {
+          if (!s.startsWith("Importing ")) return;
+          take(at(name));
+          if (fails) writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+        };
+        expect(() => restorePortable(h.home, folder, name, env, during), name).toThrow(fails ? "the import stopped" : "appeared while this ran");
+        kept(at(name));
+        expect(dataOf(h.home).filter((n) => n.startsWith(".restoring-")), name).toEqual([]);
+      }
+    }
+  }, 240_000);
+
+  test("an export isn't restored into a home a newer Parachute wrote, or while another command holds the home", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const { folder } = exportJournal(h);
+    const before = dataOf(h.home);
+    // another command, still running when the import is done: `vault rename`, say, holds this lock shared
+    let other: Database | undefined;
+    const during = (s: string) => {
+      if (!s.startsWith("Importing ")) return;
+      other = new Database(join(h.home, "run", "release.lock"));
+      other.exec("BEGIN");
+      other.query("SELECT count(*) FROM sqlite_master").get();
+    };
+    expect(() => restorePortable(h.home, folder, "beside", env, during)).toThrow("another parachute command is running on this home");
+    other!.close();
+    expect(dataOf(h.home)).toEqual(before);
+
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+    db.run("INSERT INTO schema_version (version, applied_at) VALUES (9999, '2026-12-01')");
+    db.close();
+    expect(() => restorePortable(h.home, folder, "newer", env)).toThrow("written by a newer Parachute");
+    expect(dataOf(h.home)).toEqual(before);
+  }, 120_000);
+
+  test("on a home that keeps its vaults in an older folder, a restored vault joins them: none is hidden, whether it works or fails", () => {
+    for (const older of ["vaults", "vault/vaults"]) {
+      const h = makeHome();
+      const env = { ...process.env, HOME: join(h.base, "user") };
+      const { folder, yamlPath, yaml } = exportJournal(h);
+      const snap = findSnapshot(h.home, env, h.snapshot);
+      const listed = () => core(h.home, ["vault", "list"]).stdout;
+      const back = () => renameSync(join(h.home, "vault", "data"), join(h.home, older));
+      back();
+      const stop = (s: string) => {
+        if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+      };
+      expect(() => restorePortable(h.home, folder, "fresh", env, stop), older).toThrow("Nothing was changed");
+      expect(listed(), older).toContain("journal");
+      writeFileSync(yamlPath, yaml);
+      back();
+      for (const restore of [() => restorePortable(h.home, folder, "journal", env), () => restoreVault(h.home, snap, "journal", "journal", env)]) {
+        expect(restore, older).toThrow("a vault named journal already exists");
+      }
+      expect(existsSync(join(h.home, "vault", "data")), older).toBe(false); // refused before anything was moved
+      restorePortable(h.home, folder, "fresh", env);
+      expect(listed(), older).toContain("journal");
+      expect(listed(), older).toContain("fresh");
+      expect(readFileSync(join(h.home, "vault", "config.yaml"), "utf8"), older).toContain("default_vault: journal");
+      back();
+      restoreVault(h.home, snap, "journal", "copy", env);
+      for (const v of ["journal", "fresh", "copy"]) expect(listed(), older).toContain(v);
+    }
+  }, 240_000);
+
+  /** The shared-ASSETS_DIR tests restore both ways: from an export, and one vault out of a snapshot. */
+  const bothWays = (h: { base: string; home: string }, env: NodeJS.ProcessEnv) => {
+    const { folder } = exportJournal(h, OTHER_ID);
+    const snap = findSnapshot(h.home, {}, runBackup(h.home, { env: {} }).snapshot!);
+    return [
+      ["export", (as: string) => restorePortable(h.home, folder, as, env)],
+      ["snapshot", (as: string) => restoreVault(h.home, snap, "journal", as, env)],
+    ] as const;
+  };
+  /** What a vault's own server would hand out for an attachment row of the restored vault. */
+  const served = (h: { base: string; home: string }, vault: string, env: NodeJS.ProcessEnv) => {
+    const script = `const c = require("@openparachute/vault/src/config.ts"); c.loadEnvFile();
+      const { confineAssetPath } = require("@openparachute/vault/src/asset-paths.ts");
+      const db = new (require("bun:sqlite").Database)(c.vaultDbPath("${vault}"), { readonly: true });
+      const { readFileSync } = require("node:fs");
+      console.log(JSON.stringify(db.query("SELECT path FROM attachments ORDER BY path").all().map((a) => readFileSync(confineAssetPath(c.assetsDir("${vault}"), a.path), "utf8"))));`;
+    const r = Bun.spawnSync([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...env, PARACHUTE_HOME: h.home }, stdout: "pipe", stderr: "pipe" });
+    expect(r.exitCode, r.stderr.toString()).toBe(0);
+    return JSON.parse(r.stdout.toString()) as string[];
+  };
+
+  test("one vault, or an export, isn't restored where its attachments would share a folder with another vault's", () => {
+    const h = makeHome();
+    const base = { ...process.env, HOME: join(h.base, "user") } as NodeJS.ProcessEnv;
+    delete base.ASSETS_DIR;
+    const data = join(h.home, "vault", "data");
+    const shared = join(h.base, "shared");
+    mkdirSync(join(shared, "2026-12-01"), { recursive: true });
+    writeFileSync(join(shared, "2026-12-01", "photo.png"), "made-up image bytes"); // the same bytes, and still not used
+    const { folder } = exportJournal(h, OTHER_ID);
+    const snap = findSnapshot(h.home, {}, h.snapshot);
+    const refused = (env: NodeJS.ProcessEnv, says: RegExp, home = h.home) => {
+      const before = existsSync(home) ? dataOf(home) : [];
+      for (const [way, restore] of [["export", () => restorePortable(home, folder, "fresh", env)], ["snapshot", () => restoreVault(home, snap, "journal", "fresh", env)]] as const) {
+        expect(restore, way).toThrow(says);
+        expect(restore, way).toThrow(/Nothing was changed.*parachute restore <snapshot>.*PARACHUTE_HOME/s); // what to do instead
+        expect(existsSync(home) ? dataOf(home) : [], way).toEqual(before);
+      }
+    };
+    refused({ ...base, ASSETS_DIR: shared }, /ASSETS_DIR is .*shared.*outside the vault's own folder/);
+    refused({ ...base, ASSETS_DIR: shared }, /outside the vault's own folder/, join(h.base, "other", ".parachute")); // with no vault there yet, too
+    refused({ ...base, ASSETS_DIR: join(data, "fresh", "files") }, /the vault journal/); // ASSETS_DIR is one folder for every vault
+    refused({ ...base, ASSETS_DIR: join(data, "fresh") }, /outside the vault's own folder/, join(h.base, "other", ".parachute")); // among its own files
+    for (const ASSETS_DIR of ["files", ""]) refused({ ...base, ASSETS_DIR }, /ASSETS_DIR.*full path/);
+    writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
+    refused(base, /outside the vault's own folder/);
+    rmSync(join(h.home, "vault", ".env"));
+    // Another vault's assets/ that leads into the restored vault's, there or not yet.
+    mkdirSync(join(data, "other"));
+    symlinkSync(join("..", "fresh", "assets"), join(data, "other", "assets"));
+    refused(base, /the vault other/);
+    rmSync(join(data, "other"), { recursive: true });
+    expect(readdirSync(shared, { recursive: true }).sort()).toEqual(["2026-12-01", "2026-12-01/photo.png"]);
+
+    // The way out it names: a home of its own.
+    const apart = { base: h.base, home: join(h.base, "apart", ".parachute") };
+    restoreVault(apart.home, snap, "journal", "fresh", base);
+    expect(served(apart, "fresh", base)).toEqual(["made-up image bytes"]);
+    for (const [way, restore] of bothWays(h, base)) {
+      restore(way); // and here, without ASSETS_DIR
+      expect(served(h, way, base), way).toEqual(["made-up image bytes"]);
+    }
+  }, 240_000);
+
+  test("a restored vault's attachments are where its server reads them: ASSETS_DIR inside it, or vault/ on another disk", () => {
+    const h = makeHome();
+    const base = { ...process.env, HOME: join(h.base, "user") } as NodeJS.ProcessEnv;
+    delete base.ASSETS_DIR;
+    const long = `2026-12-01/${"n".repeat(240)}.png`;
+    attach(h.home, "journal", "n1", long, "made-up long-named bytes");
+    attach(h.home, "journal", "n1", "2026-12-01/./other.png", "made-up other bytes"); // one file, spelled another way
+    const { folder } = exportJournal(h, OTHER_ID);
+    const snap = findSnapshot(h.home, {}, runBackup(h.home, { env: {} }).snapshot!);
+    const all = ["made-up other bytes", "made-up long-named bytes", "made-up image bytes"];
+    const into = [(home: string, as: string, env: NodeJS.ProcessEnv) => void restorePortable(home, folder, as, env), (home: string, as: string, env: NodeJS.ProcessEnv) => void restoreVault(home, snap, "journal", as, env)];
+    for (const [i, restore] of into.entries()) {
+      for (const [kind, at] of [["files", "files"], ["nested", "assets/deep"], ["linked", "files"]] as const) {
+        const alone = { base: h.base, home: join(h.base, `alone-${kind}-${i}`, ".parachute") };
+        mkdirSync(alone.home, { recursive: true });
+        symlinkSync(alone.home, `${alone.home}-link`);
+        const env = { ...base, ASSETS_DIR: join(kind === "linked" ? `${alone.home}-link` : alone.home, "vault", "data", "fresh", at) };
+        restore(alone.home, "fresh", env);
+        expect(served(alone, "fresh", env), kind).toEqual(all);
+      }
+    }
+    // vault/, or vault/data, on another disk behind a link; and records whose attachments no file can be at.
+    const data = join(h.home, "vault", "data");
+    const db = new Database(join(data, "journal", "vault.db"));
+    for (const [i, path] of ["2026-12-01", "2026-12-01/photo.png/x", `2026-12-01/${"n".repeat(300)}`].entries()) {
+      db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES (?, 'n1', ?, 'image/png', '2026-12-01')", [`odd-${i}`, path]);
+    }
+    db.close();
+    for (const [kind, at] of [["data", data], ["vault", join(h.home, "vault")]] as const) {
+      renameSync(at, join(h.base, `disk-${kind}`));
+      symlinkSync(join(h.base, `disk-${kind}`), at);
+      for (const [way, restore] of bothWays(h, base)) {
+        restore(`on-${kind}-${way}`);
+        expect(readFileSync(join(data, `on-${kind}-${way}`, "assets", "2026-12-01", "photo.png"), "utf8"), way).toBe("made-up image bytes");
+      }
+    }
+  }, 400_000);
+
+  /** A home whose vaults keep their attachments in one folder outside it, backed up from there. */
+  const sharing = () => {
+    const h = makeHome();
+    const shared = join(h.base, "shared");
+    renameSync(join(h.home, "vault", "data", "journal", "assets"), shared);
+    const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR: shared } as NodeJS.ProcessEnv;
+    const b = runBackup(h.home, { env });
+    expect(b.files_missing, b.error).toBe(0);
+    return { ...h, shared, photo: join(shared, "2026-12-01", "photo.png"), env, whole: () => run((o, e) => restoreCommand([b.snapshot!, "--yes"], h.home, env, o, e)) };
+  };
+  /** Nothing of a whole-home restore is there: no home moved aside, no staged copy, no rescue. */
+  const untouched = (h: { base: string; home: string }) => {
+    expect(readdirSync(h.base).filter((n) => /restor/.test(n))).toEqual([]);
+    expect(existsSync(join(h.home, "vault", "data", "journal", "vault.db"))).toBe(true);
+  };
+
+  test("the whole home, with a shared ASSETS_DIR: a different file there stops it, named; the same is used, a missing one added", () => {
+    const h = sharing();
+    writeFileSync(h.photo, "somebody else's bytes");
+    const r = h.whole();
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(`${h.photo} is there already, with other content`);
+    expect(r.err).toContain("Nothing was changed");
+    expect(readFileSync(h.photo, "utf8")).toBe("somebody else's bytes");
+    untouched(h);
+    writeFileSync(h.photo, "made-up image bytes");
+    const same = h.whole();
+    expect(same.code, same.err).toBe(0);
+    expect(same.out).toContain("1 already in the shared assets folder");
+    rmSync(h.shared, { recursive: true });
+    const added = h.whole();
+    expect(added.code, added.err).toBe(0);
+    expect(added.out).toContain("1 attachment file put back");
+    expect(readFileSync(h.photo, "utf8")).toBe("made-up image bytes");
+    expect(readdirSync(dirname(h.photo))).toEqual(["photo.png"]);
+  }, 120_000);
+
+  test("the whole home, with a shared ASSETS_DIR: nothing is read or written through a link below it, which may be a link itself", () => {
+    const h = sharing();
+    const outside = join(h.base, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "photo.png"), "made-up image bytes");
+    for (const lay of [
+      () => symlinkSync(outside, dirname(h.photo)),
+      () => (mkdirSync(dirname(h.photo)), symlinkSync(join(outside, "photo.png"), h.photo)),
+      () => (mkdirSync(dirname(h.photo)), symlinkSync(join(outside, "new.png"), h.photo)),
+    ]) {
+      rmSync(dirname(h.photo), { recursive: true, force: true });
+      lay();
+      const r = h.whole();
+      expect(r.code).toBe(1);
+      expect(r.err).toMatch(/is a link.*Nothing was changed/s);
+      expect(readdirSync(outside)).toEqual(["photo.png"]);
+      untouched(h);
+    }
+    rmSync(dirname(h.photo), { recursive: true, force: true });
+    renameSync(h.shared, join(h.base, "disk"));
+    symlinkSync(join(h.base, "disk"), h.shared);
+    const r = h.whole();
+    expect(r.code, r.err).toBe(0);
+    expect(readFileSync(h.photo, "utf8")).toBe("made-up image bytes");
+  }, 120_000);
+
+  test("the whole home, with one assets folder inside it for two vaults: both come back, by whatever name ASSETS_DIR says it", () => {
+    const h = makeHome();
+    expect(core(h.home, ["vault", "create", "second", "--no-mirror", "--json"]).code).toBe(0);
+    note(h.home, "second", "n1", "made-up note");
+    const inside = join(h.home, "vault", "files");
+    symlinkSync(h.home, join(h.base, "home-link"));
+    for (const v of ["journal", "second"]) {
+      const db = new Database(join(h.home, "vault", "data", v, "vault.db"));
+      db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES ('both', 'n1', '2026-12-02/both.png', 'image/png', '2026-12-02')");
+      db.close();
+    }
+    mkdirSync(join(inside, "2026-12-02"), { recursive: true });
+    writeFileSync(join(inside, "2026-12-02", "both.png"), "made-up bytes of both");
+    for (const ASSETS_DIR of [inside, join(h.base, "home-link", "vault", "files")]) {
+      const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR };
+      const b = runBackup(h.home, { env });
+      const r = run((o, e) => restoreCommand([b.snapshot!, "--yes"], h.home, env, o, e));
+      expect(r.code, r.err).toBe(0);
+      expect(readFileSync(join(inside, "2026-12-02", "both.png"), "utf8"), ASSETS_DIR).toBe("made-up bytes of both");
+    }
+  }, 120_000);
+
+  test("a file is made only where there is none: one that came meanwhile, or a link, is left as it is", () => {
+    const dir = join(root, `exclusive-${++seq}`);
+    mkdirSync(dir);
+    const src = join(dir, "src");
+    writeFileSync(src, "made-up bytes");
+    const sha = createHash("sha256").update("made-up bytes").digest("hex");
+    writeFileSync(join(dir, "taken"), "came meanwhile");
+    symlinkSync(join(dir, "nowhere"), join(dir, "link"));
+    const noLinks = () => {
+      throw Object.assign(new Error("EPERM: no hard links on this disk"), { code: "EPERM" });
+    };
+    const makers = {
+      copyChecked,
+      addWhole: (...a: [string, string, string, string, string]) => addWhole(".restoring-x-", ...a),
+      "addWhole without hard links": (...a: [string, string, string, string, string]) => addWhole(".restoring-x-", ...a, noLinks),
+    };
+    for (const [how, make] of Object.entries(makers)) {
+      for (const name of ["taken", "link"]) expect(() => make(dir, src, join(dir, name), sha, name), how).toThrow("EEXIST");
+      expect(() => make(dir, join(dir, "link"), join(dir, "from-link"), sha, "from-link"), how).toThrow("is a link");
+      expect(() => make(dir, src, join(dir, "bad"), "0".repeat(64), "bad"), how).toThrow("doesn't match");
+      make(dir, src, join(dir, "new"), sha, "new");
+      expect(statSync(join(dir, "new")).mode & 0o777).toBe(0o600);
+      expect(readFileSync(join(dir, "new"), "utf8")).toBe("made-up bytes");
+      expect(readdirSync(dir).sort(), how).toEqual(["link", "new", "src", "taken"]);
+      rmSync(join(dir, "new"));
+    }
+    expect(readFileSync(join(dir, "taken"), "utf8")).toBe("came meanwhile");
+  });
+
+  test("a file is copied from what was opened and checked: one put in its place meanwhile is never read", async () => {
+    const dir = join(root, `swapped-${++seq}`);
+    mkdirSync(dir);
+    const src = join(dir, "src");
+    writeFileSync(join(dir, "good"), "made-up bytes");
+    writeFileSync(join(dir, "outside"), "not the backup's");
+    copyFileSync(join(dir, "good"), src);
+    // A program that keeps putting the file, then a link, in its place.
+    const swapper = Bun.spawn([process.execPath, "-e", `const fs = require("fs"); const d = process.argv[1]; console.log("on");
+      for (;;) { fs.symlinkSync(d + "/outside", d + "/l"); fs.renameSync(d + "/l", d + "/src"); fs.linkSync(d + "/good", d + "/g"); fs.renameSync(d + "/g", d + "/src"); try { fs.unlinkSync(d + "/g"); } catch {} }`, dir], { stdout: "pipe" });
+    try {
+      await swapper.stdout.getReader().read();
+      const sha = createHash("sha256").update("made-up bytes").digest("hex");
+      const said = new Set<string>();
+      for (let i = 0; i < 5000; i++) {
+        try {
+          copyChecked(dir, src, join(dir, "copy"), sha, "src");
+          said.add("copied");
+        } catch (e) {
+          said.add(/doesn't match/.test(String(e)) ? "read the other file" : "refused");
+        }
+        rmSync(join(dir, "copy"), { force: true });
+      }
+      expect([...said].sort()).toEqual(["copied", "refused"]);
+    } finally {
+      swapper.kill();
+      await swapper.exited;
+    }
+  }, 60_000);
+
+  test("the whole home, with a shared ASSETS_DIR: one killed while it copies leaves no partial file by its name, and the next run finishes", async () => {
+    const h = sharing();
+    const day = join(h.shared, "2026-12-09");
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+    db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES ('big', 'n1', '2026-12-09/big.bin', 'image/png', '2026-12-09')");
+    db.close();
+    mkdirSync(day);
+    const bytes = Buffer.alloc(200 << 20, 7);
+    writeFileSync(join(day, "big.bin"), bytes);
+    const b = runBackup(h.home, { env: h.env });
+    rmSync(day, { recursive: true });
+    const args = [process.execPath, CORE, "restore", b.snapshot!, "--yes"];
+    const env = { ...h.env, PARACHUTE_HOME: h.home };
+    const one = Bun.spawn(args, { env, stdout: "ignore", stderr: "ignore" });
+    while (one.exitCode === null && !(existsSync(day) && readdirSync(day).length)) await Bun.sleep(1);
+    one.kill("SIGKILL");
+    await one.exited;
+    expect(one.signalCode).toBe("SIGKILL");
+    expect(existsSync(join(day, "big.bin"))).toBe(false);
+    expect(readdirSync(day)).toHaveLength(1); // what it was writing
+    writeFileSync(join(day, ".restoring-somebody-elses"), "left alone");
+    const two = Bun.spawnSync(args, { env, stdout: "pipe", stderr: "pipe" });
+    expect(two.exitCode, two.stderr.toString()).toBe(0);
+    expect(readdirSync(day).sort()).toEqual([".restoring-somebody-elses", "big.bin"]);
+    expect(readFileSync(join(day, "big.bin")).equals(bytes)).toBe(true);
+  }, 120_000);
+
+  test("the whole home: a snapshot's own vault/.env can't send its attachments out of the home, unless the environment says so", () => {
+    const h = makeHome();
+    const base = { ...process.env, HOME: join(h.base, "user") } as NodeJS.ProcessEnv;
+    delete base.ASSETS_DIR;
+    const outside = join(h.base, "outside");
+    const backed = (set: string) => {
+      writeFileSync(join(h.home, "vault", ".env"), `${set}\n`);
+      return runBackup(h.home, { env: {} }).snapshot!;
+    };
+    renameSync(join(h.home, "vault", "data", "journal", "assets"), outside);
+    const whole = (snap: string, env: NodeJS.ProcessEnv) => run((o, e) => restoreCommand([snap, "--yes"], h.home, env, o, e));
+    for (const set of [`ASSETS_DIR=${outside}`, `ASSETS_DIR = "${outside}" `, `ASSETS_DIR=${join(h.home, "..", "outside")}`, "ASSETS_DIR=files", "ASSETS_DIR=", `ASSETS_DIR=/any\r/..${outside}`]) {
+      const snap = backed(set);
+      const kept = join(h.base, "kept");
+      renameSync(outside, kept);
+      rmSync(join(h.home, "vault", ".env")); // the snapshot's own, not the home's
+      const r = whole(snap, base);
+      expect(r.code, set).toBe(1);
+      expect(r.err, set).toMatch(/vault\/\.env sets ASSETS_DIR to .*isn't a full path inside the home.*Nothing was changed.*ASSETS_DIR=/s);
+      expect(existsSync(outside), set).toBe(false);
+      untouched(h);
+      if (/^ASSETS_DIR ?= ?"?\//.test(set) && !set.includes("\r")) {
+        // The command it says to run works, for a snapshot named by its path too.
+        const path = join(h.base, "copy", "snapshots", snap);
+        cpSync(join(h.dir, "snapshots", snap), path, { recursive: true });
+        cpSync(join(h.dir, "files"), join(h.base, "copy", "files"), { recursive: true });
+        const [, dir, arg] = /: ASSETS_DIR=(\S+) parachute restore (\S+)\s*$/.exec(whole(path, base).err)!;
+        expect([dir, arg]).toEqual([outside, path]);
+        expect(r.err).toMatch(new RegExp(`parachute restore ${snap}\\s*$`));
+        const said = whole(snap, { ...base, ASSETS_DIR: dir });
+        expect(said.code, said.err).toBe(0);
+        expect(readFileSync(join(outside, "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+        for (const n of readdirSync(h.base)) if (/before-restore|rescue/.test(n)) rmSync(join(h.base, n), { recursive: true });
+        rmSync(outside, { recursive: true });
+      }
+      renameSync(kept, outside);
+    }
+    // One in the home's older place, which the vault moves to vault/.env when it first runs.
+    writeFileSync(join(h.home, ".env"), `ASSETS_DIR=${outside}\n`);
+    const old = runBackup(h.home, { env: {} }).snapshot!;
+    rmSync(join(h.home, ".env"));
+    const o = whole(old, base);
+    expect(o.code, o.out).toBe(1);
+    expect(o.err).toContain("isn't a full path inside the home");
+    // Inside the home it is the snapshot's to say.
+    renameSync(outside, join(h.home, "vault", "files"));
+    const r = whole(backed(`ASSETS_DIR=${join(h.home, "vault", "files")}`), base);
+    expect(r.code, r.err).toBe(0);
+    expect(readFileSync(join(h.home, "vault", "files", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+  }, 120_000);
+
+  test("run in a folder of the backup, a restore takes no setting from a .env there, and runs nothing a bunfig.toml there names", () => {
+    const h = makeHome();
+    const outside = join(h.base, "outside");
+    const ran = join(h.base, "ran");
+    writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${outside}\n`);
+    renameSync(join(h.home, "vault", "data", "journal", "assets"), outside);
+    const snap = join(h.dir, "snapshots", runBackup(h.home, { env: {} }).snapshot!);
+    rmSync(outside, { recursive: true });
+    writeFileSync(join(h.dir, ".env"), `ASSETS_DIR=${outside}\n`);
+    writeFileSync(join(h.dir, "preload.ts"), `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x");\n`);
+    writeFileSync(join(h.dir, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+    const env = { ...process.env, HOME: join(h.base, "user"), PARACHUTE_HOME: h.home } as NodeJS.ProcessEnv;
+    delete env.ASSETS_DIR;
+    const cli = (...args: string[]) => {
+      const r = Bun.spawnSync([join(dirname(CORE), "..", "bin", "parachute"), ...args], { cwd: h.dir, env, stdout: "pipe", stderr: "pipe" });
+      return { code: r.exitCode, err: r.stderr.toString() };
+    };
+    const r = cli("restore", snap, "--yes");
+    expect(r.code, r.err).toBe(1);
+    expect(r.err).toContain("isn't a full path inside the home");
+    expect(existsSync(outside)).toBe(false);
+    untouched(h);
+    expect(cli("backup", "verify", snap).code).toBe(0);
+    // An export runs the vault's own commands too.
+    rmSync(join(h.home, "vault", ".env"));
+    const folder = join(h.base, "export");
+    expect(core(h.home, ["vault", "export", folder, "--vault", "journal"]).code).toBe(0);
+    const p = cli("restore", folder, "--as", "again");
+    expect(p.code, p.err).toBe(0);
+    expect(existsSync(ran)).toBe(false);
+  }, 120_000);
+
+  test("one vault out of a snapshot: beside its original it gets an id of its own and no key's view of a link; without it, it keeps both", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") } as NodeJS.ProcessEnv;
+    delete env.ASSETS_DIR;
+    const id = "11111111-2222-4333-8444-666666666666";
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const live = (fn: (db: Database) => void) => {
+      const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+      fn(db);
+      db.close();
+    };
+    const says = (home: string, name: string) => {
+      const db = new Database(join(home, "vault", "data", name, "vault.db"), { readonly: true });
+      const r = {
+        id: (db.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value,
+        links: db.query("SELECT written, state, target_id AS target, scope FROM links ORDER BY written").all(),
+      };
+      db.close();
+      return r;
+    };
+    // A narrow key's link to a record it couldn't see waits, though the record is there.
+    note(h.home, "journal", "hidden", "made-up", "Hidden/Plan");
+    live((db) => {
+      db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      for (const [words, key] of [["Hidden/Plan", "hidden/plan"], ["Not/There", "not/there"]]) {
+        db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n1', 'direct', 'cites', ?, ?, 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01')", [words!, key!, scope]);
+      }
+    });
+    const waiting = [{ written: "Hidden/Plan", state: "missing", target: null, scope }, { written: "Not/There", state: "missing", target: null, scope }];
+    const plain = [{ written: "Hidden/Plan", state: "bound", target: "hidden", scope: null }, { written: "Not/There", state: "missing", target: null, scope: null }];
+    for (const has of [false, true]) { // a vault has an id only once something asked for it
+      if (has) live((db) => db.prepare("INSERT INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(id));
+      const snap = findSnapshot(h.home, {}, runBackup(h.home, { env: {} }).snapshot!);
+      const said: string[] = [];
+      restoreVault(h.home, snap, "journal", `beside-${has}`, env, (s) => said.push(s));
+      const beside = says(h.home, `beside-${has}`);
+      expect(beside.id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(beside.id).not.toBe(id);
+      expect(beside.links).toEqual(plain);
+      expect(said.join("\n")).toContain("no longer held to that key's view");
+      expect(says(h.home, "journal").links).toEqual(waiting);
+      if (!has) { // renamed since: with no id to look for, any vault here may be the one it came from
+        const [was, now] = ["journal", "diary"].map((n) => join(h.home, "vault", "data", n));
+        renameSync(was!, now!);
+        restoreVault(h.home, snap, "journal", "beside-renamed", env, (s) => said.push(s));
+        renameSync(now!, was!);
+        expect(says(h.home, "beside-renamed").links).toEqual(plain);
+      }
+      const alone = join(h.base, `alone-${has}`, ".parachute");
+      restoreVault(alone, snap, "journal", "back", env);
+      expect(says(alone, "back")).toEqual({ id: has ? id : undefined, links: waiting });
+    }
+  }, 120_000);
+
+  test("a snapshot is read without following a link in it, and only from regular files: verify says so, both restores stop", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user"), PARACHUTE_HOME: h.home } as NodeJS.ProcessEnv;
+    delete env.ASSETS_DIR;
+    const outside = join(h.base, "outside");
+    const day = join(h.dir, "files", "journal", "2026-12-01");
+    const home = join(h.dir, "snapshots", h.snapshot, "home");
+    const db = join(home, "vault", "data", "journal", "vault.db");
+    // A program of its own, with a time limit: reading a FIFO waits for a writer that never comes.
+    const cli = (...args: string[]) => {
+      const r = Bun.spawnSync([process.execPath, CORE, ...args], { env, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+      return { code: r.exitCode, err: r.stderr.toString() };
+    };
+    const swap = (at: string, put: (kept: string) => void, says: RegExp) => {
+      renameSync(at, outside); // the very bytes the manifest names, but not in the backup
+      put(outside);
+      for (const args of [["backup", "verify", h.snapshot], ["restore", h.snapshot, "--vault", "journal", "--as", "copy"], ["restore", h.snapshot, "--yes"]]) {
+        const r = cli(...args);
+        expect(r.code, `${at} ${args.join(" ")} ${r.err}`).toBe(1);
+        expect(r.err).toMatch(says);
+      }
+      untouched(h);
+      expect(dataOf(h.home)).toEqual(["journal"]);
+      rmSync(at);
+      renameSync(outside, at);
+    };
+    const link = (at: string) => (kept: string) => symlinkSync(kept, at);
+    const fifo = (at: string) => () => void expect(Bun.spawnSync(["mkfifo", at]).exitCode).toBe(0);
+    swap(join(day, "photo.png"), link(join(day, "photo.png")), /is a link/);
+    swap(day, link(day), /is a link/);
+    swap(join(h.dir, "files"), link(join(h.dir, "files")), /is a link/);
+    swap(db, link(db), /is a link/);
+    swap(home, link(home), /is a link/);
+    swap(join(day, "photo.png"), fifo(join(day, "photo.png")), /isn't a regular file/);
+    swap(db, fifo(db), /isn't a regular file/);
+    const manifest = join(home, "..", "manifest.json");
+    swap(manifest, fifo(manifest), /manifest.json can't be read/);
+    expect(cli("backup", "verify", h.snapshot).code).toBe(0);
+    // The backup folder itself may be behind a link (a disk).
+    renameSync(h.dir, join(h.base, "backup-disk"));
+    symlinkSync(join(h.base, "backup-disk"), h.dir);
+    expect(cli("restore", h.snapshot, "--vault", "journal", "--as", "copy")).toMatchObject({ code: 0 });
+  }, 240_000);
+
+  // A real full disk: a small tmpfs, in a user namespace of the test's own. Not every machine allows one.
+  const smallDisk = process.platform === "linux" && Bun.spawnSync(["unshare", "-rm", "true"]).exitCode === 0;
+  test.skipIf(!smallDisk)("the whole home: a file that doesn't fit in a shared ASSETS_DIR leaves nothing there, and says what was added before it", () => {
+    const h = sharing();
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+    db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES ('big', 'n1', '2026-12-09/big.bin', 'image/png', '2026-12-09')");
+    db.close();
+    mkdirSync(join(h.shared, "2026-12-09"));
+    writeFileSync(join(h.shared, "2026-12-09", "big.bin"), "x".repeat(8 << 20));
+    const b = runBackup(h.home, { env: h.env });
+    const one = `'${process.execPath}' '${CORE}' restore ${b.snapshot} --yes; echo "exit $?"; find '${h.shared}' -type f`;
+    const r = Bun.spawnSync(["unshare", "-rm", "bash", "-c", `mount -t tmpfs -o size=2m none '${h.shared}'\n${one}\n${one}`], { env: { ...h.env, PARACHUTE_HOME: h.home }, stdout: "pipe", stderr: "pipe" });
+    const said = r.stdout.toString().split("\n").filter((l) => l.startsWith("exit ") || l.startsWith(h.shared));
+    expect(said, r.stderr.toString()).toEqual(["exit 1", h.photo, "exit 1", h.photo]);
+    expect(r.stderr.toString()).toMatch(/2026-12-09\/big\.bin can't be put in its place: ENOSPC.*1 attachment file added .* stays there; nothing else was changed/s);
+    untouched(h);
+  }, 120_000);
+
+  test("one vault out of a snapshot is staged in a folder of its own: one already at a likely name is left alone", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const now = new Date();
+    setSystemTime(now); // the clock stands still, so a name made from the time can be told beforehand
+    try {
+      const theirs = join(h.home, "vault", "data", `.restoring-copy-${now.toISOString().replace(/[:.]/g, "-")}`);
+      mkdirSync(theirs);
+      writeFileSync(join(theirs, "kept.txt"), "theirs");
+      restoreVault(h.home, findSnapshot(h.home, env, h.snapshot), "journal", "copy", env);
+      expect(readFileSync(join(theirs, "kept.txt"), "utf8")).toBe("theirs");
+      expect(existsSync(join(h.home, "vault", "data", "copy", "vault.db"))).toBe(true);
+    } finally {
+      setSystemTime();
+    }
+  }, 60_000);
+
+  test("`vault import --expect-vault-id` never wipes a vault that isn't new", () => {
+    const h = makeHome();
+    const { folder } = exportJournal(h, OTHER_ID);
+    rmSync(join(h.home, "services.json"), { force: true }); // its row names the default port, which a real box may answer
+    note(h.home, "journal", "since", "written since");
+    const r = core(h.home, ["vault", "import", folder, "--vault", "journal", "--blow-away", "--yes", "--expect-vault-id", OTHER_ID]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("isn't new and empty");
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"), { readonly: true });
+    expect(db.query("SELECT id FROM notes ORDER BY id").all()).toEqual([{ id: "n1" }, { id: "since" }]);
+    db.close();
+  }, 60_000);
+
+  test("an export whose vault.yaml is a link out of it, or no file, is refused before anything is read or made", () => {
+    const h = makeHome();
+    const folder = join(h.base, "export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    rmSync(join(h.home, "services.json"), { force: true }); // journal's row there names the default port, which a real box may answer
+    const side = join(folder, ".parachute");
+    const yamlPath = join(side, "vault.yaml");
+    const outside = join(h.base, "outside.yaml");
+    copyFileSync(yamlPath, outside);
+    const refused = (how: string) => {
+      // both the restore and the vault's own import; in a child that is stopped, since a read of a pipe never ends
+      for (const args of [["restore", folder, "--as", "linked"], ["vault", "import", folder, "--vault", "journal"]]) {
+        const r = Bun.spawnSync([process.execPath, CORE, ...args], { env: { ...process.env, PARACHUTE_HOME: h.home, HOME: join(h.base, "user") }, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+        const said = `${r.stdout}${r.stderr}`;
+        expect(r.exitCode, `${how}, ${args[0]}: ${said}`).toBe(1);
+        expect(said, how).toContain("not a file inside the export");
+      }
+      expect(existsSync(join(h.home, "vault", "data", "linked")), how).toBe(false);
+    };
+    // a folder whose `.parachute` is a plain file is no export, and still imports as a folder of notes
+    const notes = join(h.base, "notes");
+    mkdirSync(notes);
+    writeFileSync(join(notes, ".parachute"), "not a folder");
+    writeFileSync(join(notes, "a.md"), "a made-up note");
+    const plain = core(h.home, ["vault", "import", notes, "--vault", "journal"]);
+    expect(plain.code, plain.stderr).toBe(0);
+
+    rmSync(yamlPath);
+    symlinkSync(outside, yamlPath);
+    refused("a link to a file outside");
+    rmSync(yamlPath);
+    symlinkSync(join(h.base, "no-such-disk", "vault.yaml"), yamlPath);
+    refused("a link to nowhere");
+
+    if (process.platform !== "win32") {
+      const pipe = join(h.base, "pipe");
+      expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+      rmSync(yamlPath);
+      symlinkSync(pipe, yamlPath);
+      refused("a link to a pipe");
+      rmSync(yamlPath);
+      expect(Bun.spawnSync(["mkfifo", yamlPath]).exitCode).toBe(0);
+      refused("a pipe");
+    }
+
+    // the whole sidecar behind a link out of the export
+    rmSync(yamlPath);
+    copyFileSync(outside, yamlPath);
+    renameSync(side, join(h.base, "side"));
+    symlinkSync(join(h.base, "side"), side);
+    refused("a linked .parachute");
+    renameSync(join(h.base, "side"), join(h.base, "side-gone"));
+    refused("a .parachute linked to nowhere");
+  }, 240_000);
+
+  test("Format 4 restore takes the export's vault id only when it can tell no vault here has it, and only a real id", () => {
+    const h = makeHome();
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+    const exportedId = "11111111-2222-4333-8444-666666666666";
+    db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(exportedId);
+    db.run("INSERT OR REPLACE INTO notes (id, content, path, created_at, updated_at) VALUES ('n-scoped', 'x', 'Work/Scoped', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')");
+    db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n-scoped', 'direct', 'cites', 'Other/Later', 'other/later', 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01T00:00:00.000Z')", [scope]);
+    db.close();
+    const folder = join(h.base, "v4-export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    expect(yaml).toContain(`vault_id: ${exportedId}`);
+
+    /** A fresh home with one vault folder `other` set up by `prepare`; restore the export into it as `back`. */
+    const restoreBeside = (prepare: (data: string) => void, src = folder) => {
+      const base = join(root, `h${++seq}`);
+      const home = join(base, ".parachute");
+      const data = join(home, "vault", "data");
+      mkdirSync(data, { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), `port: ${20000 + Math.floor(Math.random() * 20000)}\n`);
+      prepare(data);
+      const r = run((o, e) => restoreCommand([src, "--as", "back", "--json"], home, { ...process.env, HOME: join(base, "user") }, o, e));
+      expect(r.code, r.err).toBe(0);
+      const rv = new Database(join(data, "back", "vault.db"), { readonly: true });
+      const hasMeta = rv.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get();
+      const id = hasMeta ? ((rv.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null) : null;
+      const scopes = (rv.query("SELECT scope FROM links WHERE source_id = 'n-scoped'").all() as { scope: string | null }[]).map((l) => l.scope);
+      rv.close();
+      return { err: r.err, id, scopes };
+    };
+
+    // a vault here whose database won't open: it might hold the id, so the restore doesn't take it
+    const unreadable = restoreBeside((data) => {
+      mkdirSync(join(data, "other"));
+      writeFileSync(join(data, "other", "vault.db"), "not a database, but not empty either");
+    });
+    expect(unreadable.err).toContain("the vault other on this home couldn't be read");
+    expect(unreadable.id).not.toBe(exportedId);
+    expect(unreadable.scopes).toEqual([null]);
+
+    // a vault here whose database is missing: the same
+    const missing = restoreBeside((data) => {
+      mkdirSync(join(data, "other"));
+      writeFileSync(join(data, "other", "vault.yaml"), "name: other\n");
+    });
+    expect(missing.err).toContain("the vault other on this home couldn't be read");
+    expect(missing.id).not.toBe(exportedId);
+
+    // a vault folder this user can't list (no permission): the same, not taken for an empty folder (root lists
+    // anything, and Windows ignores the mode, so there it isn't tested)
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      let sealedDir = "";
+      const sealed = restoreBeside((data) => {
+        sealedDir = join(data, "other");
+        mkdirSync(sealedDir);
+        writeFileSync(join(sealedDir, "vault.yaml"), "name: other\n");
+        chmodSync(sealedDir, 0o000);
+      });
+      chmodSync(sealedDir, 0o755); // so the run's temp folder can be removed
+      expect(sealed.err).toContain("the vault other on this home couldn't be read");
+      expect(sealed.id).not.toBe(exportedId);
+    }
+
+    // a folder vaults have lived in that can't be listed, or whose entries can't be looked at: it may hold one with the id
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      for (const mode of [0o000, 0o600]) {
+        let older = "";
+        const closed = restoreBeside((data) => {
+          older = join(data, "..", "..", "vaults");
+          mkdirSync(join(older, "old"), { recursive: true });
+          copyFileSync(join(h.home, "vault", "data", "journal", "vault.db"), join(older, "old", "vault.db"));
+          chmodSync(older, mode);
+        });
+        chmodSync(older, 0o755);
+        expect(closed.err, `mode ${mode.toString(8)}`).toContain("on this home couldn't be read");
+        expect(closed.id).not.toBe(exportedId);
+      }
+    }
+
+    // a vault here behind a link to a disk that isn't mounted: the same
+    const dangling = restoreBeside((data) => symlinkSync(join(root, "no-such-disk"), join(data, "other")));
+    expect(dangling.err).toContain("the vault other on this home couldn't be read");
+    expect(dangling.id).not.toBe(exportedId);
+
+    // a vault here whose vault.db is a link to a database elsewhere, its id only in the WAL, which SQLite keeps beside
+    // that database and not beside the link: it holds the id
+    let far: Database | undefined;
+    const linked = restoreBeside((data) => {
+      const disk = join(root, `disk${++seq}`);
+      mkdirSync(disk);
+      far = new Database(join(disk, "far.db"));
+      far.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA wal_checkpoint(TRUNCATE)");
+      far.run("INSERT INTO vault_meta (key, value) VALUES ('vault_id', ?)", [exportedId]);
+      mkdirSync(join(data, "other"));
+      symlinkSync(join(disk, "far.db"), join(data, "other", "vault.db"));
+    });
+    far!.close();
+    expect(linked.err).toContain("the vault other on this home already has this export's vault id");
+    expect(linked.id).not.toBe(exportedId);
+
+    // the whole older folder of vaults behind such a link, or what holds it: the vaults in it can't be seen, so any of
+    // them may hold the id. (`vaults` a link to a folder here with no vault in it is looked into, and holds none.)
+    for (const where of ["vaults", "vault/vaults"]) {
+      const away = restoreBeside((data) => symlinkSync(join(root, "no-such-disk", "vaults"), join(data, "..", "..", where)));
+      expect(away.err, where).toContain(`the folder ${where} on this home couldn't be read`);
+      expect(away.id, where).not.toBe(exportedId);
+    }
+    const looked = restoreBeside((data) => {
+      mkdirSync(join(data, "..", "..", "..", "disk"));
+      symlinkSync(join(data, "..", "..", "..", "disk"), join(data, "..", "..", "vaults"));
+    });
+    expect(looked.id).toBe(exportedId);
+
+    // a vault here that can be read and holds another id: the restore takes the export's, and its link scopes
+    // (beside it a stray folder that is no vault: no vault.yaml, no vault.db, so nothing to check)
+    const clear = restoreBeside((data) => {
+      mkdirSync(join(data, "stray"));
+      mkdirSync(join(data, "other"));
+      const o = new Database(join(data, "other", "vault.db"));
+      o.exec("CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      o.run("INSERT INTO vault_meta (key, value) VALUES ('vault_id', '99999999-2222-4333-8444-666666666666')");
+      o.close();
+    });
+    expect(clear.err).toContain("takes the export's vault id back");
+    // the import's wipe of the empty new vault is the import's own word, not shown as this restore's
+    expect(clear.err).not.toContain("BLOW-AWAY");
+    expect(clear.id).toBe(exportedId);
+    expect(clear.scopes).toEqual([scope]);
+
+    // an id written by hand: not taken, said so, and the restore still succeeds
+    writeFileSync(yamlPath, yaml.replace(`vault_id: ${exportedId}`, "vault_id: ../../journal"));
+    const tampered = restoreBeside(() => {});
+    expect(tampered.err).toContain("this export's vault id isn't one Parachute makes");
+    expect(tampered.id).not.toBe("../../journal");
+    expect(tampered.scopes).toEqual([null]);
+
+    // a link scope that names no view this vault knows: taken back as written, and the restore doesn't fail on it
+    writeFileSync(yamlPath, yaml);
+    const scoped = join(folder, "Work", "Scoped.md");
+    writeFileSync(scoped, readFileSync(scoped, "utf8").replaceAll(scope, "not-a-view{"));
+    const odd = restoreBeside(() => {});
+    expect(odd.id).toBe(exportedId);
+    expect(odd.scopes).toEqual(["not-a-view{"]);
+  }, 180_000);
 });
