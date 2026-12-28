@@ -25,9 +25,12 @@
 // files, its attachment files and any database it doesn't hold are carried into the restored home, and it says so.
 //
 // One vault (`--vault <name> --as <new-name>`) is added beside the live ones and touches nothing else, so it may run
-// while the server does: the vault's files are staged in vault/data/.restoring-<new-name>-<time>, checked, and renamed
+// while the server does: the vault's files are staged in vault/data/.restoring-<new-name>-<random>, checked, and renamed
 // to vault/data/<new-name>. It has a new name, no vault-local credentials (the copy's token rows and api_keys are
 // dropped), no triggers and no git mirror; only the box's admins reach it until it is shared.
+//
+// A portable export (`--as <new-name>`) is imported by the vault's own commands into a vault in a staging home, in such
+// a folder too, and that vault is moved into place the same way, with the server stopped.
 import { Database } from "bun:sqlite";
 import {
   chmodSync,
@@ -43,6 +46,7 @@ import {
   readFileSync,
   readSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -55,7 +59,7 @@ import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat, readExportManifest, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
-import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
 import { isLockBusy, takeFileLock } from "./file-lock.ts";
 import { databases, readDatabase } from "./home.ts";
@@ -933,6 +937,45 @@ function takeRestoreLock(home: string): Database {
   }
 }
 
+/**
+ * A staging folder this restore alone made, for the vault `name`: beside the vaults, so moving it into place is one
+ * rename; under a hidden name nothing can guess (mkdtemp makes it, or fails), which no list of vaults shows.
+ */
+function stagingFolder(home: string, name: string): string {
+  const data = join(home, "vault", "data");
+  mkdir(data);
+  return mkdtempSync(join(data, `.restoring-${name}-`));
+}
+
+/**
+ * Move a staged vault into place, whole, if its name is still free. `mkdir` takes the name, or fails when anything has it
+ * (a link to nowhere too); the rename then replaces that folder only while it is empty, so nothing that came is lost.
+ */
+function publishVault(staged: string, home: string, name: string, sharedFiles: number): void {
+  const final = join(home, "vault", "data", name);
+  const taken = (e: unknown) => ["EEXIST", "ENOTEMPTY", "ENOTDIR"].includes(String((e as { code?: unknown } | null)?.code));
+  try {
+    mkdirSync(final, { mode: DIR_MODE });
+    try {
+      renameSync(staged, final);
+    } catch (e) {
+      if (!taken(e)) rmdirSync(final);
+      throw e;
+    }
+  } catch (e) {
+    const left = sharedFiles ? ` The shared assets folder has ${sharedFiles} attachment file${sharedFiles === 1 ? "" : "s"} more.` : " Nothing was changed.";
+    if (taken(e)) throw new RestoreError(EXIT.failed, `a vault or folder named ${name} appeared while this ran, and was left alone; choose another name for --as.${left}`);
+    throw e;
+  }
+}
+
+/** Whether the vault `name` reads its attachment files outside its own folder (a shared ASSETS_DIR). */
+const assetsShared = (home: string, name: string, env: NodeJS.ProcessEnv) =>
+  !inside(resolve(assetsRoot(home, name, env)), join(home, "vault", "data", name));
+
+const keptLive = (got: FilesBack) =>
+  `${got.kept_live.length} file${got.kept_live.length === 1 ? "" : "s"} in the shared assets folder differ from the restored vault's; the live one was kept: ${got.kept_live.slice(0, 5).join(", ")}${got.kept_live.length > 5 ? ", …" : ""}`;
+
 export function restoreVault(home: string, snap: Snapshot, vault: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): VaultRestored {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
@@ -943,14 +986,12 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   }
   const v = verifySnapshot(snap, { prefix, vault });
   if (!v.ok) throw new RestoreError(EXIT.failed, `the snapshot's ${vault} doesn't check out (${v.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}); nothing was changed`);
-  const data = join(home, "vault", "data");
-  const final = join(data, name);
-  const staged = join(data, `.restoring-${name}-${stamp()}`);
+  const final = join(home, "vault", "data", name);
   const lock = takeRestoreLock(home);
+  let staged: string | undefined;
   const got: FilesBack = { restored: 0, already: 0, kept_live: [] };
   try {
-    mkdir(data);
-    mkdirSync(staged, { mode: DIR_MODE });
+    staged = stagingFolder(home, name);
     for (const [rel, hash] of Object.entries(snap.manifest.files)) {
       if (!rel.startsWith(prefix)) continue;
       const sub = rel.slice(prefix.length);
@@ -974,18 +1015,15 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
     checkDatabases(staged, ["vault.db"]);
     // Where the new vault reads its files: its own assets/, or a shared ASSETS_DIR (only missing files are added there).
     putFilesBack(snap, vault, assetsRoot(home, name, env), final, staged, got);
-    if (existsSync(final)) throw new RestoreError(EXIT.failed, `a vault named ${name} appeared while this ran; nothing was changed`);
-    renameSync(staged, final);
-  } catch (err) {
-    rmSync(staged, { recursive: true, force: true });
-    throw err;
+    publishVault(staged, home, name, assetsShared(home, name, env) ? got.restored : 0);
   } finally {
+    if (staged) rmSync(staged, { recursive: true, force: true }); // gone already when it was published
     lock.close();
   }
   // Registered as `vault create` registers a vault: its path in services.json, which the hub routes /vault/<name> by.
   const registered = register(home);
   say(`Restored ${vault} from ${snap.name} as a new vault, ${name} (${got.restored} attachment file${got.restored === 1 ? "" : "s"}${got.already ? `, ${got.already} already in the shared assets folder` : ""}). The vault ${vault} was not touched.`);
-  if (got.kept_live.length) say(`  ${got.kept_live.length} file${got.kept_live.length === 1 ? "" : "s"} in the shared assets folder differ from the snapshot; the live one was kept: ${got.kept_live.slice(0, 5).join(", ")}`);
+  if (got.kept_live.length) say(`  ${keptLive(got)}`);
   if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
   say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
@@ -1047,13 +1085,19 @@ function listedInServices(home: string, vault: string): boolean {
 
 const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
 
-/** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not. */
-function register(home: string): string | null {
+/** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not.
+ *  `made` becomes the default vault when the home has none, as a vault made by `vault create` does. */
+function register(home: string, made?: string): string | null {
   const was = process.env.PARACHUTE_HOME;
   process.env.PARACHUTE_HOME = home; // the vault's config reads its home from here, per call
   try {
     // Loaded here, not at the top: the vault's config refuses to load in a test run with no PARACHUTE_HOME set.
     const { selfRegister } = require("@openparachute/vault/src/self-register.ts") as typeof import("@openparachute/vault/src/self-register.ts");
+    if (made) {
+      const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
+      const config = vc.readGlobalConfig();
+      if (!config.default_vault || !vc.listVaults().includes(config.default_vault)) vc.writeGlobalConfig({ ...config, default_vault: made });
+    }
     const r = selfRegister({ version: vaultPkg.version, log: () => {}, warn: () => {} });
     return r.status === "registered" ? null : r.reason;
   } catch (err) {
@@ -1179,10 +1223,9 @@ function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { c
  * can't be listed), else null. A restore takes the
  * export's id only on null, so two vaults on one home never share an id because one of them couldn't be checked.
  */
-function vaultHoldingId(home: string, id: string, exclude: string): { held: string } | { unread: string } | null {
+function vaultHoldingId(home: string, id: string): { held: string } | { unread: string } | null {
   let unread: string | null = null;
   for (const rel of vaultFolders(home, (place) => (unread ??= VAULT_PARENTS.includes(place) ? `the folder ${place}` : `the vault ${basename(place)}`))) {
-    if (rel === `vault/data/${exclude}`) continue;
     const folder = join(home, rel);
     const dbPath = join(folder, "vault.db");
     try {
@@ -1219,41 +1262,56 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
 }
 
 /**
- * Everything a new vault holds, as one hash: every row of its database and every file beside it. Taken when a restore has
- * made the vault, and again before it removes the vault. Null when another holds the database's write lock (what it is
- * writing can't be seen yet), or when something can't be read.
+ * What the vault's commands need to know in a staging home: the home's own choices about a new vault, and that no server
+ * is to be looked for (`embedded.json`: such a home names its server itself, and this one has none). No secret is copied.
  */
-function vaultPrint(dir: string): string | null {
+function writeStagingHome(home: string, stage: string): void {
+  let config = "";
   try {
-    const h = new Bun.CryptoHasher("sha256");
-    const files = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => !/^vault\.db(-wal|-shm|-journal)?$/.test(f)).sort();
-    for (const f of files) {
-      const st = lstatSync(join(dir, f));
-      if (st.isDirectory()) continue; // the import makes some; what matters is what is in them
-      h.update(JSON.stringify([f, st.isFile() ? readFileSync(join(dir, f), "base64") : "not a file"]));
-    }
-    const db = new Database(join(dir, "vault.db"), { readwrite: true, create: false });
-    try {
-      db.exec("BEGIN IMMEDIATE");
-      const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[];
-      for (const { name } of tables) h.update(JSON.stringify([name, db.query(`SELECT * FROM "${name}"`).values()]));
-    } finally {
-      db.close(); // rolls back
-    }
-    return h.digest("hex");
-  } catch {
-    return null;
+    config = readFileSync(join(home, "vault", "config.yaml"), "utf8");
+  } catch (e) {
+    if (!gone(e)) throw e;
   }
+  mkdir(join(stage, "vault"));
+  const lines = config.split("\n").filter((l) => /^(default_mirror|embeddings_enabled):/.test(l));
+  writeFileSync(join(stage, "vault", "config.yaml"), lines.map((l) => `${l}\n`).join(""), { mode: FILE_MODE });
+  writeFileSync(join(stage, "embedded.json"), "{}\n", { mode: FILE_MODE });
+}
+
+/**
+ * A staged vault's attachment files (`from`) into the folder it will read them in, when that is one other vaults share
+ * (`root` outside `own`, the vault's folder): only the missing ones, never over a file there. Else they stay with it.
+ */
+function shareFiles(from: string, root: string, own: string, name: string): FilesBack {
+  const got: FilesBack = { restored: 0, already: 0, kept_live: [] };
+  if (inside(resolve(root), own) || !existsSync(from)) return got;
+  for (const rel of readdirSync(from, { recursive: true }) as string[]) {
+    const src = join(from, rel);
+    if (!lstatSync(src).isFile()) continue;
+    const dest = confineAssetPath(root, rel);
+    if (!dest) throw new RestoreError(EXIT.failed, `the attachment ${name}/${rel} would leave its folder. Nothing was changed.`);
+    mkdir(dirname(dest));
+    try {
+      copyFileSync(src, dest, fsc.COPYFILE_EXCL);
+      got.restored++;
+    } catch (e) {
+      if ((e as { code?: unknown }).code !== "EEXIST") throw e;
+      if (sha256File(dest) === sha256File(src)) got.already++;
+      else got.kept_live.push(`${name}/${rel}`);
+    }
+  }
+  rmSync(from, { recursive: true, force: true });
+  return got;
 }
 
 export function restorePortable(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
-  // The import needs the new vault to itself (the vault's import refuses beside a running server, after the create).
   const served = existsSync(home) ? servedBy(home) : [];
-  if (served.length) throw new RestoreError(EXIT.held, `a Parachute server is running on this home (pid ${served.map((h) => h.pid).join(", ")}); an import needs the new vault to itself. Stop it (parachute stop, or its unit), then run this again. Nothing was changed.`);
+  if (served.length) throw new RestoreError(EXIT.held, `a Parachute server is running on this home (pid ${served.map((h) => h.pid).join(", ")}); an export is restored with it stopped. Stop it (parachute stop, or its unit), then run this again. Nothing was changed.`);
   const from = resolve(src);
   let scratch: string | undefined;
+  let stage: string | undefined;
   let lock: Database | undefined;
   try {
     let dir: string | null;
@@ -1275,51 +1333,63 @@ export function restorePortable(home: string, src: string, asName: string | unde
     const fmt = readExportFormat(vaultYaml);
     if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
     lock = takeRestoreLock(home);
+    // The checks every vault command makes on the home (data from a newer Parachute, a home rolled back, the backup when
+    // a new release first opens it), made by one: what follows runs its commands on a staging home, and none on this one.
+    const checked = vaultCommand(home, ["list"], env);
+    if (checked.code !== 0) throw new RestoreError(EXIT.failed, `${checked.stderr.trim().slice(-500)}\nNothing was restored.`);
     // Format 4 carries vault_id so scoped link views (`link.scope` / `link_scopes`) survive a restore into a fresh
     // vault (`importPortableVault` adopts vault_id only with `--blow-away`). Skip adoption if another vault on this
     // home already holds that id so two sibling vaults never share identity or key-scoped views.
     // An id that isn't one a vault makes (a UUID) reads as none: the restore goes on without it (readExportVaultId).
     const exportedVaultId = fmt.format >= 4 ? readExportVaultId(vaultYaml) : null;
     const declaresId = fmt.format >= 4 && /^vault_id:/m.test(vaultYaml);
-    const clash = exportedVaultId ? vaultHoldingId(home, exportedVaultId, name) : null;
+    const clash = exportedVaultId ? vaultHoldingId(home, exportedVaultId) : null;
     const adoptVaultId = exportedVaultId !== null && clash === null;
-    const made = vaultCommand(home, ["create", name, "--json"], env);
-    if (made.code !== 0) throw new RestoreError(EXIT.failed, `creating the vault ${name} failed: ${made.stderr.trim().slice(-500)}`);
-    const madeDir = join(home, "vault", "data", name);
-    const asMade = vaultPrint(madeDir);
-    say(`Created the vault ${name}; importing ${from} into it:`);
+    say(`Importing ${from} as the new vault ${name}:`);
     const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
     if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this export's vault id; ${without}`);
     else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this export's vault id; ${without}`);
     else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
-    // Taking the id back is the import's restore into a new, empty vault, and it runs as one transaction, so a failed
-    // import leaves its database as it found it (attachment files it had copied stay, and the vault with them). The id is named, so the import checks, in that transaction, that the export
-    // still says the id checked here, and that the vault is still new and empty (`--blow-away` then wipes nothing: what
-    // something else wrote there since it was made stops the import instead).
     if (adoptVaultId) say(`  The new vault takes the export's vault id back, as a restore of that vault.`);
-    // The import's own report (what it created, and every record it held or skipped, and why), line by line.
+    // The vault is made and filled in a staging home of its own, which nothing else knows of, and only then moved into
+    // this one. So nothing else can write to it before it is whole, and one that fails is deleted with its staging home.
+    stage = stagingFolder(home, name);
+    writeStagingHome(home, stage);
+    const { ASSETS_DIR: _shared, ...stageEnv } = env; // its files too: into the staged vault, not a folder others read
+    const stopped = (what: string, r: { code: number; stderr: string }) =>
+      new RestoreError(EXIT.failed, `${what} stopped (exit ${r.code})${r.stderr.trim() ? `: ${r.stderr.trim().slice(-500)}` : ""}. Nothing was changed.`);
+    const made = vaultCommand(stage, ["create", name, "--json"], stageEnv);
+    if (made.code !== 0) throw stopped(`making the vault ${name}`, made);
+    // Taking the id back is the import's restore into a new vault (`--blow-away`, which wipes nothing here). The id is
+    // named, so the import, which reads the export again, stops if it no longer says the id checked above.
     const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes", "--expect-vault-id", exportedVaultId] : [])];
-    const imported = vaultCommand(home, importArgs, env);
+    const imported = vaultCommand(stage, importArgs, stageEnv);
+    // The import's own report (what it created, and every record it held or skipped, and why), line by line.
     for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) {
-      // taking the id back runs the import's blow-away over the vault made a moment ago, which wipes nothing: its
-      // warning words aren't this restore's
-      const shown = adoptVaultId ? line.replace(" (BLOW-AWAY)", "") : line;
+      const shown = adoptVaultId ? line.replace(" (BLOW-AWAY)", "") : line; // the import's word for it, not this restore's
       if (shown.trim()) say(`  ${shown}`);
     }
-    const code = imported.code;
-    if (code !== 0) {
-      // A vault this restore made that is still as it was made goes again: no empty vault stays behind. Any other stays,
-      // since what is in it may be something else's.
-      if (asMade !== null && vaultPrint(madeDir) === asMade) {
-        const removed = vaultCommand(home, ["remove", name, "--yes"], env);
-        if (removed.code !== 0) throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything, and removing the new, empty vault ${name} failed too: ${removed.stderr.trim().slice(-500)}`);
-        throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} was removed again. Nothing was changed.`);
-      }
-      throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}). The new vault ${name} isn't empty, or is in use, so it was kept: it may hold part of the export, or what something else wrote to it. Look before you remove it; to try again, use another name.`);
+    if (imported.code !== 0) throw stopped("the import", { code: imported.code, stderr: "" });
+    const staged = join(stage, "vault", "data", name);
+    const db = new Database(join(staged, "vault.db"));
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      db.close();
     }
+    checkDatabases(staged, ["vault.db"]);
+    // Under the release lock, which every command on the home holds: none is making, renaming or removing a vault.
+    withReleaseLock(home, () => {
+      const got = shareFiles(join(staged, "assets"), assetsRoot(home, name, env), join(home, "vault", "data", name), name);
+      publishVault(staged, home, name, got.restored);
+      if (got.kept_live.length) say(`  ${keptLive(got)}`);
+      const problem = register(home, name);
+      if (problem) say(`  It isn't in services.json yet (${problem}); the next start of Parachute registers it.`);
+    }, 10_000, "another parachute command is running on this home; run this again when it has finished. Nothing was changed.");
     say(`Restored ${from} as the vault ${name}.`);
-    return { restored: true, from, as: name, import_exit: code };
+    return { restored: true, from, as: name, import_exit: 0 };
   } finally {
+    if (stage) rmSync(stage, { recursive: true, force: true });
     lock?.close();
     if (scratch) rmSync(scratch, { recursive: true, force: true });
   }

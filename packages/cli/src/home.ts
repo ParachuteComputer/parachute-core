@@ -18,6 +18,7 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -94,6 +95,9 @@ export function schemaOf(path: string, outside: string = tmpdir()): number | und
 
 /** Run a read-only query `q` on a database the way schemaOf reads it: never changing a byte under the home. */
 export function readDatabase<T>(path: string, q: (db: Database) => T, outside: string = tmpdir()): T {
+  try {
+    path = realpathSync(path); // SQLite keeps the WAL beside the database itself, not beside a link to it
+  } catch {} // not there: opening it says so
   const wal = `${path}-wal`;
   if (!(existsSync(wal) && statSync(wal).size > 0)) return closing(openImmutable(path), q);
   const places = [...new Set([outside, tmpdir()])];

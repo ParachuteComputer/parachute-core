@@ -2,7 +2,7 @@
 // each home is made by the real program (`vault create`, `auth set-password`, `auth mint-token`, `auth revoke-token`),
 // backed up by the real backup, and restored for real. Notes and attachment rows go in by SQL on the vault's own schema.
 // Made-up data only.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -636,16 +636,16 @@ describe("parachute restore", () => {
     try {
       // the export's id changes to journal's once it has been checked: not taken, and no vault stays behind
       const swap = (s: string) => {
-        if (s.startsWith("Created the vault")) writeFileSync(yamlPath, yaml.replace(checked, held));
+        if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(checked, held));
       };
-      expect(() => restorePortable(h.home, folder, "swapped", env, swap)).toThrow("before it imported anything");
+      expect(() => restorePortable(h.home, folder, "swapped", env, swap)).toThrow("Nothing was changed");
       expect(existsSync(join(h.home, "vault", "data", "swapped"))).toBe(false);
       // nor when it goes away: the restore said the vault takes it back
       const drop = (s: string) => {
-        if (s.startsWith("Created the vault")) writeFileSync(yamlPath, yaml.replace(`vault_id: ${checked}\n`, ""));
+        if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(`vault_id: ${checked}\n`, ""));
       };
       writeFileSync(yamlPath, yaml);
-      expect(() => restorePortable(h.home, folder, "dropped", env, drop)).toThrow("before it imported anything");
+      expect(() => restorePortable(h.home, folder, "dropped", env, drop)).toThrow("Nothing was changed");
       writeFileSync(yamlPath, yaml);
 
       // an export that isn't there, or isn't one, leaves nothing: not even a home
@@ -659,7 +659,7 @@ describe("parachute restore", () => {
       process.env.TMPDIR = join(h.base, "no-such-folder");
       let second: unknown;
       const both = (s: string) => {
-        if (!s.startsWith("Created the vault")) return;
+        if (!s.startsWith("Importing ")) return;
         try {
           restorePortable(h.home, folder, "second", env);
         } catch (e) {
@@ -679,101 +679,181 @@ describe("parachute restore", () => {
     }
   }, 120_000);
 
-  test("a restore that takes a vault id back never wipes what something else wrote into the new vault", () => {
-    const h = makeHome();
-    const folder = join(h.base, "export");
-    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
-    expect(exp.code, exp.stderr).toBe(0);
-    // the export of a vault that isn't on this home, so the restore takes its id back
-    const yamlPath = join(folder, ".parachute", "vault.yaml");
-    const yaml = readFileSync(yamlPath, "utf8");
-    expect(yaml).toMatch(/^vault_id: /m);
-    writeFileSync(yamlPath, yaml.replace(/^vault_id: .*$/m, "vault_id: 11111111-2222-4333-8444-555555555555"));
-    const env = { ...process.env, HOME: join(h.base, "user") };
-    const dbOf = (name: string) => join(h.home, "vault", "data", name, "vault.db");
-    // each: what another writer puts in the vault between its making and the import, and how to find it after
-    const writers: [string, (path: string) => void, string][] = [
-      ["record", () => note(h.home, "record", "theirs", "written by something else"), "SELECT id AS v FROM notes"],
-      ["type", (path) => new Database(path).run("INSERT INTO types (name, origin) VALUES ('theirs', 'user')"), "SELECT name AS v FROM types WHERE origin = 'user'"],
-      ["tag", (path) => new Database(path).run("INSERT INTO tags (name) VALUES ('theirs')"), "SELECT name AS v FROM tags"],
-    ];
-    for (const [name, write, find] of writers) {
-      const said: string[] = [];
-      const beside = (s: string) => {
-        said.push(s);
-        if (s.startsWith("Created the vault")) write(dbOf(name));
-      };
-      expect(() => restorePortable(h.home, folder, name, env, beside), name).toThrow("so it was kept");
-      expect(said.join("\n"), name).toContain("isn't new and empty");
-      const db = new Database(dbOf(name), { readonly: true });
-      expect(db.query(find).all(), name).toEqual([{ v: "theirs" }]); // theirs, and nothing of the export's
-      db.close();
-    }
-  }, 120_000);
-
-  test("a failed restore keeps the new vault when something else is writing to it, or has, whether or not it takes the id", () => {
-    const h = makeHome();
-    const folder = join(h.base, "export");
+  /** An export of a home's journal, saying it is another vault's when `id` is given (so a restore takes the id back). */
+  const exportJournal = (h: { base: string; home: string }, id?: string) => {
+    const folder = join(h.base, `export-${++seq}`);
     const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
     expect(exp.code, exp.stderr).toBe(0);
     const yamlPath = join(folder, ".parachute", "vault.yaml");
-    const yaml = readFileSync(yamlPath, "utf8");
+    if (id) writeFileSync(yamlPath, readFileSync(yamlPath, "utf8").replace(/^vault_id: .*$/m, `vault_id: ${id}`));
+    return { folder, yamlPath, yaml: readFileSync(yamlPath, "utf8") };
+  };
+  const OTHER_ID = "11111111-2222-4333-8444-555555555555";
+  /** Every name in vault/data, the hidden ones too: a restore's staging that stayed behind shows here. */
+  const dataOf = (home: string) => readdirSync(join(home, "vault", "data")).sort();
+
+  test("an export is imported out of sight: the vault is there whole or not at all, and a failed import leaves nothing", () => {
+    const h = makeHome();
     const env = { ...process.env, HOME: join(h.base, "user") };
-    const dbOf = (name: string) => join(h.home, "vault", "data", name, "vault.db");
-    const theirs = "INSERT INTO types (name, origin) VALUES ('theirs', 'user')";
-    const after = (name: string) => {
-      const db = new Database(dbOf(name), { readonly: true });
-      const found = db.query("SELECT name FROM types WHERE origin = 'user'").all();
-      db.close();
-      return found;
-    };
-
-    // taking the id back, while another writer is in the middle of a transaction nobody else can see into
-    writeFileSync(yamlPath, yaml.replace(/^vault_id: .*$/m, "vault_id: 11111111-2222-4333-8444-555555555555"));
-    let writer: Database | undefined;
-    const during = (s: string) => {
-      if (!s.startsWith("Created the vault")) return;
-      writer = new Database(dbOf("busy"));
-      writer.exec("BEGIN IMMEDIATE");
-      writer.run(theirs);
-    };
-    expect(() => restorePortable(h.home, folder, "busy", env, during)).toThrow("so it was kept");
-    writer!.exec("COMMIT");
-    writer!.close();
-    expect(after("busy")).toEqual([{ name: "theirs" }]);
-
-    // without the id (journal here has it), when the import stops after another writer added only a type
-    writeFileSync(yamlPath, yaml);
-    const stopped = (s: string) => {
-      if (!s.startsWith("Created the vault")) return;
-      const db = new Database(dbOf("merged"));
-      db.run(theirs);
-      db.close();
-      writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
-    };
-    expect(() => restorePortable(h.home, folder, "merged", env, stopped)).toThrow("so it was kept");
-    expect(after("merged")).toEqual([{ name: "theirs" }]);
-
-    // nor when what they left is no record or type: an edit in place, or a file beside the database
-    const others: [string, (dir: string) => void][] = [
-      ["row", (dir) => {
-        const db = new Database(join(dir, "vault.db"));
-        db.run("UPDATE types SET description = 'theirs' WHERE name = 'parachute/view'");
-        db.close();
-      }],
-      ["file", (dir) => writeFileSync(join(dir, "theirs.txt"), "theirs")],
-    ];
-    for (const [name, write] of others) {
-      writeFileSync(yamlPath, yaml);
-      const then = (s: string) => {
-        if (!s.startsWith("Created the vault")) return;
-        write(dirname(dbOf(name)));
+    const before = dataOf(h.home);
+    const config = () => readFileSync(join(h.home, "vault", "config.yaml"), "utf8");
+    const was = config();
+    for (const id of [undefined, OTHER_ID]) {
+      const { folder, yamlPath, yaml } = exportJournal(h, id);
+      let seen: string[] | undefined;
+      let listed = "";
+      const during = (s: string) => {
+        if (!s.startsWith("Importing ")) return;
+        seen = dataOf(h.home).filter((n) => !n.startsWith("."));
+        listed = core(h.home, ["vault", "list"]).stdout;
         writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
       };
-      expect(() => restorePortable(h.home, folder, name, env, then), name).toThrow("so it was kept");
-      expect(existsSync(dbOf(name)), name).toBe(true);
+      expect(() => restorePortable(h.home, folder, "private", env, during)).toThrow("Nothing was changed");
+      expect(seen).toEqual(before);
+      expect(listed).not.toContain("private");
+      expect(dataOf(h.home)).toEqual(before);
+      expect(config()).toBe(was);
+
+      // the same export, whole: published, registered, with nothing of its staging left in it or beside it
+      writeFileSync(yamlPath, yaml);
+      const name = id ? "with-id" : "without-id";
+      restorePortable(h.home, folder, name, env);
+      before.push(name);
+      before.sort();
+      expect(dataOf(h.home)).toEqual(before);
+      const dir = join(h.home, "vault", "data", name);
+      expect(Bun.spawnSync(["grep", "-rlF", ".restoring-", dir]).stdout.toString()).toBe("");
+      expect(statSync(dir).mode & 0o077).toBe(0);
+      expect(readFileSync(join(h.home, "services.json"), "utf8")).toContain(`/vault/${name}`);
+      const db = new Database(join(dir, "vault.db"), { readonly: true });
+      expect(db.query("SELECT count(*) AS n FROM notes").get()).toEqual({ n: 1 });
+      db.close();
+      expect(readFileSync(join(dir, "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
     }
   }, 120_000);
+
+  test("whatever takes the new vault's name while an export is imported is kept as it is, whether the import works or fails", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const at = (name: string) => join(h.home, "vault", "data", name);
+    let writer: Database | undefined;
+    const takers: [string, (dir: string) => void, (dir: string) => void][] = [
+      ["committed", (dir) => {
+        mkdirSync(dir);
+        const db = new Database(join(dir, "vault.db"));
+        db.run("CREATE TABLE theirs (v TEXT)");
+        db.run("INSERT INTO theirs VALUES ('theirs')");
+        db.close();
+      }, (dir) => {
+        const db = new Database(join(dir, "vault.db"), { readonly: true });
+        expect(db.query("SELECT v FROM theirs").all()).toEqual([{ v: "theirs" }]);
+        db.close();
+      }],
+      ["writing", (dir) => {
+        mkdirSync(dir);
+        writer = new Database(join(dir, "vault.db"));
+        writer.exec("BEGIN IMMEDIATE; CREATE TABLE theirs (v TEXT)");
+      }, (dir) => {
+        writer!.exec("COMMIT");
+        writer!.close();
+        expect(statSync(join(dir, "vault.db")).size).toBeGreaterThan(0);
+      }],
+      ["empty", (dir) => mkdirSync(dir), (dir) => expect(readdirSync(dir)).toEqual([])],
+      ["link", (dir) => symlinkSync(join(h.base, "no-such-disk"), dir), (dir) => expect(lstatSync(dir).isSymbolicLink()).toBe(true)],
+    ];
+    for (const fails of [false, true]) {
+      for (const [kind, take, kept] of takers) {
+        const { folder, yamlPath, yaml } = exportJournal(h, OTHER_ID);
+        const name = `${kind}-${fails ? "fails" : "works"}`;
+        const during = (s: string) => {
+          if (!s.startsWith("Importing ")) return;
+          take(at(name));
+          if (fails) writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+        };
+        expect(() => restorePortable(h.home, folder, name, env, during), name).toThrow(fails ? "the import stopped" : "appeared while this ran");
+        kept(at(name));
+        expect(dataOf(h.home).filter((n) => n.startsWith(".restoring-")), name).toEqual([]);
+      }
+    }
+  }, 240_000);
+
+  test("an export isn't restored into a home a newer Parachute wrote, or while another command holds the home", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const { folder } = exportJournal(h);
+    const before = dataOf(h.home);
+    // another command, still running when the import is done: `vault rename`, say, holds this lock shared
+    let other: Database | undefined;
+    const during = (s: string) => {
+      if (!s.startsWith("Importing ")) return;
+      other = new Database(join(h.home, "run", "release.lock"));
+      other.exec("BEGIN");
+      other.query("SELECT count(*) FROM sqlite_master").get();
+    };
+    expect(() => restorePortable(h.home, folder, "beside", env, during)).toThrow("another parachute command is running on this home");
+    other!.close();
+    expect(dataOf(h.home)).toEqual(before);
+
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+    db.run("INSERT INTO schema_version (version, applied_at) VALUES (9999, '2026-12-01')");
+    db.close();
+    expect(() => restorePortable(h.home, folder, "newer", env)).toThrow("written by a newer Parachute");
+    expect(dataOf(h.home)).toEqual(before);
+  }, 120_000);
+
+  test("an export's files go into a shared ASSETS_DIR only once it is imported, never over a file there", () => {
+    const h = makeHome();
+    attach(h.home, "journal", "n1", "2026-12-01/other.png", "made-up other bytes");
+    const { folder, yamlPath, yaml } = exportJournal(h, OTHER_ID);
+    const shared = join(h.base, "shared");
+    mkdirSync(join(shared, "2026-12-01"), { recursive: true });
+    writeFileSync(join(shared, "2026-12-01", "photo.png"), "somebody else's bytes");
+    const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR: shared };
+    const files = () => readdirSync(join(shared, "2026-12-01")).sort();
+    const stop = (s: string) => {
+      if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(OTHER_ID, "11111111-2222-4333-8444-999999999999"));
+    };
+    expect(() => restorePortable(h.home, folder, "shared", env, stop)).toThrow("Nothing was changed");
+    expect(files()).toEqual(["photo.png"]);
+    writeFileSync(yamlPath, yaml);
+    const said: string[] = [];
+    restorePortable(h.home, folder, "shared", env, (s) => said.push(s));
+    expect(files()).toEqual(["other.png", "photo.png"]);
+    expect(readFileSync(join(shared, "2026-12-01", "other.png"), "utf8")).toBe("made-up other bytes");
+    expect(readFileSync(join(shared, "2026-12-01", "photo.png"), "utf8")).toBe("somebody else's bytes");
+    expect(said.join("\n")).toContain("the live one was kept: shared/2026-12-01/photo.png");
+    expect(existsSync(join(h.home, "vault", "data", "shared", "assets"))).toBe(false);
+  }, 120_000);
+
+  test("one vault out of a snapshot is staged in a folder of its own: one already at a likely name is left alone", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const now = new Date();
+    setSystemTime(now); // the clock stands still, so a name made from the time can be told beforehand
+    try {
+      const theirs = join(h.home, "vault", "data", `.restoring-copy-${now.toISOString().replace(/[:.]/g, "-")}`);
+      mkdirSync(theirs);
+      writeFileSync(join(theirs, "kept.txt"), "theirs");
+      restoreVault(h.home, findSnapshot(h.home, env, h.snapshot), "journal", "copy", env);
+      expect(readFileSync(join(theirs, "kept.txt"), "utf8")).toBe("theirs");
+      expect(existsSync(join(h.home, "vault", "data", "copy", "vault.db"))).toBe(true);
+    } finally {
+      setSystemTime();
+    }
+  }, 60_000);
+
+  test("`vault import --expect-vault-id` never wipes a vault that isn't new", () => {
+    const h = makeHome();
+    const { folder } = exportJournal(h, OTHER_ID);
+    rmSync(join(h.home, "services.json"), { force: true }); // its row names the default port, which a real box may answer
+    note(h.home, "journal", "since", "written since");
+    const r = core(h.home, ["vault", "import", folder, "--vault", "journal", "--blow-away", "--yes", "--expect-vault-id", OTHER_ID]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("isn't new and empty");
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"), { readonly: true });
+    expect(db.query("SELECT id FROM notes ORDER BY id").all()).toEqual([{ id: "n1" }, { id: "since" }]);
+    db.close();
+  }, 60_000);
 
   test("an export whose vault.yaml is a link out of it, or no file, is refused before anything is read or made", () => {
     const h = makeHome();
@@ -918,6 +998,22 @@ describe("parachute restore", () => {
     const dangling = restoreBeside((data) => symlinkSync(join(root, "no-such-disk"), join(data, "other")));
     expect(dangling.err).toContain("the vault other on this home couldn't be read");
     expect(dangling.id).not.toBe(exportedId);
+
+    // a vault here whose vault.db is a link to a database elsewhere, its id only in the WAL, which SQLite keeps beside
+    // that database and not beside the link: it holds the id
+    let far: Database | undefined;
+    const linked = restoreBeside((data) => {
+      const disk = join(root, `disk${++seq}`);
+      mkdirSync(disk);
+      far = new Database(join(disk, "far.db"));
+      far.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA wal_checkpoint(TRUNCATE)");
+      far.run("INSERT INTO vault_meta (key, value) VALUES ('vault_id', ?)", [exportedId]);
+      mkdirSync(join(data, "other"));
+      symlinkSync(join(disk, "far.db"), join(data, "other", "vault.db"));
+    });
+    far!.close();
+    expect(linked.err).toContain("the vault other on this home already has this export's vault id");
+    expect(linked.id).not.toBe(exportedId);
 
     // the whole older folder of vaults behind such a link, or what holds it: the vaults in it can't be seen, so any of
     // them may hold the id. (`vaults` a link to a folder here with no vault in it is looked into, and holds none.)

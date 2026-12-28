@@ -30,12 +30,17 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
 - The restore, and `vault import`, read the export's `.parachute/vault.yaml` through a link out of the export, and hung
   on a pipe. Both now read it with the importer's own check: only a regular file inside the export.
 
-The fresh review of those fixes found that a restore that stopped could still delete the new vault while something else
-was writing to it. It now removes the vault only when every row and file in it is as it was made and no one holds its write lock. Left as it
-is: a write that starts in the moment between that check and the removal is lost, and a restore that doesn't take the id
-back merges, so a record another writer made there with the export's own record id is replaced (its text stays in history), and a type of theirs that the export also has takes the export's definition. When the
-restore takes the id back, an import that stops after it has copied an attachment file keeps the vault, empty but for
-that file (with a shared `ASSETS_DIR` the vault goes and the file stays there). A merge that stops keeps what it had imported.
+**Codex's third round** (fix) found that this still left races: a restore made the vault where others could write to it,
+then deleted it when the import failed. It now imports into a staging home that it alone made, under a name nothing can
+guess, checks the database there, and moves the vault into place with one rename, only if the name is free. A restore that
+stops deletes only its staging home. Also fixed, each with a test that failed first:
+- One vault out of a snapshot is staged the same way. Its folder's name came from the time, and a folder already there was
+  deleted.
+- A vault whose `vault.db` is a link to a database elsewhere is read with that database's WAL. Its id could be missed, and
+  given to a second vault.
+
+Left as it is: a restore that is killed leaves its hidden staging folder, and `vault new` doesn't take its name first, so
+on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
 

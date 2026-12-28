@@ -9,7 +9,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Added (restoring an export that carries a vault id)
 - `vault import --blow-away --expect-vault-id <id>` (`ImportOptions.expectVaultId`): the import stops, with nothing
   written, when the export's `vault_id` is another, or missing, and when the vault isn't new and empty: only a new vault
-  takes an id back, so nothing is wiped. `parachute restore` checks the id against the home's other vaults
+  takes an id back, so nothing is ever wiped. `parachute restore` checks the id against the home's other vaults
   first, and the export could change in between.
 - An export's `vault_id` that isn't one a vault makes (a UUID) reads as none.
 - `vault import` refuses an export whose `.parachute/vault.yaml` is a link out of the export or to nowhere, or isn't a file, as it
