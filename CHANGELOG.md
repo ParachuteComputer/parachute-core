@@ -37,8 +37,8 @@ the wire-level detail.
   the backup's own.
 - **One vault restored out of a snapshot beside its original gets a vault id of its own**, and links a limited key wrote are no
   longer held to that key's view, as for an export. Before, both vaults had one id.
-- **`parachute backup status` and `backup now` no longer suggest a one-vault restore where it would be refused**; they
-  name what works.
+- **`parachute backup status`, `backup now`, `status`, `doctor` and the vault's 503 no longer suggest a one-vault restore where it
+  would be refused**; they name what works.
 - **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,
   and hung on a pipe.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**

@@ -1,7 +1,8 @@
-import { describe, expect, test, beforeAll, afterAll } from "bun:test";
+import { describe, expect, test, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setBackupHealthProbe, setRestoreWaysProbe } from "../backup-health.ts";
 import { channelGrantVia } from "../channel-reconciler.ts";
 import { upsertChannelVault } from "../channel-vaults.ts";
 import {
@@ -1440,6 +1441,13 @@ describe("doctor --fix — data housekeeping gate (stale history hints, unused O
 });
 
 describe("doctor — each database checked by itself (T-700 P1-4)", () => {
+  // What core tells the hub of a home whose vaults keep their own attachments.
+  beforeEach(() => setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>" })));
+  afterEach(() => {
+    setRestoreWaysProbe(null);
+    setBackupHealthProbe(null);
+  });
+
   test("a damaged hub.db and a vault whose vault.db is gone are named by path, with the restore that brings each back", async () => {
     const h = makeHarness();
     try {
@@ -1493,5 +1501,44 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
     } finally {
       h.cleanup();
     }
+  });
+
+  /** Doctor's checks on a home with a damaged hub.db and two vaults whose vault.db is gone. */
+  async function lostTwo() {
+    const h = makeHarness();
+    try {
+      seedCurrentManifest(h.manifestPath);
+      writeFileSync(hubDbPath(h.configDir), "this is not a database, just made-up bytes ".repeat(200));
+      for (const v of ["lost", "gone"]) {
+        mkdirSync(join(h.configDir, "vault", "data", v), { recursive: true });
+        writeFileSync(join(h.configDir, "vault", "data", v, "vault.yaml"), `name: ${v}\n`);
+      }
+      setBackupHealthProbe(() => ({ status: "degraded", detail: "made up", schedule: "03:00", dir: "/made-up", vaults_missing: ["gone", "lost"] }));
+      return (await runDoctor(h, healthyDeps())).checks;
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  test("where core refuses one vault's restore, every fix is the whole home's, said once", async () => {
+    setRestoreWaysProbe(() => ({ wholeHome: "ASSETS_DIR=/made-up/shared parachute restore <snapshot>", instead: "vaults here share one folder" }));
+    const checks = await lostTwo();
+    const fix = "parachute stop && ASSETS_DIR=/made-up/shared parachute restore <snapshot> --yes";
+    for (const name of ["database:hub", "database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
+    expect(byName(checks, "database:vault:lost")?.detail).toContain("Vaults here share one folder");
+    expect(JSON.stringify(checks)).not.toContain("-recovered");
+  });
+
+  test("with no core to ask, a lost vault's fix says both ways, and why", async () => {
+    setRestoreWaysProbe(null);
+    const checks = await lostTwo();
+    for (const name of ["database:vault:lost", "backup"]) {
+      const fix = byName(checks, name)?.fix;
+      expect(fix, name).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+      expect(fix, name).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot> --yes");
+      expect(fix, name).toContain("share one folder of attachments");
+    }
+    // `parachute status` prints only the detail's words: both ways there too.
+    expect(byName(checks, "database:vault:lost")?.detail).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot> --yes");
   });
 });

@@ -15,18 +15,23 @@ import { openVaultDb } from "./db.ts";
 
 let home: string;
 let prev: string | undefined;
+let prevAssets: string | undefined;
 
 beforeEach(() => {
   home = join(tmpdir(), `vault-recreate-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   mkdirSync(join(home, "vault", "data"), { recursive: true });
   prev = process.env.PARACHUTE_HOME;
   process.env.PARACHUTE_HOME = home;
+  prevAssets = process.env.ASSETS_DIR;
+  delete process.env.ASSETS_DIR;
   clearVaultStoreCache();
 });
 
 afterEach(() => {
   if (prev === undefined) delete process.env.PARACHUTE_HOME;
   else process.env.PARACHUTE_HOME = prev;
+  if (prevAssets === undefined) delete process.env.ASSETS_DIR;
+  else process.env.ASSETS_DIR = prevAssets;
   clearVaultStoreCache();
   rmSync(home, { recursive: true, force: true });
 });
@@ -143,5 +148,35 @@ describe("a registered vault whose vault.db is damaged (R3-P1-15)", () => {
     copyFileSync(good, vaultDbPath("hurt"));
     rmSync(good);
     expect((await getVaultStore("hurt").queryNotes({})).map((n) => n.path)).toEqual(["kept"]);
+  });
+});
+
+describe("the way back, where vaults share one folder of attachments (ASSETS_DIR)", () => {
+  // `parachute restore <snapshot> --vault` is refused there: the 503 names the whole home's restore instead.
+  test("a missing and a damaged vault's 503 suggest the whole home, never the one vault, and don't name the folder", async () => {
+    const shared = join(home, "made-up-shared");
+    const wholeHome = "`ASSETS_DIR=<its full path> parachute restore <snapshot>`";
+    const said = async (err: Error) => (await vaultUnavailableResponse(err)!.json()) as { message: string; hint?: string };
+    const both = async () => [await said(new VaultDataMissingError("lost")), await said(new VaultDataUnreadableError("hurt", "made-up reason"))];
+    const setIn = {
+      "the server's environment": () => { process.env.ASSETS_DIR = shared; },
+      "vault/.env": () => writeFileSync(join(home, "vault", ".env"), `ASSETS_DIR=${shared}\n`),
+      "the environment, to nothing": () => { process.env.ASSETS_DIR = ""; }, // refused too: no full path
+    };
+    for (const [where, set] of Object.entries(setIn)) {
+      set();
+      for (const body of await both()) {
+        const text = JSON.stringify(body);
+        expect(body.message, where).toContain(wholeHome);
+        expect(body.message, where).toContain("share one folder of attachments");
+        expect(text, where).not.toContain("--vault");
+        expect(text, where).not.toContain("-recovered");
+        expect(text, where).not.toContain(home); // answered before a caller is known: never a path of the box
+      }
+      expect((await both())[1]!.hint, where).toBe("parachute stop && ASSETS_DIR=<its full path> parachute restore <snapshot>");
+      delete process.env.ASSETS_DIR;
+      rmSync(join(home, "vault", ".env"), { force: true });
+    }
+    for (const body of await both()) expect(body.message).toContain("--vault");
   });
 });

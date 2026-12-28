@@ -34,3 +34,26 @@ export function backupHealth(): BackupHealth | null {
     return null;
   }
 }
+
+/** The restores that work on this home, as core's `parachute restore` decides (packages/cli/src/restore.ts). */
+export interface RestoreWays {
+  /** The command that restores the whole home, `<snapshot>` left to fill in. */
+  wholeHome: string;
+  /** Set when one vault can't be restored beside the others: why, and what to do instead. */
+  instead?: string;
+}
+
+let ways: ((vault?: string) => RestoreWays) | null = null;
+
+export function setRestoreWaysProbe(p: ((vault?: string) => RestoreWays) | null): void {
+  ways = p;
+}
+
+/** The restores that work here, for the vault `vault` when named; null when nothing can tell. */
+export function restoreWays(vault?: string): RestoreWays | null {
+  try {
+    return ways?.(vault) ?? null;
+  } catch {
+    return null;
+  }
+}

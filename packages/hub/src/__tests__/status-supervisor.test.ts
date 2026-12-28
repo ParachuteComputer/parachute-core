@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setRestoreWaysProbe } from "../backup-health.ts";
 import { status } from "../commands/status.ts";
 import type { SelfProbeState } from "../hub-instance.ts";
 import type { HubUnitDeps, HubUnitStateResult } from "../hub-unit.ts";
@@ -765,7 +766,11 @@ describe("status — loopback-hijack override (hub#737)", () => {
 });
 
 describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
-  test("one DATA MISSING line with the file and the restore; exit 1 though the hub is up", async () => {
+  test.each([
+    ["each with its own attachments", undefined],
+    ["sharing one folder of them", "vaults here share one folder"],
+  ])("one DATA MISSING line with the file and a restore that isn't refused, vaults %s; exit 1 though the hub is up", async (_, instead) => {
+    setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>", ...(instead ? { instead } : {}) }));
     const { path, configDir, cleanup } = makeTempPath();
     try {
       mkdirSync(join(configDir, "vault", "data", "lost"), { recursive: true });
@@ -781,10 +786,16 @@ describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
       });
       const out = lines.join("\n");
       expect(out).toContain(`vault lost: DATA MISSING: ${join(configDir, "vault", "data", "lost", "vault.db")} is gone`);
-      expect(out).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
-      expect(out).toContain("`parachute vault rename lost-recovered lost --yes` give it back its name");
+      if (instead) {
+        expect(out).toContain("Vaults here share one folder");
+        expect(out).not.toContain("-recovered");
+      } else {
+        expect(out).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+        expect(out).toContain("`parachute vault rename lost-recovered lost --yes`");
+      }
       expect(code).toBe(1);
     } finally {
+      setRestoreWaysProbe(null);
       cleanup();
     }
   });

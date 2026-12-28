@@ -26,6 +26,11 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - An open share invite at `read` no longer makes the connect brief say others write to the vault.
 - `revoke-access` also ends the grants the vault keeps for the person's typed keys, as the statements route does.
 
+### Fixed (restore hints where vaults share ASSETS_DIR)
+- `parachute doctor` and `parachute status` suggest the whole home's restore for a lost or damaged vault where `parachute
+  restore <snapshot> --vault` is refused, with `ASSETS_DIR=<folder>` in front when that restore needs it (a lost `hub.db`
+  too). Core says which through `setRestoreWaysProbe` (`src/backup-health.ts`); with no core to ask, they give both ways.
+
 ### Added (folders on keys and consent)
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside
   `types`. The consent page says the folder, or shows several with a tick each; at least one must stay. The grant filed at the vault holds

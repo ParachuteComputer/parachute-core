@@ -353,6 +353,13 @@ export function bringBack(home: string, v: string, env: NodeJS.ProcessEnv, dir =
   return `vaults here share one folder of attachments (ASSETS_DIR), so restoring the whole home (\`${wholeHome(home, env)}\`, with Parachute stopped), or the vault into a home of its own (\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> parachute restore ${shellWord(dir)}/snapshots/<snapshot> ${one}\`), brings ${what} back`;
 }
 
+/** What `parachute status` and `doctor` suggest (hub backup-health.ts RestoreWays): the hub asks core through a probe. */
+export function restoreWays(home: string, v?: string, env: NodeJS.ProcessEnv = process.env): { wholeHome: string; instead?: string } {
+  const { refusesOneVault, wholeHome } = restoreHalf();
+  const refused = v !== undefined && refusesOneVault(home, recoveredName(home, v), env);
+  return { wholeHome: wholeHome(home, env), ...(refused ? { instead: bringBack(home, v, env) } : {}) };
+}
+
 /** The name to bring a vault back as, beside the others: `<v>-recovered`, cut to the 32 characters a name may have, and free. */
 export function recoveredName(home: string, v: string): string {
   for (let n = 1; ; n++) {

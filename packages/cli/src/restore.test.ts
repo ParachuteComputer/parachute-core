@@ -1253,6 +1253,42 @@ describe("parachute restore", () => {
     }
   }, 120_000);
 
+  test("a lost vault, where vaults share ASSETS_DIR: doctor and status suggest the whole home, and doctor's fix, run as given, works", () => {
+    const base = { ...process.env, PORT: "1" } as NodeJS.ProcessEnv; // no hub of this machine's is asked
+    delete base.ASSETS_DIR;
+    for (const where of ["environment", "vault/.env"]) {
+      const h = makeHome();
+      const shared = join(h.base, "shared files");
+      mkdirSync(join(shared, "2026-12-01"), { recursive: true });
+      copyFileSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), join(shared, "2026-12-01", "photo.png"));
+      const env = { ...base, HOME: join(h.base, "user"), PARACHUTE_HOME: h.home, PATH: `${join(import.meta.dir, "..", "bin")}:${process.env.PATH}` } as NodeJS.ProcessEnv;
+      if (where === "environment") env.ASSETS_DIR = shared;
+      else writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR="${shared}"\n`);
+      const snap = runBackup(h.home, { env: where === "environment" ? { ASSETS_DIR: shared } : {} });
+      expect(snap.result, snap.error).toBe("ok");
+      const db = join(h.home, "vault", "data", "journal", "vault.db");
+      for (const f of ["", "-wal", "-shm"]) rmSync(db + f, { force: true });
+      const run = (cmd: string) => {
+        const r = Bun.spawnSync(["bash", "-c", cmd], { env, stdout: "pipe", stderr: "pipe" });
+        return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+      };
+      expect(run(`parachute restore ${snap.snapshot} --vault journal --as journal-recovered`).err, where).toContain("ASSETS_DIR is"); // refused
+      const status = run("parachute status").out;
+      expect(status, where).toContain("vault journal: DATA MISSING");
+      expect(status, where).toContain("restoring the whole home");
+      const checks = JSON.parse(run("parachute doctor --json").out).checks as { name: string; detail: string; fix?: string }[];
+      const fixes = ["database:vault:journal", "backup"].map((n) => checks.find((c) => c.name === n)!.fix!);
+      const inHome = `(\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> `; // the one place the vault may go alone
+      for (const text of [status, JSON.stringify(checks)]) expect(text.split(inHome).join("").includes("`parachute restore <snapshot> --vault"), where).toBe(false);
+      expect(new Set(fixes).size, where).toBe(1);
+      expect(fixes[0], where).toStartWith("parachute stop && ");
+      // Nothing serves this home, so `parachute stop` has nothing to stop; the rest runs as printed.
+      const back = run(fixes[0]!.replace("parachute stop && ", "").replace("<snapshot>", snap.snapshot!));
+      expect(back.code, `${where}: ${fixes[0]}\n${back.err}`).toBe(0);
+      expect(existsSync(db), where).toBe(true);
+    }
+  }, 240_000);
+
   test("a snapshot is read without following a link in it, and only from regular files: verify says so, both restores stop", () => {
     const h = makeHome();
     const env = { ...process.env, HOME: join(h.base, "user"), PARACHUTE_HOME: h.home } as NodeJS.ProcessEnv;

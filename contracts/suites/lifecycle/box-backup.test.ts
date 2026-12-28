@@ -9,7 +9,8 @@
 // beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
 // A vault whose vault.db is deleted (T-700 P0-1, P0-2): serve answers 503 vault_data_missing for it, never an empty
 // vault, and the next backup keeps the earlier good snapshot, which still verifies. The restore beside it says how the
-// copy takes back the vault's name (`vault rm`, then `vault rename`; R4-P2-01), and those commands do it.
+// copy takes back the vault's name (`vault rm`, then `vault rename`; R4-P2-01), and those commands do it. Where vaults
+// share one folder of attachments (ASSETS_DIR), which refuses that restore, the hints name the whole home's instead.
 // A vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16): serve starts and serves the other vaults, answers
 // 503 vault_data_unreadable for it, `status` flags it, and `restore <snapshot> --yes` puts it back byte for byte,
 // recording it "unreadable, not rescued".
@@ -386,6 +387,47 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
     } finally {
       await s.stop();
     }
+  }, 240_000);
+
+  test("where vaults share one folder of attachments, the 503, status and doctor suggest the whole home, never the one-vault restore it refuses", async () => {
+    const { h, name } = await home("data-missing-shared");
+    seed(h, name, "n0", "made-up note 0");
+    const shared = join(dirname(h), "shared");
+    mkdirSync(shared);
+    writeFileSync(join(h, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
+    const good = await cli(h, ["backup", "now", "--json"]);
+    expect(good.code, tail(good.stderr)).toBe(0);
+    const snap = JSON.parse(good.stdout).snapshot as string;
+    for (const f of ["vault.db", "vault.db-wal", "vault.db-shm"]) rmSync(join(h, "vault", "data", name, f), { force: true });
+
+    const one = `parachute restore <snapshot> --vault ${name} --as ${name}-recovered`;
+    expect((await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered`])).code).toBe(1); // refused
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    let fix: string;
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
+      const notes = await s.ask(`${origin}/vault/${name}/api/notes`, operator);
+      expect(notes.status, JSON.stringify(notes.body)).toBe(503);
+      expect(notes.body.message).toContain("`ASSETS_DIR=<its full path> parachute restore <snapshot>`");
+      expect(notes.body.message).not.toContain("--vault");
+      expect(JSON.stringify(notes.body)).not.toContain(shared); // the folder isn't named to whoever asks
+      const st = await cli(h, ["status"], { env: { PORT: String(port) } });
+      expect(st.stdout).toContain(`vault ${name}: DATA MISSING`);
+      expect(st.stdout).not.toContain(`\`${one}`);
+      const doc = await cli(h, ["doctor", "--json"], { env: { PORT: String(port) } });
+      fix = JSON.parse(doc.stdout).checks.find((c: { name: string }) => c.name === `database:vault:${name}`).fix;
+      expect(fix).toBe(`parachute stop && ASSETS_DIR=${shared} parachute restore <snapshot> --yes`);
+    } finally {
+      await s.stop();
+    }
+    // Stopped, the restore it suggests brings the vault back.
+    const back = await cli(h, ["restore", snap, "--yes"], { env: { ASSETS_DIR: shared } });
+    expect(back.code, tail(back.stderr)).toBe(0);
+    expect(existsSync(join(h, "vault", "data", name, "vault.db"))).toBe(true);
   }, 240_000);
 });
 

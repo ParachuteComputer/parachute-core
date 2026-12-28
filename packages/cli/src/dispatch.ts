@@ -480,10 +480,12 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
       process.on("exit", () => void backups.stop());
     }
   }
-  // `status` and `doctor` report the home's backup (backup.ts): the hub's code asks through this probe.
+  // `status` and `doctor` report the home's backup, and which restores work here (backup.ts): the hub's code asks
+  // through these probes.
   if (r.cli === "hub") {
-    const [{ setBackupHealthProbe }, { backupHealth }] = await Promise.all([import("@openparachute/hub/src/backup-health.ts"), import("./backup.ts")]);
+    const [{ setBackupHealthProbe, setRestoreWaysProbe }, { backupHealth, restoreWays }] = await Promise.all([import("@openparachute/hub/src/backup-health.ts"), import("./backup.ts")]);
     setBackupHealthProbe(() => backupHealth(home));
+    setRestoreWaysProbe((vault) => restoreWays(home, vault));
   }
   const entry = r.cli === "hub" ? HUB_CLI : VAULT_CLI;
   // Both CLIs read process.argv.slice(2) when they load, and may start themselves again from process.argv[1].

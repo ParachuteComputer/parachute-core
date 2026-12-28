@@ -6,7 +6,7 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  * implementation to avoid duplicating wikilink hooks and other behavior.
  */
 
-import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
+import { assetsDir, loadEnvFile, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
 import { listAssetFiles, releaseAssetIfUnheld } from "./asset-paths.ts";
 import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
@@ -159,6 +159,20 @@ export class VaultBeingMadeError extends Error {
 }
 
 /**
+ * Whether `parachute restore <snapshot> --vault` is refused on this home: ASSETS_DIR (the environment, or vault/.env) has
+ * every vault keep its attachments in one folder, where a restored vault would share the others' files.
+ */
+function oneVaultRefused(): boolean {
+  const env = { ...process.env };
+  loadEnvFile(env);
+  return env.ASSETS_DIR !== undefined;
+}
+
+/** The whole-home restore there. The folder is left to fill in: a 503 goes to callers not yet known, so it names no path. */
+const WHOLE_HOME_COMMAND = "ASSETS_DIR=<its full path> parachute restore <snapshot>";
+const WHOLE_HOME = `stop Parachute and restore the whole home: \`${WHOLE_HOME_COMMAND}\` (vaults here share one folder of attachments, ASSETS_DIR, so one vault can't be restored beside the others)`;
+
+/**
  * A registered vault (its vault.yaml is there) whose vault.db is not on disk (T-700 P0-1). Opening it would make an
  * empty database in its place, and everything that follows (the mirror, a backup, an app syncing) would take the
  * empty one for the truth. So it is never opened: served as 503 until its database is put back.
@@ -174,9 +188,10 @@ export class VaultDataMissingError extends Error {
     const missing = `vault/data/${vault}/vault.db`;
     super(
       `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
-        `Check the backups (\`parachute backup verify\`), then restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` ` +
-        `(\`parachute restore\` lists the snapshots), or put vault.db back and restart Parachute. ` +
-        reclaimHint(vault),
+        `Check the backups (\`parachute backup verify\`; \`parachute restore\` lists the snapshots), then ` +
+        (oneVaultRefused()
+          ? `${WHOLE_HOME}, or put vault.db back and restart Parachute.`
+          : `restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\`, or put vault.db back and restart Parachute. ${reclaimHint(vault)}`),
     );
     this.name = "VaultDataMissingError";
     this.path = vaultDbPath(vault);
@@ -214,10 +229,12 @@ export class VaultDataUnreadableError extends Error {
     const file = `vault/data/${vault}/vault.db`;
     super(
       `vault "${vault}" can't be read: its database (${file} in the Parachute home) is damaged (${reason}). ` +
-        `The other vaults are unaffected. Restore it from a snapshot (\`parachute restore\` lists them): ` +
-        `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
-        `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. \`parachute doctor\` checks every vault. ` +
-        reclaimHint(vault, true),
+        `The other vaults are unaffected. \`parachute doctor\` checks every vault. ` +
+        (oneVaultRefused()
+          ? `To bring it back from a snapshot (\`parachute restore\` lists them), ${WHOLE_HOME}.`
+          : `Restore it from a snapshot (\`parachute restore\` lists them): ` +
+            `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
+            `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. ${reclaimHint(vault, true)}`),
     );
     this.name = "VaultDataUnreadableError";
     this.file = file;
@@ -288,7 +305,7 @@ export function vaultUnavailableResponse(err: unknown, headers: Record<string, s
   }
   if (err instanceof VaultDataUnreadableError) {
     return Response.json(
-      { error_type: err.error_type, message: err.message, vault: err.vault, file: err.file, hint: `parachute restore <snapshot> --vault ${err.vault} --as ${err.vault}-recovered` },
+      { error_type: err.error_type, message: err.message, vault: err.vault, file: err.file, hint: oneVaultRefused() ? `parachute stop && ${WHOLE_HOME_COMMAND}` : `parachute restore <snapshot> --vault ${err.vault} --as ${err.vault}-recovered` },
       { status: err.status, headers },
     );
   }
