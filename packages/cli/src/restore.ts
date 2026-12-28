@@ -933,7 +933,7 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     // T-668 Phase 2.3: a restored vault never sends the notifications that were queued when the snapshot was taken.
     clearStagedOutboxes(staged);
     // A snapshot may come from elsewhere: where outside the home files go is for the environment to say, not for it.
-    const set = snap.v2 || "vault/.env" in snap.manifest.files ? envFile(staged).ASSETS_DIR : undefined;
+    const set = snap.v2 || ["vault/.env", ".env"].some((f) => f in snap.manifest.files) ? envFile(staged).ASSETS_DIR : undefined;
     if (set !== undefined && !env.ASSETS_DIR && !staysIn(set, staged, home)) {
       throw new RestoreError(EXIT.failed, `the snapshot's vault/.env sets ASSETS_DIR to ${set ? JSON.stringify(set) : "nothing"}, which isn't a full path inside the home, and a restore writes there only if you say so. Nothing was changed. If your attachments are kept there, run this again with it set yourself: ${saying(set, shellWord(snap.asked))}`);
     }

@@ -613,10 +613,11 @@ export function homeVaults(home: string): string[] {
   }
 }
 
-/** `KEY=value` lines of the vault's .env (for ASSETS_DIR), as the vault reads them. */
+/** The vault's .env (for ASSETS_DIR), as the vault reads it: one in the home's older place, which it moves here first, included. */
 export function envFile(home: string): Record<string, string> {
   try {
-    return parseEnvFile(readFileSync(join(home, "vault", ".env"), "utf8"));
+    const at = join(home, "vault", ".env");
+    return parseEnvFile(readFileSync(existsSync(at) ? at : join(home, ".env"), "utf8"));
   } catch {
     return {};
   }

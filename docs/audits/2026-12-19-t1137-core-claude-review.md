@@ -87,6 +87,11 @@ restore runs. Three smaller points are fixed too: a suggested `--as` name could 
 a link, the hint named the wrong backup folder; and a snapshot with no vault id kept its link views beside its renamed original.
 Known: other commands (`vault import` among them) still read both files where they are run, as before.
 
+A third fresh reviewer said **ship**, with three low points. One is fixed: a `.env` in the home's older place (its root), which the
+vault moves to `vault/.env`, wasn't checked for `ASSETS_DIR`. Left: a crafted snapshot that lists files under `bin/` or `core/` puts
+them in the restored home in place of the installed ones, as before this change (Parachute's own backups hold none); and once a
+vault is back as `<name>-recovered`, but not yet renamed, `backup status` suggests a second name.
+
 Known limits, by that threat model: something that swaps a folder for a link in the backup or in a shared folder, between a check
 and the write, isn't guarded against.
 

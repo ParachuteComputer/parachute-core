@@ -1153,6 +1153,13 @@ describe("parachute restore", () => {
       }
       renameSync(kept, outside);
     }
+    // One in the home's older place, which the vault moves to vault/.env when it first runs.
+    writeFileSync(join(h.home, ".env"), `ASSETS_DIR=${outside}\n`);
+    const old = runBackup(h.home, { env: {} }).snapshot!;
+    rmSync(join(h.home, ".env"));
+    const o = whole(old, base);
+    expect(o.code, o.out).toBe(1);
+    expect(o.err).toContain("isn't a full path inside the home");
     // Inside the home it is the snapshot's to say.
     renameSync(outside, join(h.home, "vault", "files"));
     const r = whole(backed(`ASSETS_DIR=${join(h.home, "vault", "files")}`), base);
