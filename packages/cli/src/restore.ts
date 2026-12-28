@@ -546,9 +546,10 @@ function putFilesBack(snap: Snapshot, vault: string, liveRoot: string, stageFrom
  * checked, then given its name by a hard link, which fails when the name is taken.
  */
 function addShared(src: string, dest: string, sha256: string, shown: string, as: string, got: FilesBack): void {
-  const part = `${dest}.restoring-${crypto.randomUUID().slice(0, 8)}`;
+  let part: string | undefined;
   try {
     if (!there(dest)) {
+      part = join(dirname(dest), `.restoring-${crypto.randomUUID()}`); // a short name: the file's own may be as long as a name can be
       copyChecked(src, part, sha256, shown);
       let added = true;
       try {
@@ -568,7 +569,9 @@ function addShared(src: string, dest: string, sha256: string, shown: string, as:
     if (e instanceof RestoreError) throw e;
     throw new RestoreError(EXIT.failed, `the attachment ${as} couldn't be added to the shared assets folder (${e instanceof Error ? e.message : String(e)}).${got.restored ? ` ${got.restored} added before it stayed there; nothing else was changed.` : " Nothing was changed."}`);
   } finally {
-    rmSync(part, { force: true });
+    try {
+      if (part) rmSync(part, { force: true });
+    } catch {} // what went wrong before it is what to say
   }
 }
 

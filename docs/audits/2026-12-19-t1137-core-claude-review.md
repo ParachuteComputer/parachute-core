@@ -46,7 +46,7 @@ A second one found two faults with a shared `ASSETS_DIR`: a file that didn't fit
 next restore took it for a good one (also for one vault out of a snapshot, before this branch); and a restore started in
 a folder whose `.env` sets `ASSETS_DIR` wrote over files there. Files are now added whole or not at all.
 
-Left as it is: a restore that is killed leaves its hidden staging folder, and `vault new` doesn't take its name first, so
+Left as it is: a restore that is killed leaves its hidden staging folder (and may leave one partly copied `.restoring-…` file in a shared `ASSETS_DIR`), and `vault new` doesn't take its name first, so
 on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.

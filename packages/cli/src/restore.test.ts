@@ -875,6 +875,27 @@ describe("parachute restore", () => {
     expect(readFileSync(join(shared, "2026-12-01", "photo.png"), "utf8")).toBe("somebody else's bytes");
   }, 120_000);
 
+  test("a shared ASSETS_DIR takes a file with a long name, and one that holds every file already needs no writing", () => {
+    const h = makeHome();
+    const long = `2026-12-01/${"n".repeat(240)}.png`;
+    attach(h.home, "journal", "n1", long, "made-up long-named bytes");
+    const { folder } = exportJournal(h, OTHER_ID);
+    const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR: join(h.base, "shared") };
+    const snap = findSnapshot(h.home, env, runBackup(h.home, { env: {} }).snapshot!);
+    restorePortable(h.home, folder, "added", env);
+    expect(readFileSync(join(h.base, "shared", long), "utf8")).toBe("made-up long-named bytes");
+    const day = join(h.base, "shared", "2026-12-01");
+    const before = readdirSync(day).sort();
+    chmodSync(day, 0o500);
+    try {
+      restorePortable(h.home, folder, "again", env);
+      expect(restoreVault(h.home, snap, "journal", "copy", env).attachments).toEqual({ restored: 0, already: 2, kept_live: [] });
+    } finally {
+      chmodSync(day, 0o700);
+    }
+    expect(readdirSync(day).sort()).toEqual(before);
+  }, 120_000);
+
   // A real full disk: a small tmpfs, in a user namespace of the test's own. Not every machine allows one.
   const smallDisk = process.platform === "linux" && Bun.spawnSync(["unshare", "-rm", "true"]).exitCode === 0;
   test.skipIf(!smallDisk)("a file that doesn't fit in a shared ASSETS_DIR leaves nothing there, so the next restore can't take it for a good one", () => {

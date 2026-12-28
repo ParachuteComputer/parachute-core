@@ -243,7 +243,8 @@ no restore is running. If something takes the name `notes-2` meanwhile, the rest
 
 With a shared `ASSETS_DIR`, the attachment files go there once the import is done. A file already there is never
 overwritten: where one differs from the export's, the new vault shows the one that was there, and the restore says how
-many differ. A restore that stops after that point can leave files it added there.
+many differ. A restore that stops after that point can leave files it added there (and one that was killed, a
+partly copied `.restoring-…` file beside them).
 
 A Format 4 export carries its vault's id, and the new vault takes it back as a restore of that vault, so links a narrow
 key wrote stay held to that key's view. It doesn't when another vault on this home already has that id (as when you
