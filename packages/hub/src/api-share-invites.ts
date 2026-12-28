@@ -15,7 +15,12 @@ import { extractBearerToken } from "./admin-auth.ts";
 import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { channelGrantVia } from "./channel-reconciler.ts";
 import { listChannelVaults } from "./channel-vaults.ts";
-import { RESERVED_SHELL_CLIENT_IDS, getClient, parachuteAppHome } from "./clients.ts";
+import {
+  RESERVED_SHELL_CLIENT_IDS,
+  getClient,
+  parachuteAppHome,
+  redirectHome,
+} from "./clients.ts";
 import { verifyCsrfToken } from "./csrf.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import {
@@ -180,7 +185,7 @@ function mintedForAScript(db: Database, payload: Record<string, unknown>): strin
  * Why a sign-in for the vault is another app's and not the person's own Parachute; null when it is theirs. A vault
  * scope lets an app use the vault, never end the person's place in it, so only a client nobody else can be counts: this
  * hub's own pages (reserved ids), or one named Parachute that returns only to Parachute's own web addresses. Not one
- * that returns to this device, which any program here can register as (the app there signs with the person's key), nor
+ * that may return to this device, which any program here can register as (the app there signs with the person's key), nor
  * `same_hub`, which an owner's registration gives any app.
  */
 function anotherApp(
@@ -192,7 +197,9 @@ function anotherApp(
   if (RESERVED_SHELL_CLIENT_IDS.has(id)) return null;
   const client = getClient(db, id);
   const own =
-    client && parachuteAppHome(client.clientName, client.redirectUris, hubOrigins) === "elsewhere";
+    client &&
+    parachuteAppHome(client.clientName, client.redirectUris, hubOrigins) !== null &&
+    client.redirectUris.every((u) => redirectHome(u) !== "loopback");
   return own ? null : "this is another app's sign-in";
 }
 

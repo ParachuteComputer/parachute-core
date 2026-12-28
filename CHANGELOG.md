@@ -6,7 +6,7 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
-## Unreleased: leave a shared vault, invite at a role, and restores that keep a vault's id (no schema change)
+## Unreleased: leave a shared vault, invite at a role, and restores that keep a vault's id (no vault schema change)
 
 - **Someone you shared a vault with can leave it** (`DELETE /account/vaults/<name>/membership`), signed by their own
   key, in Parachute's web app or in their browser session on the hub. Another app or AI they signed in to can't do it
@@ -19,7 +19,7 @@ the wire-level detail.
   unused.
 - **Restoring a portable export into a new home keeps the vault's id**, so links a limited key wrote stay held to what
   that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
-  says so. One such restore runs at a time on a home. An id that isn't one Parachute makes is now ignored, by `import` too.
+  says so. One vault is restored at a time on a home. An id that isn't one Parachute makes is now ignored, by `import` too.
 - **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.
 
 ## Unreleased: hold a key or an app to some folders (no vault schema change)

@@ -1028,8 +1028,9 @@ describe("DELETE /account/vaults/<v>/membership", () => {
     expect((await leave(levelless)).status).toBe(403);
     // an app he signed in to by OAuth, whatever it was given and whatever it calls itself; an operator's own
     // registration of it changes nothing. A desktop app's return to this device is one any app here can claim.
-    const oauth = async (clientName: string, redirect: string, sameHub = false) => {
-      const { client } = registerClient(db, { redirectUris: [redirect], clientName, sameHub });
+    const oauth = async (clientName: string, redirect: string | string[], sameHub = false) => {
+      const redirectUris = [redirect].flat();
+      const { client } = registerClient(db, { redirectUris, clientName, sameHub });
       return (
         await signAccessToken(db, {
           sub: bo,
@@ -1046,6 +1047,7 @@ describe("DELETE /account/vaults/<v>/membership", () => {
       await oauth("Notes helper", "https://helper.example/cb", true),
       await oauth("Parachute", "https://helper.example/cb"),
       await oauth("Parachute", "http://localhost:4000/cb"),
+      await oauth("Parachute", ["https://app.parachute.computer/cb", "http://127.0.0.1:4000/cb"]),
     ]) {
       const byOther = await leave(token);
       expect(byOther.status).toBe(403);

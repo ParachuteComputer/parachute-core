@@ -8,7 +8,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ### Added (restoring an export that carries a vault id)
 - `vault import --blow-away --expect-vault-id <id>` (`ImportOptions.expectVaultId`): the import stops, with nothing
-  written, when the export's `vault_id` is another. `parachute restore` checks the id against the home's other vaults
+  written, when the export's `vault_id` is another, or missing. `parachute restore` checks the id against the home's other vaults
   first, and the export could change in between.
 - An export's `vault_id` that isn't one a vault makes (a UUID) reads as none.
 

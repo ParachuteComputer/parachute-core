@@ -1,7 +1,7 @@
 # T-1137 review: the 0.9.2 portability and sharing prototype
 
-Reviewed 2026-12-19 by a Claude worker that didn't write the prototype. Base `next` `45f11bf7`, prototype
-`mts/t-1137-9zoodp45` `20815df6` (17 files, fast-forward), fixes on top. Prepare-only: nothing pushed or published.
+Reviewed 2026-12-19 by a Claude worker that didn't write the prototype. Base `next` `45f11bf7`, a 17-file
+prototype, fixes on top.
 
 **Brought onto `next` on 2026-12-27** as one commit; the hashes and test counts below are from before that.
 `next` had meanwhile given the older `/api/invites` its `member` role (#332), so `api-invites.ts`, its tests and
@@ -15,9 +15,9 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
 **Two outside reviews on 2026-12-27** (Codex: fix; Gemini: ship) led to these changes, each with a test that failed first:
 - Another app or AI the person signed in to by OAuth can no longer make them leave, which was the limit named under 1
   and in Open. A person now leaves signed by their own key, in Parachute's web app, or in their browser session. An app
-  that returns to this device isn't taken as Parachute's own, because any program there can register that way.
+  that may return to this device, by any of its redirects, isn't taken as Parachute's own, because any program there can register that way.
 - A restore doesn't take the export's id when a folder of vaults can't be listed, names the id it checked to the import
-  (which stops if the export now says another), and runs one at a time on a home. It reads a busy vault in a scratch
+  (which stops if the export now says another, or none), and one vault is restored at a time on a home. It reads a busy vault in a scratch
   folder beside the home, as the other checks do.
 - The hub's call ending grants reaches a vault hidden from other machines (`publicExposure: "loopback"`).
 - An open invite to read only no longer makes the connect brief say others write there.
@@ -49,7 +49,7 @@ go red.
    the level requirement, fails "only the person's own sign-in leaves". **Limit, since closed (see the top):** an OAuth token looks the same
    whichever client asked for it (`created_via = oauth_refresh`). So an app or AI the person connected by OAuth, with
    any level on `<v>` or with `account:self:admin`, can still make them leave, as it can already say their words
-   (`/brief`) or erase the account. See Open.
+   (`/brief`) or erase the account.
 2. **The vault's maker could leave.** The prototype refused the recorded owner (`vault_owners`) only while no other
    `write` member existed. Once they left, that row named a non-member, and an erase of that person deletes vaults the
    row says they own. The maker is now always refused with 403 `owner_cannot_leave`, and so is the hub's owner. Red:
@@ -84,7 +84,7 @@ go red.
      on the vault writes that exact row. A `frozen` binding counts, because it files its roster again once set back
      to `sync`. A detached binding (`DELETE /api/channel-vaults`) doesn't, so nobody is stuck.
    - The hub's call ending a typed key's grant at the vault was minted as the person leaving: a 60-second admin
-     token for someone who no longer belongs. It now runs as the hub's owner. On a hub with no admin, the call is
+     token for someone who no longer belongs. It then ran as the hub's owner (since: `hub-internal`, see the top). On a hub with no admin, the call was
      skipped and logged; the token is already revoked at the hub.
    - A vault whose `vault.yaml` is present but whose `vault.db` is missing counted as "doesn't hold the id". It now
      counts as unreadable, like the other cases in 6. A folder with neither file isn't a vault (the vault's own
@@ -97,7 +97,7 @@ go red.
    - Red: the channel test fails with no refusal, with a refusal on any `channel:` row, and with a refusal for
      `sync` bindings only. The hub-owner assertion fails with the fix reverted. The restore test fails when a
      missing database is skipped, when a stray folder blocks, and when an unlistable folder is skipped.
-   - A fourth round, on the revoke-access change: it now asks the vault as the hub's owner too (one `hubOwnerId`),
+   - A fourth round, on the revoke-access change: it then asked the vault as the hub's owner too (since: `hub-internal`),
      because the caller may have just revoked themself. Red: acting as the caller (a co-admin) fails "revoke-access
      ends the same as leaving". The last review round, on that final change, found nothing.
 9. Lint: the prototype left biome errors (unsorted imports, formatting) in three files that were clean on `next`, and
@@ -149,7 +149,7 @@ go red.
 - **Rolling back after this ships.** An older hub ignores `share_invites.role`, so a `read` or `write` invite made on
   this code and accepted after a code-only rollback grants `member`. Take back open invites before rolling back.
   Owner: whoever releases 0.9.2.
-- **Contracts first isn't met.** Nothing in `contracts/` describes leaving or invite roles yet. The cross-door
+- **Contracts first wasn't met (since closed for a box, see the top).** Then, nothing in `contracts/` described leaving or invite roles. The cross-door
   contract would be a `door/sharing` case: leave works for a guest, the maker gets 403, and `look` returns `role`.
   Moving that from `v1` to `today` is its own pull request. Owner: Uni, with Aaron or Benjamin for what the contract
   means. By reading (not run): no existing contract asserts a shape this branch changes. `look` is checked with
@@ -157,7 +157,7 @@ go red.
   which didn't change. `deliberate.json` (sharing) still says "becoming a member"; that's true by default, but it
   doesn't mention roles.
 - **Cloud alignment, not verifiable here.**
-  - No Cloud checkout is on this machine. Whether Cloud's personal door serves `door: "personal"` in
+  - Not checked against Cloud's code. Whether Cloud's personal door serves `door: "personal"` in
     `/.well-known/parachute-account` is unconfirmed.
   - The brief's `"local"` kind doesn't exist: a box's descriptor says `"hub"`, and the contracts call it `"box"`.
   - Cloud's email invites use `can: "write" | "read"`, where `write` means read and write. Here `role: "write"`
@@ -193,7 +193,6 @@ go red.
     - a channel member whose binding is frozen: 409;
     - the guest: 200, then 401 because the token was revoked;
     - `revoke-access` over `/account/mcp` with the owner's account token: 200, logged `vault access revoked … via=mcp`.
-- `git merge-tree --write-tree HEAD mts/t-1117-64auy4t6` and `HEAD origin/next` both exit 0. `bun.lock` is unchanged.
 - Dependencies came from `bun install --frozen-lockfile`, which filled `node_modules` (gitignored) from bun's local
   cache in 3.5s. I didn't watch network traffic, so I can't say for certain it made no registry request.
 - The restore test's unlistable-folder case is skipped when run as root, which can list any folder.

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
-import { findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, untar, verifySnapshot } from "./restore.ts";
+import { findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, restoreVault, untar, verifySnapshot } from "./restore.ts";
 import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
@@ -631,6 +631,7 @@ describe("parachute restore", () => {
       db.close();
       return id;
     };
+    const snap = findSnapshot(h.home, env, runBackup(h.home, { env }).snapshot!);
     const tmp = process.env.TMPDIR;
     try {
       // the export's id changes to journal's once it has been checked: not taken, and no vault stays behind
@@ -639,7 +640,19 @@ describe("parachute restore", () => {
       };
       expect(() => restorePortable(h.home, folder, "swapped", env, swap)).toThrow("before it imported anything");
       expect(existsSync(join(h.home, "vault", "data", "swapped"))).toBe(false);
+      // nor when it goes away: the restore said the vault takes it back
+      const drop = (s: string) => {
+        if (s.startsWith("Created the vault")) writeFileSync(yamlPath, yaml.replace(`vault_id: ${checked}\n`, ""));
+      };
       writeFileSync(yamlPath, yaml);
+      expect(() => restorePortable(h.home, folder, "dropped", env, drop)).toThrow("before it imported anything");
+      writeFileSync(yamlPath, yaml);
+
+      // an export that isn't there, or isn't one, leaves nothing: not even a home
+      const none = join(h.base, "no-home");
+      mkdirSync(join(h.base, "not-an-export"));
+      for (const src of ["no-such-export", "not-an-export"]) expect(() => restorePortable(none, join(h.base, src), "x", env)).toThrow();
+      expect(existsSync(none)).toBe(false);
 
       // a second restore of the same export while the first is between its check and its import: refused, no vault made.
       // The system's temp folder is of no use here, so journal is read in a scratch folder beside the home.
@@ -652,6 +665,8 @@ describe("parachute restore", () => {
         } catch (e) {
           second = e;
         }
+        // one vault out of a snapshot brings its id along too, so it waits its turn as well
+        expect(() => restoreVault(h.home, snap, "journal", "third", env)).toThrow("another restore is running on this home");
       };
       restorePortable(h.home, folder, "first", env, both);
       expect(String(second)).toContain("another restore is running on this home");

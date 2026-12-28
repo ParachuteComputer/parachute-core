@@ -905,6 +905,20 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
   }
 }
 
+/** Bringing one vault back, one at a time per home (a portable export, or one out of a snapshot, which keeps its id):
+ *  what a portable restore checked of the other vaults' ids holds until its import is done. */
+const RESTORE_LOCK = join("run", "restore.lock");
+function takeRestoreLock(home: string): Database {
+  mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
+  try {
+    // its own lock, not the release lock: the vault commands a restore runs hold that one shared
+    return takeFileLock(join(home, RESTORE_LOCK), 0);
+  } catch (e) {
+    if (isLockBusy(e)) throw new RestoreError(EXIT.held, "another restore is running on this home; run this again when it has finished. Nothing was changed.");
+    throw e;
+  }
+}
+
 export function restoreVault(home: string, snap: Snapshot, vault: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): VaultRestored {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
@@ -918,10 +932,11 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   const data = join(home, "vault", "data");
   const final = join(data, name);
   const staged = join(data, `.restoring-${name}-${stamp()}`);
-  mkdir(data);
-  mkdirSync(staged, { mode: DIR_MODE });
+  const lock = takeRestoreLock(home);
   const got: FilesBack = { restored: 0, already: 0, kept_live: [] };
   try {
+    mkdir(data);
+    mkdirSync(staged, { mode: DIR_MODE });
     for (const [rel, hash] of Object.entries(snap.manifest.files)) {
       if (!rel.startsWith(prefix)) continue;
       const sub = rel.slice(prefix.length);
@@ -950,6 +965,8 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });
     throw err;
+  } finally {
+    lock.close();
   }
   // Registered as `vault create` registers a vault: its path in services.json, which the hub routes /vault/<name> by.
   const registered = register(home);
@@ -1178,29 +1195,7 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
   return unread === null ? null : { unread };
 }
 
-/** One portable restore at a time per home: what it checks of the other vaults (their ids) holds until its import is done. */
-const RESTORE_LOCK = join("run", "restore.lock");
-
-export function restorePortable(...args: Parameters<typeof restorePortableLocked>): ReturnType<typeof restorePortableLocked> {
-  const home = real(resolve(args[0]));
-  newVaultName(home, args[2]); // a name it can't use leaves nothing behind, not even the lock's folder
-  mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
-  let lock: Database;
-  try {
-    // its own lock, not the release lock: the vault commands this runs hold that one shared
-    lock = takeFileLock(join(home, RESTORE_LOCK), 0);
-  } catch (e) {
-    if (isLockBusy(e)) throw new RestoreError(EXIT.held, "another restore is running on this home; run this again when it has finished. Nothing was changed.");
-    throw e;
-  }
-  try {
-    return restorePortableLocked(...args);
-  } finally {
-    lock.close();
-  }
-}
-
-function restorePortableLocked(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
+export function restorePortable(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
   // The import needs the new vault to itself (the vault's import refuses beside a running server, after the create).
@@ -1208,6 +1203,7 @@ function restorePortableLocked(home: string, src: string, asName: string | undef
   if (served.length) throw new RestoreError(EXIT.held, `a Parachute server is running on this home (pid ${served.map((h) => h.pid).join(", ")}); an import needs the new vault to itself. Stop it (parachute stop, or its unit), then run this again. Nothing was changed.`);
   const from = resolve(src);
   let scratch: string | undefined;
+  let lock: Database | undefined;
   try {
     let dir: string | null;
     if (statSync(from).isDirectory()) dir = exportRoot(from);
@@ -1221,6 +1217,7 @@ function restorePortableLocked(home: string, src: string, asName: string | undef
     const vaultYaml = readFileSync(join(dir, ".parachute", "vault.yaml"), "utf8");
     const fmt = readExportFormat(vaultYaml);
     if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
+    lock = takeRestoreLock(home);
     // Format 4 carries vault_id so scoped link views (`link.scope` / `link_scopes`) survive a restore into a fresh
     // vault (`importPortableVault` adopts vault_id only with `--blow-away`). Skip adoption if another vault on this
     // home already holds that id so two sibling vaults never share identity or key-scoped views.
@@ -1261,6 +1258,7 @@ function restorePortableLocked(home: string, src: string, asName: string | undef
     say(`Restored ${from} as the vault ${name}.`);
     return { restored: true, from, as: name, import_exit: code };
   } finally {
+    lock?.close();
     if (scratch) rmSync(scratch, { recursive: true, force: true });
   }
 }

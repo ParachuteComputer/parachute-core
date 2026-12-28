@@ -2696,7 +2696,7 @@ export interface ImportOptions {
   includeShell?: boolean;
   /**
    * With `blowAway`: the only vault id this import may take back from the export. A caller that has checked the id
-   * against other vaults (`parachute restore`) names it, and an export that now says another stops the import, with
+   * against other vaults (`parachute restore`) names it, and an export that says another, or none, stops the import with
    * nothing written, rather than give two vaults one id.
    */
   expectVaultId?: string;
@@ -3071,6 +3071,11 @@ async function importVaultReplay(
   // T-700 F5: a merge into a vault that has records keeps the vault's own shell records (settings and the like) where
   // the import carries one too; into a vault with none, nothing clashes and every one is imported.
   const keepOwnShell = !opts.blowAway && !opts.includeShell && store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() != null;
+  // Read once, before anything is written: what is checked here is what step 4b takes back.
+  const exportedVaultId = exportVaultIdOf(source);
+  if (opts.blowAway && opts.expectVaultId !== undefined && exportedVaultId !== opts.expectVaultId) {
+    throw new Error("the export's vault id isn't the one expected (it may have changed while it was being read); run this again once nothing is writing the export");
+  }
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
@@ -3794,13 +3799,9 @@ async function importVaultReplay(
   // 4b. Format 4 (T-655 D10): a record's own links, by their words — a record's path resolves to it, a waiting link
   // waits again — so none is skipped. Its `scope` (the narrow view it was written in) is kept only on an import into
   // the vault the export came from (D3): another vault's keys aren't this one's.
-  const exportedVaultId = exportVaultIdOf(source);
   // A blow-away import into a fresh vault is a restore: the vault takes back the id it was exported with, so its links
   // keep their scope and a re-export reads the same.
   const adopt = !!(opts.blowAway && exportedVaultId && freshVault);
-  if (adopt && opts.expectVaultId !== undefined && exportedVaultId !== opts.expectVaultId) {
-    throw new Error("the export's vault id changed while it was being read; run this again once nothing is writing the export");
-  }
   if (adopt && !opts.dryRun) {
     vaultId(store.db);
     store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);

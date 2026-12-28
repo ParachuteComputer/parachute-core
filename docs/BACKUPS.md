@@ -239,7 +239,7 @@ and runs the vault's import into it, printing its report: what it created, and e
 why. Stop Parachute first; the import needs the new vault to itself. A Format 4 export carries its vault's id, and
 the new vault takes it back as a restore of that vault, so links a narrow key wrote stay held to that key's view.
 It doesn't when another vault on this home already has that id (or can't be read to tell), or when the id isn't one
-Parachute makes; the restore still runs, and says so. One such restore runs at a time on a home; and if the export's
+Parachute makes; the restore still runs, and says so. One vault is restored at a time on a home; and if the export's
 id changes between the check and the import, the restore stops and leaves no vault behind.
 
 ## Settings
