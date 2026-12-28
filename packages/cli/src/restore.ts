@@ -62,6 +62,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
+import { asText, commandName, shellWord } from "@openparachute/hub/src/shell-word.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat, readExportManifest, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
@@ -225,7 +226,7 @@ export function findSnapshot(home: string, env: NodeJS.ProcessEnv, arg?: string)
 
 /** A restore reads a plain snapshot; an encrypted one is opened first, where its key is. */
 function mustBeOpen(snap: Snapshot): void {
-  if (snap.sealed) throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} is encrypted. Where its private key is, run \`parachute backup decrypt ${snap.path} --identity <key file> --to <new folder>\`, then restore <new folder>/snapshots/${snap.name}. Nothing was changed.`);
+  if (snap.sealed) throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} is encrypted. Where its private key is, run \`parachute backup decrypt ${shellWord(snap.path)} --identity <key file> --to <new folder>\`, then restore <new folder>/snapshots/${shellWord(snap.name)}. Nothing was changed.`);
 }
 
 // ── backup verify ────────────────────────────────────────────────────────────────────────────────────────────
@@ -473,7 +474,7 @@ export function decryptCommand(args: string[], home: string, env: NodeJS.Process
   try {
     const { path, checked } = decryptSnapshot(findSnapshot(home, env, rest[0]), resolve(identity.value), resolve(to.value), env);
     out(`Decrypted ${rest[0]}: ${checked.files} files (${checked.databases} databases) and ${checked.attachments} attachment files, all as backed up.`);
-    out(`Restore it with \`parachute restore ${path}\`. ${resolve(to.value)} is not encrypted: delete it when you are done.`);
+    out(`Restore it with \`parachute restore ${shellWord(path)}\`. ${resolve(to.value)} is not encrypted: delete it when you are done.`);
     return EXIT.ok;
   } catch (e) {
     err(`parachute backup decrypt: ${e instanceof Error ? e.message : String(e)}`);
@@ -876,7 +877,7 @@ export function restoreHome(home: string, snap: Snapshot, opts: { env: NodeJS.Pr
     if (held.length) throw new RestoreError(EXIT.held, `something holds this home's data: ${held.map((h) => `pid ${h.pid} (${h.cmd.slice(0, 80)})`).join(", ")}. Nothing was changed. Stop Parachute (parachute stop, or its unit), then run this again.`);
   }
   const v = verifySnapshot(snap);
-  if (!v.ok) throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} doesn't check out (${v.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}${v.problems.length > 3 ? `; and ${v.problems.length - 3} more` : ""}); nothing was changed. \`parachute backup verify ${snap.name}\` says all; restore another snapshot`);
+  if (!v.ok) throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} doesn't check out (${v.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}${v.problems.length > 3 ? `; and ${v.problems.length - 3} more` : ""}); nothing was changed. \`parachute backup verify ${shellWord(snap.name)}\` says all; restore another snapshot`);
   const run = () => restoreHomeLocked(home, snap, live, env, !!opts.forget, say);
   // Under the release lock: serve and every command on the home hold it shared, so this can't run beside one.
   return live ? withReleaseLock(home, run, 3_000, "a parachute command is running on this home (serve, or another); stop it (parachute stop, or its unit), then run this again") : run();
@@ -1079,7 +1080,7 @@ export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: 
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
   for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
-  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(home, l.vault, env, undefined, "an earlier copy")}.`);
+  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${asText(l.vault)} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(home, l.vault, env, undefined, "an earlier copy")}.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.revocations_kept !== null) {
@@ -1334,14 +1335,16 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
-  say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
+  if (!reclaim.length) say(`  Its old name, ${asText(vault)}, isn't one a vault can have, so it keeps the name ${name}.`);
+  else say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
   if (live && reclaim[0] === "parachute backup now") say(`  If the backup exits 1 saying ${vault}'s vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: join(home, "vault", "data", name), attachments_backed_up: snap.v2, attachments: { restored: got.restored }, reclaim };
 }
 
-/** The commands that give the restored copy `name` the vault's own name, replacing the vault (R4-P2-01). */
+/** The commands that give the restored copy `name` the vault's own name, replacing the vault (R4-P2-01); none for a name no command takes. */
 function reclaimSteps(home: string, vault: string, name: string): string[] {
+  if (!commandName(vault)) return [];
   const rename = `parachute vault rename ${name} ${vault} --yes`;
   const dir = join(home, "vault", "data", vault);
   if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
@@ -1383,8 +1386,6 @@ function listedInServices(home: string, vault: string): boolean {
     return false;
   }
 }
-
-export const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
 
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not.
  *  `made` becomes the default vault when the home has none, as a vault made by `vault create` does. */

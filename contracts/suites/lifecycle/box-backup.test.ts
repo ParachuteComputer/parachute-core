@@ -19,7 +19,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cli, freePort, newHome, until } from "../candidate-lib.ts";
 import { serveInNs } from "./_ns-serve.ts";
@@ -428,6 +428,47 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
     const back = await cli(h, ["restore", snap, "--yes"], { env: { ASSETS_DIR: shared } });
     expect(back.code, tail(back.stderr)).toBe(0);
     expect(existsSync(join(h, "vault", "data", name, "vault.db"))).toBe(true);
+  }, 240_000);
+
+  test("the 503 suggests only a restore this home takes: a free name, the whole home where another vault's files lead into it, no odd name in a command", async () => {
+    const { h, name } = await home("data-missing-hints");
+    const other = `${name}-recovered`; // the first name a restored copy would take
+    const linked = `${name}-linked`;
+    for (const v of [other, linked]) expect((await cli(h, ["create", v, "--no-mirror", "--json"], { vault: true })).code).toBe(0);
+    const odd = "lost;$(id)";
+    mkdirSync(join(h, "vault", "data", odd));
+    writeFileSync(join(h, "vault", "data", odd, "vault.yaml"), "name: made-up\n");
+    const snap = JSON.parse((await cli(h, ["backup", "now", "--json"])).stdout).snapshot as string;
+    for (const f of ["vault.db", "vault.db-wal", "vault.db-shm"]) rmSync(join(h, "vault", "data", name, f), { force: true });
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
+      const said = async (v: string) => {
+        const r = await s.ask(`${origin}/vault/${v}/api/notes`, operator);
+        expect(r.status, JSON.stringify(r.body)).toBe(503);
+        expect(JSON.stringify(r.body)).not.toContain(h);
+        return r.body.message as string;
+      };
+      expect(await said(name)).toContain(`parachute restore <snapshot> --vault ${name} --as ${name}-recovered-2`);
+      // The hub routes no such name; the server says it at its start.
+      const about = s.log().split("\n").find((l) => l.includes(`"${odd}" is registered`)) ?? "";
+      expect(about).toContain("`parachute restore <snapshot>`");
+      for (const [, cmd] of about.matchAll(/`([^`]*)`/g)) expect(cmd).not.toContain("$(id)");
+      // Another vault's assets lead where the restored one's would be: `restore --vault` refuses, so it isn't suggested.
+      const assets = join(h, "vault", "data", linked, "assets");
+      rmSync(assets, { recursive: true, force: true });
+      symlinkSync(join(h, "vault", "data", `${name}-recovered-2`, "assets"), assets);
+      expect((await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered-2`])).code).toBe(1);
+      const whole = await said(name);
+      expect(whole).toContain("`parachute restore <snapshot>`");
+      expect(whole).not.toContain("--vault");
+    } finally {
+      await s.stop();
+    }
   }, 240_000);
 });
 

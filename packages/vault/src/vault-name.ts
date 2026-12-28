@@ -199,3 +199,9 @@ export function resolveFirstBootVaultName(
     reason: v.error,
   };
 }
+
+/**
+ * Whether a vault's name can be given in a command a message suggests: not one with other characters (a folder made by
+ * hand), nor one that starts like an option. Same rule as the hub's `src/shell-word.ts`.
+ */
+export const commandName = (name: string): boolean => /^[a-z0-9_][a-z0-9_-]{1,31}$/.test(name);

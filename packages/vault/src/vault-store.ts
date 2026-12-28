@@ -6,8 +6,10 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  * implementation to avoid duplicating wikilink hooks and other behavior.
  */
 
-import { assetsDir, loadEnvFile, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
+import { assetsDir, readEnvFile, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
 import { listAssetFiles, releaseAssetIfUnheld } from "./asset-paths.ts";
+import { restoreWays } from "./backup-health.ts";
+import { commandName } from "./vault-name.ts";
 import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -158,21 +160,36 @@ export class VaultBeingMadeError extends Error {
   }
 }
 
-/**
- * Whether `parachute restore <snapshot> --vault` is refused on this home: ASSETS_DIR (the environment, or vault/.env) has
- * every vault keep its attachments in one folder, where a restored vault would share the others' files.
- */
-function oneVaultRefused(): boolean {
-  const env = { ...process.env };
-  loadEnvFile(env);
-  return env.ASSETS_DIR !== undefined;
-}
+/** Text in quotes, on one line, and with no backtick, which a message puts round commands. */
+const quoted = (s: string) => JSON.stringify(s).replaceAll("`", "\\u0060");
+/** A path that holds the vault's name, as text: quoted unless the name is a plain one. */
+const named = (vault: string, path: string) => (commandName(vault) ? path : quoted(path));
 
-/** The whole-home restore there. The folder is left to fill in: a 503 goes to callers not yet known, so it names no path. */
-const WHOLE_HOME_COMMAND = "ASSETS_DIR=<its full path> parachute restore <snapshot>";
-const wholeHome = (vault: string) =>
-  `stop Parachute and restore the whole home: \`${WHOLE_HOME_COMMAND}\`, with a snapshot that holds ${vault} (every other vault goes back to that snapshot too). ` +
-  `Vaults here share one folder of attachments (ASSETS_DIR), so one can't be restored beside the others; docs/BACKUPS.md says how to restore just this one into a home of its own.`;
+/**
+ * How a lost vault comes back: `command`, and `how` in words (a phrase that ends its sentence). Beside the others only
+ * when core says `restore` takes that; both ways, and why, when there is no core to ask. The folder of a shared
+ * ASSETS_DIR is left to fill in: a 503 goes to callers not yet known, so it names no path.
+ */
+function wayBack(vault: string, damaged: boolean): { command: string; how: string } {
+  const named = commandName(vault);
+  const ways = restoreWays(vault);
+  if (named && ways?.as) {
+    const command = `parachute restore <snapshot> --vault ${vault} --as ${ways.as}`;
+    return { command, how: `restore it beside the others while Parachute runs: \`${command}\`. ${reclaimHint(vault, ways.as, damaged)}` };
+  }
+  // An ASSETS_DIR in vault/.env has to be said to the restore; one in the environment is the server's, maybe not the shell's.
+  const sayDir = readEnvFile().ASSETS_DIR !== undefined || !!process.env.ASSETS_DIR;
+  const whole = `${sayDir ? "ASSETS_DIR=<its full path> " : ""}parachute restore <snapshot>`;
+  const why = !named
+    ? "Its name isn't one a command can take, so it can't be restored by itself."
+    : ways
+      ? "A vault restored beside the others here wouldn't keep its attachments to itself (ASSETS_DIR, or a link, leads elsewhere), so that is refused; docs/BACKUPS.md says how to restore just this one into a home of its own."
+      : `Or, unless the vaults here share one folder of attachments (ASSETS_DIR), which refuses it, restore just this one beside the others: \`parachute restore <snapshot> --vault ${vault} --as <new-name>\`.`;
+  return {
+    command: `parachute stop && ${whole}`,
+    how: `stop Parachute and restore the whole home: \`${whole}\`, with a snapshot that holds this vault (every other vault goes back to that snapshot too). ${why}`,
+  };
+}
 
 /**
  * A registered vault (its vault.yaml is there) whose vault.db is not on disk (T-700 P0-1). Opening it would make an
@@ -189,11 +206,9 @@ export class VaultDataMissingError extends Error {
   constructor(readonly vault: string) {
     const missing = `vault/data/${vault}/vault.db`;
     super(
-      `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
+      `vault ${quoted(vault)} is registered but its database (${named(vault, missing)} in the Parachute home) is missing; nothing was created in its place. ` +
         `Check the backups (\`parachute backup verify\`; \`parachute restore\` lists the snapshots), then ` +
-        (oneVaultRefused()
-          ? `put vault.db back and restart Parachute, or ${wholeHome(vault)}`
-          : `restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\`, or put vault.db back and restart Parachute. ${reclaimHint(vault)}`),
+        `put vault.db back and restart Parachute, or ${wayBack(vault, false).how}`,
     );
     this.name = "VaultDataMissingError";
     this.path = vaultDbPath(vault);
@@ -202,18 +217,18 @@ export class VaultDataMissingError extends Error {
 }
 
 /**
- * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
+ * R4-P2-01: after `restore --vault <v> --as <as>`, how the copy takes back the vault's own name, and that keys
  * made for the old vault don't carry over (`vault rm` revokes them; a restored copy holds none). The backup first, so
  * removing the old folder loses nothing it still holds (files added since the snapshot, its settings); a damaged
  * vault.db can't be backed up (the backup leaves it out), so then the folder is copied aside instead.
  */
-export function reclaimHint(vault: string, damaged = false): string {
+function reclaimHint(vault: string, as: string, damaged: boolean): string {
   // A backup leaves a damaged vault.db out (it can't be read), so then its folder is copied aside by hand.
   const keep = damaged
     ? `copy its folder (vault/data/${vault} in the Parachute home) somewhere safe`
     : `\`parachute backup now\` (it keeps what ${vault}'s folder still holds)`;
   return `To give the restored copy back the name ${vault}: ${keep}, ` +
-    `\`parachute vault rm ${vault} --yes\`, then \`parachute vault rename ${vault}-recovered ${vault} --yes\`; ` +
+    `\`parachute vault rm ${vault} --yes\`, then \`parachute vault rename ${as} ${vault} --yes\`; ` +
     `keys and app connections made for ${vault} must then be issued again.`;
 }
 
@@ -230,13 +245,9 @@ export class VaultDataUnreadableError extends Error {
   constructor(readonly vault: string, readonly reason: string) {
     const file = `vault/data/${vault}/vault.db`;
     super(
-      `vault "${vault}" can't be read: its database (${file} in the Parachute home) is damaged (${reason}). ` +
+      `vault ${quoted(vault)} can't be read: its database (${named(vault, file)} in the Parachute home) is damaged (${reason}). ` +
         `The other vaults are unaffected. \`parachute doctor\` checks every vault. ` +
-        (oneVaultRefused()
-          ? `To bring it back from a snapshot (\`parachute restore\` lists them), ${wholeHome(vault)}`
-          : `Restore it from a snapshot (\`parachute restore\` lists them): ` +
-            `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
-            `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. ${reclaimHint(vault, true)}`),
+        `To bring it back from a snapshot (\`parachute restore\` lists them), ${wayBack(vault, true).how}`,
     );
     this.name = "VaultDataUnreadableError";
     this.file = file;
@@ -307,7 +318,7 @@ export function vaultUnavailableResponse(err: unknown, headers: Record<string, s
   }
   if (err instanceof VaultDataUnreadableError) {
     return Response.json(
-      { error_type: err.error_type, message: err.message, vault: err.vault, file: err.file, hint: oneVaultRefused() ? `parachute stop && ${WHOLE_HOME_COMMAND}` : `parachute restore <snapshot> --vault ${err.vault} --as ${err.vault}-recovered` },
+      { error_type: err.error_type, message: err.message, vault: err.vault, file: err.file, hint: wayBack(err.vault, true).command },
       { status: err.status, headers },
     );
   }

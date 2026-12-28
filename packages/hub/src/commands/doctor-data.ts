@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { restoreWays } from "../backup-health.ts";
 import { type ReapableClient, findReapableClients, reapClient } from "../clients.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { asText, commandName, shellWord } from "../shell-word.ts";
 import { vaultsMissingData } from "../vault-data-missing.ts";
 
 export interface DataDeps {
@@ -154,22 +155,22 @@ export function dataChecks(f: DataFindings): DataCheck[] {
     h.drifted === null
       ? {
           name: `history-state:${h.vault}`,
-          title: `History hints of vault "${h.vault}" match its history`,
+          title: `History hints of vault ${commandName(h.vault) ? `"${h.vault}"` : asText(h.vault)} match its history`,
           status: "warn" as const,
           detail: `could not check: this install's parachute-vault did not answer \`history rebuild-state --check\` (missing, older, timed out or refused the home)`,
-          fix: `parachute-vault history rebuild-state --vault ${h.vault} --check`,
+          fix: `parachute-vault history rebuild-state --vault ${shellWord(h.vault)} --check`,
         }
       : h.drifted > 0
       ? {
           name: `history-state:${h.vault}`,
-          title: `History hints of vault "${h.vault}" match its history`,
+          title: `History hints of vault ${commandName(h.vault) ? `"${h.vault}"` : asText(h.vault)} match its history`,
           status: "warn" as const,
           detail: `${plural(h.drifted, "note's", "notes'")} compaction hints differ from history (history itself is fine; the hints only schedule compaction).`,
           fix: "parachute doctor --fix",
         }
       : {
           name: `history-state:${h.vault}`,
-          title: `History hints of vault "${h.vault}" match its history`,
+          title: `History hints of vault ${commandName(h.vault) ? `"${h.vault}"` : asText(h.vault)} match its history`,
           status: "pass" as const,
           detail: `${plural(h.checked, "note", "notes")} with history, hints match`,
         },
@@ -223,7 +224,7 @@ export function applyDataFixes(configDir: string, f: DataFindings, d: DataDeps |
     if ((d?.rebuildHistory ?? defaultRebuildHistory)(configDir, h.vault)) print(`Rebuilt the compaction hints of vault "${h.vault}".`);
     else {
       failed++;
-      print(`Could not rebuild the compaction hints of vault "${h.vault}": run \`parachute-vault history rebuild-state --vault ${h.vault}\` to see why.`);
+      print(`Could not rebuild the compaction hints of vault "${h.vault}": run \`parachute-vault history rebuild-state --vault ${shellWord(h.vault)}\` to see why.`);
     }
   }
   if (f.reapable && f.reapable.length > 0) {
@@ -285,27 +286,28 @@ function registeredVaults(configDir: string): string[] {
 export const RESTORE_HINT = "`parachute backup verify` checks the newest snapshot; `parachute restore` lists them all";
 
 /** The whole-home restore, to run. With no core to ask, the plain one: `restore` itself says if ASSETS_DIR must be set. */
-const wholeHomeFix = () => `parachute stop && ${restoreWays()?.wholeHome ?? "parachute restore <snapshot>"} --yes`;
+const wholeHomeFix = () => `parachute stop && ${restoreWays()?.wholeHome ?? "parachute restore <snapshot>"}`;
 
 /**
  * How a lost vault comes back: `fix`, the command, and `how`, in words. Beside the others, or by the whole home where
- * core refuses that (vaults sharing one folder of attachments, ASSETS_DIR); both, and why, when there is no core to ask.
+ * core says `restore` refuses that; both, and why, when there is no core to ask.
  */
 export function vaultWayBack(configDir: string, v: string, damaged = false): { fix: string; how: string } {
   const ways = restoreWays(v);
-  // No --yes for the whole home here: the other vaults may be fine, and go back to the snapshot too, so it asks.
-  if (ways?.instead) {
-    const back = `Restoring the whole home puts every other vault back to that snapshot too, so use one that holds ${v} (\`parachute restore\` lists the vaults in each)`;
-    return { fix: `parachute stop && ${ways.wholeHome}`, how: `${ways.instead[0]!.toUpperCase()}${ways.instead.slice(1)}. ${back}` };
+  if (ways?.as) {
+    const one = `parachute restore <snapshot> --vault ${v} --as ${ways.as}`;
+    // R4-P2-01: how the restored copy takes back the vault's name, and that its keys must be issued again.
+    // A backup leaves a damaged vault.db out (it can't be read), so then the folder is copied aside by hand.
+    const keep = damaged ? `copy ${join(configDir, "vault", "data", v)} somewhere safe` : "`parachute backup now` (it keeps what the old folder still holds)";
+    return { fix: one, how: `After \`${one}\`: ${keep}, \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${ways.as} ${v} --yes\`; keys and app connections made for ${v} must then be issued again` };
   }
-  const one = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
-  // R4-P2-01: how the restored copy takes back the vault's name, and that its keys must be issued again.
-  // A backup leaves a damaged vault.db out (it can't be read), so then the folder is copied aside by hand.
-  const keep = damaged ? `copy ${join(configDir, "vault", "data", v)} somewhere safe` : "`parachute backup now` (it keeps what the old folder still holds)";
-  const how = `After \`${one}\`: ${keep}, \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
-  if (ways) return { fix: one, how };
-  const orWhole = `where vaults share one folder of attachments (ASSETS_DIR), that is refused, so instead: parachute stop && ASSETS_DIR=<its full path> parachute restore <snapshot> (every vault goes back to it)`;
-  return { fix: `${one}; ${orWhole}`, how: `${how}. W${orWhole.slice(1)}` };
+  const why = ways?.instead ??
+    (commandName(v)
+      ? `\`parachute restore <snapshot> --vault ${v} --as <new-name>\` brings it back beside the others, except where they share one folder of attachments (ASSETS_DIR): that is refused, so there restore the whole home (\`ASSETS_DIR=<its full path> parachute restore <snapshot>\`, with Parachute stopped)`
+      : `${asText(v)} isn't a name a command can take, so restore the whole home`);
+  // No --yes for the whole home here: the other vaults may be fine, and go back to the snapshot too, so it asks.
+  const back = `Restoring the whole home puts every other vault back to that snapshot too, so use one that holds ${asText(v)} (\`parachute restore\` lists the vaults in each)`;
+  return { fix: wholeHomeFix(), how: `${why.replace(/^[a-z]/, (c) => c.toUpperCase())}. ${back}` };
 }
 
 /**
@@ -319,30 +321,31 @@ export function checkDatabases(configDir: string, everBackedUp: boolean): DbChec
   if (!existsSync(hub)) {
     out.push(
       everBackedUp
-        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is missing (a backup of this home holds one). ${RESTORE_HINT}.`, fix: wholeHomeFix() }
+        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is missing (a backup of this home holds one). ${RESTORE_HINT}.`, fix: `${wholeHomeFix()} --yes` }
         : { name: "database:hub", title: "hub.db is there and whole", status: "pass", detail: `no hub.db yet (${hub}): nothing set up, and no backup holds one` },
     );
   } else {
     const bad = quickCheck(hub);
     out.push(
       bad
-        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is damaged (${bad}). ${RESTORE_HINT}.`, fix: wholeHomeFix() }
+        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is damaged (${bad}). ${RESTORE_HINT}.`, fix: `${wholeHomeFix()} --yes` }
         : { name: "database:hub", title: "hub.db is there and whole", status: "pass", detail: `${hub} passes PRAGMA quick_check` },
     );
   }
   const missing = vaultsMissingData(configDir);
   for (const v of registeredVaults(configDir)) {
     const path = join(configDir, "vault", "data", v, "vault.db");
-    const title = `vault "${v}": vault.db is there and whole`;
+    const shown = asText(v, path);
+    const title = `vault ${commandName(v) ? `"${v}"` : asText(v)}: vault.db is there and whole`;
     if (missing.includes(v)) {
       const { fix, how } = vaultWayBack(configDir, v);
-      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${path} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}. ${how}.`, fix });
+      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${shown} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}. ${how}.`, fix });
       continue;
     }
     const bad = quickCheck(path);
     if (bad) {
       const { fix, how } = vaultWayBack(configDir, v, true);
-      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${path} is damaged (${bad}). ${RESTORE_HINT}. ${how}.`, fix });
+      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${shown} is damaged (${bad}). ${RESTORE_HINT}. ${how}.`, fix });
       continue;
     }
     out.push({ name: `database:vault:${v}`, title, status: "pass", detail: `${path} passes PRAGMA quick_check` });

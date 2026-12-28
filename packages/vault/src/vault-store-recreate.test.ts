@@ -11,6 +11,7 @@ import { copyFileSync, readFileSync, writeFileSync } from "fs";
 import { existsSync } from "fs";
 import { writeVaultConfig } from "./config.ts";
 import { vaultDir, vaultDbPath } from "./config.ts";
+import { setRestoreWaysProbe } from "./backup-health.ts";
 import { openVaultDb } from "./db.ts";
 
 let home: string;
@@ -24,10 +25,12 @@ beforeEach(() => {
   process.env.PARACHUTE_HOME = home;
   prevAssets = process.env.ASSETS_DIR;
   delete process.env.ASSETS_DIR;
+  setRestoreWaysProbe((v) => ({ as: `${v}-recovered` })); // core, on a home where restore takes that name
   clearVaultStoreCache();
 });
 
 afterEach(() => {
+  setRestoreWaysProbe(null);
   if (prev === undefined) delete process.env.PARACHUTE_HOME;
   else process.env.PARACHUTE_HOME = prev;
   if (prevAssets === undefined) delete process.env.ASSETS_DIR;
@@ -151,33 +154,50 @@ describe("a registered vault whose vault.db is damaged (R3-P1-15)", () => {
   });
 });
 
-describe("the way back, where vaults share one folder of attachments (ASSETS_DIR)", () => {
-  // `parachute restore <snapshot> --vault` is refused there: the 503 names the whole home's restore instead.
-  test("a missing and a damaged vault's 503 suggest the whole home, never the one vault, and don't name the folder", async () => {
+describe("the way back core says is refused, or can't be asked about", () => {
+  const said = async (err: Error) => (await vaultUnavailableResponse(err)!.json()) as { message: string; hint?: string };
+  const both = async (lost = "lost", hurt = "hurt") => [await said(new VaultDataMissingError(lost)), await said(new VaultDataUnreadableError(hurt, "made-up reason"))];
+
+  test("refused: the 503s suggest the whole home, never the one vault, and don't name the folder of a shared ASSETS_DIR", async () => {
+    setRestoreWaysProbe(() => ({}));
     const shared = join(home, "made-up-shared");
-    const wholeHome = "`ASSETS_DIR=<its full path> parachute restore <snapshot>`";
-    const said = async (err: Error) => (await vaultUnavailableResponse(err)!.json()) as { message: string; hint?: string };
-    const both = async () => [await said(new VaultDataMissingError("lost")), await said(new VaultDataUnreadableError("hurt", "made-up reason"))];
-    const setIn = {
-      "the server's environment": () => { process.env.ASSETS_DIR = shared; },
-      "vault/.env": () => writeFileSync(join(home, "vault", ".env"), `ASSETS_DIR=${shared}\n`),
-      "the environment, to nothing": () => { process.env.ASSETS_DIR = ""; }, // refused too: no full path
-    };
-    for (const [where, set] of Object.entries(setIn)) {
+    const plain = "parachute restore <snapshot>";
+    const cases: [string, () => void, string][] = [
+      ["ASSETS_DIR in the environment", () => { process.env.ASSETS_DIR = shared; }, `ASSETS_DIR=<its full path> ${plain}`],
+      ["ASSETS_DIR in vault/.env", () => writeFileSync(join(home, "vault", ".env"), `ASSETS_DIR=${shared}\n`), `ASSETS_DIR=<its full path> ${plain}`],
+      ["no ASSETS_DIR: another vault's assets link here", () => {}, plain],
+    ];
+    for (const [where, set, whole] of cases) {
       set();
-      for (const body of await both()) {
+      const bodies = await both();
+      for (const body of bodies) {
         const text = JSON.stringify(body);
-        expect(body.message, where).toContain(wholeHome);
-        expect(body.message, where).toContain("share one folder of attachments");
+        expect(body.message, where).toContain(`\`${whole}\``);
         expect(body.message, where).toContain("every other vault goes back to that snapshot too");
         expect(text, where).not.toContain("--vault");
         expect(text, where).not.toContain("-recovered");
         expect(text, where).not.toContain(home); // answered before a caller is known: never a path of the box
       }
-      expect((await both())[1]!.hint, where).toBe("parachute stop && ASSETS_DIR=<its full path> parachute restore <snapshot>");
+      expect(bodies[1]!.hint, where).toBe(`parachute stop && ${whole}`);
       delete process.env.ASSETS_DIR;
       rmSync(join(home, "vault", ".env"), { force: true });
     }
-    for (const body of await both()) expect(body.message).toContain("--vault");
+  });
+
+  test("with no core to ask: both ways, and why", async () => {
+    setRestoreWaysProbe(null);
+    for (const body of await both()) {
+      expect(body.message).toContain("restore the whole home: `parachute restore <snapshot>`");
+      expect(body.message).toMatch(/share one folder of attachments \(ASSETS_DIR\), which refuses it.*`parachute restore <snapshot> --vault (lost|hurt) --as <new-name>`/);
+    }
+  });
+
+  test("a name no command can take is text only, even if core names a copy", async () => {
+    const odd = "lost;`id`;$(id)";
+    for (const body of await both(odd, odd)) {
+      for (const [, cmd] of body.message.matchAll(/`([^`]*)`/g)) expect(cmd).not.toContain("id");
+      expect(body.hint ?? "").not.toContain("id");
+      expect(body.message).toContain("$(id)");
+    }
   });
 });

@@ -39,7 +39,9 @@ export function backupHealth(): BackupHealth | null {
 export interface RestoreWays {
   /** The command that restores the whole home, `<snapshot>` left to fill in. */
   wholeHome: string;
-  /** Set when one vault can't be restored beside the others: why, and what to do instead. */
+  /** The name `restore <snapshot> --vault <v> --as` takes; unset when it would refuse. */
+  as?: string;
+  /** Without `as`: why, and what works instead. */
   instead?: string;
 }
 

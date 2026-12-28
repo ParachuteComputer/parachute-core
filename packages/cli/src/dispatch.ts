@@ -469,6 +469,12 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if (role === "core" && r.cli === "hub" && (argv.length === 0 || ["help", "--help", "-h"].includes(argv[0]!))) {
     console.log(coreHelp());
   }
+  // A vault served here says in its 503s how a lost database comes back: only a restore this home takes (backup.ts).
+  if (serving) {
+    const { setRestoreWaysProbe } = await import("@openparachute/vault/src/backup-health.ts");
+    const { restoreWays } = await import("./backup.ts");
+    setRestoreWaysProbe((vault) => restoreWays(home, vault));
+  }
   if (r.cli === "hub" && r.argv[0] === "serve") {
     const { processModel, serveInProcess } = await import("./serve.ts");
     if (processModel() === "in-process") await serveInProcess(r.argv.slice(1));

@@ -1442,7 +1442,7 @@ describe("doctor --fix — data housekeeping gate (stale history hints, unused O
 
 describe("doctor — each database checked by itself (T-700 P1-4)", () => {
   // What core tells the hub of a home whose vaults keep their own attachments.
-  beforeEach(() => setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>" })));
+  beforeEach(() => setRestoreWaysProbe((v) => ({ wholeHome: "parachute restore <snapshot>", as: `${v}-recovered` })));
   afterEach(() => {
     setRestoreWaysProbe(null);
     setBackupHealthProbe(null);
@@ -1534,13 +1534,11 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
   test("with no core to ask, a lost vault's fix says both ways, and why", async () => {
     setRestoreWaysProbe(null);
     const checks = await lostTwo();
-    for (const name of ["database:vault:lost", "backup"]) {
-      const fix = byName(checks, name)?.fix;
-      expect(fix, name).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
-      expect(fix, name).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot>");
-      expect(fix, name).toContain("share one folder of attachments");
-    }
-    // `parachute status` prints only the detail's words: both ways there too.
-    expect(byName(checks, "database:vault:lost")?.detail).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot>");
+    // The command is the one never refused; the words give both ways, and why, with no name made up for the copy.
+    for (const name of ["database:vault:lost", "backup"]) expect(byName(checks, name)?.fix, name).toBe("parachute stop && parachute restore <snapshot>");
+    const said = byName(checks, "database:vault:lost")?.detail;
+    expect(said).toContain("`parachute restore <snapshot> --vault lost --as <new-name>`");
+    expect(said).toContain("share one folder of attachments (ASSETS_DIR): that is refused");
+    expect(said).toContain("`ASSETS_DIR=<its full path> parachute restore <snapshot>`");
   });
 });

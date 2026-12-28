@@ -770,7 +770,7 @@ describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
     ["each with its own attachments", undefined],
     ["sharing one folder of them", "vaults here share one folder"],
   ])("one DATA MISSING line with the file and a restore that isn't refused, vaults %s; exit 1 though the hub is up", async (_, instead) => {
-    setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>", ...(instead ? { instead } : {}) }));
+    setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>", ...(instead ? { instead } : { as: "lost-recovered" }) }));
     const { path, configDir, cleanup } = makeTempPath();
     try {
       mkdirSync(join(configDir, "vault", "data", "lost"), { recursive: true });

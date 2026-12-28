@@ -2,6 +2,7 @@
  * The vault's side of the home's backup (T-700 F6). The backup is core's (packages/cli/src/backup.ts); this is
  * what the vault needs of it:
  *
+ *   - which restore a 503 for a lost database may suggest (`restoreWays`): core runs the restore's own check;
  *   - the backup's health for an authenticated `/health` (status and time only, never a path). `parachute serve`
  *     sets the probe; a vault on its own has none and says nothing about backups;
  *   - the clean-up of the macOS launchd agent the vault's old `backup --schedule` installed (retired with
@@ -24,6 +25,22 @@ export function backupHealthForHttp(): { status: BackupStatus; last_at: string |
   try {
     const h = probe?.();
     return h ? { status: h.status, last_at: h.last_at ?? null } : null;
+  } catch {
+    return null;
+  }
+}
+
+let ways: ((vault: string) => { as?: string }) | null = null;
+
+/** Core's answer to "would `parachute restore <snapshot> --vault` take this vault back here?" (packages/cli/src/backup.ts). */
+export function setRestoreWaysProbe(p: ((vault: string) => { as?: string }) | null): void {
+  ways = p;
+}
+
+/** `{ as }`, the name that restore takes; `{}` when it refuses; null when nothing can tell (a vault without core). */
+export function restoreWays(vault: string): { as?: string } | null {
+  try {
+    return ways?.(vault) ?? null;
   } catch {
     return null;
   }

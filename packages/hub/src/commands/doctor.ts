@@ -95,6 +95,7 @@ import {
 } from "../services-manifest.ts";
 import { migrateNotice } from "./migrate.ts";
 import { listKeys } from "../keys.ts";
+import { shellWord } from "../shell-word.ts";
 import { scopedAdminProblem } from "../permissions-claim.ts";
 import {
   type DataDeps,
@@ -1622,7 +1623,7 @@ export function checkScopedAdminKeys(configDir: string): CheckResult {
       ...base,
       status: "warn",
       detail: `${names.length} live key${names.length === 1 ? " holds" : "s hold"} vault admin with a tag limit: ${names.join(", ")}. Admin acts on the whole vault, so the limit can't hold; since 0.9.1 such a key can't be minted.`,
-      fix: names.map((n) => `parachute keys revoke ${n}`).join(" && ") + "  (then mint a read or write key with the tags)",
+      fix: names.map((n) => `parachute keys revoke ${shellWord(n)}`).join(" && ") + "  (then mint a read or write key with the tags)",
     };
   } catch {
     return { ...base, status: "pass", detail: "keys could not be read (hub.db can't be read as this hub reads it); nothing to check" };
