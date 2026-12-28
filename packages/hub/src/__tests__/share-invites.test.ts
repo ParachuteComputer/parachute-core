@@ -16,7 +16,9 @@ import { registerClient } from "../clients.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
 import { ensureSharing, hubDbPath, openHubDb } from "../hub-db.ts";
 import { hubFetch } from "../hub-server.ts";
+import { setHubOrigin } from "../hub-settings.ts";
 import { listInvites } from "../invites.ts";
+import { setEmbeddedVaultPort } from "../services-manifest.ts";
 import { recordTokenMint, signAccessToken } from "../jwt-sign.ts";
 import { NOSTR_AUTH_KIND, type NostrEvent, nostrEventId } from "../nostr-event.ts";
 import { bindPubkeyFromHttpAuth } from "../pubkey-links.ts";
@@ -1072,6 +1074,35 @@ describe("DELETE /account/vaults/<v>/membership", () => {
       }),
     );
     expect(byHost.status).toBe(403);
+    // an embedded hub goes by the address serve gave it, whatever an older setting says: its own web app there is him
+    setHubOrigin(db, "https://old.example");
+    const embedded = hubFetch(dir, {
+      getDb: () => db,
+      manifestPath: join(dir, "services.json"),
+      issuer: "https://hub.example",
+      embedded: { vaultPort: 4101, acceptedIssuers: [], vaultAnswers: () => true, ready: () => true } as never,
+    });
+    upsertUserVault(db, bo, "recipes", "read");
+    const onHub = await signAccessToken(db, {
+      sub: bo,
+      scopes: ["vault:recipes:read"],
+      audience: "vault.recipes",
+      clientId: registerClient(db, {
+        redirectUris: ["https://hub.example/oauth/callback"],
+        clientName: "Parachute",
+      }).client.clientId,
+      issuer: "https://hub.example",
+      ttlSeconds: 600,
+    });
+    const there = await embedded(
+      new Request("https://hub.example/account/vaults/recipes/membership", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${onHub.token}` },
+      }),
+    );
+    expect(there?.status, await there?.clone().text()).toBe(200);
+    setHubOrigin(db, null);
+    setEmbeddedVaultPort(undefined); // process-wide: the other tests aren't embedded
     // Parachute's own web app, whose sign-in only Parachute can receive, is him
     const own = await oauth("Parachute", "https://app.parachute.computer/oauth/callback");
     // nothing of that ended his membership; his own sign-in does

@@ -4853,7 +4853,8 @@ export function hubFetch(
           db: getDb(),
           issuer: oauthDeps(req).issuer,
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
-          setOrigins: setOrigins(req),
+          // embedded: the origins serve gave, exactly; none of them comes from the request
+          setOrigins: embedded && configuredIssuer ? oauthDeps(req).hubBoundOrigins() : setOrigins(req),
           manifestPath,
           // the vault's own grants for their typed keys end too, through the key door (as the statements route)
           forward: endsGrants,

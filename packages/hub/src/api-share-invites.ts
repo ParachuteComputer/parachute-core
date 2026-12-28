@@ -289,7 +289,7 @@ export async function handleVaultLeave(
       return refuse(
         403,
         "insufficient_scope",
-        `${notYours}: leaving a vault is done by you, with your own key or in Parachute.`,
+        `${notYours}: leaving a vault is done by you, signed with your key or in your browser on the hub.`,
       );
     userId = sub;
   } else {
