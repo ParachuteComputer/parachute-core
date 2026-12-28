@@ -674,23 +674,6 @@ describe("parachute-account descriptor (C4)", () => {
     expect(issues[0]?.detail).toContain("account_endpoint");
   });
 
-  test("accepts door: personal when expected matches, and rejects mismatch", () => {
-    const personalExpected = {
-      issuer: "https://personal.example",
-      door: "personal" as const,
-    };
-    const personalDescriptor = {
-      ...CONFORMANT_DESCRIPTOR,
-      issuer: "https://personal.example",
-      door: "personal",
-      account_endpoint: "https://personal.example/account",
-    };
-    expect(checkAccountDescriptor(personalDescriptor, personalExpected)).toEqual([]);
-    expect(
-      checkAccountDescriptor({ ...personalDescriptor, door: "hub" }, personalExpected).length,
-    ).toBe(1);
-  });
-
   test("issuer / door / signup_path / app_client_id / capabilities / plans are all pinned", () => {
     expect(
       checkAccountDescriptor({ ...CONFORMANT_DESCRIPTOR, issuer: "https://evil.example" }, expected)

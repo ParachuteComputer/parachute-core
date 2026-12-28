@@ -82,7 +82,6 @@ export {
   type AccountRoute,
   ACCOUNT_ROUTES,
   type AccountAuthDescriptor,
-  type DoorKind,
   type ParachuteAccountDescriptor,
   type AccountPlanSummary,
   type AccountCapabilities,

@@ -123,9 +123,6 @@ export interface AccountAuthDescriptor {
   signin_path: string;
 }
 
-/** Which door answered: a self-host box (`"hub"`), hosted cloud (`"cloud"`), or a personal door (`"personal"`). */
-export type DoorKind = "hub" | "cloud" | "personal";
-
 /**
  * The public descriptor served at `GET /.well-known/parachute-account` — the
  * door's self-description a client fetches to learn where to sign up, where the
@@ -138,7 +135,7 @@ export interface ParachuteAccountDescriptor {
   /** The account door's issuer origin (no trailing slash). */
   issuer: string;
   /** Which door this is. */
-  door: DoorKind;
+  door: "hub" | "cloud";
   /** The `/account/*` API base — always `${issuer}/account`. */
   account_endpoint: string;
   /**
@@ -209,7 +206,7 @@ export interface MintVaultTokenRequest {
 export interface AccountBootstrap {
   id: string;
   email?: string;
-  door: DoorKind;
+  door: "hub" | "cloud";
 }
 
 /**

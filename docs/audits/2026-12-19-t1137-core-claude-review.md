@@ -9,7 +9,8 @@ Reviewed 2026-12-19 by a Claude worker that didn't write the prototype. Base `ne
 refuses them like any narrowed credential. A fresh review of the result changed three things below: a token minted for
 a script (`cli_mint`) can no longer leave (1); the hub's calls ending typed keys' grants are made as `hub-internal`, at
 once and with a 15-second wait, as #346 does, so `hubOwnerId` is gone (8); and `contracts/suites/door/sharing.test.ts`
-now covers leaving and invite roles on a box (Open, "Contracts first").
+now covers leaving and invite roles on a box (Open, "Contracts first"). The `"personal"` door kind is left out: the hub
+takes `door-contract` from npm, and CI holds the source to the published 0.7.0, so it needs a published version first.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
 

@@ -18,7 +18,6 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   carry `role`. `share_invites` gains a `role` column at open (hub.db's schema version doesn't move); 0.9.1 ignores it
   and accepts every invite as `member`.
 - `revoke-access` also ends the grants the vault keeps for the person's typed keys, as the statements route does.
-- door-contract: `DoorKind` gains `"personal"` (types only).
 
 ### Added (folders on keys and consent)
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside
