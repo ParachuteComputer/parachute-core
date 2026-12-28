@@ -295,7 +295,7 @@ export function vaultWayBack(configDir: string, v: string, damaged = false): { f
   const ways = restoreWays(v);
   // No --yes for the whole home here: the other vaults may be fine, and go back to the snapshot too, so it asks.
   if (ways?.instead) {
-    const back = `Restoring the whole home puts every other vault back to that snapshot too, so use one that holds ${v} (\`parachute restore\` says which lack it)`;
+    const back = `Restoring the whole home puts every other vault back to that snapshot too, so use one that holds ${v} (\`parachute restore\` lists the vaults in each)`;
     return { fix: `parachute stop && ${ways.wholeHome}`, how: `${ways.instead[0]!.toUpperCase()}${ways.instead.slice(1)}. ${back}` };
   }
   const one = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
