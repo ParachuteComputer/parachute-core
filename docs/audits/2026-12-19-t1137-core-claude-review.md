@@ -42,6 +42,9 @@ stops deletes only its staging home. Also fixed, each with a test that failed fi
 A fresh review of that change found that it hid the vaults of a home that keeps them in an older folder (`vaults/`,
 `vault/vaults/`): they are now moved to `vault/data/` first, as `vault new` does, for one vault out of a snapshot too.
 A backup leaves staging folders out.
+A second one found two faults with a shared `ASSETS_DIR`: a file that didn't fit on the disk stayed there broken, and the
+next restore took it for a good one (also for one vault out of a snapshot, before this branch); and a restore started in
+a folder whose `.env` sets `ASSETS_DIR` wrote over files there. Files are now added whole or not at all.
 
 Left as it is: a restore that is killed leaves its hidden staging folder, and `vault new` doesn't take its name first, so
 on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.

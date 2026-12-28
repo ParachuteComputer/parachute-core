@@ -828,6 +828,10 @@ describe("parachute restore", () => {
       expect(listed(), older).toContain("journal");
       writeFileSync(yamlPath, yaml);
       back();
+      for (const restore of [() => restorePortable(h.home, folder, "journal", env), () => restoreVault(h.home, snap, "journal", "journal", env)]) {
+        expect(restore, older).toThrow("a vault named journal already exists");
+      }
+      expect(existsSync(join(h.home, "vault", "data")), older).toBe(false); // refused before anything was moved
       restorePortable(h.home, folder, "fresh", env);
       expect(listed(), older).toContain("journal");
       expect(listed(), older).toContain("fresh");
@@ -860,6 +864,33 @@ describe("parachute restore", () => {
     expect(readFileSync(join(shared, "2026-12-01", "photo.png"), "utf8")).toBe("somebody else's bytes");
     expect(said.join("\n")).toContain("the live one was kept: shared/2026-12-01/photo.png");
     expect(existsSync(join(h.home, "vault", "data", "shared", "assets"))).toBe(false);
+
+    // set in vault/.env, and the restore run from that folder, whose .env Bun loads into every program started there
+    rmSync(join(shared, "2026-12-01", "other.png"));
+    writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
+    const { ASSETS_DIR: _set, ...bare } = env;
+    const there = Bun.spawnSync([process.execPath, CORE, "restore", folder, "--as", "from-there"], { cwd: join(h.home, "vault"), env: { ...bare, PARACHUTE_HOME: h.home }, stdout: "pipe", stderr: "pipe" });
+    expect(there.exitCode, there.stderr.toString()).toBe(0);
+    expect(files()).toEqual(["other.png", "photo.png"]);
+    expect(readFileSync(join(shared, "2026-12-01", "photo.png"), "utf8")).toBe("somebody else's bytes");
+  }, 120_000);
+
+  // A real full disk: a small tmpfs, in a user namespace of the test's own. Not every machine allows one.
+  const smallDisk = process.platform === "linux" && Bun.spawnSync(["unshare", "-rm", "true"]).exitCode === 0;
+  test.skipIf(!smallDisk)("a file that doesn't fit in a shared ASSETS_DIR leaves nothing there, so the next restore can't take it for a good one", () => {
+    const h = makeHome();
+    attach(h.home, "journal", "n1", "2026-12-01/big.bin", "x".repeat(8 << 20));
+    const { folder } = exportJournal(h, OTHER_ID);
+    const b = runBackup(h.home, { env: {} });
+    const shared = join(h.base, "small");
+    mkdirSync(shared);
+    const one = (...args: string[]) => `${[process.execPath, CORE, "restore", ...args].map((a) => `'${a}'`).join(" ")}; echo "exit $?"; find '${shared}' -name '*big*'`;
+    const script = [`mount -t tmpfs -o size=2m none '${shared}'`, one(folder, "--as", "full"), one(folder, "--as", "full"), one(b.snapshot!, "--vault", "journal", "--as", "full"), one(b.snapshot!, "--vault", "journal", "--as", "full")].join("\n");
+    const r = Bun.spawnSync(["unshare", "-rm", "bash", "-c", script], { env: { ...process.env, PARACHUTE_HOME: h.home, HOME: join(h.base, "user"), ASSETS_DIR: shared }, stdout: "pipe", stderr: "pipe" });
+    const said = r.stdout.toString().split("\n").filter((l) => l.startsWith("exit ") || l.startsWith(shared));
+    expect(said, r.stderr.toString()).toEqual(["exit 1", "exit 1", "exit 1", "exit 1"]);
+    expect(r.stderr.toString()).toContain("couldn't be added to the shared assets folder");
+    expect(existsSync(join(h.home, "vault", "data", "full"))).toBe(false);
   }, 120_000);
 
   test("one vault out of a snapshot is staged in a folder of its own: one already at a likely name is left alone", () => {

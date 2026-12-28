@@ -38,6 +38,7 @@ import {
   constants as fsc,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -531,13 +532,43 @@ function putFilesBack(snap: Snapshot, vault: string, liveRoot: string, stageFrom
     const src = confineAssetPath(join(snap.dir, "files"), a.file);
     const dest = confineAssetPath(root, path);
     if (!src || !dest) throw new RestoreError(EXIT.failed, `the attachment ${vault}/${path} would leave its folder; nothing was changed`);
-    if (!staged && existsSync(dest)) {
-      if (sha256File(dest) === a.sha256) got.already++;
-      else got.kept_live.push(`${vault}/${path}`);
+    if (!staged) {
+      addShared(src, dest, a.sha256, `files/${a.file}`, `${vault}/${path}`, got);
       continue;
     }
     copyChecked(src, dest, a.sha256, `files/${a.file}`);
     got.restored++;
+  }
+}
+
+/**
+ * Add one file to a shared assets folder, whole or not at all, never over one there: copied under a name of its own and
+ * checked, then given its name by a hard link, which fails when the name is taken.
+ */
+function addShared(src: string, dest: string, sha256: string, shown: string, as: string, got: FilesBack): void {
+  const part = `${dest}.restoring-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    if (!there(dest)) {
+      copyChecked(src, part, sha256, shown);
+      let added = true;
+      try {
+        linkSync(part, dest);
+      } catch (e) {
+        if (there(dest)) added = false; // it came meanwhile
+        else renameSync(part, dest); // a disk without hard links
+      }
+      if (added) {
+        got.restored++;
+        return;
+      }
+    }
+    if (existsSync(dest) && sha256File(dest) === sha256) got.already++;
+    else got.kept_live.push(as);
+  } catch (e) {
+    if (e instanceof RestoreError) throw e;
+    throw new RestoreError(EXIT.failed, `the attachment ${as} couldn't be added to the shared assets folder (${e instanceof Error ? e.message : String(e)}).${got.restored ? ` ${got.restored} added before it stayed there; nothing else was changed.` : " Nothing was changed."}`);
+  } finally {
+    rmSync(part, { force: true });
   }
 }
 
@@ -814,7 +845,9 @@ function newVaultName(home: string, as: string | undefined): string {
   if (!as) throw new RestoreError(EXIT.usage, "--as <new-name> is required: the restored vault goes beside the live ones under a name of its own");
   const v = validateVaultName(as);
   if (!v.ok) throw new RestoreError(EXIT.usage, v.error);
-  if (existsSync(join(home, "vault", "data", v.name))) throw new RestoreError(EXIT.failed, `a vault named ${v.name} already exists; choose another name for --as. Nothing was changed.`);
+  // in the older folders too, while they are the home's (stagingFolder)
+  const parents = existsSync(join(home, "vault", "data")) ? ["vault/data"] : VAULT_PARENTS;
+  if (parents.some((p) => there(join(home, p, v.name)))) throw new RestoreError(EXIT.failed, `a vault named ${v.name} already exists; choose another name for --as. Nothing was changed.`);
   return v.name;
 }
 
@@ -1302,15 +1335,7 @@ function shareFiles(from: string, root: string, own: string, name: string): File
     if (!lstatSync(src).isFile()) continue;
     const dest = confineAssetPath(root, rel);
     if (!dest) throw new RestoreError(EXIT.failed, `the attachment ${name}/${rel} would leave its folder. Nothing was changed.`);
-    mkdir(dirname(dest));
-    try {
-      copyFileSync(src, dest, fsc.COPYFILE_EXCL);
-      got.restored++;
-    } catch (e) {
-      if ((e as { code?: unknown }).code !== "EEXIST") throw e;
-      if (sha256File(dest) === sha256File(src)) got.already++;
-      else got.kept_live.push(`${name}/${rel}`);
-    }
+    addShared(src, dest, sha256File(src), rel, `${name}/${rel}`, got);
   }
   rmSync(from, { recursive: true, force: true });
   return got;
@@ -1367,7 +1392,9 @@ export function restorePortable(home: string, src: string, asName: string | unde
     // this one. So nothing else can write to it before it is whole, and one that fails is deleted with its staging home.
     stage = stagingFolder(home, name);
     writeStagingHome(home, stage);
-    const { ASSETS_DIR: _shared, ...stageEnv } = env; // its files too: into the staged vault, not a folder others read
+    // Its files too: into the staged vault, not a folder others read. Said, not left out: a program Bun starts in a folder
+    // with a .env takes from it what its environment doesn't say.
+    const stageEnv = { ...env, ASSETS_DIR: join(stage, "vault", "data", name, "assets") };
     const stopped = (what: string, r: { code: number; stderr: string }) =>
       new RestoreError(EXIT.failed, `${what} stopped (exit ${r.code})${r.stderr.trim() ? `: ${r.stderr.trim().slice(-500)}` : ""}. Nothing was changed.`);
     const made = vaultCommand(stage, ["create", name, "--json"], stageEnv);
