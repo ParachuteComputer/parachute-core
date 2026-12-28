@@ -717,7 +717,18 @@ describe("parachute restore", () => {
       // the same export, whole: published, registered, with nothing of its staging left in it or beside it
       writeFileSync(yamlPath, yaml);
       const name = id ? "with-id" : "without-id";
-      restorePortable(h.home, folder, name, env);
+      let done: string[] = [];
+      let copied: string[] = [];
+      // the import's report comes when the whole vault is in its staging folder, before it is moved into place
+      restorePortable(h.home, folder, name, env, (s) => {
+        if (!s.trim().startsWith("created ")) return;
+        done = dataOf(h.home);
+        copied = Object.keys(findSnapshot(h.home, env, runBackup(h.home, { env }).snapshot!).manifest.files);
+      });
+      expect(done.filter((n) => !n.startsWith("."))).toEqual(before);
+      expect(done.filter((n) => n.startsWith(`.restoring-${name}-`)).length).toBe(1);
+      expect(copied).toContain("vault/data/journal/vault.db");
+      expect(copied.filter((rel) => rel.includes(".restoring-"))).toEqual([]); // no backup takes a restore's staging
       before.push(name);
       before.sort();
       expect(dataOf(h.home)).toEqual(before);
@@ -800,6 +811,32 @@ describe("parachute restore", () => {
     expect(() => restorePortable(h.home, folder, "newer", env)).toThrow("written by a newer Parachute");
     expect(dataOf(h.home)).toEqual(before);
   }, 120_000);
+
+  test("on a home that keeps its vaults in an older folder, a restored vault joins them: none is hidden, whether it works or fails", () => {
+    for (const older of ["vaults", "vault/vaults"]) {
+      const h = makeHome();
+      const env = { ...process.env, HOME: join(h.base, "user") };
+      const { folder, yamlPath, yaml } = exportJournal(h);
+      const snap = findSnapshot(h.home, env, h.snapshot);
+      const listed = () => core(h.home, ["vault", "list"]).stdout;
+      const back = () => renameSync(join(h.home, "vault", "data"), join(h.home, older));
+      back();
+      const stop = (s: string) => {
+        if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+      };
+      expect(() => restorePortable(h.home, folder, "fresh", env, stop), older).toThrow("Nothing was changed");
+      expect(listed(), older).toContain("journal");
+      writeFileSync(yamlPath, yaml);
+      back();
+      restorePortable(h.home, folder, "fresh", env);
+      expect(listed(), older).toContain("journal");
+      expect(listed(), older).toContain("fresh");
+      expect(readFileSync(join(h.home, "vault", "config.yaml"), "utf8"), older).toContain("default_vault: journal");
+      back();
+      restoreVault(h.home, snap, "journal", "copy", env);
+      for (const v of ["journal", "fresh", "copy"]) expect(listed(), older).toContain(v);
+    }
+  }, 240_000);
 
   test("an export's files go into a shared ASSETS_DIR only once it is imported, never over a file there", () => {
     const h = makeHome();

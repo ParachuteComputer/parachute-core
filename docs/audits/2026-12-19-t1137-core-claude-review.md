@@ -26,7 +26,7 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
 - A folder of vaults (`vaults`, `vault/vaults`) that is itself a link to a disk not mounted read as no vaults. It now
   counts as vaults that can't be read, so the restore goes on without the export's id.
 - A record, type or tag that something else wrote into the new vault before the import was wiped. The import now
-  checks, in the transaction that would wipe, that the vault is new and empty; if not, the restore stops and keeps it.
+  checks, in the transaction that would wipe, that the vault is new and empty. (Since the third round nothing else can write there.)
 - The restore, and `vault import`, read the export's `.parachute/vault.yaml` through a link out of the export, and hung
   on a pipe. Both now read it with the importer's own check: only a regular file inside the export.
 
@@ -38,6 +38,10 @@ stops deletes only its staging home. Also fixed, each with a test that failed fi
   deleted.
 - A vault whose `vault.db` is a link to a database elsewhere is read with that database's WAL. Its id could be missed, and
   given to a second vault.
+
+A fresh review of that change found that it hid the vaults of a home that keeps them in an older folder (`vaults/`,
+`vault/vaults/`): they are now moved to `vault/data/` first, as `vault new` does, for one vault out of a snapshot too.
+A backup leaves staging folders out.
 
 Left as it is: a restore that is killed leaves its hidden staging folder, and `vault new` doesn't take its name first, so
 on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.
@@ -140,9 +144,8 @@ go red.
   - A sibling with the same id gets no adoption and no scopes, and the restore says so.
   - A malformed scope string is taken back as written without failing the restore. The view it names doesn't exist,
     so it matches nothing.
-  - Adoption runs the import's `--blow-away` into the vault made a moment ago, which wipes nothing. From reading the
-    code (not run): that path is one transaction, so a failed import leaves the new vault empty, and restore then
-    removes it.
+  - Adoption runs the import's `--blow-away` into a new vault in the restore's staging home, which wipes nothing. If it
+    fails, that staging home is deleted; the home never had the vault.
   - Formats 1–4 still import: 245 vault portable and import tests pass, including old exports.
 - **Brief edge cases, by reading:**
   - Case-insensitive homes: vault names are lowercase only (`validateVaultName`), so two valid names can't collide
@@ -183,14 +186,16 @@ go red.
   - Cloud's email invites use `can: "write" | "read"`, where `write` means read and write. Here `role: "write"`
     means admin. The app must not map one onto the other.
   - Owner: Cloud and app, before the app offers a role picker.
-- **`vault create` is deprecated.** A restore still makes its vault with `vault create`, which prints "is now
-  'vault new' (gone in 1.0)". That was already on `next`. Owner: core, before 1.0.
+- **`vault create` is deprecated.** A restore still makes its vault with `vault create`, which is now
+  `vault new` (gone in 1.0). That was already on `next`. Owner: core, before 1.0.
 - **Admin page wording.** The hub's admin invites page labels a shared `write` invite "read & write (shared)", but
   `write` is admin. That label was already on `next`; this branch doesn't touch the page. Owner: hub UI.
 - **No cross-door route yet.** `DELETE /account/vaults/<v>/membership` isn't in `ACCOUNT_ROUTES`, which lists the
   routes every door serves; neither are the brief or statements routes. Add it when Cloud serves it too.
 
-## Checks on the final code
+## Checks on the prototype, before it came onto `next`
+
+The checks since are in the pull request (#362).
 
 - `bun test packages/cli/src/restore.test.ts packages/vault/core/src/portable-md-v4.test.ts`: 38 pass, 0 fail.
 - In `packages/hub`, `bun test src/__tests__/api-invites.test.ts src/__tests__/share-invites.test.ts

@@ -237,10 +237,13 @@ where everything is.
 **A portable export.** `parachute restore notes.tar --as notes-2` (or an export folder) imports it as the new vault
 `notes-2`, printing the import's report: what it created, and each record it held or skipped, and why. Stop Parachute
 first. The import runs in a hidden staging folder (`vault/data/.restoring-…`), and the vault appears only once it is
-whole. A restore that stops leaves no vault and changes nothing else; one that was killed can leave that hidden folder,
-which you may delete. If something takes the name `notes-2` meanwhile, the restore stops and leaves it alone. With a
-shared `ASSETS_DIR`, the attachment files go there once the import is done; a file already there is never overwritten, and
-the restore names each one that differs.
+whole. A restore that stops leaves no vault; one that was killed can leave that hidden folder, which you may delete when
+no restore is running. If something takes the name `notes-2` meanwhile, the restore stops and leaves it alone. If another
+`parachute` command is still running on the home when the import is done, it stops too (exit 7); run it again.
+
+With a shared `ASSETS_DIR`, the attachment files go there once the import is done. A file already there is never
+overwritten: where one differs from the export's, the new vault shows the one that was there, and the restore says how
+many differ. A restore that stops after that point can leave files it added there.
 
 A Format 4 export carries its vault's id, and the new vault takes it back as a restore of that vault, so links a narrow
 key wrote stay held to that key's view. It doesn't when another vault on this home already has that id (as when you

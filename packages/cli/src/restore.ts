@@ -924,7 +924,7 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
 }
 
 /** Bringing one vault back, one at a time per home (a portable export, or one out of a snapshot, which keeps its id):
- *  what a portable restore checked of the other vaults' ids holds until its import is done. */
+ *  no other restore can bring in the id a portable restore has just looked for. */
 const RESTORE_LOCK = join("run", "restore.lock");
 function takeRestoreLock(home: string): Database {
   mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
@@ -943,6 +943,9 @@ function takeRestoreLock(home: string): Database {
  */
 function stagingFolder(home: string, name: string): string {
   const data = join(home, "vault", "data");
+  // A home that still keeps its vaults in an older folder has them moved to vault/data first, as `vault create` does:
+  // the vault does that only while there is no vault/data, so making it here would hide them.
+  withHome(home, () => (require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts")).ensureConfigDirSync());
   mkdir(data);
   return mkdtempSync(join(data, `.restoring-${name}-`));
 }
@@ -1088,20 +1091,29 @@ const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not.
  *  `made` becomes the default vault when the home has none, as a vault made by `vault create` does. */
 function register(home: string, made?: string): string | null {
-  const was = process.env.PARACHUTE_HOME;
-  process.env.PARACHUTE_HOME = home; // the vault's config reads its home from here, per call
-  try {
-    // Loaded here, not at the top: the vault's config refuses to load in a test run with no PARACHUTE_HOME set.
-    const { selfRegister } = require("@openparachute/vault/src/self-register.ts") as typeof import("@openparachute/vault/src/self-register.ts");
-    if (made) {
-      const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
-      const config = vc.readGlobalConfig();
-      if (!config.default_vault || !vc.listVaults().includes(config.default_vault)) vc.writeGlobalConfig({ ...config, default_vault: made });
+  return withHome(home, () => {
+    try {
+      // Loaded here, not at the top: the vault's config refuses to load in a test run with no PARACHUTE_HOME set.
+      const { selfRegister } = require("@openparachute/vault/src/self-register.ts") as typeof import("@openparachute/vault/src/self-register.ts");
+      if (made) {
+        const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
+        const config = vc.readGlobalConfig();
+        if (!config.default_vault || !vc.listVaults().includes(config.default_vault)) vc.writeGlobalConfig({ ...config, default_vault: made });
+      }
+      const r = selfRegister({ version: vaultPkg.version, log: () => {}, warn: () => {} });
+      return r.status === "registered" ? null : r.reason;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
     }
-    const r = selfRegister({ version: vaultPkg.version, log: () => {}, warn: () => {} });
-    return r.status === "registered" ? null : r.reason;
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
+  });
+}
+
+/** Run `fn` with the vault's config reading `home`: it takes its home from PARACHUTE_HOME, per call. */
+function withHome<T>(home: string, fn: () => T): T {
+  const was = process.env.PARACHUTE_HOME;
+  process.env.PARACHUTE_HOME = home;
+  try {
+    return fn();
   } finally {
     if (was === undefined) delete process.env.PARACHUTE_HOME;
     else process.env.PARACHUTE_HOME = was;
@@ -1378,14 +1390,14 @@ export function restorePortable(home: string, src: string, asName: string | unde
       db.close();
     }
     checkDatabases(staged, ["vault.db"]);
-    // Under the release lock, which every command on the home holds: none is making, renaming or removing a vault.
+    // Under the release lock, which every command on the home holds (but on a host-managed home): none is making, renaming or removing a vault.
     withReleaseLock(home, () => {
       const got = shareFiles(join(staged, "assets"), assetsRoot(home, name, env), join(home, "vault", "data", name), name);
       publishVault(staged, home, name, got.restored);
       if (got.kept_live.length) say(`  ${keptLive(got)}`);
       const problem = register(home, name);
       if (problem) say(`  It isn't in services.json yet (${problem}); the next start of Parachute registers it.`);
-    }, 10_000, "another parachute command is running on this home; run this again when it has finished. Nothing was changed.");
+    }, 10_000, "another parachute command is running on this home (serve, or another); stop it or let it finish, then run this again. Nothing was changed.");
     say(`Restored ${from} as the vault ${name}.`);
     return { restored: true, from, as: name, import_exit: 0 };
   } finally {

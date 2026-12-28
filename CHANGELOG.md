@@ -23,7 +23,7 @@ the wire-level detail.
   that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
   says so; those links are then no longer held to that. A second restore of one vault is refused while one runs. An id that isn't one Parachute makes is now ignored, by `import` too.
 - **A portable export is imported out of sight, and its vault appears only once it is whole.** A restore that stops
-  leaves no vault and changes nothing else; before, a half-imported vault could stay. With a shared `ASSETS_DIR` (also one set in
+  leaves no vault; before, a half-imported one could stay. With a shared `ASSETS_DIR` (also one set in
   `vault/.env`, which this restore ignored), its attachment files are added there and never overwrite one.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**
   They used to read it, and hung on a pipe.

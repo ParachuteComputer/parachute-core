@@ -85,7 +85,8 @@ export class UncheckedError extends Error {}
  *     doesn't, and SQLite reading a WAL rewrites its -shm index, creating it if need be. So the database is read in
  *     a scratch folder outside the home, by hard link (or a copy, up to COPY_LIMIT; on macOS only a copy) with a
  *     copy of the WAL.
- *     `outside` is tried first (the home's parent, usually the same filesystem), then the system's temp folder.
+ *     `outside` is tried first (the home's parent, usually the same filesystem), then the system's temp folder, then,
+ *     for a database behind a link, the folder it is really in.
  *     If none works (no writable place, or too big to copy across filesystems), it throws UncheckedError: it never
  *     reads a WAL in place.
  */
@@ -95,12 +96,15 @@ export function schemaOf(path: string, outside: string = tmpdir()): number | und
 
 /** Run a read-only query `q` on a database the way schemaOf reads it: never changing a byte under the home. */
 export function readDatabase<T>(path: string, q: (db: Database) => T, outside: string = tmpdir()): T {
+  let linked = false;
   try {
+    linked = lstatSync(path).isSymbolicLink();
     path = realpathSync(path); // SQLite keeps the WAL beside the database itself, not beside a link to it
   } catch {} // not there: opening it says so
   const wal = `${path}-wal`;
   if (!(existsSync(wal) && statSync(wal).size > 0)) return closing(openImmutable(path), q);
-  const places = [...new Set([outside, tmpdir()])];
+  // For a link, last: beside the database itself, which may be on a disk no other place shares (too big to copy, then).
+  const places = [...new Set([outside, tmpdir(), ...(linked ? [dirname(path)] : [])])];
   // Never a hard link on macOS: a second process opening the live file through a link, while serve has it open,
   // makes serve's SQLite fail with a disk I/O error there (seen on macos-14, lane D's bundle-macos job; Linux is
   // fine). So on macOS the database is copied, up to COPY_LIMIT, and a larger one with a WAL is not checked.

@@ -671,6 +671,7 @@ export function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: strin
       if (isDir) {
         if (parts.length === 1 && HOME_SKIP_TOP.has(name)) return true;
         if (HOME_SKIP_DIR.has(name)) return true;
+        if (parts.length === 3 && parts[0] === "vault" && parts[1] === "data" && name.startsWith(".restoring-")) return true; // a restore's staging
         if (parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && (name === "assets" || name === "mirror")) return true;
         return sharedAssets !== undefined && join(realHome, rel) === sharedAssets;
       }

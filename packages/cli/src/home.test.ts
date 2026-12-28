@@ -114,6 +114,29 @@ describe("newerData", () => {
     expect(files(home)).toEqual(before);
   });
 
+  test("a database behind a link is read with its own WAL, in a scratch folder beside it when no other takes it", () => {
+    const parent = mkdtempSync(join(tmpdir(), "core-home-link-"));
+    const home = join(parent, "home");
+    const disk = mkdtempSync(join(tmpdir(), "core-home-disk-"));
+    mkdirSync(home);
+    db(join(disk, "far.db"), 24);
+    crashAfterCommit(join(disk, "far.db"), 25);
+    symlinkSync(join(disk, "far.db"), join(home, "hub.db"));
+    const saved = process.env.TMPDIR;
+    try {
+      expect(schemaOf(join(home, "hub.db"), parent)).toBe(25);
+      process.env.TMPDIR = join(parent, "no-such-temp");
+      const before = readdirSync(disk).sort();
+      expect(schemaOf(join(home, "hub.db"), join(parent, "no-such-folder"))).toBe(25);
+      expect(readdirSync(disk).sort()).toEqual(before);
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = saved;
+      rmSync(parent, { recursive: true, force: true });
+      rmSync(disk, { recursive: true, force: true });
+    }
+  });
+
   test("finds vaults in the two older layouts the vault moves on open", () => {
     const home = tmp();
     for (const folder of ["vaults", "vault/vaults"]) {

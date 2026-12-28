@@ -1004,7 +1004,7 @@ export function migrate(db: Database): void {
  *     id                 sha256 of the code (the code is shown once and never kept)
  *     vault_name         the vault it lets into
  *     invitee_name       the name the owner gave the friend: their name on that vault
- *     role               the role granted on accept ('read' | 'member' | 'write'); NULL on legacy rows → 'member'
+ *     role               the role granted on accept ('read' | 'member' | 'write'); older rows read 'member'
  *     created_by         the owner's users.id
  *     expires_at, used_at, redeemed_user_id, revoked_at, created_at
  *   users.display_name   the name a person goes by on this hub, shown beside their writes; shown, never checked

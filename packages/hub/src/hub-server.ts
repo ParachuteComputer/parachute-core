@@ -88,7 +88,8 @@
  *                                                ({confirm: <username>}; account:self:admin / host:admin Bearer, or
  *                                                session cookie + CSRF; refused for the box's only admin; T-751)
  *   /account/vaults/<name>/membership (DELETE) → a person the vault is shared with leaves it, ended as the owner ends it
- *                                                (api-share-invites.ts; their own sign-in, never the maker, T-1137)
+ *                                                (api-share-invites.ts; by their key, Parachute's own sign-in or their browser
+ *                                                session; never the maker or a hub admin, T-1137)
  *   /account/keys                 (GET/POST)   → named app keys: list (with last use) / mint one vault
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
