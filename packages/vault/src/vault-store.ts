@@ -6,7 +6,7 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  * implementation to avoid duplicating wikilink hooks and other behavior.
  */
 
-import { assetsDir, readEnvFile, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
+import { assetsDir, configRoot, readEnvFile, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
 import { listAssetFiles, releaseAssetIfUnheld } from "./asset-paths.ts";
 import { restoreWays } from "./backup-health.ts";
 import { commandName } from "./vault-name.ts";
@@ -20,6 +20,7 @@ import { readGlobalConfig } from "./config.ts";
 import { openVaultDb } from "./db.ts";
 import { installLinkScopeResolver } from "./link-scope.ts";
 import { existsSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { enqueueNotification } from "../core/src/notification-outbox.ts";
 
 /**
@@ -165,6 +166,17 @@ const quoted = (s: string) => JSON.stringify(s).replace(/[`\p{C}\p{Zl}\p{Zp}]/gu
 /** A path that holds the vault's name, as text: quoted unless the name is a plain one. */
 const named = (vault: string, path: string) => (commandName(vault) ? path : quoted(path));
 
+/** Whether what is beside the home is on another disk, or the root: gone with a container (hub shell-word.ts topOfDisk). */
+function topOfDisk(): boolean {
+  const home = resolve(configRoot());
+  const parent = dirname(home);
+  try {
+    return parent === dirname(parent) || statSync(home).dev !== statSync(parent).dev;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * How a lost vault comes back: `command`, and `how` in words (a phrase that ends its sentence). Beside the others only
  * when core says `restore` takes that; both ways, and why, when there is no core to ask. The folder of a shared
@@ -173,7 +185,7 @@ const named = (vault: string, path: string) => (commandName(vault) ? path : quot
 function wayBack(vault: string): { command: string; how: string } {
   const named = commandName(vault);
   // A backup copies attachments by the vault's database, and `vault rm` deletes the folder: so its folder is copied first.
-  const first = `first copy its folder aside, since a backup doesn't copy the attachments of a vault whose database is lost or damaged${named ? `: \`cp -a "\${PARACHUTE_HOME:-$HOME/.parachute}/vault/data/${vault}" "$HOME/${vault}-kept-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "")}"\`` : ""}. Then`;
+  const first = `first copy its folder aside, since a backup doesn't copy the attachments of a vault whose database is lost or damaged${named ? `: \`cp -a "\${PARACHUTE_HOME:-$HOME/.parachute}/vault/data/${vault}" "\${PARACHUTE_HOME:-$HOME/.parachute}${topOfDisk() ? "/" : "-"}${vault}-kept-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "")}"\`` : ""}. Then`;
   const more = "If more than one vault is lost, or you restored this one already, run `parachute doctor` first and do what it says.";
   const ways = restoreWays(vault);
   if (named && ways?.as) {

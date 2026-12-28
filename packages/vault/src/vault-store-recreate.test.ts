@@ -4,7 +4,7 @@
  */
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, rmSync } from "fs";
-import { join } from "path";
+import { basename, join } from "path";
 import { tmpdir } from "os";
 import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, VaultDataMissingError, VaultDataUnreadableError, vaultUnavailableResponse } from "./vault-store.ts";
 import { copyFileSync, readdirSync, readFileSync, writeFileSync } from "fs";
@@ -193,11 +193,16 @@ describe("the way back core says is refused, or can't be asked about", () => {
         expect(copy).not.toContain(home);
         const r = Bun.spawnSync(["bash", "-c", copy], { env: { PATH: process.env.PATH, HOME: user, PARACHUTE_HOME: home } });
         expect(r.exitCode, r.stderr.toString()).toBe(0);
-        const kept = readdirSync(user);
-        expect(readFileSync(join(user, kept[0]!, "assets", "since.png"), "utf8")).toBe("a made-up photo");
-        rmSync(join(user, kept[0]!), { recursive: true });
+        const beside = join(home, "..");
+        const kept = readdirSync(beside).filter((n) => n.startsWith(`${basename(home)}-lost-kept-`));
+        expect(kept).toHaveLength(1);
+        expect(readFileSync(join(beside, kept[0]!, "assets", "since.png"), "utf8")).toBe("a made-up photo");
+        rmSync(join(beside, kept[0]!), { recursive: true });
       }
     }
+    // A home at the top of its disk (a container's volume) has nothing beside it that lasts: the copy stays in it.
+    process.env.PARACHUTE_HOME = "/made-up-data";
+    expect((await both())[0]!.message).toContain('"${PARACHUTE_HOME:-$HOME/.parachute}/lost-kept-');
   });
 
   test("with no core to ask: both ways, and why", async () => {

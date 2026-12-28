@@ -1726,7 +1726,9 @@ function restoreGivenElsewhere(c: GroupedCheck, checks: GroupedCheck[]): string 
   if (!c.fix?.includes("parachute restore ")) return undefined;
   const at = checks.findLast((o) => o.group === "Data" && o.fix === c.fix);
   if (!at || at === c) return undefined;
-  return checks.indexOf(c) < checks.indexOf(at) ? "the restore given below, under Data" : "the same restore as above";
+  return checks.indexOf(c) < checks.indexOf(at)
+    ? "the restore given below, under Data"
+    : "the same restore as above";
 }
 
 function renderHuman(checks: GroupedCheck[], print: (line: string) => void): void {
