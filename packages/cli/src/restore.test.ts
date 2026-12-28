@@ -1334,6 +1334,10 @@ describe("parachute restore", () => {
     const fix = checks.find((c) => c.name === "backup")!.fix!;
     const r = run(`set -e; ${fix.replaceAll("<snapshot>", snap)}`);
     expect(r.code, `${fix}\n${r.err}`).toBe(0);
+    // Asked again: neither vault is told that a copy, maybe the other's, is its own.
+    const again = run("parachute status").out;
+    expect(again.match(/If a copy of a-made-up-name-of-28-\w+ is here already \(look inside/g)).toHaveLength(2);
+    expect(again).not.toContain("is already that copy");
   }, 240_000);
 
   test("a lost vault whose name is reserved now: no step removes it for a rename that would be refused", () => {
@@ -1342,8 +1346,8 @@ describe("parachute restore", () => {
     writeFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "name: notes\n");
     const { said, fix } = lost(h, []);
     expect(fix("notes")).toBe("parachute restore <snapshot> --vault notes --as notes-recovered");
-    expect(said).toContain("The copy keeps the name notes-recovered");
-    expect(said).not.toContain("vault rm notes");
+    expect(said).toContain("The copy keeps its own name, since notes is a reserved name now. Once it holds what you need, remove the lost one");
+    expect(said).not.toContain("vault rename");
   }, 240_000);
 
   test("a folder of a vault named as a shell command is shown as text, and no command suggested holds it", () => {

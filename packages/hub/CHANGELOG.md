@@ -34,8 +34,7 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - The name they suggest for the copy is one the restore takes: free, and no longer than 32 characters.
 - A folder whose name isn't a valid vault name (`lost; rm x`, `-x`) is shown as text, never put in a command doctor or status
   suggests. Other names and paths in them are quoted for the shell (`src/shell-word.ts`).
-- They say when a restored copy is there already, and don't suggest removing a vault whose name is reserved now, which the copy
-  couldn't take back.
+- They say when a restored copy may be there already, and that a copy keeps its own name when the vault's name is reserved now.
 
 ### Added (folders on keys and consent)
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside

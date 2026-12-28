@@ -1539,13 +1539,13 @@ function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { c
  */
 function vaultHoldingId(home: string, id: string): { held: string } | { unread: string } | null {
   let unread: string | null = null;
-  for (const rel of vaultFolders(home, (place) => (unread ??= VAULT_PARENTS.includes(place) ? `the folder ${place}` : `the vault ${basename(place)}`))) {
+  for (const rel of vaultFolders(home, (place) => (unread ??= VAULT_PARENTS.includes(place) ? `the folder ${place}` : `the vault ${asText(basename(place))}`))) {
     const folder = join(home, rel);
     const dbPath = join(folder, "vault.db");
     try {
       if (!statSync(folder).isDirectory()) continue;
     } catch {
-      unread ??= `the vault ${basename(rel)}`; // a link that leads nowhere now: a vault we can't see
+      unread ??= `the vault ${asText(basename(rel))}`; // a link that leads nowhere now: a vault we can't see
       continue;
     }
     // what the folder holds, read for certain: a folder that can't be listed might be a vault holding the id
@@ -1553,13 +1553,13 @@ function vaultHoldingId(home: string, id: string): { held: string } | { unread: 
     try {
       names = readdirSync(folder);
     } catch {
-      unread ??= `the vault ${basename(rel)}`;
+      unread ??= `the vault ${asText(basename(rel))}`;
       continue;
     }
     if (!names.includes("vault.db")) {
       // a vault (it has its vault.yaml) whose database is missing can't be checked either; a folder with neither is
       // no vault (as the vault's own listVaults reads it) and holds no id
-      if (names.includes("vault.yaml")) unread ??= `the vault ${basename(rel)}`;
+      if (names.includes("vault.yaml")) unread ??= `the vault ${asText(basename(rel))}`;
       continue;
     }
     try {
@@ -1569,7 +1569,7 @@ function vaultHoldingId(home: string, id: string): { held: string } | { unread: 
       }, dirname(home));
       if (typeof held === "string" && held.toLowerCase() === id.toLowerCase()) return { held: basename(rel) };
     } catch {
-      unread ??= `the vault ${basename(rel)}`;
+      unread ??= `the vault ${asText(basename(rel))}`;
     }
   }
   return unread === null ? null : { unread };
@@ -1586,10 +1586,10 @@ function takesIdBack(home: string, id: string | null, declared: boolean, source:
   const clash = ok ? vaultHoldingId(home, id) : null;
   if (ok && !clash) return true;
   const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
-  if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this ${source}'s vault id; ${without}`);
+  if (clash && "held" in clash) say(`  Note: the vault ${asText(clash.held)} on this home already has this ${source}'s vault id; ${without}`);
   else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this ${source}'s vault id; ${without}`);
   else if (declared) say(`  Note: this ${source}'s vault id isn't one Parachute makes; ${without}`);
-  else if (original) say(`  Note: the vault ${original} is on this home, and the ${source} has no vault id to tell whether it came from that one; links written by a narrow key are no longer held to that key's view.`);
+  else if (original) say(`  Note: the vault ${asText(original)} is on this home, and the ${source} has no vault id to tell whether it came from that one; links written by a narrow key are no longer held to that key's view.`);
   return false;
 }
 

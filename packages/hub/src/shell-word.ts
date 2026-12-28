@@ -12,6 +12,11 @@ export const shellWord = (s: string): string => (/^[\w@%+=:,./-]+$/.test(s) ? s 
  */
 export const commandName = (name: string): boolean => /^[a-z0-9_][a-z0-9_-]{1,31}$/.test(name);
 
-/** A name, or a path holding it, as text: as it is when `commandName`, else quoted, on one line, control characters and backticks escaped (hints put commands in those). */
-export const asText = (name: string, s = name): string =>
-  commandName(name) ? s : JSON.stringify(s).replace(/[`\p{C}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+/** Quoted, on one line, control characters and backticks escaped (hints put commands in those). */
+const quoted = (s: string): string => JSON.stringify(s).replace(/[`\p{C}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+
+/** A name, or a path holding it, as text: as it is when `commandName`, else quoted. */
+export const asText = (name: string, s = name): string => (commandName(name) ? s : quoted(s));
+
+/** A path as text: as it is when one plain word, else quoted. */
+export const pathText = (path: string): string => (shellWord(path) === path ? path : quoted(path));
