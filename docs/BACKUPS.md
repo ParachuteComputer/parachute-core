@@ -18,7 +18,8 @@ parachute backup schedule 04:30       daily at 04:30
 
 `backup status` exits 1 while a registered vault's `vault.db` is missing on disk (a data problem, as `parachute status`
 exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
-`parachute restore` that brings it back.
+`parachute restore` that brings it back. (With a shared `ASSETS_DIR` that one-vault restore is refused, and says what to do
+instead: see "A portable export" below.)
 
 A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
 The run copies `hub.db`, every other vault and the home's settings, leaves that vault out, names it in

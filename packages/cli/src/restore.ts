@@ -298,7 +298,7 @@ function openPlain(top: string, path: string): number {
   let at = top;
   for (const step of relative(top, path).split(sep)) {
     at = join(at, step);
-    if (lstatSync(at).isSymbolicLink()) throw new Error(`${at} is a link, which isn't followed`);
+    if (lstatSync(at).isSymbolicLink()) throw new Error(`${at} is a link, which isn't followed; put what it leads to in its place`);
   }
   if (!lstatSync(path).isFile()) throw new Error(`${path} isn't a regular file`);
   const fd = openSync(path, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
@@ -630,7 +630,7 @@ function lookAt({ top, dest, sha256 }: Place, make = false): "none" | "same" | "
     if (make && !there(at)) mkdirSync(at, { recursive: true, mode: DIR_MODE });
     if (!there(at)) return "none";
     const st = lstatSync(at);
-    if (st.isSymbolicLink()) throw new Error(`${at} is a link, which isn't followed`);
+    if (st.isSymbolicLink()) throw new Error(`${at} is a link, which isn't followed; put what it leads to in its place`);
     if (!st.isDirectory()) throw new Error(`${at} isn't a folder`);
   }
   try {
