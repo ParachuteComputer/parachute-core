@@ -26,7 +26,7 @@ they suggest only the whole home. An `ASSETS_DIR` set only for the server is see
 Each of them says first to copy the lost vault's folder aside, with the command. A backup copies attachments by the
 vault's database, so photos added since the last good snapshot are in that folder only, and `parachute vault rm`
 deletes it. The copy goes beside the home, or inside it when the home is at the top of its disk (a container's volume), where
-the backups then hold it too: remove it once the vault is right. When several vaults are lost and one of them needs the whole home's restore (or `hub.db` is lost too), all are
+the backups then hold its files too, all but its `vault.db`: remove it once the vault is right. When several vaults are lost and one of them needs the whole home's restore (or `hub.db` is lost too), all are
 given that one restore, once: it moves the home aside, and a vault restored beside the others before it would go with it.
 (A damaged `hub.db` makes it stop and ask for `--forget-revocations`: see below.) A 503 speaks of its own vault only, and sends you to `parachute doctor` when more than one is lost.
 
