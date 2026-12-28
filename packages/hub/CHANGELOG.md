@@ -37,6 +37,7 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - They say first to copy the lost vault's folder aside (`cp -a …`): a backup doesn't copy a lost vault's attachments.
 - What is lost is decided on together: where one vault, or a lost `hub.db`, needs the whole home's restore, `doctor` gives
   only that one, once, and says it covers them all.
+- `doctor` calls `hub.db` missing only when a backup holds one. A home that never had one was told to restore it.
 - They say when a restored copy may be there already, and that a copy keeps its own name when the vault's name is reserved now.
 
 ### Added (folders on keys and consent)

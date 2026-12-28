@@ -377,7 +377,7 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
   if (backup) print(`backup: ${backup.status}: ${backup.detail}`);
   // A vault whose vault.db is gone (T-700 P0-1): served as 503, never made again empty. Named here, and a failure.
   // The ways back are decided for all that is lost together, as doctor does.
-  const data = lostData(configDir, !!backup?.last_ok_at, backup?.vaults_damaged);
+  const data = lostData(configDir, !!backup?.hub_missing, backup?.vaults_damaged);
   const lost = data.missing;
   for (const v of lost) {
     print(`vault ${asText(v)}: DATA MISSING: ${asText(v, join(configDir, "vault", "data", v, "vault.db"))} is gone; the vault answers 503 until it is back. ${RESTORE_HINT}. ${data.restores.get(v)!.how}.`);

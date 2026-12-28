@@ -17,6 +17,8 @@ export interface BackupHealth {
   vaults_missing?: string[];
   /** Vaults whose vault.db the last backup found damaged (left out of its snapshot). */
   vaults_damaged?: string[];
+  /** hub.db is gone, and a backup here holds one (a home that never had one has lost nothing). */
+  hub_missing?: true;
   warnings?: string[];
 }
 

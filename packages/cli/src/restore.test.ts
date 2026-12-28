@@ -1436,6 +1436,17 @@ describe("parachute restore", () => {
     }
   }, 240_000);
 
+  test("a lost vault in a home that never had a hub.db: nothing says hub.db is lost, and the vault comes back alone", () => {
+    const h = makeHome();
+    for (const f of ["", "-wal", "-shm"]) rmSync(join(h.home, "hub.db") + f, { force: true });
+    rmSync(h.dir, { recursive: true, force: true });
+    expect(runBackup(h.home, { env: {} }).result).toBe("ok");
+    const { said, checks, fix } = lost(h, ["journal"]);
+    expect(checks.find((c) => c.name === "database:hub")!.detail).toContain("no hub.db yet");
+    expect(fix("journal")).toBe("parachute restore <snapshot> --vault journal --as journal-recovered");
+    expect(said).not.toContain("restore of the whole home");
+  }, 240_000);
+
   test("a lost vault whose name is reserved now: no step removes it for a rename that would be refused", () => {
     const h = makeHome();
     mkdirSync(join(h.home, "vault", "data", "notes"));

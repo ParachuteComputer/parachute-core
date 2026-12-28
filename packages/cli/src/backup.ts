@@ -320,6 +320,8 @@ export interface BackupHealth {
   vaults_missing?: string[];
   /** Vaults whose vault.db the last backup couldn't read (damaged): its snapshot has no copy of them. */
   vaults_damaged?: string[];
+  /** hub.db is gone, and a backup here holds one (a home that never had one has lost nothing). */
+  hub_missing?: true;
   /** The age public key backups are encrypted to. */
   encrypt_to?: string;
   /** Human-readable warnings for degraded backup state (e.g. missing or damaged vaults). */
@@ -429,10 +431,13 @@ function recoveredNames(home: string, asked: string[]): Map<string, string> {
 /** The name to bring one vault back as. */
 export const recoveredName = (home: string, v: string): string => recoveredNames(home, [v]).get(v)!;
 
-/** Whether hub.db is gone from a home that was backed up, or SQLite refuses it. */
-function hubLost(home: string, backedUp: boolean): boolean {
-  const db = join(home, "hub.db");
-  return existsSync(db) ? restoreHalf().refusedDb(db) : backedUp;
+/** Whether hub.db is gone from a home with a snapshot that holds one (an encrypted one doesn't say, so it counts). */
+function hubMissing(home: string, dir: string): boolean {
+  if (existsSync(join(home, "hub.db"))) return false;
+  return listSnapshots(dir).reverse().some((n) => {
+    const m = readJson(join(dir, "snapshots", n, "manifest.json")) as Manifest | undefined;
+    return m?.version === SEALED_VERSION || m?.files?.["hub.db"] !== undefined;
+  });
 }
 
 /** restore.ts, which loads this file: asked for only when needed. */
@@ -459,7 +464,10 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
     ? (last.vaults_damaged ?? []).filter((v) => !vaultsMissing.includes(v) && existsSync(join(home, "vault", "data", v, "vault.db")))
     : [];
   const lost = [...vaultsMissing, ...damaged];
-  const ways = lost.length ? restoreWays(home, lost, { hubLost: hubLost(home, !!last?.last_ok_at), env, dir: s.dir }) : null;
+  const hubGone = !!last?.last_ok_at && hubMissing(home, s.dir);
+  const hubDb = join(home, "hub.db");
+  const hubLost = hubGone || (existsSync(hubDb) && restoreHalf().refusedDb(hubDb));
+  const ways = lost.length ? restoreWays(home, lost, { hubLost, env, dir: s.dir }) : null;
   const recover = (v: string) => {
     const { as, after, instead } = ways!.vaults.get(v)!;
     return `${keepFirst(home, v)}. ${as ? `Then run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${as}\` to recover. ${after}.` : `Then: \`parachute restore\` lists the snapshots; ${instead}.`}`;
@@ -475,6 +483,7 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   const missingMeta = {
     ...(vaultsMissing.length ? { vaults_missing: vaultsMissing } : {}),
     ...(damaged.length ? { vaults_damaged: damaged } : {}),
+    ...(hubGone ? { hub_missing: true as const } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
   const base = {

@@ -303,7 +303,7 @@ export interface LostData {
   restores: Map<string, { fix: string; how: string }>;
 }
 
-export function lostData(configDir: string, everBackedUp: boolean, more: string[] = []): LostData {
+export function lostData(configDir: string, hubBackedUp: boolean, more: string[] = []): LostData {
   const missing = vaultsMissingData(configDir);
   const damaged = new Map<string, string>();
   for (const v of registeredVaults(configDir)) {
@@ -312,7 +312,7 @@ export function lostData(configDir: string, everBackedUp: boolean, more: string[
   }
   const db = hubDbPath(configDir);
   const bad = existsSync(db) ? quickCheck(db) : null;
-  const hub = bad ? { damaged: bad } : !existsSync(db) && everBackedUp ? "missing" : undefined;
+  const hub = bad ? { damaged: bad } : !existsSync(db) && hubBackedUp ? "missing" : undefined;
   const lost = [...new Set([...missing, ...damaged.keys(), ...more])];
   const ways = restoreWays(lost, !!hub);
   // With no core to ask, the plain one: `restore` itself says if ASSETS_DIR must be set.
@@ -339,14 +339,14 @@ function wayBack(configDir: string, v: string, way: WayBack | undefined, wholeHo
 /**
  * hub.db and every vault's vault.db, each opened read-only and checked (PRAGMA quick_check). A missing or damaged one
  * is named by its path with the restore that brings it back, so it is never taken for "the hub is not running" or "an
- * older hub database". A home with no hub.db and nothing backed up yet is a home not set up yet: that passes.
+ * older hub database". A home with no hub.db, and no backup that holds one, has lost nothing: that passes.
  */
-export function checkDatabases(configDir: string, everBackedUp: boolean, lost = lostData(configDir, everBackedUp)): DbCheck[] {
+export function checkDatabases(configDir: string, hubBackedUp: boolean, lost = lostData(configDir, hubBackedUp)): DbCheck[] {
   const out: DbCheck[] = [];
   const hub = hubDbPath(configDir);
   const hubCheck = { name: "database:hub", title: "hub.db is there and whole" };
-  if (lost.hub === undefined || (lost.hub === "missing" && !everBackedUp)) {
-    out.push({ ...hubCheck, status: "pass", detail: existsSync(hub) ? `${hub} passes PRAGMA quick_check` : `no hub.db yet (${hub}): nothing set up, and no backup holds one` });
+  if (lost.hub === undefined || (lost.hub === "missing" && !hubBackedUp)) {
+    out.push({ ...hubCheck, status: "pass", detail: existsSync(hub) ? `${hub} passes PRAGMA quick_check` : `no hub.db yet (${hub}): no backup holds one` });
   } else {
     // With a vault lost too, its own check says which snapshot to use, and to copy its folder first: so this asks (no --yes).
     const vaults = lost.restores.size > 0;

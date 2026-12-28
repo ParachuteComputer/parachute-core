@@ -1666,9 +1666,9 @@ async function runChecks(
   // Each database by itself (T-700 P1-4): a missing or damaged one is what the hub and key checks trip over, so they
   // name it rather than "the hub is not running" or "an older hub database".
   const backup = backupHealth();
-  const everBackedUp = !!backup?.last_ok_at;
-  const lost = lostData(configDir, everBackedUp, [...(backup?.vaults_missing ?? []), ...(backup?.vaults_damaged ?? [])]);
-  const dbs = checkDatabases(configDir, everBackedUp, lost);
+  const hubBackedUp = !!backup?.hub_missing; // read only when hub.db is gone
+  const lost = lostData(configDir, hubBackedUp, [...(backup?.vaults_missing ?? []), ...(backup?.vaults_damaged ?? [])]);
+  const dbs = checkDatabases(configDir, hubBackedUp, lost);
   const brokenDb = dbs.find((c) => c.status === "fail");
   // What can stop serve: hub.db missing or damaged, or a damaged vault.db (a vault whose vault.db is gone is served as 503).
   const stopsServe = dbs.find((c) => c.status === "fail" && (c.name === "database:hub" || c.detail.includes(" is damaged")));
