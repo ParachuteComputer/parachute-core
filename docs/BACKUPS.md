@@ -220,6 +220,13 @@ holds the home's databases. Then it:
 5. moves the installed program (`core/`, `bin/`, `transcription/`) into the restored home, moves the live home aside to
    `<home>.before-restore-<time>`, and puts the restored home in its place (0700).
 
+With `ASSETS_DIR` outside the home, only the attachments missing there are added. A file already there with other
+content stops the restore, which names it: move it away and run the restore again. So does a link below that folder
+(`ASSETS_DIR` itself may be one). If the restore stops after adding some, they stay there, and it says how many.
+
+Restores and `backup verify` read a snapshot's regular files only. A link inside the snapshot or under `files/` is refused,
+even one to the right bytes; the backup folder itself may be behind one.
+
 Attachment files added since the snapshot, and the vaults' git mirrors, are in the home moved aside. With no live home
 (the disk is gone), the restore puts the snapshot in place and has nothing to carry or rescue; point it at the backups
 with `PARACHUTE_BACKUP_DIR` or the snapshot's path. It asks before it starts; add `--yes` where nobody can be asked.
@@ -241,16 +248,11 @@ whole. A restore that stops leaves no vault; one that was killed can leave that 
 no restore is running. If something takes the name `notes-2` meanwhile, the restore stops and leaves it alone. If another
 `parachute` command is still running on the home when the import is done, it stops too (exit 7); run it again.
 
-**With a shared `ASSETS_DIR`,** the attachments of an export, or of one vault out of a snapshot, go back to their own
-paths in that folder. A file already there is never changed. If it has the same bytes, it is used. If it has other bytes,
-or the copy has no file for that attachment, the restore stops and names it; it would otherwise show
-another vault's file. A link below the folder stops it too (`ASSETS_DIR` itself may be one). Run the restore with the
-same `ASSETS_DIR` as the server (both also read `vault/.env`), written as a full path: a relative one stops the restore.
-Files it added before it stopped stay there, and the message says how many. One that was killed can leave a partly
-copied file, which the next restore names and stops at: delete it and run the restore again.
-
-A snapshot from before manifest version 2 says nothing about attachment files, so nothing is checked: a vault restored
-from one shows whatever is at its paths in the shared folder. The whole-home restore is different: it keeps a file in the shared folder that differs from the snapshot's, and says so.
+**With a shared `ASSETS_DIR`** (one folder of attachments for every vault), an export, or one vault out of a snapshot,
+isn't restored: vaults there can show each other's files, and one that lets go of a file deletes it for the other. The
+restore says so and changes nothing. Restore the whole home instead, or restore the vault into a home of its own:
+`PARACHUTE_HOME=<a new folder> parachute restore <the snapshot's path, or the export> …`, with `ASSETS_DIR` not set. Run
+a restore with the same `ASSETS_DIR` as the server (both also read `vault/.env`): one set only for the server can't be seen.
 
 A Format 4 export carries its vault's id, and the new vault takes it back as a restore of that vault, so links a narrow
 key wrote stay held to that key's view. It doesn't when another vault on this home already has that id (as when you

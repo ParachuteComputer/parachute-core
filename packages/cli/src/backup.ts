@@ -482,14 +482,18 @@ const DIR_MODE = 0o700;
 const mkdir = (p: string) => mkdirSync(p, { recursive: true, mode: DIR_MODE });
 
 export function sha256File(path: string): string {
-  const h = createHash("sha256");
   const fd = openSync(path, "r");
   try {
-    const buf = Buffer.allocUnsafe(1 << 20);
-    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) h.update(buf.subarray(0, n));
+    return sha256Fd(fd);
   } finally {
     closeSync(fd);
   }
+}
+
+export function sha256Fd(fd: number): string {
+  const h = createHash("sha256");
+  const buf = Buffer.allocUnsafe(1 << 20);
+  for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) h.update(buf.subarray(0, n));
   return h.digest("hex");
 }
 
@@ -703,7 +707,7 @@ export function recordsIn(dbPath: string): number | null {
 }
 
 /** The attachment paths a vault database names, each with whether every row naming it let its file go. */
-export function attachmentsIn(dbPath: string): Map<string, boolean> {
+function attachmentsIn(dbPath: string): Map<string, boolean> {
   const db = new Database(dbPath, { readonly: true });
   try {
     const has = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get();

@@ -23,12 +23,14 @@ the wire-level detail.
   that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
   says so; those links are then no longer held to that. A second restore of one vault is refused while one runs. An id that isn't one Parachute makes is now ignored, by `import` too.
 - **A portable export is imported out of sight, and its vault appears only once it is whole.** A restore that stops
-  leaves no vault; before, a half-imported one could stay. With a shared `ASSETS_DIR` (also one set in
-  `vault/.env`, which this restore ignored), its attachment files are added there.
-- **Restoring an export, or one vault out of a snapshot, stops rather than show another vault's file.** If a different
-  file is at an attachment's path in a shared `ASSETS_DIR`, or a link is on the way to it, the restore stops and names
-  it. One vault out of a snapshot used to keep the file there and show it. A relative `ASSETS_DIR` is refused.
-  A snapshot from before manifest version 2 names no attachment files, so it can't be checked.
+  leaves no vault; before, a half-imported one could stay.
+- **An export, or one vault out of a snapshot, is no longer restored into a home where vaults share one folder of
+  attachments** (`ASSETS_DIR`). Vaults there could show, or delete, each other's files. The restore says so and changes
+  nothing: restore the whole home, or restore the vault into a home of its own.
+- **Restoring the whole home stops at a different file in a shared `ASSETS_DIR`, and names it.** It used to keep that file and
+  show it in the restored vault. It no longer writes or reads through a link below that folder.
+- **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,
+  and hung on a pipe.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**
   They used to read it, and hung on a pipe.
 - **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.

@@ -46,24 +46,24 @@ A second one found two faults with a shared `ASSETS_DIR`: a file that didn't fit
 next restore took it for a good one (also for one vault out of a snapshot, before this branch); and a restore started in
 a folder whose `.env` sets `ASSETS_DIR` wrote over files there. Files are now added whole or not at all.
 
-**Codex's fourth round, 2026-12-28** (fix), found four faults in how a restore puts attachments in a shared
-`ASSETS_DIR`. The portable-export contract stays as it is (a file goes back to its own path), so the restore of an export,
-and of one vault out of a snapshot, now stops where it can't do that safely. Each has a test that failed first:
-- Another vault's file at an attachment's path was kept, and the restored vault showed it. Other bytes there now stop
-  the restore before anything is written. So does a file at the path of an attachment the copy has no file for.
-- A link below the folder led the restore to write outside it. Any link from there down is now refused.
-- Where the disk has no hard links, a file that came at the last moment was replaced by a rename. Each file is now
-  made only where there is none (`O_EXCL`).
-- With `ASSETS_DIR` inside the new vault but not at `assets/`, the files went where the vault doesn't read. The restore
-  now asks the vault's own `assetsDir`, and refuses a relative path, which depends on where the server starts.
+**Codex's fourth and fifth rounds, 2026-12-28** (both fix), were about attachments in one folder that several vaults
+share (`ASSETS_DIR`). Checking each file before adding it wasn't enough: a record without its file shows whatever a later
+restore puts at that path, and a vault that releases a file it shares deletes it for the other. So, each with a test that
+failed first:
+- An export, or one vault out of a snapshot, isn't restored where its attachments would share a folder with another
+  vault's, by the vault's own answer (`assetsDir`). The code that added files to a shared folder for these is gone. The
+  portable-export contract is unchanged.
+- The whole-home restore stops at a different file in a shared folder, before anything is written. It makes each file only
+  where there is none (`O_EXCL`), so it needs no hard links and never renames over one, and follows no link below the folder.
+- A snapshot's files are read one folder at a time, no link followed, and only from regular files, by `backup verify` too.
+  A link under `files/` could bring in any file whose checksum the manifest gave, and a FIFO made it wait for ever.
+- Also found: with `ASSETS_DIR` naming a folder in the home through a link, a whole-home restore left the attachments
+  in the home it moved aside.
 
-One vault out of a snapshot from before manifest version 2 isn't checked: such a snapshot says nothing about files. A
-fresh review of this found that a home whose `vault/data` is a link could no longer take a restored vault, and that a record naming a place no file can be at stopped one; both fixed.
+Known: these checks look at the path, then open it; something changing the backup or the shared folder in
+between isn't guarded against, but for the last step.
 
-The whole-home restore is unchanged by that decision: it still keeps a different file in a shared folder and says so,
-follows links there, and falls back to a rename where there are no hard links.
-
-Left as it is: a restore that is killed leaves its hidden staging folder (and may leave one partly copied file in a shared `ASSETS_DIR`, which stops the next restore), and `vault new` doesn't take its name first, so
+Left as it is: a restore that is killed leaves its hidden staging folder (and a whole-home one can leave a partly copied file in a shared `ASSETS_DIR`, which the next restore names and stops at), and `vault new` doesn't take its name first, so
 on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
