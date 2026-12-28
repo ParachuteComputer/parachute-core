@@ -1,8 +1,10 @@
 /**
  * Sharing a vault with a friend (T-476; app docs/design/SHARING.md, core docs/SPEC-1.0-grants.md §5.1).
  *
- * The owner invites someone to one vault by name; the friend accepts with their own Nostr key and becomes a `member`
- * there (read and write, never admin). The owner's side is the account MCP's tools (`invite-to-vault`,
+ * The owner invites someone to one vault by name, at a role (`member` unless they say: read and write, never admin;
+ * `read`; or `write`, which runs the vault beside them); the friend accepts with their own Nostr key and holds that
+ * role there. A key that already reaches the vault is refused and keeps its role: an invite never lowers or raises
+ * anyone already in. The owner's side is the account MCP's tools (`invite-to-vault`,
  * `take-back-invite`, and `list-access`, which names people and lists open invites), under the same gate as
  * `grant-access` (`callerCanAdminVault`): the owner's key (NIP-98), or a credential with admin on that vault. A
  * vault token or a named key never has admin, so it can't invite. The friend's side is two plain routes
@@ -20,18 +22,37 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
+  GRANTABLE_ROLES,
   type GrantCaller,
   GrantError,
+  type GrantableRole,
   callerCanAdminVault,
   ensureUserForPubkey,
+  parseGrantRole,
   parseGrantVault,
 } from "./grant-access.ts";
 import { DEFAULT_INVITE_TTL_SECONDS, hashInviteToken } from "./invites.ts";
 import { levelSatisfies, personLevelOnVault } from "./key-level.ts";
 import { deleteUser, isHubAdmin, upsertUserVault } from "./users.ts";
 
-/** The role a share invite gives: read and write, no admin (users.ts `vaultVerbsForRole`). */
+/** The default role a share invite gives: read and write, no admin (users.ts `vaultVerbsForRole`). */
 export const SHARE_ROLE = "member";
+
+/** Plain-language summary of what a share-invite role may do (`member` keeps `"read and write"`). */
+export function shareCanLabel(
+  role: GrantableRole,
+): "read only" | "read and write" | "read, write and manage" {
+  if (role === "read") return "read only";
+  if (role === "write") return "read, write and manage";
+  return "read and write";
+}
+
+/** Validate a stored `share_invites.role`; legacy `null` rows fall back to `SHARE_ROLE`. */
+function parseStoredShareRole(raw: string | null | undefined): GrantableRole | null {
+  if (raw === null || raw === undefined) return SHARE_ROLE;
+  if ((GRANTABLE_ROLES as readonly string[]).includes(raw)) return raw as GrantableRole;
+  return null;
+}
 const CODE_BYTES = 32;
 /** A name as people read it: 1 to 40 characters once trimmed. */
 export const NAME_MAX = 40;
@@ -60,6 +81,7 @@ interface ShareRow {
   id: string;
   vault_name: string;
   invitee_name: string;
+  role: string | null;
   created_by: string | null;
   expires_at: string;
   used_at: string | null;
@@ -81,13 +103,15 @@ export interface InviteResult {
   id: string;
   vault: string;
   name: string;
+  /** The role the invite grants when accepted (`"read"`, `"member"`, or `"write"`). */
+  role: GrantableRole;
   /** The code, shown this once. The link is `<hub>/invite#<code>`. */
   code: string;
   url: string;
   expires_at: string;
 }
 
-/** `invite-to-vault`: a single-use share invite for `name` to `vault`; `from` (optional) sets the caller's own name. */
+/** `invite-to-vault`: a single-use share invite for `name` to `vault`; `role` defaults to `member`; `from` (optional) sets the caller's own name. */
 export function inviteToVault(
   db: Database,
   caller: GrantCaller,
@@ -104,6 +128,8 @@ export function inviteToVault(
     throw new GrantError("grant_not_permitted", `You cannot invite people to vault "${vault}".`);
   }
   const name = parseName(args.name, "name");
+  const role: GrantableRole =
+    args.role === undefined || args.role === null ? SHARE_ROLE : parseGrantRole(args.role);
   const from =
     args.from === undefined || args.from === null || args.from === ""
       ? null
@@ -114,19 +140,20 @@ export function inviteToVault(
   const expiresAt = new Date(at.getTime() + DEFAULT_INVITE_TTL_SECONDS * 1000).toISOString();
   db.transaction(() => {
     db.prepare(
-      `INSERT INTO share_invites (id, vault_name, invitee_name, created_by, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(id, vault, name, caller.userId, expiresAt, at.toISOString());
+      `INSERT INTO share_invites (id, vault_name, invitee_name, role, created_by, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, vault, name, role, caller.userId, expiresAt, at.toISOString());
     if (from !== null)
       db.prepare("UPDATE users SET display_name = ? WHERE id = ?").run(from, caller.userId);
   })();
   console.log(
-    `vault invite made: vault=${vault} id=${id.slice(0, 12)} actor_user_id=${caller.userId} actor_pubkey=${caller.pubkey ?? ""}`,
+    `vault invite made: vault=${vault} role=${role} id=${id.slice(0, 12)} actor_user_id=${caller.userId} actor_pubkey=${caller.pubkey ?? ""}`,
   );
   return {
     id,
     vault,
     name,
+    role,
     code,
     url: `${issuer.replace(/\/+$/, "")}/invite#${code}`,
     expires_at: expiresAt,
@@ -167,7 +194,7 @@ export function openInvites(
   db: Database,
   vault: string,
   now: Date = new Date(),
-): { id: string; name: string; expires_at: string }[] {
+): { id: string; name: string; role: GrantableRole; expires_at: string }[] {
   return (
     db
       .query<ShareRow, [string, string]>(
@@ -179,7 +206,12 @@ export function openInvites(
       // one whose maker can no longer run the vault opens nothing (openShareInvite), so it isn't listed as open; it would
       // open again if their role came back
       .filter((r) => runsVault(db, r.created_by, r.vault_name))
-      .map((r) => ({ id: r.id, name: r.invitee_name, expires_at: r.expires_at }))
+      // the role it gives, so its owner sees an open invite that would let someone run the vault; a row whose role
+      // this hub can't read opens nothing (lookInvite) and isn't listed as open
+      .flatMap((r) => {
+        const role = parseStoredShareRole(r.role);
+        return role ? [{ id: r.id, name: r.invitee_name, role, expires_at: r.expires_at }] : [];
+      })
   );
 }
 
@@ -232,8 +264,10 @@ export interface InviteView {
   from: string | null;
   /** The name the invite gives you there. */
   name: string;
-  /** What you may do there: read and change everything (a `member`). */
-  can: "read and write";
+  /** The role the invite gives you there (`"read"`, `"member"`, or `"write"`). */
+  role: GrantableRole;
+  /** What you may do there, in plain words. */
+  can: "read only" | "read and write" | "read, write and manage";
   expires_at: string;
 }
 
@@ -241,11 +275,14 @@ export interface InviteView {
 export function lookInvite(db: Database, code: unknown, now: Date = new Date()): InviteView | null {
   const row = openShareInvite(db, code, now);
   if (!row) return null;
+  const role = parseStoredShareRole(row.role);
+  if (!role) return null;
   return {
     vault: row.vault_name,
     from: displayName(db, row.created_by),
     name: row.invitee_name,
-    can: "read and write",
+    role,
+    can: shareCanLabel(role),
     expires_at: row.expires_at,
   };
 }
@@ -303,7 +340,7 @@ export async function acceptInvite(
       grantedByPubkey: null,
       grantedVia: "invite" as const,
     };
-    if (!upsertUserVault(db, userId, row.vault_name, SHARE_ROLE, now, attribution)) {
+    if (!upsertUserVault(db, userId, row.vault_name, view.role, now, attribution)) {
       throw new Error("the role wasn't filed");
     }
     return true;

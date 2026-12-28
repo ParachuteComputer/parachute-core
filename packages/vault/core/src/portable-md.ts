@@ -4037,9 +4037,7 @@ function exportScalarReading(source: ImportSource): ScalarReading {
 /** The exporting vault's id, from a Format 4 export's `.parachute/vault.yaml` (null before Format 4). */
 function exportVaultIdOf(source: ImportSource): string | null {
   try {
-    const text = source.readContentFile(`${SIDECAR_DIR}/vault.yaml`);
-    const id = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.vault_id;
-    return typeof id === "string" ? id : null;
+    return readExportVaultId(source.readContentFile(`${SIDECAR_DIR}/vault.yaml`));
   } catch {
     return null;
   }
@@ -4130,6 +4128,19 @@ export function readExportFormat(vaultYaml: string): { format: number } | { prob
     };
   }
   return { format: version };
+}
+
+/** A vault's id as vault-id.ts makes it: a random UUID. */
+const VAULT_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The `vault_id` declared in an export's `.parachute/vault.yaml`, or null when there is none or it isn't one a vault
+ * makes (a random UUID, vault-id.ts). An id of any other shape was written by hand or tampered with: an import reads
+ * it as no id, so the vault never takes it and the export's link scopes aren't kept.
+ */
+export function readExportVaultId(vaultYaml: string): string | null {
+  const id = parseFrontmatter(`---\n${vaultYaml}${vaultYaml.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.vault_id;
+  return typeof id === "string" && VAULT_ID_SHAPE.test(id) ? id : null;
 }
 
 function exportFormatOf(source: ImportSource): number {

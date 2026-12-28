@@ -236,7 +236,10 @@ where everything is.
 
 **A portable export.** `parachute restore notes.tar --as notes-2` (or an export folder) creates the vault `notes-2`
 and runs the vault's import into it, printing its report: what it created, and each record it held or skipped, and
-why. Stop Parachute first; the import needs the new vault to itself.
+why. Stop Parachute first; the import needs the new vault to itself. A Format 4 export carries its vault's id, and
+the new vault takes it back as a restore of that vault, so links a narrow key wrote stay held to that key's view.
+It doesn't when another vault on this home already has that id (or can't be read to tell), or when the id isn't one
+Parachute makes; the restore still runs, and says so.
 
 ## Settings
 

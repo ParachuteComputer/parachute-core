@@ -87,6 +87,8 @@
  *   /account/delete               (POST)       → erase the caller's own account and solely-owned vaults
  *                                                ({confirm: <username>}; account:self:admin / host:admin Bearer, or
  *                                                session cookie + CSRF; refused for the box's only admin; T-751)
+ *   /account/vaults/<name>/membership (DELETE) → a person the vault is shared with leaves it, ended as the owner ends it
+ *                                                (api-share-invites.ts; their own sign-in, never the maker, T-1137)
  *   /account/keys                 (GET/POST)   → named app keys: list (with last use) / mint one vault
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
@@ -295,7 +297,7 @@ import { handleAccountSetupGet, handleAccountSetupPost } from "./account-setup.t
 import { handleAccountToken } from "./account-token.ts";
 import { handleAccountVaultAdminTokenPost } from "./account-vault-admin-token.ts";
 import { handleAccountVaultTokenPost } from "./account-vault-token.ts";
-import { handleVaultNames, routeShareInvites } from "./api-share-invites.ts";
+import { handleVaultLeave, handleVaultNames, routeShareInvites } from "./api-share-invites.ts";
 import {
   type AgentGrantsDeps,
   handleAgentGrants,
@@ -4759,6 +4761,8 @@ export function hubFetch(
           issuer: oauthDeps(req).issuer,
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
           manifestPath,
+          // revoke-access ends the vault's grants for typed keys through the key door, as the statements route does
+          forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
         });
       }
       // Sharing a vault with a friend (T-476; api-share-invites.ts): the friend reads and accepts an invite; every
@@ -4793,7 +4797,7 @@ export function hubFetch(
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
       // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin. /account/delete is here
       // for its bearer path; its cookie path gets no CORS headers (below) and checks same-origin and CSRF itself.
-      const bearerOnly = pathname === "/account/delete" || pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
+      const bearerOnly = pathname === "/account/delete" || pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief|membership)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4826,6 +4830,31 @@ export function hubFetch(
           resolveVaultOrigin,
           resolveModuleOrigin: makeResolveModuleOrigin(manifestPath),
           ...(deps?.deleteVaultRunCommand ? { runCommand: deps.deleteVaultRunCommand } : {}),
+        });
+        return withBearerCors(res);
+      }
+      // DELETE /account/vaults/<v>/membership — guest self-leave (api-share-invites.ts).
+      // Exact segment match so a vault named "membership" still reaches its own routes.
+      const membershipOf = /^\/account\/vaults\/([^/]+)\/membership$/.exec(pathname);
+      if (membershipOf) {
+        if (!getDb) return dbNotConfigured();
+        let name: string;
+        try {
+          name = decodeURIComponent(membershipOf[1]!);
+        } catch {
+          return new Response(
+            JSON.stringify({ error: "invalid_request", message: "the path is not valid percent-encoding" }),
+            { status: 400, headers: { "content-type": "application/json", "cache-control": "no-store" } },
+          );
+        }
+        if (!name || name.includes("/")) return new Response("not found", { status: 404 });
+        const res = await handleVaultLeave(req, name, {
+          db: getDb(),
+          issuer: oauthDeps(req).issuer,
+          knownIssuers: oauthDeps(req).hubBoundOrigins(),
+          manifestPath,
+          // the vault's own grants for their typed keys end too, through the key door (as the statements route)
+          forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
         });
         return withBearerCors(res);
       }
@@ -5089,6 +5118,7 @@ export function hubFetch(
             issuer: oauthDeps(req).issuer,
             knownIssuers: oauthDeps(req).hubBoundOrigins(),
             manifestPath,
+            forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
           });
         }
         // The key door (T-414) on the root MCP door too: a vault key spent here is refused at once once revoked.

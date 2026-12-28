@@ -53,7 +53,7 @@ import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
-import { readExportFormat } from "@openparachute/vault/core/src/portable-md.ts";
+import { readExportFormat, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
@@ -1126,6 +1126,50 @@ function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { c
   return { code: r.exitCode ?? 1, stdout: r.stdout?.toString() ?? "", stderr: r.stderr?.toString() ?? "" };
 }
 
+/**
+ * Whether a vault already on `home` holds `id` (T-1137): `{held: <vault>}` when one does, `{unread: <vault>}` when one
+ * can't be read to tell (a database that won't open or is missing, a link to a disk not mounted), else null. A restore takes the
+ * export's id only on null, so two vaults on one home never share an id because one of them couldn't be checked.
+ */
+function vaultHoldingId(home: string, id: string, exclude: string): { held: string } | { unread: string } | null {
+  let unread: string | null = null;
+  for (const rel of vaultFolders(home)) {
+    if (rel === `vault/data/${exclude}`) continue;
+    const folder = join(home, rel);
+    const dbPath = join(folder, "vault.db");
+    try {
+      if (!statSync(folder).isDirectory()) continue;
+    } catch {
+      unread ??= basename(rel); // a link that leads nowhere now: a vault we can't see
+      continue;
+    }
+    // what the folder holds, read for certain: a folder that can't be listed might be a vault holding the id
+    let names: string[];
+    try {
+      names = readdirSync(folder);
+    } catch {
+      unread ??= basename(rel);
+      continue;
+    }
+    if (!names.includes("vault.db")) {
+      // a vault (it has its vault.yaml) whose database is missing can't be checked either; a folder with neither is
+      // no vault (as the vault's own listVaults reads it) and holds no id
+      if (names.includes("vault.yaml")) unread ??= basename(rel);
+      continue;
+    }
+    try {
+      const held = readDatabase(dbPath, (db) => {
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get()) return null;
+        return (db.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null;
+      });
+      if (typeof held === "string" && held.toLowerCase() === id.toLowerCase()) return { held: basename(rel) };
+    } catch {
+      unread ??= basename(rel);
+    }
+  }
+  return unread === null ? null : { unread };
+}
+
 export function restorePortable(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
@@ -1144,14 +1188,36 @@ export function restorePortable(home: string, src: string, asName: string | unde
     }
     if (!dir) throw new RestoreError(EXIT.failed, `${from} is not a Parachute export: it has no .parachute/vault.yaml. Nothing was changed.`);
     // Its format, before the vault is made (T-700 P1-5): one this program can't read leaves nothing behind.
-    const fmt = readExportFormat(readFileSync(join(dir, ".parachute", "vault.yaml"), "utf8"));
+    const vaultYaml = readFileSync(join(dir, ".parachute", "vault.yaml"), "utf8");
+    const fmt = readExportFormat(vaultYaml);
     if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
+    // Format 4 carries vault_id so scoped link views (`link.scope` / `link_scopes`) survive a restore into a fresh
+    // vault (`importPortableVault` adopts vault_id only with `--blow-away`). Skip adoption if another vault on this
+    // home already holds that id so two sibling vaults never share identity or key-scoped views.
+    // An id that isn't one a vault makes (a UUID) reads as none: the restore goes on without it (readExportVaultId).
+    const exportedVaultId = fmt.format >= 4 ? readExportVaultId(vaultYaml) : null;
+    const declaresId = fmt.format >= 4 && /^vault_id:/m.test(vaultYaml);
+    const clash = exportedVaultId ? vaultHoldingId(home, exportedVaultId, name) : null;
+    const adoptVaultId = exportedVaultId !== null && clash === null;
     const made = vaultCommand(home, ["create", name, "--json"], env);
     if (made.code !== 0) throw new RestoreError(EXIT.failed, `creating the vault ${name} failed: ${made.stderr.trim().slice(-500)}`);
     say(`Created the vault ${name}; importing ${from} into it:`);
+    const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
+    if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this export's vault id; ${without}`);
+    else if (clash) say(`  Note: the vault ${clash.unread} on this home couldn't be read to check it doesn't already have this export's vault id; ${without}`);
+    else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
+    // Taking the id back is the import's restore into a new, empty vault (`--blow-away` there wipes nothing: the vault
+    // was made a moment ago), and it runs as one transaction, so a failed import leaves the new vault empty.
+    if (adoptVaultId) say(`  The new vault takes the export's vault id back, as a restore of that vault.`);
     // The import's own report (what it created, and every record it held or skipped, and why), line by line.
-    const imported = vaultCommand(home, ["import", dir, "--vault", name], env);
-    for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) if (line.trim()) say(`  ${line}`);
+    const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes"] : [])];
+    const imported = vaultCommand(home, importArgs, env);
+    for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) {
+      // taking the id back runs the import's blow-away over the vault made a moment ago, which wipes nothing: its
+      // warning words aren't this restore's
+      const shown = adoptVaultId ? line.replace(" (BLOW-AWAY)", "") : line;
+      if (shown.trim()) say(`  ${shown}`);
+    }
     const code = imported.code;
     if (code !== 0) {
       // A vault this restore made that the import left empty goes again: no empty vault stays behind.

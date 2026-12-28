@@ -125,6 +125,7 @@ export interface AccountMcpDeps extends AccountApiDeps {
   replay?: NostrReplayCache;
   fetchImpl?: AccountToolContext["fetchImpl"];
   signToken?: AccountToolContext["signToken"];
+  forward?: AccountToolContext["forward"];
 }
 
 function accountMcpResource(issuer: string): string {
@@ -553,6 +554,7 @@ export async function handleAccountMcp(req: Request, deps: AccountMcpDeps): Prom
     ...(deps.runCommand !== undefined ? { runCommand: deps.runCommand } : {}),
     ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
     ...(deps.signToken !== undefined ? { signToken: deps.signToken } : {}),
+    ...(deps.forward !== undefined ? { forward: deps.forward } : {}),
   };
   const responses: JsonRpcMessage[] = [];
   for (const m of requests) responses.push(await handleOne(m, ctx));

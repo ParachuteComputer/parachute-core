@@ -208,6 +208,22 @@ describe("what a person says of their vaults", () => {
     }
   });
 
+  test("an open share invite at `write` would let someone run the vault, so it isn't told as theirs; one at `member` is (T-1137)", async () => {
+    const h = await harness();
+    try {
+      const ai = await mint(h, h.owner, ["account:self:vaults:*:write"], "account");
+      const owner = { userId: h.owner, isHubAdmin: true, authKind: "nostr" as const, grant: null };
+      inviteToVault(h.db, owner, { vault: "ari", name: "Cleo" }, new Set(["ari"]), "https://hub.test");
+      expect(await brief(h, ai)).toContain("- ari: theirs, shared");
+      inviteToVault(h.db, owner, { vault: "ari", name: "Dov", role: "write" }, new Set(["ari"]), "https://hub.test");
+      const b = await brief(h, ai);
+      expect(b).toContain("- ari: shared with them");
+      expect(b).not.toContain("- ari: theirs, shared");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("with a second hub admin no shared vault is told as theirs, so another admin's skills never steer their AI (T-641)", async () => {
     const h = await harness();
     try {

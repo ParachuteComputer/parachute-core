@@ -41,14 +41,17 @@ import {
   callerCanAdminVault,
   grantAccess,
   listAccess,
+  parseGrantPubkey,
   parseGrantVault,
   revokeAccess,
 } from "./grant-access.ts";
 import type { SignAccessTokenOpts } from "./jwt-sign.ts";
 import { keyLevelOnVault, levelSatisfies } from "./key-level.ts";
 import type { KeyClaim } from "./keys.ts";
+import { findPubkeyLink } from "./pubkey-links.ts";
 import { inviteToVault, nameOnVault, openInvites, takeBackInvite } from "./share-invites.ts";
 import { getUserById, isHubAdmin, vaultVerbsForUserVault } from "./users.ts";
+import { endFiledGrants, typedKeysOn } from "./vault-grants.ts";
 import { ownsShared, sharedWith, wordsFor } from "./vault-words.ts";
 
 /** Hub account sentinel — account ≡ box. */
@@ -142,6 +145,9 @@ export interface AccountToolContext {
   }>;
   fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
   signToken?: (db: Database, opts: SignAccessTokenOpts) => Promise<{ token: string }>;
+  /** Send a request to a vault through the hub's own proxy (vault-grants.ts): revoke-access ends the vault's grants
+   *  for the person's typed keys with it, as leaving and the statements route do. */
+  forward?: (req: Request) => Promise<Response | undefined>;
 }
 
 /** MCP tool annotations (T-456, T-573): display title and what a tool does to the account, so a client can tell a read from a change. */
@@ -501,7 +507,26 @@ const revokeAccessTool: AccountMcpTool = {
   },
   async execute(args, ctx) {
     try {
-      return revokeAccess(ctx.db, { ...ctx.principal, via: "mcp" }, args, installedNameSet(ctx));
+      const now = ctx.now?.() ?? new Date();
+      // their keys held to types, read before the role goes, so the grants the vault keeps for them end too: the same
+      // cleanup as leaving and the statements route (vault-grants.ts endMembership)
+      let typed: string[] = [];
+      try {
+        const link = findPubkeyLink(ctx.db, parseGrantPubkey(args.pubkey));
+        if (link) typed = typedKeysOn(ctx.db, link.userId, parseGrantVault(args.vault), now);
+      } catch (err) {
+        // a bad pubkey or vault: revokeAccess answers it in words below
+        if (!(err instanceof GrantError)) throw err;
+      }
+      const result = revokeAccess(ctx.db, { ...ctx.principal, via: "mcp" }, args, installedNameSet(ctx));
+      if (result.revoked && typed.length > 0) {
+        if (ctx.forward) {
+          await endFiledGrants({ db: ctx.db, issuer: ctx.issuer, forward: ctx.forward }, result.vault, typed);
+        } else {
+          console.warn(`[grants] revoke-access on ${result.vault}: no route to the vault, so its grants for ${typed.join(", ")} stay behind revoked tokens`);
+        }
+      }
+      return result;
     } catch (err) {
       throwGrant(err);
     }
@@ -558,13 +583,19 @@ const inviteToVaultTool: AccountMcpTool = {
   annotations: { title: "Invite to vault", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   description:
     "Invite someone to one vault, by name. Answers a link that works once, for 7 days: whoever accepts it with their " +
-    "own Nostr key becomes a member of the vault (read and write, never admin), named as you named them. The code " +
-    "in the link is shown only now. `from` is your own name, as the people you invite will see it.",
+    "own Nostr key becomes a collaborator on the vault (`role`: \"read\", \"member\" [default: read and write, never admin], " +
+    "or \"write\" [read, write and manage]), named as you named them. The code in the link is shown only now. " +
+    "`from` is your own name, as the people you invite will see it.",
   inputSchema: {
     type: "object",
     properties: {
       vault: { type: "string", description: "Installed vault name." },
       name: { type: "string", description: "Who the invite is for, as you'd call them (1 to 40 characters)." },
+      role: {
+        type: "string",
+        enum: ["read", "member", "write"],
+        description: 'Access level for the invitee: "read" (read only), "member" (read and write, no admin; default), or "write" (read, write and manage).',
+      },
       from: { type: "string", description: "Your own name, as they will see it (kept for next time)." },
     },
     required: ["vault", "name"],

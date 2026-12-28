@@ -48,6 +48,12 @@ export const GRANT_VERBS_WRITE = ["read", "create", "update", "delete"] as const
  */
 export const grantPermissions = (id: string, paths: readonly string[] | null): Record<string, unknown> => ({ grant: id, ...(paths ? { needs: ["paths"] } : {}) });
 
+/** The door's own name on the calls that file and end grants for someone who may not be a vault admin: a member who
+ *  allows an app, or a person whose membership just ended. */
+export const FILED_BY = "hub-internal";
+/** An Allow waits for the vault, and the app's next Allow waits for that one. Well under the minute a code lasts. */
+export const VAULT_ANSWERS_MS = 15_000;
+
 export interface VaultGrantsDeps {
   db: Database;
   issuer: string;
@@ -334,11 +340,9 @@ async function endVaultGrant(deps: VaultGrantsDeps, gate: Gate, vault: string, i
   // grant at the vault now
   const member = membersOf(deps.db, vault).find((m) => memberId(m) === id);
   if (member) {
-    const typed = listKeys(deps.db, now).filter((k) => k.owner === member.user && k.types?.length && levelIn(k, vault) !== undefined);
-    if (removeUserVault(deps.db, member.user, vault, () => now)) {
+    if (await endMembership(deps, member.user, vault, now)) {
       console.log(`vault access revoked: vault=${vault} subject_pubkey=${member.pubkey ?? ""} subject_user_id=${member.user} actor_user_id=${gate.ctx.sub} via=statements`);
     }
-    for (const k of typed) await endFiledGrant(deps, gate.ctx.sub, vault, k.name);
     return json(200, { id, state: "revoked", revoked_at: now.toISOString() });
   }
   const key = listKeys(deps.db, now).find((k) => k.name === id && levelIn(k, vault) !== undefined);
@@ -355,6 +359,41 @@ async function endVaultGrant(deps: VaultGrantsDeps, gate: Gate, vault: string, i
   if (key.types?.length) await endFiledGrant(deps, gate.ctx.sub, vault, id);
   const after = deps.db.prepare("SELECT revoked_at FROM tokens WHERE jti = ?").get(row.jti) as { revoked_at: string };
   return json(200, { id, state: "revoked", revoked_at: after.revoked_at });
+}
+
+/**
+ * End one person's membership of a vault, the same way whoever ends it: the owner or a vault admin ending their row
+ * here, or the person leaving on their own (`DELETE /account/vaults/<v>/membership`, api-share-invites.ts). Their
+ * `user_vaults` row goes with every credential of theirs naming the vault and any way back in (users.ts
+ * removeUserVault, as revoke-access), and a key of theirs held to types also loses the grant the vault keeps for it.
+ * True when a membership was ended.
+ */
+export async function endMembership(deps: VaultGrantsDeps, userId: string, vault: string, now: Date): Promise<boolean> {
+  const typed = typedKeysOn(deps.db, userId, vault, now);
+  const ended = removeUserVault(deps.db, userId, vault, () => now);
+  await endFiledGrants(deps, vault, typed);
+  return ended;
+}
+
+/** The names of a person's keys held to types that reach `vault`: read before their role goes, the grants each keeps
+ *  at the vault to end after (endFiledGrants). */
+export function typedKeysOn(db: Database, userId: string, vault: string, now: Date): string[] {
+  return listKeys(db, now)
+    .filter((k) => k.owner === userId && k.types?.length && levelIn(k, vault) !== undefined)
+    .map((k) => k.name);
+}
+
+/**
+ * End the grants the vault keeps for these keys, once their tokens are revoked at the hub (a membership ended, an app
+ * signed out). Made in the door's own name: whoever asked may not run the vault, or no longer. All at once, so a vault
+ * that doesn't answer is waited for one time, not once for each. A vault that can't be asked leaves its grant behind a
+ * revoked token, said in the log, and never turns an ending that happened into an error.
+ */
+export async function endFiledGrants(deps: VaultGrantsDeps, vault: string, names: readonly string[]): Promise<void> {
+  const bounded = { ...deps, vaultAnswersMs: deps.vaultAnswersMs ?? VAULT_ANSWERS_MS };
+  await Promise.all(
+    names.map((name) => endFiledGrant(bounded, FILED_BY, vault, name).catch((e) => console.warn(`[grants] the grant ${name} in ${vault} could not be ended: ${e instanceof Error ? e.message : String(e)}`))),
+  );
 }
 
 /**

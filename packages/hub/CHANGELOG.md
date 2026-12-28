@@ -8,6 +8,18 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Added (leaving a shared vault; share invites at a role)
+- `DELETE /account/vaults/<v>/membership`: a person leaves a vault shared with them. Takes their own sign-in for `<v>`,
+  their account's `account:self:admin` Bearer, or the browser session (same origin, CSRF token). `403
+  insufficient_scope` for a key made for an app or agent, a token minted for a script, or a credential held to part of the vault; `403
+  owner_cannot_leave` for the vault's maker and the hub's owner; `409 channel_member` when a bound channel's roster let
+  them in. It ends the membership as `DELETE …/statements/person:<their key>` does.
+- `invite-to-vault` takes `role` (`read`, `member` by default, `write`). `look`, `accept` and `list-access`'s `invites`
+  carry `role`. `share_invites` gains a `role` column at open (hub.db's schema version doesn't move); 0.9.1 ignores it
+  and accepts every invite as `member`.
+- `revoke-access` also ends the grants the vault keeps for the person's typed keys, as the statements route does.
+- door-contract: `DoorKind` gains `"personal"` (types only).
+
 ### Added (folders on keys and consent)
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside
   `types`. The consent page says the folder, or shows several with a tick each; at least one must stay. The grant filed at the vault holds

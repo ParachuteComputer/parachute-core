@@ -1,5 +1,14 @@
 # @openparachute/door-contract
 
+## Unreleased
+
+- `DoorKind = "hub" | "cloud" | "personal"` (exported), used by `ParachuteAccountDescriptor.door`,
+  `AccountBootstrap.door` and `checkAccountDescriptor`'s `expected.door`. Additive: `"hub"` and `"cloud"` keep their
+  meaning, and `checkAccountDescriptor` still checks the descriptor's `door` against the one the caller expects, so a
+  `"hub"` or `"cloud"` door conforms exactly as before. A consumer that switches on `door` exhaustively now sees a
+  third case. The contracts' door kinds stay `"box" | "cloud" | "personal"` (contracts `_door.ts`); a box's
+  descriptor says `"hub"`.
+
 ## 0.7.0
 
 The account-door scope ladder gains an additive middle rung for

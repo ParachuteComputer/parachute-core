@@ -3,6 +3,7 @@
 // reads the invite and accepts it with their key, the friend is a member and named, names answer only a vault's own
 // people, and ending the share ends the friend's names read. Plus the doors that must stay shut.
 import type { Database } from "bun:sqlite";
+import { Database as SqliteDb } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -10,14 +11,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { shareInviteRateLimiter } from "../api-share-invites.ts";
-import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { removeChannelVault, upsertChannelVault } from "../channel-vaults.ts";
+import { CSRF_COOKIE_NAME } from "../csrf.ts";
+import { ensureSharing, hubDbPath, openHubDb } from "../hub-db.ts";
 import { hubFetch } from "../hub-server.ts";
 import { listInvites } from "../invites.ts";
-import { signAccessToken } from "../jwt-sign.ts";
+import { recordTokenMint, signAccessToken } from "../jwt-sign.ts";
 import { NOSTR_AUTH_KIND, type NostrEvent, nostrEventId } from "../nostr-event.ts";
 import { bindPubkeyFromHttpAuth } from "../pubkey-links.ts";
+import { SESSION_COOKIE_NAME, createSession } from "../sessions.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
-import { createUser, vaultVerbsForUserVault } from "../users.ts";
+import { createUser, upsertUserVault, vaultVerbsForUserVault } from "../users.ts";
 
 const ORIGIN = "http://127.0.0.1:1939";
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
@@ -182,14 +186,15 @@ async function names(token: string, stamps: string[], vault = "recipes") {
   };
 }
 
-async function invite(name = "Bo", from: string | undefined = "Aaron") {
+async function invite(name = "Bo", from: string | undefined = "Aaron", role?: string) {
   const r = await tool(AARON, "invite-to-vault", {
     vault: "recipes",
     name,
     ...(from ? { from } : {}),
+    ...(role !== undefined ? { role } : {}),
   });
   expect(r.isError, JSON.stringify(r.body)).toBe(false);
-  return r.body as { id: string; code: string; url: string; expires_at: string };
+  return r.body as { id: string; role: string; code: string; url: string; expires_at: string };
 }
 
 describe("Aaron invites Bo to recipes; Bo accepts with his own key", () => {
@@ -211,7 +216,9 @@ describe("Aaron invites Bo to recipes; Bo accepts with his own key", () => {
 
     // Aaron's list shows the open invite
     const before = await tool(AARON, "list-access", { vault: "recipes" });
-    expect(before.body.invites).toEqual([{ id: inv.id, name: "Bo", expires_at: inv.expires_at }]);
+    expect(before.body.invites).toEqual([
+      { id: inv.id, name: "Bo", role: "member", expires_at: inv.expires_at },
+    ]);
 
     const accepted = await friendCall("accept", inv.code, BO);
     expect(accepted.status).toBe(200);
@@ -457,6 +464,43 @@ describe("what the review found (round 1)", () => {
     expect((await friendCall("look", inv.code)).status).toBe(200);
   });
 
+  test("an invite at a lower role never lowers someone who runs the vault: Cy (write) stays admin, the invite stays open", async () => {
+    const cy = await cyWith({ recipes: "write" });
+    const inv = await invite("Cy", "Aaron", "read");
+    expect((await friendCall("accept", inv.code, cy)).status).toBe(404);
+    expect(vaultVerbsForUserVault(db, cy.id, "recipes")).toEqual(["read", "write", "admin"]);
+    expect((await friendCall("look", inv.code)).body).toMatchObject({
+      role: "read",
+      can: "read only",
+    });
+  });
+
+  test("a member can't invite at any role; one who runs the vault can't name a role there isn't; list-access shows each role", async () => {
+    const cy = await cyWith({ recipes: "member" });
+    for (const role of ["read", "member", "write"]) {
+      const r = await tool(cy, "invite-to-vault", { vault: "recipes", name: "Dee", role });
+      expect(r.isError, `member inviting at ${role}`).toBe(true);
+    }
+    for (const role of ["admin", "owner", "Write", "", 3, ["write"]]) {
+      const r = await tool(AARON, "invite-to-vault", { vault: "recipes", name: "Dee", role });
+      expect(r.isError, `role ${JSON.stringify(role)}`).toBe(true);
+    }
+    // nothing above made an invite
+    expect((await tool(AARON, "list-access", { vault: "recipes" })).body.invites).toEqual([]);
+    await invite("Rae", "Aaron", "read");
+    await invite("Wes", "Aaron", "write");
+    await invite("Mo", "Aaron");
+    const listed = (await tool(AARON, "list-access", { vault: "recipes" })).body.invites as {
+      name: string;
+      role: string;
+    }[];
+    expect(listed.map((i) => [i.name, i.role])).toEqual([
+      ["Rae", "read"],
+      ["Wes", "write"],
+      ["Mo", "member"],
+    ]);
+  });
+
   test("taking back is the vault's owner's: Cy, who runs journal, can't take back an invite to recipes", async () => {
     const cy = await cyWith({ journal: "write" });
     const inv = await invite();
@@ -557,5 +601,683 @@ describe("names", () => {
       new Request(`${ORIGIN}/account/vaults/names`, { method: "DELETE" }),
     );
     expect(names_.status).not.toBe(404);
+  });
+});
+
+describe("invite-to-vault roles and legacy migration", () => {
+  test("supports read, member (default & explicit), and write with backward-compatible can labels", async () => {
+    const readInv = await invite("Rae", "Aaron", "read");
+    expect(readInv.role).toBe("read");
+    expect((await friendCall("look", readInv.code)).body).toMatchObject({
+      role: "read",
+      can: "read only",
+    });
+    expect((await friendCall("accept", readInv.code, BO)).body).toMatchObject({
+      role: "read",
+      can: "read only",
+    });
+    expect(vaultVerbsForUserVault(db, userOf(BO.pubkey)!, "recipes")).toEqual(["read"]);
+
+    const memberInv = await invite("Mo", "Aaron", "member");
+    expect(memberInv.role).toBe("member");
+    expect((await friendCall("look", memberInv.code)).body).toMatchObject({
+      role: "member",
+      can: "read and write",
+    });
+    const MO = key("66");
+    expect((await friendCall("accept", memberInv.code, MO)).body).toMatchObject({
+      role: "member",
+      can: "read and write",
+    });
+    expect(vaultVerbsForUserVault(db, userOf(MO.pubkey)!, "recipes")).toEqual(["read", "write"]);
+
+    const writeInv = await invite("Wi", "Aaron", "write");
+    expect(writeInv.role).toBe("write");
+    expect((await friendCall("look", writeInv.code)).body).toMatchObject({
+      role: "write",
+      can: "read, write and manage",
+    });
+    const WI = key("77");
+    expect((await friendCall("accept", writeInv.code, WI)).body).toMatchObject({
+      role: "write",
+      can: "read, write and manage",
+    });
+    expect(vaultVerbsForUserVault(db, userOf(WI.pubkey)!, "recipes")).toEqual([
+      "read",
+      "write",
+      "admin",
+    ]);
+  });
+
+  test("refuses invalid role values on invite-to-vault", async () => {
+    for (const role of ["admin", "owner", "", 42]) {
+      expect(
+        (await tool(AARON, "invite-to-vault", { vault: "recipes", name: "Bo", role })).isError,
+        JSON.stringify(role),
+      ).toBe(true);
+    }
+  });
+
+  test("legacy share_invites rows with null role fall back to member; corrupt role fails closed", async () => {
+    const inv = await invite("Legacy", "Aaron");
+    db.prepare("UPDATE share_invites SET role = NULL WHERE id = ?").run(inv.id);
+    expect((await friendCall("look", inv.code)).body).toMatchObject({
+      role: "member",
+      can: "read and write",
+    });
+    expect((await friendCall("accept", inv.code, BO)).body).toMatchObject({
+      role: "member",
+      can: "read and write",
+    });
+    expect(vaultVerbsForUserVault(db, userOf(BO.pubkey)!, "recipes")).toEqual(["read", "write"]);
+
+    const corrupt = await invite("Bad", "Aaron");
+    db.prepare("UPDATE share_invites SET role = 'superadmin' WHERE id = ?").run(corrupt.id);
+    expect((await friendCall("look", corrupt.code)).status).toBe(404);
+    expect((await friendCall("accept", corrupt.code, STRANGER)).status).toBe(404);
+    expect(userOf(STRANGER.pubkey)).toBeNull();
+  });
+
+  test("ensureSharing idempotently adds role column to a pre-existing share_invites table", () => {
+    const oldDb = new SqliteDb(":memory:");
+    oldDb.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY);
+      CREATE TABLE share_invites (
+        id TEXT PRIMARY KEY,
+        vault_name TEXT NOT NULL,
+        invitee_name TEXT NOT NULL,
+        created_by TEXT,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        redeemed_user_id TEXT,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO share_invites (id, vault_name, invitee_name, created_by, expires_at, created_at)
+      VALUES ('legacy-1', 'recipes', 'Bo', NULL, '2999-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    `);
+    ensureSharing(oldDb);
+    ensureSharing(oldDb); // idempotent second call
+    const cols = (oldDb.query("PRAGMA table_info(share_invites)").all() as { name: string }[]).map(
+      (c) => c.name,
+    );
+    expect(cols).toContain("role");
+    expect(oldDb.query("SELECT role FROM share_invites WHERE id = 'legacy-1'").get()).toEqual({
+      role: "member",
+    });
+    oldDb.close();
+  });
+});
+
+describe("DELETE /account/vaults/<v>/membership", () => {
+  test("guest leaves one vault via vault Bearer (read or member): 200, old token immediately 401, other vault intact", async () => {
+    const bo = (
+      await createUser(db, "bo", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    upsertUserVault(db, bo, "recipes", "read");
+    upsertUserVault(db, bo, "journal", "member");
+
+    const recipesTok = (
+      await signAccessToken(db, {
+        sub: bo,
+        scopes: ["vault:recipes:read"],
+        audience: "vault.recipes",
+        clientId: "parachute-app",
+        issuer: ORIGIN,
+        ttlSeconds: 600,
+      })
+    ).token;
+    const journalTok = await vaultToken(bo, "journal");
+
+    // A token for journal cannot leave recipes: a valid credential, for another vault.
+    const wrongVault = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${journalTok}` },
+      }),
+    );
+    expect(wrongVault.status).toBe(403);
+    expect(vaultVerbsForUserVault(db, bo, "recipes")).toEqual(["read"]);
+
+    // Leaving recipes with the recipes Bearer succeeds and revokes immediately.
+    const left = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${recipesTok}` },
+      }),
+    );
+    expect(left.status).toBe(200);
+    expect(await left.json()).toEqual({ ok: true, left: "recipes" });
+    expect(vaultVerbsForUserVault(db, bo, "recipes")).toBeNull();
+    expect((await names(recipesTok, [bo], "recipes")).status).toBe(401);
+    expect(
+      (
+        await fetchHub(
+          new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${recipesTok}` },
+          }),
+        )
+      ).status,
+    ).toBe(401);
+
+    // Journal membership and token stay completely untouched.
+    expect(vaultVerbsForUserVault(db, bo, "journal")).toEqual(["read", "write"]);
+    expect((await names(journalTok, [bo], "journal")).status).toBe(200);
+  });
+
+  test("cookie session leaves with same-origin + CSRF (no wildcard CORS); missing CSRF or foreign origin refused", async () => {
+    const bo = (
+      await createUser(db, "bo-cookie", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    upsertUserVault(db, bo, "recipes", "member");
+    const sess = createSession(db, { userId: bo });
+    const csrf = "a".repeat(32);
+    const cookie = `${SESSION_COOKIE_NAME}=${sess.id}; ${CSRF_COOKIE_NAME}=${csrf}`;
+
+    const noCsrf = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { cookie, origin: ORIGIN },
+      }),
+    );
+    expect(noCsrf.status).toBe(403);
+
+    const foreign = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { cookie, origin: "https://evil.example", "x-csrf-token": csrf },
+      }),
+    );
+    expect(foreign.status).toBe(403);
+
+    const ok = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { cookie, origin: ORIGIN, "x-csrf-token": csrf },
+      }),
+    );
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("access-control-allow-origin")).toBeNull();
+    expect(vaultVerbsForUserVault(db, bo, "recipes")).toBeNull();
+  });
+
+  test("hub owner and the vault's maker are refused 403, even beside a co-admin; a non-owner write guest may leave", async () => {
+    const ownerTok = await vaultToken(ownerId, "recipes");
+    const ownerRes = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${ownerTok}` },
+      }),
+    );
+    expect(ownerRes.status).toBe(403);
+    expect(((await ownerRes.json()) as { error?: string }).error).toBe("owner_cannot_leave");
+
+    // The person recorded in vault_owners (who made it) can't leave it.
+    const creator = (
+      await createUser(db, "creator", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    upsertUserVault(db, creator, "recipes", "write");
+    db.prepare(
+      "INSERT OR REPLACE INTO vault_owners (vault_name, owner_user_id, created_at) VALUES ('recipes', ?, '2026-01-01T00:00:00.000Z')",
+    ).run(creator);
+    const creatorTok = await vaultToken(creator, "recipes");
+    const soleRes = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${creatorTok}` },
+      }),
+    );
+    expect(soleRes.status).toBe(403);
+    expect(((await soleRes.json()) as { error?: string }).error).toBe("owner_cannot_leave");
+
+    // A co-admin (write, not the maker) may leave; the maker still can't, with a co-admin beside them or not:
+    // leaving would leave a vault_owners row naming a non-member, which a later erase reads as theirs.
+    const coadmin = (
+      await createUser(db, "coadmin", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    upsertUserVault(db, coadmin, "recipes", "write");
+    const coadminTok = await vaultToken(coadmin, "recipes");
+    const beside = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${await vaultToken(creator, "recipes")}` },
+      }),
+    );
+    expect(beside.status).toBe(403);
+    expect(((await beside.json()) as { error?: string }).error).toBe("owner_cannot_leave");
+    const coLeft = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${coadminTok}` },
+      }),
+    );
+    expect(coLeft.status).toBe(200);
+    expect(vaultVerbsForUserVault(db, coadmin, "recipes")).toBeNull();
+    expect(vaultVerbsForUserVault(db, creator, "recipes")).toEqual(["read", "write", "admin"]);
+
+    // Account admin Bearer works; read-only account Bearer is refused.
+    const bo = (
+      await createUser(db, "bo-acct", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    upsertUserVault(db, bo, "journal", "member");
+    const readAcctTok = (
+      await signAccessToken(db, {
+        sub: bo,
+        scopes: ["account:self:read"],
+        audience: "account",
+        clientId: "parachute-app",
+        issuer: ORIGIN,
+        ttlSeconds: 600,
+      })
+    ).token;
+    expect(
+      (
+        await fetchHub(
+          new Request(`${ORIGIN}/account/vaults/journal/membership`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${readAcctTok}` },
+          }),
+        )
+      ).status,
+    ).toBe(403);
+    const adminAcctTok = (
+      await signAccessToken(db, {
+        sub: bo,
+        scopes: ["account:self:admin"],
+        audience: "account",
+        clientId: "parachute-app",
+        issuer: ORIGIN,
+        ttlSeconds: 600,
+      })
+    ).token;
+    expect(
+      (
+        await fetchHub(
+          new Request(`${ORIGIN}/account/vaults/journal/membership`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${adminAcctTok}` },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(vaultVerbsForUserVault(db, bo, "journal")).toBeNull();
+  });
+
+  test("only the person's own sign-in leaves: an app key, a narrowed credential or one with no level there can't", async () => {
+    const bo = (
+      await createUser(db, "bo-keys", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    // write: a guest who runs journal beside its owner (not its maker), so he may make keys for it
+    upsertUserVault(db, bo, "journal", "write");
+    const leave = (token: string) =>
+      fetchHub(
+        new Request(`${ORIGIN}/account/vaults/journal/membership`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+    // a key Bo made for an app (POST /account/keys), with his own sign-in
+    const made = await fetchHub(
+      new Request(`${ORIGIN}/account/keys`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${
+            (
+              await signAccessToken(db, {
+                sub: bo,
+                scopes: ["vault:journal:admin"],
+                audience: "vault.journal",
+                clientId: "parachute-app",
+                issuer: ORIGIN,
+                ttlSeconds: 600,
+                vaultScope: ["journal"],
+              })
+            ).token
+          }`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ name: "bo-reader", vault: "journal", can: "read" }),
+      }),
+    );
+    expect(made.status, await made.clone().text()).toBe(201);
+    const appKey = ((await made.json()) as { token: string }).token;
+    const byApp = await leave(appKey);
+    expect(byApp.status).toBe(403);
+    expect(((await byApp.json()) as { message: string }).message).toContain(
+      "made for an app or an agent",
+    );
+    // a sign-in held to part of the vault
+    const narrowed = (
+      await signAccessToken(db, {
+        sub: bo,
+        scopes: ["vault:journal:read"],
+        audience: "vault.journal",
+        clientId: "parachute-app",
+        issuer: ORIGIN,
+        ttlSeconds: 600,
+        extraClaims: { permissions: { grant: "some-key" } },
+      })
+    ).token;
+    expect((await leave(narrowed)).status).toBe(403);
+    // a token Bo minted for a script, as `parachute auth mint-token` and POST /account/vault-token/<v> record it
+    const script = await signAccessToken(db, {
+      sub: bo,
+      scopes: ["vault:journal:read"],
+      audience: "vault.journal",
+      clientId: "parachute-account",
+      issuer: ORIGIN,
+      ttlSeconds: 600,
+    });
+    recordTokenMint(db, {
+      jti: script.jti,
+      createdVia: "cli_mint",
+      subject: "bo-keys",
+      userId: bo,
+      clientId: "parachute-account",
+      scopes: ["vault:journal:read"],
+      expiresAt: script.expiresAt,
+    });
+    const byScript = await leave(script.token);
+    expect(byScript.status).toBe(403);
+    expect(((await byScript.json()) as { message: string }).message).toContain("for a script");
+    // the vault's audience but no level on it
+    const levelless = (
+      await signAccessToken(db, {
+        sub: bo,
+        scopes: ["profile"],
+        audience: "vault.journal",
+        clientId: "parachute-app",
+        issuer: ORIGIN,
+        ttlSeconds: 600,
+      })
+    ).token;
+    expect((await leave(levelless)).status).toBe(403);
+    // nothing of that ended his membership; his own sign-in does
+    expect(vaultVerbsForUserVault(db, bo, "journal")).toEqual(["read", "write", "admin"]);
+    expect((await leave(await vaultToken(bo, "journal"))).status).toBe(200);
+    expect(vaultVerbsForUserVault(db, bo, "journal")).toBeNull();
+  });
+
+  test("leaving ends what the owner ending the membership ends: their keys, and the vault's grant for a typed one", async () => {
+    // the vault, stood in for: takes each grant filing and records every call the hub makes to it
+    const calls: string[] = [];
+    const callers: string[] = [];
+    const vault = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        const jwt = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+        if (new URL(req.url).pathname.includes("/api/grants/") && req.method === "DELETE") {
+          callers.push(
+            JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString()).sub,
+          );
+        }
+        return new Response("{}", {
+          status: req.method === "PUT" ? 201 : 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      writeFileSync(
+        join(dir, "services.json"),
+        JSON.stringify({
+          services: [
+            {
+              name: "parachute-vault",
+              port: vault.port,
+              paths: ["/vault/recipes", "/vault/journal"],
+              health: "/health",
+              version: "0.9.0",
+            },
+          ],
+        }),
+      );
+      // Wes runs recipes beside its owner (`write`, not its maker) and made a key held to one type, and an app key
+      const wes = (
+        await createUser(db, "wes", "correct-horse-battery-staple", {
+          allowMulti: true,
+          passwordChanged: true,
+          assignedVaults: [],
+        })
+      ).id;
+      upsertUserVault(db, wes, "recipes", "write");
+      const admin = (
+        await signAccessToken(db, {
+          sub: wes,
+          scopes: ["vault:recipes:admin"],
+          audience: "vault.recipes",
+          clientId: "parachute-app",
+          issuer: ORIGIN,
+          ttlSeconds: 600,
+          vaultScope: ["recipes"],
+        })
+      ).token;
+      const mint = (body: Record<string, unknown>) =>
+        fetchHub(
+          new Request(`${ORIGIN}/account/keys`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        );
+      const typed = await mint({
+        name: "wes-ai",
+        vault: "recipes",
+        can: "write",
+        types: ["recipe"],
+        kind: "agent",
+      });
+      expect(typed.status, await typed.clone().text()).toBe(201);
+      const plain = await mint({ name: "wes-app", vault: "recipes", can: "read" });
+      expect(plain.status, await plain.clone().text()).toBe(201);
+      const jtis = db
+        .query<{ jti: string }, []>("SELECT jti FROM keys WHERE name IN ('wes-ai', 'wes-app')")
+        .all()
+        .map((r) => r.jti);
+      expect(jtis.length).toBe(2);
+      calls.length = 0;
+
+      const left = await fetchHub(
+        new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${await vaultToken(wes, "recipes")}` },
+        }),
+      );
+      expect(left.status).toBe(200);
+      expect(vaultVerbsForUserVault(db, wes, "recipes")).toBeNull();
+      // both keys revoked at the hub, and the vault told to end the typed key's grant (as statements' person row does)
+      for (const jti of jtis) {
+        expect(
+          db
+            .query<{ revoked_at: string | null }, [string]>(
+              "SELECT revoked_at FROM tokens WHERE jti = ?",
+            )
+            .get(jti)?.revoked_at,
+        ).not.toBeNull();
+      }
+      expect(calls.filter((c) => c.includes("/api/grants/"))).toEqual([
+        "DELETE /vault/recipes/api/grants/wes-ai",
+      ]);
+      // made in the door's own name, never as Wes, who no longer runs recipes
+      expect(callers).toEqual(["hub-internal"]);
+      // and the vault hears of the revoked keys at once (the same push revoke-access makes)
+      expect(calls).toContain("POST /internal/revocations");
+    } finally {
+      vault.stop(true);
+    }
+  });
+
+  test("revoke-access ends the same as leaving: the person's keys, and the vault's grant for a typed one", async () => {
+    const calls: string[] = [];
+    const callers: string[] = [];
+    const vault = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "DELETE" && new URL(req.url).pathname.includes("/api/grants/")) {
+          const jwt = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+          callers.push(
+            JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString()).sub,
+          );
+        }
+        return new Response("{}", {
+          status: req.method === "PUT" ? 201 : 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      writeFileSync(
+        join(dir, "services.json"),
+        JSON.stringify({
+          services: [
+            {
+              name: "parachute-vault",
+              port: vault.port,
+              paths: ["/vault/recipes", "/vault/journal"],
+              health: "/health",
+              version: "0.9.0",
+            },
+          ],
+        }),
+      );
+      // Aaron lets Dee run recipes beside him (write); she makes a key held to one type
+      const DEE = key("66");
+      expect(
+        (await tool(AARON, "grant-access", { pubkey: DEE.pubkey, vault: "recipes", role: "write" }))
+          .isError,
+      ).toBe(false);
+      const dee = userOf(DEE.pubkey)!;
+      const admin = (
+        await signAccessToken(db, {
+          sub: dee,
+          scopes: ["vault:recipes:admin"],
+          audience: "vault.recipes",
+          clientId: "parachute-app",
+          issuer: ORIGIN,
+          ttlSeconds: 600,
+          vaultScope: ["recipes"],
+        })
+      ).token;
+      const typed = await fetchHub(
+        new Request(`${ORIGIN}/account/keys`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            name: "dee-ai",
+            vault: "recipes",
+            can: "write",
+            types: ["recipe"],
+            kind: "agent",
+          }),
+        }),
+      );
+      expect(typed.status, await typed.clone().text()).toBe(201);
+      calls.length = 0;
+      // Cy, who runs recipes beside Aaron (write, not its owner), ends Dee's membership
+      const CY = key("44");
+      expect(
+        (await tool(AARON, "grant-access", { pubkey: CY.pubkey, vault: "recipes", role: "write" }))
+          .isError,
+      ).toBe(false);
+      const revoked = await tool(CY, "revoke-access", { pubkey: DEE.pubkey, vault: "recipes" });
+      expect(revoked.body).toMatchObject({ revoked: true });
+      expect(vaultVerbsForUserVault(db, dee, "recipes")).toBeNull();
+      expect(calls.filter((c) => c.includes("/api/grants/"))).toEqual([
+        "DELETE /vault/recipes/api/grants/dee-ai",
+      ]);
+      // asked in the door's own name, not as Cy (a caller may have revoked themself)
+      expect(callers).toEqual(["hub-internal"]);
+    } finally {
+      vault.stop(true);
+    }
+  });
+
+  test("someone a live channel binding let in leaves by leaving the channel (409); once it's detached, they can leave", async () => {
+    const cy = (
+      await createUser(db, "cy-channel", "correct-horse-battery-staple", {
+        allowMulti: true,
+        passwordChanged: true,
+        assignedVaults: [],
+      })
+    ).id;
+    upsertChannelVault(db, {
+      relayHost: "relay.example",
+      channelId: "c1",
+      vault: "recipes",
+      mode: "sync",
+    });
+    upsertUserVault(db, cy, "recipes", "member", () => new Date(), {
+      grantedVia: "channel:relay.example:c1",
+    });
+    const leave = async () =>
+      fetchHub(
+        new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${await vaultToken(cy, "recipes")}` },
+        }),
+      );
+    const bound = await leave();
+    expect(bound.status).toBe(409);
+    expect(((await bound.json()) as { error: string }).error).toBe("channel_member");
+    expect(vaultVerbsForUserVault(db, cy, "recipes")).toEqual(["read", "write"]);
+    // frozen, the binding only waits: set back to sync it files its roster again, so still 409
+    upsertChannelVault(db, {
+      relayHost: "relay.example",
+      channelId: "c1",
+      vault: "recipes",
+      mode: "frozen",
+    });
+    expect((await leave()).status).toBe(409);
+    // the binding detached, nothing writes the row again: it is left like any other, not stuck
+    removeChannelVault(db, "relay.example", "c1");
+    expect((await leave()).status).toBe(200);
+    expect(vaultVerbsForUserVault(db, cy, "recipes")).toBeNull();
+  });
+
+  test("OPTIONS preflight, 405 on wrong method, and 400 on malformed escape", async () => {
+    const opt = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, { method: "OPTIONS" }),
+    );
+    expect(opt.status).toBe(204);
+    expect(opt.headers.get("access-control-allow-methods")).toContain("DELETE");
+
+    const post = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/recipes/membership`, { method: "POST" }),
+    );
+    expect(post.status).toBe(405);
+
+    const bad = await fetchHub(
+      new Request(`${ORIGIN}/account/vaults/%E0/membership`, { method: "DELETE" }),
+    );
+    expect(bad.status).toBe(400);
   });
 });

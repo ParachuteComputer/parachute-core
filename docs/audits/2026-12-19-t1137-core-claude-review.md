@@ -1,0 +1,191 @@
+# T-1137 review: the 0.9.2 portability and sharing prototype
+
+Reviewed 2026-12-19 by a Claude worker that didn't write the prototype. Base `next` `45f11bf7`, prototype
+`mts/t-1137-9zoodp45` `20815df6` (17 files, fast-forward), fixes on top. Prepare-only: nothing pushed or published.
+
+**Brought onto `next` on 2026-12-27** as one commit; the hashes and test counts below are from before that.
+`next` had meanwhile given the older `/api/invites` its `member` role (#332), so `api-invites.ts`, its tests and
+`admin-login-ui.ts` are `next`'s, unchanged. Keys held to folders (#356) carry `permissions.grant`, so the leave route
+refuses them like any narrowed credential. A fresh review of the result changed three things below: a token minted for
+a script (`cli_mint`) can no longer leave (1); the hub's calls ending typed keys' grants are made as `hub-internal`, at
+once and with a 15-second wait, as #346 does, so `hubOwnerId` is gone (8); and `contracts/suites/door/sharing.test.ts`
+now covers leaving and invite roles on a box (Open, "Contracts first").
+
+**Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
+
+## What was judged
+
+| Surface | Files |
+| --- | --- |
+| A guest leaving a vault, `DELETE /account/vaults/<v>/membership` | `api-share-invites.ts`, `hub-server.ts` |
+| Share invites at a role (`read` / `member` / `write`) | `share-invites.ts`, `account-mcp.ts`, `api-invites.ts`, `hub-db.ts`, `admin-login-ui.ts` |
+| Format 4 restore keeping the export's vault id and link scopes | `cli/src/restore.ts`, `vault/core/src/portable-md.ts` |
+| The `personal` door kind | `door-contract/src/{account-contract,conformance,index}.ts` |
+
+## Found and fixed
+
+Each fix has a test that fails without it. I proved that by reverting the fix, not the test, and watching the test
+go red.
+
+1. **Any vault token could take its person out of a vault.** The route accepted any valid Bearer with
+   `aud: vault.<v>`. That included a key the person made for an app or an agent, a credential held to part of the
+   vault, and one with no level on the vault. All of those are now refused. Accepted:
+   - a sign-in for `<v>` at some level;
+   - the account's admin Bearer (`account:self:admin`, the same bar as `/account/delete`);
+   - the browser session, with same-origin and CSRF checks.
+
+   It reuses the brief route's test, now shared as `vault-words.ts` `notThePersonsOwn`. Red: dropping that check, or
+   the level requirement, fails "only the person's own sign-in leaves". **Limit:** an OAuth token looks the same
+   whichever client asked for it (`created_via = oauth_refresh`). So an app or AI the person connected by OAuth, with
+   any level on `<v>` or with `account:self:admin`, can still make them leave, as it can already say their words
+   (`/brief`) or erase the account. See Open.
+2. **The vault's maker could leave.** The prototype refused the recorded owner (`vault_owners`) only while no other
+   `write` member existed. Once they left, that row named a non-member, and an erase of that person deletes vaults the
+   row says they own. The maker is now always refused with 403 `owner_cannot_leave`, and so is the hub's owner. Red:
+   dropping the guard fails "hub owner and the vault's maker are refused".
+3. **Leaving did less than the owner ending the membership.** The statements route's person row also ends the vault's
+   own grant for each typed key the person made. Self-leave only removed the role and tokens. Both now call one
+   function, `vault-grants.ts` `endMembership`, which ends the role, every token naming the vault (with refresh
+   families and consent; core #129), and the vault-side grants. The account MCP's `revoke-access` had the same gap,
+   which was already on `next`. Its context now carries the hub's route to the vault, so it ends those grants too
+   (`typedKeysOn` and `endFiledGrants`). Red: skipping that call fails "revoke-access ends the same as leaving". The test runs against a stand-in vault on a real port.
+   It also shows the revocation push (`POST /internal/revocations`) reaching the vault, so open connections hear about
+   it at once. Push delivery checks membership at send time (`push-deliver.ts`). Red: calling `removeUserVault`
+   alone fails "leaving ends what the owner ending the membership ends".
+4. **An open `write` share invite didn't count as admin.** `ownsShared`, which decides whether an AI is told a shared
+   vault is still its owner's, counted older invites and other members but not share invites. That was safe only while
+   they could give nothing above `member`. Red: the T-1137 test in `vault-words.test.ts`.
+5. **The owner couldn't see what role an open invite gives.** `list-access`'s `invites` now carry `role`. An invite
+   whose stored role this hub can't read is left out, matching `look`, which already refuses it.
+6. **A portable restore took the export's vault id without being able to check.** The collision check skipped any
+   sibling vault whose database wouldn't open, and any link to a disk that isn't mounted. Two vaults on one home could
+   then share an id. Now it takes the id only when every vault on the home was read and none has it, and it says why
+   when it doesn't. Red: restoring the prototype's skip fails "takes the export's vault id only when it can tell".
+7. **Any string was taken as a vault id.** `readExportVaultId` accepted any non-empty string, and a restore made it
+   the vault's permanent id. It was never used as a path or spliced into SQL, so the risk was an unchecked identity,
+   not injection. It now accepts only the UUID `vault-id.ts` makes. Any other value counts as no id, for the import
+   too: the vault keeps its own id and no link scope. Red: the two `readExportVaultId` tests in
+   `portable-md-v4.test.ts`.
+8. **Found by a second reviewer (`/code-review`, a fresh agent) after fixes 1 to 7.**
+   - Someone a bound channel's roster let into a vault could leave, get 200, and be filed again on the reconciler's
+     next pass (`channel-reconciler.ts` rewrites rows it owns). Leaving now answers 409 `channel_member` and the
+     role stays: they leave by leaving the channel. Later review rounds set the exact rule: refuse while any binding
+     on the vault writes that exact row. A `frozen` binding counts, because it files its roster again once set back
+     to `sync`. A detached binding (`DELETE /api/channel-vaults`) doesn't, so nobody is stuck.
+   - The hub's call ending a typed key's grant at the vault was minted as the person leaving: a 60-second admin
+     token for someone who no longer belongs. It now runs as the hub's owner. On a hub with no admin, the call is
+     skipped and logged; the token is already revoked at the hub.
+   - A vault whose `vault.yaml` is present but whose `vault.db` is missing counted as "doesn't hold the id". It now
+     counts as unreadable, like the other cases in 6. A folder with neither file isn't a vault (the vault's own
+     `listVaults` reads it the same way), so it doesn't block a restore. A folder the user can't list counts as
+     unreadable: `existsSync` returns false on a permission error, so the folder is now listed explicitly.
+   - A vault call that throws after the membership has ended is logged. It never turns a leave that happened into
+     a 500.
+   - A restore printed the import's "(BLOW-AWAY)" wording although nothing was wiped. That wording is gone from a
+     restore's output.
+   - Red: the channel test fails with no refusal, with a refusal on any `channel:` row, and with a refusal for
+     `sync` bindings only. The hub-owner assertion fails with the fix reverted. The restore test fails when a
+     missing database is skipped, when a stray folder blocks, and when an unlistable folder is skipped.
+   - A fourth round, on the revoke-access change: it now asks the vault as the hub's owner too (one `hubOwnerId`),
+     because the caller may have just revoked themself. Red: acting as the caller (a co-admin) fails "revoke-access
+     ends the same as leaving". The last review round, on that final change, found nothing.
+9. Lint: the prototype left biome errors (unsorted imports, formatting) in three files that were clean on `next`, and
+   I added one duplicate import. Each touched file is now back to its count on `next`.
+
+## Checked and found sound (tests pin them)
+
+- **Invites:**
+  - Only someone who runs the vault can invite. A `member` can't, at any role, and `admin`, `owner`, `Write`, empty,
+    a number or a list is refused as a role.
+  - Leaving out `role` gives `member`.
+  - Accepting while already on the vault is refused, the role is unchanged and the invite stays open. A `write` admin
+    offered a `read` invite stays admin.
+  - The invite is single-use inside one transaction; expiry, taking back and a demoted maker all close it (tests
+    already on `next`).
+- **Older rows:** `share_invites.role` is added with `DEFAULT 'member'`, so existing rows read as `member`. A stored
+  role outside the three opens nothing.
+- **Restore:**
+  - Both body links (`link_scopes`) and direct `link.scope` come back in a fresh home.
+  - A sibling with the same id gets no adoption and no scopes, and the restore says so.
+  - A malformed scope string is taken back as written without failing the restore. The view it names doesn't exist,
+    so it matches nothing.
+  - Adoption runs the import's `--blow-away` into the vault made a moment ago, which wipes nothing. From reading the
+    code (not run): that path is one transaction, so a failed import leaves the new vault empty, and restore then
+    removes it.
+  - Formats 1–4 still import: 245 vault portable and import tests pass, including old exports.
+- **Brief edge cases, by reading:**
+  - Case-insensitive homes: vault names are lowercase only (`validateVaultName`), so two valid names can't collide
+    on one. Ids are compared case-insensitively.
+  - Homes with several vaults: every vault folder is read (tested with an unreadable one, a missing database, an
+    unlistable folder, a dangling link, a readable one and a stray folder).
+  - Deleted vaults: `vault remove` deletes the folder, so its id is free. Core has no archived-vault state.
+  - After leaving, the person's own `push_mutes` and `vault_words` rows stay. Push delivery checks membership at send
+    time, and `vault_words` are read only for vaults the person reaches, so neither leaks anything. Re-invited, they
+    get their own words back.
+- **Door contract:** `DoorKind` adds `"personal"` to `"hub" | "cloud"` and changes types only.
+  `checkAccountDescriptor` compares against the kind the caller expects, so `hub` and `cloud` doors conform as
+  before. Recorded in the door-contract CHANGELOG under Unreleased.
+
+## Open
+
+- **An OAuth-connected app or AI can make its person leave.** See the limit under 1. Telling the person's own app
+  from another OAuth client needs the hub to record the client on the token row, or a first-party client list.
+  Owner: core, sharing.
+- **Ending a channel member's row on the statements route, or with `revoke-access`, comes undone.** The reconciler
+  files it again; leaving refuses with 409 instead. This was already on `next`. Owner: core, channel sync.
+- **Leaving while also on a bound channel's roster.** If someone joined by invite and their key is also on the roster
+  of a `sync` channel bound to the vault, the reconciler holds back while the invite's row exists. Once they leave,
+  its next pass files a channel row and they're back. The hub can't see a roster without a network call, so this
+  needs the reconciler to remember a self-leave. Ending a channel member's row on the statements route has the same
+  re-file problem, which was already on `next`. Owner: core, channel sync.
+- **Rolling back after this ships.** An older hub ignores `share_invites.role`, so a `read` or `write` invite made on
+  this code and accepted after a code-only rollback grants `member`. Take back open invites before rolling back.
+  Owner: whoever releases 0.9.2.
+- **Contracts first isn't met.** Nothing in `contracts/` describes leaving or invite roles yet. The cross-door
+  contract would be a `door/sharing` case: leave works for a guest, the maker gets 403, and `look` returns `role`.
+  Moving that from `v1` to `today` is its own pull request. Owner: Uni, with Aaron or Benjamin for what the contract
+  means. By reading (not run): no existing contract asserts a shape this branch changes. `look` is checked with
+  `toMatchObject`; `list-access` is checked only on `access`; the golden pins only the list/grant/revoke schemas,
+  which didn't change. `deliberate.json` (sharing) still says "becoming a member"; that's true by default, but it
+  doesn't mention roles.
+- **Cloud alignment, not verifiable here.**
+  - No Cloud checkout is on this machine. Whether Cloud's personal door serves `door: "personal"` in
+    `/.well-known/parachute-account` is unconfirmed.
+  - The brief's `"local"` kind doesn't exist: a box's descriptor says `"hub"`, and the contracts call it `"box"`.
+  - Cloud's email invites use `can: "write" | "read"`, where `write` means read and write. Here `role: "write"`
+    means admin. The app must not map one onto the other.
+  - Owner: Cloud and app, before the app offers a role picker.
+- **`vault create` is deprecated.** A restore still makes its vault with `vault create`, which prints "is now
+  'vault new' (gone in 1.0)". That was already on `next`. Owner: core, before 1.0.
+- **Admin page wording.** The hub's admin invites page labels a shared `write` invite "read & write (shared)", but
+  `write` is admin. That label was already on `next`; this branch doesn't touch the page. Owner: hub UI.
+- **No cross-door route yet.** `DELETE /account/vaults/<v>/membership` isn't in `ACCOUNT_ROUTES`, which lists the
+  routes every door serves; neither are the brief or statements routes. Add it when Cloud serves it too.
+
+## Checks on the final code
+
+- `bun test packages/cli/src/restore.test.ts packages/vault/core/src/portable-md-v4.test.ts`: 38 pass, 0 fail.
+- In `packages/hub`, `bun test src/__tests__/api-invites.test.ts src/__tests__/share-invites.test.ts
+  packages/door-contract/src/__tests__/vectors.test.ts`: 135 pass, 0 fail.
+- The whole hub suite, one process per file, six at a time (214 files): 5,602 pass, 1 fail. The failure is
+  `api-modules-ops.test.ts` "runInstall sets PARACHUTE_HUB_ORIGIN in child env", which passes run alone (68 of 68)
+  and in the earlier full run. It is under load, in code this branch doesn't touch. A single `bun test ./src` takes longer
+  than the 10-minute limit for one command here. That run's first third was cut off by the timeout after 21 files;
+  those same 21 files, run again together, passed (872 tests, 305s), so it was slowness, not a hang.
+- The vault's portable and import tests (13 files, Formats 1–4 and old exports): 245 pass.
+- `tsc --noEmit` exits 0 in hub, cli, vault and door-contract. biome matches `next` on every touched file.
+- For real:
+  - The `parachute-core` CLI exported a made-up vault and restored it twice. Beside the original in the same home,
+    it didn't take the id and said why. In a fresh home with a stray folder, it took the id back and kept the link
+    scope.
+  - `hubFetch` served on a random loopback port, called with `curl`:
+    - a narrowed credential: 403;
+    - the vault's maker: 403;
+    - the hub's owner: 403;
+    - a channel member whose binding is frozen: 409;
+    - the guest: 200, then 401 because the token was revoked;
+    - `revoke-access` over `/account/mcp` with the owner's account token: 200, logged `vault access revoked … via=mcp`.
+- `git merge-tree --write-tree HEAD mts/t-1117-64auy4t6` and `HEAD origin/next` both exit 0. `bun.lock` is unchanged.
+- Dependencies came from `bun install --frozen-lockfile`, which filled `node_modules` (gitignored) from bun's local
+  cache in 3.5s. I didn't watch network traffic, so I can't say for certain it made no registry request.
+- The restore test's unlistable-folder case is skipped when run as root, which can list any folder.

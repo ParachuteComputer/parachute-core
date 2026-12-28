@@ -6,6 +6,22 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: leave a shared vault, invite at a role, and restores that keep a vault's id (no schema change)
+
+- **Someone you shared a vault with can leave it** (`DELETE /account/vaults/<name>/membership`), with their own sign-in,
+  never with a key made for an app or an agent, or a token minted for a script. Leaving ends what you removing them ends: their role, their sign-ins
+  and keys for that vault, and their consent. The vault's maker and the hub's owner can't leave; someone let in by a
+  channel leaves the channel instead. An app or AI they signed in to the vault by OAuth can also make them leave: the hub can't
+  tell it from their own Parachute.
+- **`invite-to-vault` takes a `role`**: `read`, `member` (read and write, as before; the default) or `write` (runs the
+  vault with you). `list-access` shows each open invite's role.
+- **`revoke-access` also ends the vault's own grants for that person's keys held to types.** They used to stay behind,
+  unused.
+- **Restoring a portable export into a new home keeps the vault's id**, so links a limited key wrote stay held to what
+  that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
+  says so. An id that isn't one Parachute makes is now ignored, by `import` too.
+- **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.
+
 ## Unreleased: hold a key or an app to some folders (no vault schema change)
 
 - **A key held to types can be held to folders too.** `POST /account/keys` takes `paths: ["Todo/"]` beside `types`: the

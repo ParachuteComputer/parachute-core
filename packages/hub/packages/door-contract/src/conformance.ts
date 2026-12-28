@@ -10,7 +10,7 @@
  * endpoint; a door's suite that drives it inherits the drift protection.
  */
 
-import { ACCOUNT_ROUTES, type AccountRoute } from "./account-contract.js";
+import { ACCOUNT_ROUTES, type AccountRoute, type DoorKind } from "./account-contract.js";
 import {
   type AuthorizationServerMetadata,
   type ProtectedResourceMetadata,
@@ -88,7 +88,7 @@ const AUTH_METHODS = new Set(["magic_link", "password"]);
  */
 export function checkAccountDescriptor(
   actual: Record<string, unknown>,
-  expected: { issuer: string; door: "hub" | "cloud" },
+  expected: { issuer: string; door: DoorKind },
 ): ConformanceIssue[] {
   const issues: ConformanceIssue[] = [];
   const push = (detail: string) => issues.push({ vector: "parachute-account", detail });

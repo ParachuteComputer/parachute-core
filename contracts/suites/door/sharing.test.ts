@@ -103,6 +103,12 @@ async function statements(method: "GET" | "DELETE", id?: string): Promise<{ stat
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
+/** Leave the vault, with `token`. */
+async function leave(token: string): Promise<{ status: number; error?: string }> {
+  const res = await safeFetch(`${d.issuer}/account/vaults/${enc(d.vault)}/membership`, { method: "DELETE", headers: { authorization: `Bearer ${token}` } });
+  return { status: res.status, error: ((await res.json().catch(() => null)) as { error?: string } | null)?.error };
+}
+
 const setCookie = (r: Response, name: string) => {
   for (const c of r.headers.getSetCookie()) if (c.startsWith(`${name}=`)) return c.split(";")[0]!.slice(name.length + 1);
 };
@@ -275,6 +281,46 @@ describe.skipIf(lacks("share-a-vault") || !d.ownerKey)("a person in the list of 
     expect(((await statements("GET")).body.grants as { id: string }[]).map((r) => r.id)).not.toContain(`person:${pubkey}`);
     // ending her again finds nothing
     expect((await statements("DELETE", `person:${pubkey}`)).status).toBe(404);
+  });
+
+  test("an invite can give read only; that person leaves by themself with their own sign-in, and is refused after", async () => {
+    const owner = d.ownerKey!;
+    expect((await tool(owner, "invite-to-vault", { vault: d.vault, name: "Fay", role: "admin" })).ok).toBe(false);
+    const made = await tool(owner, "invite-to-vault", { vault: d.vault, name: "Fay", role: "read" });
+    expect(made.ok, String(made.body)).toBe(true);
+    const code = String(made.body.url).split("#")[1]!;
+    expect((await friend("look", code)).body).toMatchObject({ name: "Fay", role: "read", can: "read only" });
+    const fay = newKey();
+    expect((await friend("accept", code, fay)).status).toBe(200);
+    expect((await tool(fay, "query-records", { vault: d.vault, limit: 1 })).ok).toBe(true);
+    expect((await tool(fay, "create-record", { vault: d.vault, path: `Shared/${randomBytes(3).toString("hex")}`, body: "made up" })).ok).toBe(false);
+
+    const held = await theirToken(fay, `vault:${d.vault}:read`);
+    expect(held.token, `her vault token: ${held.status} ${held.step}`).toBeString();
+    const read = () => safeFetch(`${d.issuer}/vault/${enc(d.vault)}/api/records?limit=1`, { headers: { authorization: `Bearer ${held.token}` } }).then((r) => r.status);
+    expect(await read()).toBe(200);
+    expect((await leave(held.token!)).status).toBe(200);
+    expect(await read()).toBe(401);
+    expect(await reaches(fay)).not.toContain(d.vault);
+    expect((await theirToken(fay, `vault:${d.vault}:read`)).token).toBeNull();
+  });
+
+  test("leaving is the person's own act: a token they minted for a script can't, and the owner can't leave", async () => {
+    const { schnorr } = await import("@noble/curves/secp256k1.js");
+    const gus = newKey();
+    const pub = Buffer.from(schnorr.getPublicKey(Buffer.from(gus, "hex"))).toString("hex");
+    expect((await tool(d.ownerKey!, "grant-access", { pubkey: pub, vault: d.vault, role: "write" })).ok).toBe(true);
+    const admin = await theirToken(gus, `vault:${d.vault}:read vault:${d.vault}:write vault:${d.vault}:admin`);
+    expect(admin.token, `his admin sign-in: ${admin.status} ${admin.step}`).toBeString();
+    const minted = await safeFetch(`${d.issuer}/api/auth/mint-token`, { method: "POST", headers: { authorization: `Bearer ${admin.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ scope: `vault:${d.vault}:read`, label: `gus script ${randomBytes(3).toString("hex")}` }) });
+    expect(minted.status, minted.ok ? "" : await minted.clone().text()).toBe(200);
+    expect((await leave(((await minted.json()) as { token: string }).token)).status).toBe(403);
+    expect(await reaches(gus)).toContain(d.vault);
+    expect((await leave(admin.token!)).status).toBe(200);
+    const owners = await leave(await accountToken());
+    expect(owners.status).toBe(403);
+    expect(owners.error).toBe("owner_cannot_leave");
   });
 
   test("a key a person made is a row of its own, naming them: their sign-ins fold, what they made doesn't", async () => {

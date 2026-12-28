@@ -547,4 +547,163 @@ describe("parachute restore", () => {
     expect(Bun.spawnSync(["tar", "-cf", linked, "-C", join(dir, "src"), "link"]).exitCode).toBe(0);
     expect(() => untar(linked, join(dir, "out2"))).toThrow(/not a file or folder/);
   });
+
+  test("Format 4 link_scopes and link.scope survive restore into a fresh home, without colliding on the same home", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const dbPath = join(h.home, "vault", "data", "journal", "vault.db");
+    const db = new Database(dbPath);
+    // Record vault_id + a body link row and direct link row carrying Format 4 scope metadata.
+    const exportedId = "11111111-2222-4333-8444-555555555555";
+    db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(exportedId);
+    db.run("INSERT OR REPLACE INTO notes (id, content, path, created_at, updated_at) VALUES ('n-scoped', 'See [[Target/Later]].', 'Work/Scoped', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')");
+    db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n-scoped', 'body', 'wikilink', 'Target/Later', 'target/later', 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01T00:00:00.000Z')", [scope]);
+    db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n-scoped', 'direct', 'cites', 'Other/Later', 'other/later', 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01T00:00:00.000Z')", [scope]);
+    db.close();
+
+    const folder = join(h.base, "v4-export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    expect(readFileSync(join(folder, ".parachute", "vault.yaml"), "utf8")).toContain(`vault_id: ${exportedId}`);
+    const tar = join(h.base, "v4.tar");
+    expect(Bun.spawnSync(["tar", "--format=pax", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);
+
+    // 1. Fresh home (no vault holds exportedId): vault_id is adopted and both direct + body link scopes survive.
+    const freshBase = join(root, `h${++seq}`);
+    const freshHome = join(freshBase, ".parachute");
+    mkdirSync(join(freshHome, "vault"), { recursive: true });
+    writeFileSync(join(freshHome, "vault", "config.yaml"), `port: ${20000 + Math.floor(Math.random() * 20000)}\n`);
+    const freshEnv = { ...process.env, HOME: join(freshBase, "user") };
+    const restored = run((o, e) => restoreCommand([tar, "--as", "restored", "--json"], freshHome, freshEnv, o, e));
+    expect(restored.code, restored.err).toBe(0);
+    const rv = new Database(join(freshHome, "vault", "data", "restored", "vault.db"), { readonly: true });
+    expect((rv.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value).toBe(exportedId);
+    const rLinks = rv.query("SELECT via, relationship, written, scope FROM links WHERE source_id = 'n-scoped' ORDER BY via, written").all() as { via: string; relationship: string; written: string; scope: string | null }[];
+    rv.close();
+    expect(rLinks).toEqual([
+      { via: "body", relationship: "wikilink", written: "Target/Later", scope },
+      { via: "direct", relationship: "cites", written: "Other/Later", scope },
+    ]);
+
+    // 2. Same home (journal already holds exportedId): restore succeeds without colliding or carrying scopes.
+    const sibling = run((o, e) => restoreCommand([tar, "--as", "journal-copy", "--json"], h.home, env, o, e));
+    expect(sibling.code, sibling.err).toBe(0);
+    expect(sibling.err).toContain("already has this export's vault id; restoring without it");
+    const sv = new Database(join(h.home, "vault", "data", "journal-copy", "vault.db"), { readonly: true });
+    const hasMeta = sv.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get();
+    const siblingId = hasMeta ? (sv.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null : null;
+    const sLinks = sv.query("SELECT via, written, scope FROM links WHERE source_id = 'n-scoped' ORDER BY via, written").all() as { via: string; written: string; scope: string | null }[];
+    sv.close();
+    expect(siblingId).not.toBe(exportedId);
+    expect(sLinks).toEqual([
+      { via: "body", written: "Target/Later", scope: null },
+      { via: "direct", written: "Other/Later", scope: null },
+    ]);
+  }, 120_000);
+
+  test("Format 4 restore takes the export's vault id only when it can tell no vault here has it, and only a real id", () => {
+    const h = makeHome();
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const db = new Database(join(h.home, "vault", "data", "journal", "vault.db"));
+    const exportedId = "11111111-2222-4333-8444-666666666666";
+    db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(exportedId);
+    db.run("INSERT OR REPLACE INTO notes (id, content, path, created_at, updated_at) VALUES ('n-scoped', 'x', 'Work/Scoped', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')");
+    db.run("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES ('n-scoped', 'direct', 'cites', 'Other/Later', 'other/later', 'missing', NULL, NULL, ?, NULL, '{}', '2026-12-01T00:00:00.000Z')", [scope]);
+    db.close();
+    const folder = join(h.base, "v4-export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    expect(yaml).toContain(`vault_id: ${exportedId}`);
+
+    /** A fresh home with one vault folder `other` set up by `prepare`; restore the export into it as `back`. */
+    const restoreBeside = (prepare: (data: string) => void, src = folder) => {
+      const base = join(root, `h${++seq}`);
+      const home = join(base, ".parachute");
+      const data = join(home, "vault", "data");
+      mkdirSync(data, { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), `port: ${20000 + Math.floor(Math.random() * 20000)}\n`);
+      prepare(data);
+      const r = run((o, e) => restoreCommand([src, "--as", "back", "--json"], home, { ...process.env, HOME: join(base, "user") }, o, e));
+      expect(r.code, r.err).toBe(0);
+      const rv = new Database(join(data, "back", "vault.db"), { readonly: true });
+      const hasMeta = rv.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get();
+      const id = hasMeta ? ((rv.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null) : null;
+      const scopes = (rv.query("SELECT scope FROM links WHERE source_id = 'n-scoped'").all() as { scope: string | null }[]).map((l) => l.scope);
+      rv.close();
+      return { err: r.err, id, scopes };
+    };
+
+    // a vault here whose database won't open: it might hold the id, so the restore doesn't take it
+    const unreadable = restoreBeside((data) => {
+      mkdirSync(join(data, "other"));
+      writeFileSync(join(data, "other", "vault.db"), "not a database, but not empty either");
+    });
+    expect(unreadable.err).toContain("the vault other on this home couldn't be read");
+    expect(unreadable.id).not.toBe(exportedId);
+    expect(unreadable.scopes).toEqual([null]);
+
+    // a vault here whose database is missing: the same
+    const missing = restoreBeside((data) => {
+      mkdirSync(join(data, "other"));
+      writeFileSync(join(data, "other", "vault.yaml"), "name: other\n");
+    });
+    expect(missing.err).toContain("the vault other on this home couldn't be read");
+    expect(missing.id).not.toBe(exportedId);
+
+    // a vault folder this user can't list (no permission): the same, not taken for an empty folder (root lists
+    // anything, and Windows ignores the mode, so there it isn't tested)
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      let sealedDir = "";
+      const sealed = restoreBeside((data) => {
+        sealedDir = join(data, "other");
+        mkdirSync(sealedDir);
+        writeFileSync(join(sealedDir, "vault.yaml"), "name: other\n");
+        chmodSync(sealedDir, 0o000);
+      });
+      chmodSync(sealedDir, 0o755); // so the run's temp folder can be removed
+      expect(sealed.err).toContain("the vault other on this home couldn't be read");
+      expect(sealed.id).not.toBe(exportedId);
+    }
+
+    // a vault here behind a link to a disk that isn't mounted: the same
+    const dangling = restoreBeside((data) => symlinkSync(join(root, "no-such-disk"), join(data, "other")));
+    expect(dangling.err).toContain("the vault other on this home couldn't be read");
+    expect(dangling.id).not.toBe(exportedId);
+
+    // a vault here that can be read and holds another id: the restore takes the export's, and its link scopes
+    // (beside it a stray folder that is no vault: no vault.yaml, no vault.db, so nothing to check)
+    const clear = restoreBeside((data) => {
+      mkdirSync(join(data, "stray"));
+      mkdirSync(join(data, "other"));
+      const o = new Database(join(data, "other", "vault.db"));
+      o.exec("CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      o.run("INSERT INTO vault_meta (key, value) VALUES ('vault_id', '99999999-2222-4333-8444-666666666666')");
+      o.close();
+    });
+    expect(clear.err).toContain("takes the export's vault id back");
+    // the import's wipe of the empty new vault is the import's own word, not shown as this restore's
+    expect(clear.err).not.toContain("BLOW-AWAY");
+    expect(clear.id).toBe(exportedId);
+    expect(clear.scopes).toEqual([scope]);
+
+    // an id written by hand: not taken, said so, and the restore still succeeds
+    writeFileSync(yamlPath, yaml.replace(`vault_id: ${exportedId}`, "vault_id: ../../journal"));
+    const tampered = restoreBeside(() => {});
+    expect(tampered.err).toContain("this export's vault id isn't one Parachute makes");
+    expect(tampered.id).not.toBe("../../journal");
+    expect(tampered.scopes).toEqual([null]);
+
+    // a link scope that names no view this vault knows: taken back as written, and the restore doesn't fail on it
+    writeFileSync(yamlPath, yaml);
+    const scoped = join(folder, "Work", "Scoped.md");
+    writeFileSync(scoped, readFileSync(scoped, "utf8").replaceAll(scope, "not-a-view{"));
+    const odd = restoreBeside(() => {});
+    expect(odd.id).toBe(exportedId);
+    expect(odd.scopes).toEqual(["not-a-view{"]);
+  }, 180_000);
 });
