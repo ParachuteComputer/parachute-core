@@ -377,10 +377,11 @@ export function restoreWays(home: string, v?: string, env: NodeJS.ProcessEnv = p
  * vault.db is there but damaged (a backup leaves that out). No path of the home: a vault's 503 says this too.
  */
 function afterRestore(home: string, v: string, as: string): string {
-  // Someone who has restored once and asks again. The copy is named only when it can't be another vault's (lookalikes).
+  // Someone who has restored once and asks again. The copy is named only when its name holds the whole of
+  // `v`: a cut one may be another vault's.
   const n = Number(/-recovered-(\d+)$/.exec(as)?.[1] ?? 1) - 1;
   const copies = Array.from({ length: n }, (_, i) => copyName(v, i + 1)).filter((c) => existsSync(join(home, "vault", "data", c, "vault.db")));
-  const which = lookalikes(home, v).length ? `If a copy of ${v} is here already (look inside: vaults with names like it are cut to names like its copy's)` : `If ${copies.at(-1)} is already that copy`;
+  const which = copies.at(-1)?.startsWith(v) ? `If ${copies.at(-1)} is already that copy` : `If a copy of ${v} is here already (look inside: a long name is cut, so another vault's copy can have a name like it)`;
   const again = (use: string) => (copies.length ? `${which}, don't restore again${use}. ` : "");
   const keep = existsSync(join(home, "vault", "data", v, "vault.db"))
     ? `copy its folder (vault/data/${v} in the Parachute home) somewhere safe`
@@ -392,8 +393,8 @@ function afterRestore(home: string, v: string, as: string): string {
 /** The home's other vaults whose long names are cut to the same start as that of `v` in a copy's name. */
 function lookalikes(home: string, v: string): string[] {
   const data = join(home, "vault", "data");
-  if (v.length <= 20 || !existsSync(data)) return [];
-  return readdirSync(data).filter((u) => u !== v && u.length > 20 && u.slice(0, 20) === v.slice(0, 20) && !/-recovered(-\d+)?$/.test(u));
+  if (v.length < 20 || !existsSync(data)) return [];
+  return readdirSync(data).filter((u) => u !== v && u.length >= 20 && u.slice(0, 20) === v.slice(0, 20) && !/-recovered(-\d+)?$/.test(u));
 }
 
 /** How to bring back the vault `v`, in words: beside the others, or, where that is refused, the ways that aren't. */

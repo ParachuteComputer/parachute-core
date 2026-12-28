@@ -1338,6 +1338,9 @@ describe("parachute restore", () => {
     const again = run("parachute status").out;
     expect(again.match(/If a copy of a-made-up-name-of-28-\w+ is here already \(look inside/g)).toHaveLength(2);
     expect(again).not.toContain("is already that copy");
+    // Nor when the other is gone, with its copy still under the copy's name.
+    rmSync(join(h.home, "vault", "data", names[0]!), { recursive: true });
+    expect(run("parachute status").out).not.toContain("is already that copy");
   }, 240_000);
 
   test("a lost vault whose name is reserved now: no step removes it for a rename that would be refused", () => {
