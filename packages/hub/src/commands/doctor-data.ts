@@ -285,7 +285,7 @@ function registeredVaults(configDir: string): string[] {
 export const RESTORE_HINT = "`parachute backup verify` checks the newest snapshot; `parachute restore` lists them all";
 
 /** The whole-home restore, to run. With no core to ask, the plain one: `restore` itself says if ASSETS_DIR must be set. */
-const wholeHomeFix = (whole = restoreWays()?.wholeHome ?? "parachute restore <snapshot>") => `parachute stop && ${whole} --yes`;
+const wholeHomeFix = () => `parachute stop && ${restoreWays()?.wholeHome ?? "parachute restore <snapshot>"} --yes`;
 
 /**
  * How a lost vault comes back: `fix`, the command, and `how`, in words. Beside the others, or by the whole home where
@@ -293,14 +293,18 @@ const wholeHomeFix = (whole = restoreWays()?.wholeHome ?? "parachute restore <sn
  */
 export function vaultWayBack(configDir: string, v: string, damaged = false): { fix: string; how: string } {
   const ways = restoreWays(v);
-  if (ways?.instead) return { fix: wholeHomeFix(ways.wholeHome), how: ways.instead[0]!.toUpperCase() + ways.instead.slice(1) };
+  // No --yes for the whole home here: the other vaults may be fine, and go back to the snapshot too, so it asks.
+  if (ways?.instead) {
+    const back = `Restoring the whole home puts every other vault back to that snapshot too, so use one that holds ${v} (\`parachute restore\` says which lack it)`;
+    return { fix: `parachute stop && ${ways.wholeHome}`, how: `${ways.instead[0]!.toUpperCase()}${ways.instead.slice(1)}. ${back}` };
+  }
   const one = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
   // R4-P2-01: how the restored copy takes back the vault's name, and that its keys must be issued again.
   // A backup leaves a damaged vault.db out (it can't be read), so then the folder is copied aside by hand.
   const keep = damaged ? `copy ${join(configDir, "vault", "data", v)} somewhere safe` : "`parachute backup now` (it keeps what the old folder still holds)";
   const how = `After \`${one}\`: ${keep}, \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
   if (ways) return { fix: one, how };
-  const orWhole = `where vaults share one folder of attachments (ASSETS_DIR), that is refused, so instead: ${wholeHomeFix("ASSETS_DIR=<its full path> parachute restore <snapshot>")}`;
+  const orWhole = `where vaults share one folder of attachments (ASSETS_DIR), that is refused, so instead: parachute stop && ASSETS_DIR=<its full path> parachute restore <snapshot> (every vault goes back to it)`;
   return { fix: `${one}; ${orWhole}`, how: `${how}. W${orWhole.slice(1)}` };
 }
 

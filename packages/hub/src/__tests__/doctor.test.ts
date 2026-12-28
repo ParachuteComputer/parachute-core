@@ -1523,9 +1523,11 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
   test("where core refuses one vault's restore, every fix is the whole home's, said once", async () => {
     setRestoreWaysProbe(() => ({ wholeHome: "ASSETS_DIR=/made-up/shared parachute restore <snapshot>", instead: "vaults here share one folder" }));
     const checks = await lostTwo();
-    const fix = "parachute stop && ASSETS_DIR=/made-up/shared parachute restore <snapshot> --yes";
-    for (const name of ["database:hub", "database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
+    const fix = "parachute stop && ASSETS_DIR=/made-up/shared parachute restore <snapshot>";
+    expect(byName(checks, "database:hub")?.fix).toBe(`${fix} --yes`);
+    for (const name of ["database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
     expect(byName(checks, "database:vault:lost")?.detail).toContain("Vaults here share one folder");
+    expect(byName(checks, "database:vault:lost")?.detail).toContain("every other vault back to that snapshot too, so use one that holds lost");
     expect(JSON.stringify(checks)).not.toContain("-recovered");
   });
 
@@ -1535,10 +1537,10 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
     for (const name of ["database:vault:lost", "backup"]) {
       const fix = byName(checks, name)?.fix;
       expect(fix, name).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
-      expect(fix, name).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot> --yes");
+      expect(fix, name).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot>");
       expect(fix, name).toContain("share one folder of attachments");
     }
     // `parachute status` prints only the detail's words: both ways there too.
-    expect(byName(checks, "database:vault:lost")?.detail).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot> --yes");
+    expect(byName(checks, "database:vault:lost")?.detail).toContain("ASSETS_DIR=<its full path> parachute restore <snapshot>");
   });
 });

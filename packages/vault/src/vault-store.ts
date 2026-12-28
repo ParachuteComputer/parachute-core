@@ -170,7 +170,9 @@ function oneVaultRefused(): boolean {
 
 /** The whole-home restore there. The folder is left to fill in: a 503 goes to callers not yet known, so it names no path. */
 const WHOLE_HOME_COMMAND = "ASSETS_DIR=<its full path> parachute restore <snapshot>";
-const WHOLE_HOME = `stop Parachute and restore the whole home: \`${WHOLE_HOME_COMMAND}\` (vaults here share one folder of attachments, ASSETS_DIR, so one vault can't be restored beside the others)`;
+const wholeHome = (vault: string) =>
+  `stop Parachute and restore the whole home: \`${WHOLE_HOME_COMMAND}\`, with a snapshot that holds ${vault} (every other vault goes back to that snapshot too). ` +
+  `Vaults here share one folder of attachments (ASSETS_DIR), so one can't be restored beside the others; docs/BACKUPS.md says how to restore just this one into a home of its own.`;
 
 /**
  * A registered vault (its vault.yaml is there) whose vault.db is not on disk (T-700 P0-1). Opening it would make an
@@ -190,7 +192,7 @@ export class VaultDataMissingError extends Error {
       `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
         `Check the backups (\`parachute backup verify\`; \`parachute restore\` lists the snapshots), then ` +
         (oneVaultRefused()
-          ? `${WHOLE_HOME}, or put vault.db back and restart Parachute.`
+          ? `put vault.db back and restart Parachute, or ${wholeHome(vault)}`
           : `restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\`, or put vault.db back and restart Parachute. ${reclaimHint(vault)}`),
     );
     this.name = "VaultDataMissingError";
@@ -231,7 +233,7 @@ export class VaultDataUnreadableError extends Error {
       `vault "${vault}" can't be read: its database (${file} in the Parachute home) is damaged (${reason}). ` +
         `The other vaults are unaffected. \`parachute doctor\` checks every vault. ` +
         (oneVaultRefused()
-          ? `To bring it back from a snapshot (\`parachute restore\` lists them), ${WHOLE_HOME}.`
+          ? `To bring it back from a snapshot (\`parachute restore\` lists them), ${wholeHome(vault)}`
           : `Restore it from a snapshot (\`parachute restore\` lists them): ` +
             `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
             `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. ${reclaimHint(vault, true)}`),

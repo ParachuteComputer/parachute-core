@@ -420,7 +420,7 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(st.stdout).not.toContain(`\`${one}`);
       const doc = await cli(h, ["doctor", "--json"], { env: { PORT: String(port) } });
       fix = JSON.parse(doc.stdout).checks.find((c: { name: string }) => c.name === `database:vault:${name}`).fix;
-      expect(fix).toBe(`parachute stop && ASSETS_DIR=${shared} parachute restore <snapshot> --yes`);
+      expect(fix).toBe(`parachute stop && ASSETS_DIR=${shared} parachute restore <snapshot>`);
     } finally {
       await s.stop();
     }

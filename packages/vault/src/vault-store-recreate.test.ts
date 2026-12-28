@@ -169,6 +169,7 @@ describe("the way back, where vaults share one folder of attachments (ASSETS_DIR
         const text = JSON.stringify(body);
         expect(body.message, where).toContain(wholeHome);
         expect(body.message, where).toContain("share one folder of attachments");
+        expect(body.message, where).toContain("every other vault goes back to that snapshot too");
         expect(text, where).not.toContain("--vault");
         expect(text, where).not.toContain("-recovered");
         expect(text, where).not.toContain(home); // answered before a caller is known: never a path of the box

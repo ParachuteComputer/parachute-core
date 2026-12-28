@@ -1283,7 +1283,7 @@ describe("parachute restore", () => {
       expect(new Set(fixes).size, where).toBe(1);
       expect(fixes[0], where).toStartWith("parachute stop && ");
       // Nothing serves this home, so `parachute stop` has nothing to stop; the rest runs as printed.
-      const back = run(fixes[0]!.replace("parachute stop && ", "").replace("<snapshot>", snap.snapshot!));
+      const back = run(fixes[0]!.replace("parachute stop && ", "").replace("<snapshot>", snap.snapshot!) + " --yes"); // it asks first
       expect(back.code, `${where}: ${fixes[0]}\n${back.err}`).toBe(0);
       expect(existsSync(db), where).toBe(true);
     }
