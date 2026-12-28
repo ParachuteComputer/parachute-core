@@ -22,6 +22,14 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
 - The hub's call ending grants reaches a vault hidden from other machines (`publicExposure: "loopback"`).
 - An open invite to read only no longer makes the connect brief say others write there.
 
+**Codex's second round, the same day** (fix), found three more in the restore, each fixed with a test that failed first:
+- A folder of vaults (`vaults`, `vault/vaults`) that is itself a link to a disk not mounted read as no vaults. It now
+  counts as vaults that can't be read, so the restore goes on without the export's id.
+- A record, type or tag that something else wrote into the new vault before the import was wiped. The import now
+  checks, in the transaction that would wipe, that the vault is new and empty; if not, the restore stops and keeps it.
+- The restore, and `vault import`, read the export's `.parachute/vault.yaml` through a link out of the export, and hung
+  on a pipe. Both now read it with the importer's own check: only a regular file inside the export.
+
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
 
 ## What was judged

@@ -20,6 +20,9 @@ the wire-level detail.
 - **Restoring a portable export into a new home keeps the vault's id**, so links a limited key wrote stay held to what
   that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
   says so. One vault is restored at a time on a home. An id that isn't one Parachute makes is now ignored, by `import` too.
+  If something else writes to the new vault before the import, the restore stops and keeps what was written.
+- **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**
+  They used to read it, and hung on a pipe.
 - **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.
 
 ## Unreleased: hold a key or an app to some folders (no vault schema change)

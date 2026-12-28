@@ -2752,7 +2752,8 @@ function importUsage(): string {
     "  --include-shell  Into a vault that has records, import the export's settings, applet",
     "                   settings, pointers and receipts over the vault's own (by default the",
     "                   vault keeps its own and the summary lists each one it kept).",
-    "  --expect-vault-id <id>  With --blow-away: stop if the export's vault id is another.",
+    "  --expect-vault-id <id>  With --blow-away, to restore into a new vault: stop if the export's",
+    "                   vault id is another, or the vault isn't new and empty.",
     "  --yes, -y        Skip the destructive-action confirm prompt.",
     "  --dry-run        Show what would be imported without writing.",
   ].join("\n");
@@ -2882,8 +2883,14 @@ async function cmdImport(args: string[]) {
     const { assetsDir } = await import("./routes.ts");
 
     // The export's format first, before any prompt, before the vault is opened or anything is read (T-700 P1-5).
-    const { readExportFormat } = await import("../core/src/portable-md.ts");
-    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
+    const { readExportFormat, readExportManifest } = await import("../core/src/portable-md.ts");
+    let fmt: ReturnType<typeof readExportFormat>;
+    try {
+      fmt = readExportFormat(readExportManifest(fullPath) ?? "");
+    } catch (err) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)} Nothing was imported.`); // a link out of the export, or no file
+      process.exit(1);
+    }
     if ("problem" in fmt) {
       console.error(`error: ${fmt.problem} Nothing was imported.`);
       process.exit(1);

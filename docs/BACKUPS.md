@@ -240,7 +240,9 @@ why. Stop Parachute first; the import needs the new vault to itself. A Format 4 
 the new vault takes it back as a restore of that vault, so links a narrow key wrote stay held to that key's view.
 It doesn't when another vault on this home already has that id (or can't be read to tell), or when the id isn't one
 Parachute makes; the restore still runs, and says so. One vault is restored at a time on a home; and if the export's
-id changes between the check and the import, the restore stops and leaves no vault behind.
+id changes between the check and the import, the restore stops and leaves no vault behind. If something else writes to
+the new vault before the import, the restore stops and keeps that vault as it is; restore under another name. An export
+whose `.parachute/vault.yaml` is a link out of it, or isn't a file, is refused before anything is made.
 
 ## Settings
 

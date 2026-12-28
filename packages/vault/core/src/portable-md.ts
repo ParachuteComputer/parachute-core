@@ -103,7 +103,7 @@ import type { BuiltinWriteStanding } from "./store.js";
 import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
-import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
+import { vaultId, storedVaultId, vaultHasBeenUsed, vaultIsNew } from "./vault-id.js";
 import { restoreLinkScopes } from "./link-rewrites.js";
 import { hasRenamer, isExternalUri, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
@@ -2697,7 +2697,8 @@ export interface ImportOptions {
   /**
    * With `blowAway`: the only vault id this import may take back from the export. A caller that has checked the id
    * against other vaults (`parachute restore`) names it, and an export that says another, or none, stops the import with
-   * nothing written, rather than give two vaults one id.
+   * nothing written, rather than give two vaults one id. Only a new vault takes an id back, so a vault that isn't new
+   * and empty stops the import too, before the wipe: nothing written there since it was made is lost.
    */
   expectVaultId?: string;
 }
@@ -2924,6 +2925,16 @@ export class FsImportSource implements ImportSource {
   }
 }
 
+/**
+ * An export folder's `.parachute/vault.yaml`, read as the import reads every file of an export ({@link FsImportSource}):
+ * only a regular file really inside the folder. Null when there is none; throws, having opened nothing, when it is a link
+ * out of the export, or a pipe or anything else that is no file. For what checks an export before importing it.
+ */
+export function readExportManifest(inDir: string): string | null {
+  const rel = `${SIDECAR_DIR}/vault.yaml`;
+  return existsSync(join(inDir, rel)) ? new FsImportSource({ inDir }).readContentFile(rel) : null;
+}
+
 /** Engine-level import options — the subset of `ImportOptions` that isn't
  *  fs-source-specific (`inDir`/`assetsDir` are owned by `FsImportSource`). */
 export interface ImportEngineOptions {
@@ -3075,6 +3086,9 @@ async function importVaultReplay(
   const exportedVaultId = exportVaultIdOf(source);
   if (opts.blowAway && opts.expectVaultId !== undefined && exportedVaultId !== opts.expectVaultId) {
     throw new Error("the export's vault id isn't the one expected (it may have changed while it was being read); run this again once nothing is writing the export");
+  }
+  if (opts.blowAway && opts.expectVaultId !== undefined && !vaultIsNew(store.db)) {
+    throw new Error("the vault isn't new and empty, so it can't take the export's vault id back, and what it holds was left alone");
   }
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {

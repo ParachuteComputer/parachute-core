@@ -4,7 +4,7 @@
 // Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
@@ -679,6 +679,81 @@ describe("parachute restore", () => {
     }
   }, 120_000);
 
+  test("a restore that takes a vault id back never wipes what something else wrote into the new vault", () => {
+    const h = makeHome();
+    const folder = join(h.base, "export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    // the export of a vault that isn't on this home, so the restore takes its id back
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    expect(yaml).toMatch(/^vault_id: /m);
+    writeFileSync(yamlPath, yaml.replace(/^vault_id: .*$/m, "vault_id: 11111111-2222-4333-8444-555555555555"));
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const dbOf = (name: string) => join(h.home, "vault", "data", name, "vault.db");
+    // each: what another writer puts in the vault between its making and the import, and how to find it after
+    const writers: [string, (path: string) => void, string][] = [
+      ["record", () => note(h.home, "record", "theirs", "written by something else"), "SELECT id AS v FROM notes"],
+      ["type", (path) => new Database(path).run("INSERT INTO types (name, origin) VALUES ('theirs', 'user')"), "SELECT name AS v FROM types WHERE origin = 'user'"],
+      ["tag", (path) => new Database(path).run("INSERT INTO tags (name) VALUES ('theirs')"), "SELECT name AS v FROM tags"],
+    ];
+    for (const [name, write, find] of writers) {
+      const said: string[] = [];
+      const beside = (s: string) => {
+        said.push(s);
+        if (s.startsWith("Created the vault")) write(dbOf(name));
+      };
+      expect(() => restorePortable(h.home, folder, name, env, beside), name).toThrow("so it was kept");
+      expect(said.join("\n"), name).toContain("isn't new and empty");
+      const db = new Database(dbOf(name), { readonly: true });
+      expect(db.query(find).all(), name).toEqual([{ v: "theirs" }]); // theirs, and nothing of the export's
+      db.close();
+    }
+  }, 120_000);
+
+  test("an export whose vault.yaml is a link out of it, or no file, is refused before anything is read or made", () => {
+    const h = makeHome();
+    const folder = join(h.base, "export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    rmSync(join(h.home, "services.json"), { force: true }); // journal's row there names the default port, which a real box may answer
+    const side = join(folder, ".parachute");
+    const yamlPath = join(side, "vault.yaml");
+    const outside = join(h.base, "outside.yaml");
+    copyFileSync(yamlPath, outside);
+    const refused = (how: string) => {
+      // both the restore and the vault's own import; in a child that is stopped, since a read of a pipe never ends
+      for (const args of [["restore", folder, "--as", "linked"], ["vault", "import", folder, "--vault", "journal"]]) {
+        const r = Bun.spawnSync([process.execPath, CORE, ...args], { env: { ...process.env, PARACHUTE_HOME: h.home, HOME: join(h.base, "user") }, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+        const said = `${r.stdout}${r.stderr}`;
+        expect(r.exitCode, `${how}, ${args[0]}: ${said}`).toBe(1);
+        expect(said, how).toContain("not a file inside the export");
+      }
+      expect(existsSync(join(h.home, "vault", "data", "linked")), how).toBe(false);
+    };
+    rmSync(yamlPath);
+    symlinkSync(outside, yamlPath);
+    refused("a link to a file outside");
+
+    if (process.platform !== "win32") {
+      const pipe = join(h.base, "pipe");
+      expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+      rmSync(yamlPath);
+      symlinkSync(pipe, yamlPath);
+      refused("a link to a pipe");
+      rmSync(yamlPath);
+      expect(Bun.spawnSync(["mkfifo", yamlPath]).exitCode).toBe(0);
+      refused("a pipe");
+    }
+
+    // the whole sidecar behind a link out of the export
+    rmSync(yamlPath);
+    copyFileSync(outside, yamlPath);
+    renameSync(side, join(h.base, "side"));
+    symlinkSync(join(h.base, "side"), side);
+    refused("a linked .parachute");
+  }, 240_000);
+
   test("Format 4 restore takes the export's vault id only when it can tell no vault here has it, and only a real id", () => {
     const h = makeHome();
     const scope = 'view:{"tags":["work"],"pin":null}';
@@ -766,6 +841,19 @@ describe("parachute restore", () => {
     const dangling = restoreBeside((data) => symlinkSync(join(root, "no-such-disk"), join(data, "other")));
     expect(dangling.err).toContain("the vault other on this home couldn't be read");
     expect(dangling.id).not.toBe(exportedId);
+
+    // the whole older folder of vaults behind such a link, or what holds it: the vaults in it can't be seen, so any of
+    // them may hold the id. (`vaults` a link to a folder here with no vault in it is looked into, and holds none.)
+    for (const where of ["vaults", "vault/vaults"]) {
+      const away = restoreBeside((data) => symlinkSync(join(root, "no-such-disk", "vaults"), join(data, "..", "..", where)));
+      expect(away.err, where).toContain("on this home couldn't be read");
+      expect(away.id, where).not.toBe(exportedId);
+    }
+    const looked = restoreBeside((data) => {
+      mkdirSync(join(data, "..", "..", "..", "disk"));
+      symlinkSync(join(data, "..", "..", "..", "disk"), join(data, "..", "..", "vaults"));
+    });
+    expect(looked.id).toBe(exportedId);
 
     // a vault here that can be read and holds another id: the restore takes the export's, and its link scopes
     // (beside it a stray folder that is no vault: no vault.yaml, no vault.db, so nothing to check)

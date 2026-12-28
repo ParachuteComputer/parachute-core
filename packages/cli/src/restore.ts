@@ -53,7 +53,8 @@ import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
-import { readExportFormat, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
+import { readExportFormat, readExportManifest, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
+import { vaultIsNew } from "@openparachute/vault/core/src/vault-id.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
@@ -114,9 +115,20 @@ function vaultFolders(home: string, unread: (rel: string) => void = () => {}): s
         })
         .map((n) => `${folder}/${n}`);
     } catch (e) {
-      if (!gone(e)) unread(folder);
+      // Not there. But a link that leads nowhere now (the folder of vaults, or what holds it, on a disk not mounted)
+      // is there, and can't be looked into.
+      if (!gone(e) || leadsNowhere(home, folder)) unread(folder);
       return [];
     }
+  });
+}
+
+/** Whether `rel`, or a folder on the way to it from `home`, is a link that leads nowhere. */
+function leadsNowhere(home: string, rel: string): boolean {
+  const parts = rel.split("/");
+  return parts.some((_, i) => {
+    const p = join(home, ...parts.slice(0, i + 1));
+    return there(p) && !existsSync(p);
   });
 }
 
@@ -1195,6 +1207,20 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
   return unread === null ? null : { unread };
 }
 
+/** Whether a vault's database is as it was made; false when it can't be read to tell. */
+function stillNew(dbPath: string): boolean {
+  try {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return vaultIsNew(db);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 export function restorePortable(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
@@ -1214,7 +1240,13 @@ export function restorePortable(home: string, src: string, asName: string | unde
     }
     if (!dir) throw new RestoreError(EXIT.failed, `${from} is not a Parachute export: it has no .parachute/vault.yaml. Nothing was changed.`);
     // Its format, before the vault is made (T-700 P1-5): one this program can't read leaves nothing behind.
-    const vaultYaml = readFileSync(join(dir, ".parachute", "vault.yaml"), "utf8");
+    // Read as the import will read it: never through a link out of the export, or from a pipe.
+    let vaultYaml: string;
+    try {
+      vaultYaml = readExportManifest(dir) ?? "";
+    } catch (e) {
+      throw new RestoreError(EXIT.failed, `${from}: ${e instanceof Error ? e.message : String(e)} Nothing was changed.`);
+    }
     const fmt = readExportFormat(vaultYaml);
     if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
     lock = takeRestoreLock(home);
@@ -1233,9 +1265,10 @@ export function restorePortable(home: string, src: string, asName: string | unde
     if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this export's vault id; ${without}`);
     else if (clash) say(`  Note: the vault ${clash.unread} on this home couldn't be read to check it doesn't already have this export's vault id; ${without}`);
     else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
-    // Taking the id back is the import's restore into a new, empty vault (`--blow-away` there wipes nothing: the vault
-    // was made a moment ago), and it runs as one transaction, so a failed import leaves the new vault empty. The id is
-    // named: the import reads the export again, and stops if it now says another id than the one checked here.
+    // Taking the id back is the import's restore into a new, empty vault, and it runs as one transaction, so a failed
+    // import leaves the vault as it found it. The id is named, so the import checks, in that transaction, that the export
+    // still says the id checked here, and that the vault is still new and empty (`--blow-away` then wipes nothing: what
+    // something else wrote there since it was made stops the import instead).
     if (adoptVaultId) say(`  The new vault takes the export's vault id back, as a restore of that vault.`);
     // The import's own report (what it created, and every record it held or skipped, and why), line by line.
     const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes", "--expect-vault-id", exportedVaultId] : [])];
@@ -1249,9 +1282,14 @@ export function restorePortable(home: string, src: string, asName: string | unde
     const code = imported.code;
     if (code !== 0) {
       // A vault this restore made that the import left empty goes again: no empty vault stays behind.
-      const records = recordsIn(join(home, "vault", "data", name, "vault.db"));
-      if (records === 0 && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
+      const dbPath = join(home, "vault", "data", name, "vault.db");
+      const empty = adoptVaultId ? stillNew(dbPath) : recordsIn(dbPath) === 0;
+      if (empty && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
         throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} was removed again. Nothing was changed.`);
+      }
+      if (adoptVaultId && !empty) {
+        // the import wrote nothing (one transaction), so what is there came from something else
+        throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} is no longer empty (something else wrote to it while this ran) or can't be read, so it was kept. Restore the export under another name.`);
       }
       throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}); the vault ${name} holds what it imported so far. Remove it before trying again.`);
     }

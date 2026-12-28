@@ -24,3 +24,14 @@ export function storedVaultId(db: Database): string | null {
 export function vaultHasBeenUsed(db: Database): boolean {
   return !!(db.prepare("SELECT 1 FROM notes LIMIT 1").get() || db.prepare("SELECT 1 FROM note_versions LIMIT 1").get());
 }
+
+/**
+ * Whether the vault is as it was made: no records, live or deleted, no id of its own, and no types, fields or tags but
+ * the built-in ones. A blow-away import into it wipes nothing.
+ */
+export function vaultIsNew(db: Database): boolean {
+  return !vaultHasBeenUsed(db)
+    && storedVaultId(db) === null
+    && !db.prepare("SELECT 1 FROM types WHERE origin <> 'builtin' OR fields <> '{}' LIMIT 1").get()
+    && !db.prepare("SELECT 1 FROM tags LIMIT 1").get();
+}

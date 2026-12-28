@@ -81,7 +81,9 @@ Otherwise a held record is never left out: when its path is taken it lands at `<
 does: a record of the old `skill` type, or of a type under it (which keeps its name and loses `skill` as a parent).
 A path-only record at `Parachute/Settings/<Name>` becomes that applet's `parachute/applet-settings`, as there.
 
-`--expect-vault-id <id>`, with `--blow-away`: stop, with nothing written, if the export's `vault_id` is another, or missing. `parachute restore` passes the id it checked against the home's other vaults.
+`--expect-vault-id <id>`, with `--blow-away`: stop, with nothing written, if the export's `vault_id` is another, or missing, or if the vault isn't new and empty (it has records, live or deleted, an id, or types, fields or tags of its own): only a new vault takes an id back, so with this flag nothing is ever wiped. `parachute restore` passes the id it checked against the home's other vaults.
+
+`.parachute/vault.yaml` must be a regular file inside the export. `vault import` and `parachute restore` refuse one that is a link out of the export, a pipe or anything else, before they read it.
 
 `--blow-away` confirms by default — a yes/no prompt that defaults NO, so an accidental Enter cancels rather than proceeds. Pass `--yes` for unattended runs. The wipe deletes through the public Store API (`deleteNote`, `deleteTag`) so attachment-deleted and tag-deleted hooks fire and orphan-attachment cleanup runs the same way as a manual delete.
 
