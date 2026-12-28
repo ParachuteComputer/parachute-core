@@ -347,9 +347,19 @@ export function sameDisk(home: string, dir: string): boolean {
  */
 export function bringBack(home: string, v: string, env: NodeJS.ProcessEnv, dir = backupSettings(home, env).dir, what = "it"): string {
   const { refusesOneVault, wholeHome, shellWord } = restoreHalf();
-  const one = `--vault ${v} --as ${v}-recovered`;
-  if (!refusesOneVault(home, `${v}-recovered`, env)) return `\`parachute restore <snapshot> ${one}\` brings ${what} back`;
+  const as = recoveredName(home, v);
+  const one = `--vault ${v} --as ${as}`;
+  if (!refusesOneVault(home, as, env)) return `\`parachute restore <snapshot> ${one}\` brings ${what} back`;
   return `vaults here share one folder of attachments (ASSETS_DIR), so restoring the whole home (\`${wholeHome(home, env)}\`, with Parachute stopped), or the vault into a home of its own (\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> parachute restore ${shellWord(dir)}/snapshots/<snapshot> ${one}\`), brings ${what} back`;
+}
+
+/** The name to bring a vault back as, beside the others: `<v>-recovered`, cut to the 32 characters a name may have, and free. */
+export function recoveredName(home: string, v: string): string {
+  for (let n = 1; ; n++) {
+    const end = n === 1 ? "-recovered" : `-recovered-${n}`;
+    const as = v.slice(0, 32 - end.length) + end;
+    if (!existsSync(join(home, "vault", "data", as))) return as;
+  }
 }
 
 /** restore.ts, which loads this file: asked for only when needed. */
@@ -370,10 +380,10 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   const warnings = vaultsMissing.map(
     (v) =>
       `vault ${v}: vault/data/${v}/vault.db is missing${inSnapshot.has(v) ? ", and the newest snapshot has no copy of it" : ""}. ` +
-      (restoreHalf().refusesOneVault(home, `${v}-recovered`, env)
+      (restoreHalf().refusesOneVault(home, recoveredName(home, v), env)
         ? `\`parachute restore\` lists the snapshots; ${bringBack(home, v, env, s.dir)}.`
-        : `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
-      `then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again).`),
+        : `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${recoveredName(home, v)}\` to recover, ` +
+      `then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${recoveredName(home, v)} ${v} --yes\` to give it back its name (issue its keys again).`),
   );
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
   // read of the whole file; the next backup clears it once the vault reads again.
@@ -385,10 +395,10 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   for (const v of damaged) {
     warnings.push(
       `vault ${v}: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the newest snapshot has no copy of it; earlier snapshots holding it are kept. ` +
-        (restoreHalf().refusesOneVault(home, `${v}-recovered`, env)
+        (restoreHalf().refusesOneVault(home, recoveredName(home, v), env)
           ? `\`parachute restore\` lists the snapshots; ${bringBack(home, v, env, s.dir)}. Copy vault/data/${v} somewhere safe first, `
-          : `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
-        `then copy vault/data/${v} somewhere safe, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again), `) +
+          : `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${recoveredName(home, v)}\` to recover, ` +
+        `then copy vault/data/${v} somewhere safe, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${recoveredName(home, v)} ${v} --yes\` to give it back its name (issue its keys again), `) +
         `then \`parachute backup now\`: this holds until the next backup reads the vault again.`,
     );
   }

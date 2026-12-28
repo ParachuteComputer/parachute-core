@@ -16,4 +16,10 @@ if [ -f "$bundle/VERSION" ] && [ "$(cd "$bundle/lib/packages/cli/bin" 2>/dev/nul
 fi
 : "${BUN_RUNTIME_TRANSPILER_CACHE_PATH:=0}"
 export BUN_RUNTIME_TRANSPILER_CACHE_PATH
-PATH="$here:$PATH" exec bun "$here/../src/parachute-core.ts" "$@"
+# Bun takes settings from a .env, and programs to run first from a bunfig.toml, in the folder it starts in. What reads a
+# backup may be run in the backup's own folder, so there Bun is told to read neither.
+own=
+case "$1 $2" in
+  "restore "*|"backup verify"|"backup decrypt") own="--no-env-file --config=/dev/null" ;;
+esac
+PATH="$here:$PATH" exec bun $own "$here/../src/parachute-core.ts" "$@"

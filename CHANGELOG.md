@@ -33,6 +33,8 @@ the wire-level detail.
 - **A whole-home snapshot whose own `vault/.env` sets `ASSETS_DIR` to a folder outside the home, or to no full path, is refused** unless you
   set it yourself: `ASSETS_DIR=<that folder> parachute restore <snapshot>`. If your home is set up that way, this is now how you
   restore it.
+- **`restore`, `backup verify` and `backup decrypt` read no `.env` or `bunfig.toml` in the folder you run them in**, which may be
+  the backup's own.
 - **One vault restored out of a snapshot beside its original gets a vault id of its own**, and links a limited key wrote are no
   longer held to that key's view, as for an export. Before, both vaults had one id.
 - **`parachute backup status` and `backup now` no longer suggest a one-vault restore where it would be refused**; they

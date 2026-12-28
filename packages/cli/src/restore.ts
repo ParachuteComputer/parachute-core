@@ -179,6 +179,8 @@ interface OldManifest {
 export interface Snapshot {
   /** Its name: the folder's. */
   name: string;
+  /** How to name it to `parachute restore` again: its name, or its path when that is how it was named. */
+  asked: string;
   /** The snapshot folder (manifest.json and home/). */
   path: string;
   /** The backup folder whose files/ holds its attachments (a version 2 snapshot under <dir>/snapshots/). */
@@ -197,6 +199,7 @@ export function findSnapshot(home: string, env: NodeJS.ProcessEnv, arg?: string)
   const s = backupSettings(home, env);
   let path: string;
   let name: string;
+  let byPath = false;
   if (arg === undefined) {
     const all = listSnapshots(s.dir);
     if (!all.length) throw new RestoreError(EXIT.failed, `no snapshots in ${s.dir}; set backup.dir (env PARACHUTE_BACKUP_DIR) to the folder that holds them`);
@@ -208,6 +211,7 @@ export function findSnapshot(home: string, env: NodeJS.ProcessEnv, arg?: string)
   } else if (existsSync(join(resolve(arg), "manifest.json"))) {
     path = resolve(arg);
     name = basename(path);
+    byPath = true;
   } else {
     throw new RestoreError(EXIT.failed, `no snapshot ${arg} in ${join(s.dir, "snapshots")}, and ${resolve(arg)} has no manifest.json; \`parachute restore\` lists the snapshots`);
   }
@@ -216,7 +220,7 @@ export function findSnapshot(home: string, env: NodeJS.ProcessEnv, arg?: string)
   const sealed = manifest.version === SEALED_VERSION;
   const v2 = manifest.version === 2 || sealed;
   const dir = v2 && basename(dirname(path)) === "snapshots" ? dirname(dirname(path)) : undefined;
-  return { name, path, manifest, v2, ...(sealed ? { sealed } : {}), ...(dir ? { dir } : {}) };
+  return { name, asked: byPath ? path : name, path, manifest, v2, ...(sealed ? { sealed } : {}), ...(dir ? { dir } : {}) };
 }
 
 /** A restore reads a plain snapshot; an encrypted one is opened first, where its key is. */
@@ -448,7 +452,7 @@ export function decryptSnapshot(snap: Snapshot, identity: string, to: string, en
       }
     }
     writeFileSync(join(path, "manifest.json"), `${JSON.stringify(manifest, null, 1)}\n`, { mode: FILE_MODE });
-    const checked = verifySnapshot({ name: snap.name, path, dir: to, manifest, v2: true });
+    const checked = verifySnapshot({ name: snap.name, asked: snap.name, path, dir: to, manifest, v2: true });
     if (!checked.ok) throw new RestoreError(EXIT.failed, `what came out doesn't match its manifest (${checked.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")})`);
     return { path, checked };
   } catch (err) {
@@ -931,8 +935,7 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     // A snapshot may come from elsewhere: where outside the home files go is for the environment to say, not for it.
     const set = snap.v2 || "vault/.env" in snap.manifest.files ? envFile(staged).ASSETS_DIR : undefined;
     if (set !== undefined && !env.ASSETS_DIR && !staysIn(set, staged, home)) {
-      const listed = snap.path === join(backupSettings(home, env).dir, "snapshots", snap.name);
-      throw new RestoreError(EXIT.failed, `the snapshot's vault/.env sets ASSETS_DIR to ${set ? JSON.stringify(set) : "nothing"}, which isn't a full path inside the home, and a restore writes there only if you say so. Nothing was changed. If your attachments are kept there, run this again with it set yourself: ${saying(set, shellWord(listed ? snap.name : snap.path))}`);
+      throw new RestoreError(EXIT.failed, `the snapshot's vault/.env sets ASSETS_DIR to ${set ? JSON.stringify(set) : "nothing"}, which isn't a full path inside the home, and a restore writes there only if you say so. Nothing was changed. If your attachments are kept there, run this again with it set yourself: ${saying(set, shellWord(snap.asked))}`);
     }
     // Where each vault reads its files once restored: the restored settings say (vault/.env's ASSETS_DIR), or the env.
     if (snap.v2) {
@@ -1070,12 +1073,13 @@ function putBack(err: unknown, w: { home: string; staged: string; aside: string;
 }
 
 /** What a whole-home restore says: what came back, what was kept, and what the revocations do and don't cover. */
-export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: NodeJS.ProcessEnv = process.env): void {
+/** `home`: the home as it was named; `r.home` is where a link to it leads, and the default backup folder is beside the link. */
+export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: NodeJS.ProcessEnv = process.env, home = r.home): void {
   say(`Restored ${r.home} from ${r.snapshot}.`);
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
   for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
-  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(r.home, l.vault, env, undefined, "an earlier copy")}.`);
+  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(home, l.vault, env, undefined, "an earlier copy")}.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.revocations_kept !== null) {
@@ -1295,8 +1299,10 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
     try {
       // Beside the vault it came from it is another vault: an id of its own, and none of that vault's keys' views.
       const id = storedVaultId(db);
-      const beside = id !== null || vaultFolders(home).some((rel) => basename(rel) === vault);
-      if (beside && !takesIdBack(home, id, id !== null, "snapshot", say, vault)) newVaultIdentity(db);
+      // With no id to look for, any vault here may be that one, renamed or not.
+      const others = vaultFolders(home).map((rel) => basename(rel));
+      const beside = id !== null || others.length > 0;
+      if (beside && !takesIdBack(home, id, id !== null, "snapshot", say, others.includes(vault) ? vault : others[0])) newVaultIdentity(db);
       // Its triggers too: a copy must not fire the live vault's webhooks.
       // And its notification outbox (T-668 Phase 2.3): a copy never sends the old vault's queued pushes.
       for (const table of ["tokens", "oauth_codes", "mcp_mint_ledger", "triggers", "notification_outbox"]) {
@@ -1515,9 +1521,12 @@ function exportRoot(dir: string): string | null {
   return null;
 }
 
-/** Run one of the vault's own commands in a child (its own checks, its own report). */
+/**
+ * Run one of the vault's own commands in a child (its own checks, its own report). Bun takes settings from a .env, and
+ * programs to run from a bunfig.toml, in the folder it starts in: that may be the backup's, so neither is read (as in bin/parachute).
+ */
 function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { code: number; stdout: string; stderr: string } {
-  const r = Bun.spawnSync([process.execPath, CORE_ENTRY, "vault", ...args], { env: { ...env, PARACHUTE_HOME: home }, stdout: "pipe", stderr: "pipe" });
+  const r = Bun.spawnSync([process.execPath, "--no-env-file", "--config=/dev/null", CORE_ENTRY, "vault", ...args], { env: { ...env, PARACHUTE_HOME: home }, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode ?? 1, stdout: r.stdout?.toString() ?? "", stderr: r.stderr?.toString() ?? "" };
 }
 
@@ -1569,7 +1578,7 @@ function vaultHoldingId(home: string, id: string): { held: string } | { unread: 
  * Whether a vault being restored beside others, from an export or a snapshot (`source`), takes back the id it was saved
  * with: no when a vault here has it, or may (vaultHoldingId), or it isn't one a vault makes. Then its links lose the
  * views of the keys that wrote them, which are the other vault's keys, and this says so. `original`: the vault's name,
- * when what was saved has no id to look for and a vault by that name is here.
+ * or another's here, when what was saved has no id to look for.
  */
 function takesIdBack(home: string, id: string | null, declared: boolean, source: "export" | "snapshot", say: (s: string) => void, original?: string): boolean {
   const ok = id !== null && VAULT_ID_SHAPE.test(id);
@@ -1579,7 +1588,7 @@ function takesIdBack(home: string, id: string | null, declared: boolean, source:
   if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this ${source}'s vault id; ${without}`);
   else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this ${source}'s vault id; ${without}`);
   else if (declared) say(`  Note: this ${source}'s vault id isn't one Parachute makes; ${without}`);
-  else if (original) say(`  Note: the vault ${original} is on this home too, so links written by a narrow key are no longer held to that key's view.`);
+  else if (original) say(`  Note: the vault ${original} is on this home, and the ${source} has no vault id to tell whether it came from that one; links written by a narrow key are no longer held to that key's view.`);
   return false;
 }
 
@@ -1647,8 +1656,7 @@ export function restorePortable(home: string, src: string, asName: string | unde
     // this one. So nothing else can write to it before it is whole, and one that fails is deleted with its staging home.
     stage = stagingFolder(home, name);
     writeStagingHome(home, stage);
-    // Its files too: where the vault will read them once it is in place. Said, not left out: a program Bun starts in a
-    // folder with a .env takes from it what its environment doesn't say.
+    // Its files too: where the vault will read them once it is in place.
     const stageEnv = { ...env, ASSETS_DIR: join(stage, "vault", "data", name, assets) };
     const stopped = (what: string, r: { code: number; stderr: string }) =>
       new RestoreError(EXIT.failed, `${what} stopped (exit ${r.code})${r.stderr.trim() ? `: ${r.stderr.trim().slice(-500)}` : ""}. Nothing was changed.`);
@@ -1788,7 +1796,7 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
     }
     const r = restoreHome(home, snap, { env, forget, say });
     if (json) out(JSON.stringify(r));
-    else sayHomeRestored(r, out, env);
+    else sayHomeRestored(r, out, env, home);
     return EXIT.ok;
   } catch (e) {
     return fail(e);

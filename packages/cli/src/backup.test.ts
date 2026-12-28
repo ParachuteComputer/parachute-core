@@ -3,7 +3,7 @@
 // full disk. Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -22,8 +22,9 @@ import {
   runBackup,
   snapshotName,
   sweepFiles,
+  recoveredName,
 } from "./backup.ts";
-import { verifySnapshot, findSnapshot, listRestorable, restoreCommand, restoreVault } from "./restore.ts";
+import { type HomeRestored, sayHomeRestored, verifySnapshot, findSnapshot, listRestorable, restoreCommand, restoreVault } from "./restore.ts";
 import { takeFileLock } from "./file-lock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-backup-"));
@@ -895,6 +896,19 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
       expect(text).not.toContain("`parachute restore <snapshot> --vault");
       expect(text).toContain(`PARACHUTE_HOME=<a new folder> parachute restore ${h.dir}/snapshots/<snapshot> --vault notes --as notes-recovered`);
     }
+    // A name it says to restore as is one a vault can have, and free.
+    const long = "a-made-up-name-of-32-characters-";
+    expect(recoveredName(h.home, long)).toBe("a-made-up-name-of-32-c-recovered");
+    mkdirSync(join(h.home, "vault", "data", "notes-recovered"));
+    expect(recoveredName(h.home, "notes")).toBe("notes-recovered-2");
+    rmdirSync(join(h.home, "vault", "data", "notes-recovered"));
+    // A home that is a link: the backups are beside the link, not where it leads.
+    const link = join(dirname(h.home), "linked", ".parachute");
+    mkdirSync(dirname(link));
+    symlinkSync(h.home, link);
+    const told: string[] = [];
+    sayHomeRestored({ home: h.home, snapshot: "s", lacks: [{ vault: "notes", why: "missing" }] } as unknown as HomeRestored, (s) => told.push(s), { ASSETS_DIR: shared }, link);
+    expect(told.join("\n")).toContain(`parachute restore ${dirname(link)}/.parachute-backups/snapshots/<snapshot>`);
     // What it says instead works: with only vault/.env naming the folder, the whole home needs it said.
     for (const text of refused()) expect(text).toContain(`(\`ASSETS_DIR=${shared} parachute restore <snapshot>\`, with Parachute stopped)`);
     for (const text of said({ ASSETS_DIR: shared })) expect(text).toContain("(`parachute restore <snapshot>`, with Parachute stopped)");

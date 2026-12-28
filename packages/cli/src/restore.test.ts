@@ -1160,6 +1160,38 @@ describe("parachute restore", () => {
     expect(readFileSync(join(h.home, "vault", "files", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
   }, 120_000);
 
+  test("run in a folder of the backup, a restore takes no setting from a .env there, and runs nothing a bunfig.toml there names", () => {
+    const h = makeHome();
+    const outside = join(h.base, "outside");
+    const ran = join(h.base, "ran");
+    writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${outside}\n`);
+    renameSync(join(h.home, "vault", "data", "journal", "assets"), outside);
+    const snap = join(h.dir, "snapshots", runBackup(h.home, { env: {} }).snapshot!);
+    rmSync(outside, { recursive: true });
+    writeFileSync(join(h.dir, ".env"), `ASSETS_DIR=${outside}\n`);
+    writeFileSync(join(h.dir, "preload.ts"), `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x");\n`);
+    writeFileSync(join(h.dir, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+    const env = { ...process.env, HOME: join(h.base, "user"), PARACHUTE_HOME: h.home } as NodeJS.ProcessEnv;
+    delete env.ASSETS_DIR;
+    const cli = (...args: string[]) => {
+      const r = Bun.spawnSync([join(dirname(CORE), "..", "bin", "parachute"), ...args], { cwd: h.dir, env, stdout: "pipe", stderr: "pipe" });
+      return { code: r.exitCode, err: r.stderr.toString() };
+    };
+    const r = cli("restore", snap, "--yes");
+    expect(r.code, r.err).toBe(1);
+    expect(r.err).toContain("isn't a full path inside the home");
+    expect(existsSync(outside)).toBe(false);
+    untouched(h);
+    expect(cli("backup", "verify", snap).code).toBe(0);
+    // An export runs the vault's own commands too.
+    rmSync(join(h.home, "vault", ".env"));
+    const folder = join(h.base, "export");
+    expect(core(h.home, ["vault", "export", folder, "--vault", "journal"]).code).toBe(0);
+    const p = cli("restore", folder, "--as", "again");
+    expect(p.code, p.err).toBe(0);
+    expect(existsSync(ran)).toBe(false);
+  }, 120_000);
+
   test("one vault out of a snapshot: beside its original it gets an id of its own and no key's view of a link; without it, it keeps both", () => {
     const h = makeHome();
     const env = { ...process.env, HOME: join(h.base, "user") } as NodeJS.ProcessEnv;
@@ -1201,6 +1233,13 @@ describe("parachute restore", () => {
       expect(beside.links).toEqual(plain);
       expect(said.join("\n")).toContain("no longer held to that key's view");
       expect(says(h.home, "journal").links).toEqual(waiting);
+      if (!has) { // renamed since: with no id to look for, any vault here may be the one it came from
+        const [was, now] = ["journal", "diary"].map((n) => join(h.home, "vault", "data", n));
+        renameSync(was!, now!);
+        restoreVault(h.home, snap, "journal", "beside-renamed", env, (s) => said.push(s));
+        renameSync(now!, was!);
+        expect(says(h.home, "beside-renamed").links).toEqual(plain);
+      }
       const alone = join(h.base, `alone-${has}`, ".parachute");
       restoreVault(alone, snap, "journal", "back", env);
       expect(says(alone, "back")).toEqual({ id: has ? id : undefined, links: waiting });

@@ -80,6 +80,13 @@ with the vault's (`env-file.ts`). The commands suggested for a whole home left o
 snapshot given by its path only by its name. All fixed, tests first. Kept on purpose: a vault recovered beside its own folder with no
 readable `vault.db` gets a new id, as for an export, since that folder may hold the same one.
 
+A second fresh reviewer said fix first again. Bun loads a `.env` from the folder it starts in, so a restore run in the backup's own
+folder took an `ASSETS_DIR` from it as if the environment had set it; a `bunfig.toml` there could even name a program to run.
+`bin/parachute` now has Bun read neither for `restore`, `backup verify` and `backup decrypt`, and nor do the vault commands a
+restore runs. Three smaller points are fixed too: a suggested `--as` name could be too long or taken; after restoring a home that is
+a link, the hint named the wrong backup folder; and a snapshot with no vault id kept its link views beside its renamed original.
+Known: other commands (`vault import` among them) still read both files where they are run, as before.
+
 Known limits, by that threat model: something that swaps a folder for a link in the backup or in a shared folder, between a check
 and the write, isn't guarded against.
 

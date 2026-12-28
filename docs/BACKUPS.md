@@ -198,7 +198,8 @@ parachute restore <export.tar | folder> --as <new-name>      a portable export, 
 `parachute-upgrade/`). Nothing a restore does deletes anything.
 
 **What a restore trusts.** You run it, on your own backup or export. That may be damaged, or come from elsewhere, so what
-is in it never decides where outside the home a restore writes, and a link in it is never followed. A program that can already write in your
+is in it never decides where outside the home a restore writes, and a link in it is never followed. Nor does `restore` take
+settings from a `.env`, or run what a `bunfig.toml` names, in the folder you run it in, which may be the backup's. A program that can already write in your
 home (or the backup, or a shared `ASSETS_DIR`) while the restore runs isn't guarded against: it could change `vault.db` itself.
 
 **One vault back** (the everyday case: something was deleted last week). `--vault notes --as notes-back` adds the
@@ -210,7 +211,8 @@ A name that is already taken is refused.
 Beside the vault it came from, the new vault is a vault of its own: it gets a new vault id, and links a narrow key wrote are no
 longer held to that key's view, as when an export is restored beside its vault (below). The restore says so. Where that vault is
 gone, as in a new home, the restored one keeps both; a vault folder whose `vault.db` is missing or can't be read isn't gone, since it may
-have the same id.
+have the same id. A snapshot with no vault id (nothing had asked for one yet) can't tell, so it is treated as beside its original
+wherever the home has a vault.
 
 **The whole home** (a broken disk, a bad change). Stop Parachute first: the restore refuses (exit 7) while anything
 holds the home's databases. Then it:
