@@ -122,6 +122,17 @@ describe("what a person says of their vaults", () => {
     }
   });
 
+  test("an open invite to read only is shared, and says nobody else writes there", async () => {
+    const h = await harness();
+    try {
+      const owner = { userId: h.owner, isHubAdmin: true, authKind: "nostr", via: "mcp", grant: null } as never;
+      inviteToVault(h.db, owner, { vault: "ari", name: "Teo", role: "read" }, new Set(VAULTS), ISSUER);
+      expect(sharedWith(h.db, h.owner, "ari")).toEqual({ shared: true, othersWrite: false });
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("only the person says it: an AI's connection, a narrowed token and a stranger are refused", async () => {
     const h = await harness();
     try {

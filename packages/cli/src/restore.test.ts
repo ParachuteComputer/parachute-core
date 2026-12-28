@@ -4,12 +4,12 @@
 // Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
-import { findSnapshot, renamedVaultYaml, restoreCommand, untar, verifySnapshot } from "./restore.ts";
+import { findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, untar, verifySnapshot } from "./restore.ts";
 import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
@@ -603,6 +603,67 @@ describe("parachute restore", () => {
     ]);
   }, 120_000);
 
+  test("a restore takes only the vault id it checked, one restore at a time, and reads a busy vault beside the home", () => {
+    const h = makeHome();
+    const [checked, held] = ["11111111-2222-4333-8444-777777777777", "11111111-2222-4333-8444-888888888888"];
+    const setId = (path: string, id: string) => {
+      const db = new Database(path);
+      db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(id);
+      return db;
+    };
+    const journal = join(h.home, "vault", "data", "journal", "vault.db");
+    setId(journal, checked).close();
+    const folder = join(h.base, "export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    expect(yaml).toContain(`vault_id: ${checked}`);
+    // journal now holds another id and is being written to: its last change is in its WAL, which stays open here
+    const busy = setId(journal, "11111111-2222-4333-8444-999999999999");
+    busy.exec("PRAGMA journal_mode = WAL");
+    busy.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(held);
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const idOf = (name: string) => {
+      const db = new Database(join(h.home, "vault", "data", name, "vault.db"), { readonly: true });
+      const id = (db.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value;
+      db.close();
+      return id;
+    };
+    const tmp = process.env.TMPDIR;
+    try {
+      // the export's id changes to journal's once it has been checked: not taken, and no vault stays behind
+      const swap = (s: string) => {
+        if (s.startsWith("Created the vault")) writeFileSync(yamlPath, yaml.replace(checked, held));
+      };
+      expect(() => restorePortable(h.home, folder, "swapped", env, swap)).toThrow("before it imported anything");
+      expect(existsSync(join(h.home, "vault", "data", "swapped"))).toBe(false);
+      writeFileSync(yamlPath, yaml);
+
+      // a second restore of the same export while the first is between its check and its import: refused, no vault made.
+      // The system's temp folder is of no use here, so journal is read in a scratch folder beside the home.
+      process.env.TMPDIR = join(h.base, "no-such-folder");
+      let second: unknown;
+      const both = (s: string) => {
+        if (!s.startsWith("Created the vault")) return;
+        try {
+          restorePortable(h.home, folder, "second", env);
+        } catch (e) {
+          second = e;
+        }
+      };
+      restorePortable(h.home, folder, "first", env, both);
+      expect(String(second)).toContain("another restore is running on this home");
+      expect(existsSync(join(h.home, "vault", "data", "second"))).toBe(false);
+      expect(idOf("first")).toBe(checked);
+    } finally {
+      if (tmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = tmp;
+      busy.close();
+    }
+  }, 120_000);
+
   test("Format 4 restore takes the export's vault id only when it can tell no vault here has it, and only a real id", () => {
     const h = makeHome();
     const scope = 'view:{"tags":["work"],"pin":null}';
@@ -668,6 +729,22 @@ describe("parachute restore", () => {
       chmodSync(sealedDir, 0o755); // so the run's temp folder can be removed
       expect(sealed.err).toContain("the vault other on this home couldn't be read");
       expect(sealed.id).not.toBe(exportedId);
+    }
+
+    // a folder vaults have lived in that can't be listed, or whose entries can't be looked at: it may hold one with the id
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      for (const mode of [0o000, 0o600]) {
+        let older = "";
+        const closed = restoreBeside((data) => {
+          older = join(data, "..", "..", "vaults");
+          mkdirSync(join(older, "old"), { recursive: true });
+          copyFileSync(join(h.home, "vault", "data", "journal", "vault.db"), join(older, "old", "vault.db"));
+          chmodSync(older, mode);
+        });
+        chmodSync(older, 0o755);
+        expect(closed.err, `mode ${mode.toString(8)}`).toContain("on this home couldn't be read");
+        expect(closed.id).not.toBe(exportedId);
+      }
     }
 
     // a vault here behind a link to a disk that isn't mounted: the same

@@ -6,12 +6,13 @@ import type { Database } from "bun:sqlite";
 import { Database as SqliteDb } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { shareInviteRateLimiter } from "../api-share-invites.ts";
 import { removeChannelVault, upsertChannelVault } from "../channel-vaults.ts";
+import { registerClient } from "../clients.ts";
 import { CSRF_COOKIE_NAME } from "../csrf.ts";
 import { ensureSharing, hubDbPath, openHubDb } from "../hub-db.ts";
 import { hubFetch } from "../hub-server.ts";
@@ -33,15 +34,15 @@ const AARON = key("11");
 const BO = key("22");
 const STRANGER = key("33");
 
-function signed(secret: Uint8Array, url: string, body: string): string {
+function signed(secret: Uint8Array, url: string, body: string, method = "POST"): string {
   const unsigned = {
     pubkey: hex(schnorr.getPublicKey(secret)),
     created_at: Math.floor(Date.now() / 1000),
     kind: NOSTR_AUTH_KIND,
     tags: [
       ["u", url],
-      ["method", "POST"],
-      ["payload", createHash("sha256").update(body).digest("hex")],
+      ["method", method],
+      ...(body ? [["payload", createHash("sha256").update(body).digest("hex")]] : []),
     ],
     content: `${Math.random()}`,
   };
@@ -159,6 +160,14 @@ const userOf = (pubkey: string) =>
   db
     .query<{ user_id: string }, [string]>("SELECT user_id FROM user_pubkeys WHERE pubkey = ?")
     .get(pubkey)?.user_id ?? null;
+
+/** The vault now answers this machine only: a person elsewhere can't reach it, and the hub's own call still must. */
+function hideVaultFromOutside() {
+  const path = join(dir, "services.json");
+  const m = JSON.parse(readFileSync(path, "utf8")) as { services: Record<string, unknown>[] };
+  for (const service of m.services) service.publicExposure = "loopback";
+  writeFileSync(path, JSON.stringify(m));
+}
 
 async function vaultToken(sub: string, vault = "recipes"): Promise<string> {
   return (
@@ -1017,10 +1026,59 @@ describe("DELETE /account/vaults/<v>/membership", () => {
       })
     ).token;
     expect((await leave(levelless)).status).toBe(403);
+    // an app he signed in to by OAuth, whatever it was given and whatever it calls itself; an operator's own
+    // registration of it changes nothing. A desktop app's return to this device is one any app here can claim.
+    const oauth = async (clientName: string, redirect: string, sameHub = false) => {
+      const { client } = registerClient(db, { redirectUris: [redirect], clientName, sameHub });
+      return (
+        await signAccessToken(db, {
+          sub: bo,
+          scopes: ["vault:journal:read", "vault:journal:write"],
+          audience: "vault.journal",
+          clientId: client.clientId,
+          issuer: ORIGIN,
+          ttlSeconds: 600,
+        })
+      ).token;
+    };
+    for (const token of [
+      await oauth("Notes helper", "https://helper.example/cb"),
+      await oauth("Notes helper", "https://helper.example/cb", true),
+      await oauth("Parachute", "https://helper.example/cb"),
+      await oauth("Parachute", "http://localhost:4000/cb"),
+    ]) {
+      const byOther = await leave(token);
+      expect(byOther.status).toBe(403);
+      expect(((await byOther.json()) as { message: string }).message).toContain("another app");
+    }
+    // Parachute's own web app, whose sign-in only Parachute can receive, is him
+    const own = await oauth("Parachute", "https://app.parachute.computer/oauth/callback");
     // nothing of that ended his membership; his own sign-in does
     expect(vaultVerbsForUserVault(db, bo, "journal")).toEqual(["read", "write", "admin"]);
-    expect((await leave(await vaultToken(bo, "journal"))).status).toBe(200);
+    expect((await leave(own)).status).toBe(200);
     expect(vaultVerbsForUserVault(db, bo, "journal")).toBeNull();
+  });
+
+  test("a person leaves with their own key's signature, for this vault and once; a key the hub doesn't know can't", async () => {
+    const invited = await tool(AARON, "invite-to-vault", { vault: "recipes", name: "Bo", role: "read" });
+    const code = (invited.body as { code: string }).code;
+    expect((await friendCall("accept", code, BO)).status).toBe(200);
+    const bo = userOf(BO.pubkey)!;
+    const at = (v: string) => `${ORIGIN}/account/vaults/${v}/membership`;
+    const leave = (authorization: string) =>
+      fetchHub(new Request(at("recipes"), { method: "DELETE", headers: { authorization } }));
+    expect((await leave(signed(STRANGER.secret, at("recipes"), "", "DELETE"))).status).toBe(401);
+    expect((await leave(signed(BO.secret, at("journal"), "", "DELETE"))).status).toBe(401);
+    expect((await leave(signed(BO.secret, at("recipes"), "", "POST"))).status).toBe(401);
+    expect(vaultVerbsForUserVault(db, bo, "recipes")).toEqual(["read"]);
+    const mine = signed(BO.secret, at("recipes"), "", "DELETE");
+    const left = await leave(mine);
+    expect(left.status).toBe(200);
+    expect(left.headers.get("access-control-allow-origin")).toBe("*");
+    expect(vaultVerbsForUserVault(db, bo, "recipes")).toBeNull();
+    expect((await leave(mine)).status).toBe(401);
+    expect((await leave(signed(BO.secret, at("recipes"), "", "DELETE"))).status).toBe(404);
+    expect((await leave(signed(AARON.secret, at("recipes"), "", "DELETE"))).status).toBe(403);
   });
 
   test("leaving ends what the owner ending the membership ends: their keys, and the vault's grant for a typed one", async () => {
@@ -1103,6 +1161,7 @@ describe("DELETE /account/vaults/<v>/membership", () => {
         .map((r) => r.jti);
       expect(jtis.length).toBe(2);
       calls.length = 0;
+      hideVaultFromOutside();
 
       const left = await fetchHub(
         new Request(`${ORIGIN}/account/vaults/recipes/membership`, {
@@ -1202,6 +1261,7 @@ describe("DELETE /account/vaults/<v>/membership", () => {
       );
       expect(typed.status, await typed.clone().text()).toBe(201);
       calls.length = 0;
+      hideVaultFromOutside();
       // Cy, who runs recipes beside Aaron (write, not its owner), ends Dee's membership
       const CY = key("44");
       expect(

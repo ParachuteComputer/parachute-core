@@ -12,6 +12,16 @@ once and with a 15-second wait, as #346 does, so `hubOwnerId` is gone (8); and `
 now covers leaving and invite roles on a box (Open, "Contracts first"). The `"personal"` door kind is left out: the hub
 takes `door-contract` from npm, and CI holds the source to the published 0.7.0, so it needs a published version first.
 
+**Two outside reviews on 2026-12-27** (Codex: fix; Gemini: ship) led to these changes, each with a test that failed first:
+- Another app or AI the person signed in to by OAuth can no longer make them leave, which was the limit named under 1
+  and in Open. A person now leaves signed by their own key, in Parachute's web app, or in their browser session. An app
+  that returns to this device isn't taken as Parachute's own, because any program there can register that way.
+- A restore doesn't take the export's id when a folder of vaults can't be listed, names the id it checked to the import
+  (which stops if the export now says another), and runs one at a time on a home. It reads a busy vault in a scratch
+  folder beside the home, as the other checks do.
+- The hub's call ending grants reaches a vault hidden from other machines (`publicExposure: "loopback"`).
+- An open invite to read only no longer makes the connect brief say others write there.
+
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
 
 ## What was judged
@@ -36,7 +46,7 @@ go red.
    - the browser session, with same-origin and CSRF checks.
 
    It reuses the brief route's test, now shared as `vault-words.ts` `notThePersonsOwn`. Red: dropping that check, or
-   the level requirement, fails "only the person's own sign-in leaves". **Limit:** an OAuth token looks the same
+   the level requirement, fails "only the person's own sign-in leaves". **Limit, since closed (see the top):** an OAuth token looks the same
    whichever client asked for it (`created_via = oauth_refresh`). So an app or AI the person connected by OAuth, with
    any level on `<v>` or with `account:self:admin`, can still make them leave, as it can already say their words
    (`/brief`) or erase the account. See Open.
@@ -129,9 +139,6 @@ go red.
 
 ## Open
 
-- **An OAuth-connected app or AI can make its person leave.** See the limit under 1. Telling the person's own app
-  from another OAuth client needs the hub to record the client on the token row, or a first-party client list.
-  Owner: core, sharing.
 - **Ending a channel member's row on the statements route, or with `revoke-access`, comes undone.** The reconciler
   files it again; leaving refuses with 409 instead. This was already on `next`. Owner: core, channel sync.
 - **Leaving while also on a bound channel's roster.** If someone joined by invite and their key is also on the roster

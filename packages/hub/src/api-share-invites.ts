@@ -4,7 +4,7 @@
  *   POST /account/invites/look    {code}   anyone holding the code → {vault, from, name, role, can, expires_at}; nothing used
  *   POST /account/invites/accept  {code}   NIP-98 by the friend's key → the same, and the friend joins at that role
  *   GET  /account/vaults/<v>/names?by=…    a token for <v> (aud `vault.<v>`) → {names: {<by>: {name, you}}}
- *   DELETE /account/vaults/<v>/membership  a token for <v> (aud `vault.<v>`), account admin Bearer, or cookie session → leaves <v>
+ *   DELETE /account/vaults/<v>/membership  NIP-98 by the person's key, Parachute's own sign-in, or cookie session → leaves <v>
  *
  * `look` and `accept` answer every failure with one 404 `no_invite` (a bad, used, taken-back or expired code; a key
  * that is a hub admin or already reaches the vault), so a stranger learns nothing. Both are rate limited per address;
@@ -15,11 +15,15 @@ import { extractBearerToken } from "./admin-auth.ts";
 import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { channelGrantVia } from "./channel-reconciler.ts";
 import { listChannelVaults } from "./channel-vaults.ts";
+import { RESERVED_SHELL_CLIENT_IDS, getClient, parachuteAppHome } from "./clients.ts";
 import { verifyCsrfToken } from "./csrf.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import {
+  NostrHttpAuthError,
   type NostrReplayCache,
   extractNostrEvent,
+  isNostrAuthorization,
+  resolveNostrPrincipal,
   verifyNostrHttpEvent,
 } from "./nostr-http-auth.ts";
 import { isSameOriginRequest } from "./origin-check.ts";
@@ -173,20 +177,40 @@ function mintedForAScript(db: Database, payload: Record<string, unknown>): strin
 }
 
 /**
+ * Why a sign-in for the vault is another app's and not the person's own Parachute; null when it is theirs. A vault
+ * scope lets an app use the vault, never end the person's place in it, so only a client nobody else can be counts: this
+ * hub's own pages (reserved ids), or one named Parachute that returns only to Parachute's own web addresses. Not one
+ * that returns to this device, which any program here can register as (the app there signs with the person's key), nor
+ * `same_hub`, which an owner's registration gives any app.
+ */
+function anotherApp(
+  db: Database,
+  payload: Record<string, unknown>,
+  hubOrigins: readonly string[],
+): string | null {
+  const id = typeof payload.client_id === "string" ? payload.client_id : "";
+  if (RESERVED_SHELL_CLIENT_IDS.has(id)) return null;
+  const client = getClient(db, id);
+  const own =
+    client && parachuteAppHome(client.clientName, client.redirectUris, hubOrigins) === "elsewhere";
+  return own ? null : "this is another app's sign-in";
+}
+
+/**
  * `DELETE /account/vaults/<v>/membership`: a person the vault is shared with leaves it, on their own.
  *
- * Only the person themself may: their own sign-in for `<v>` (a Bearer with `aud: vault.<v>` and a `vault:<v>:*`
- * scope), their account's own admin Bearer (`aud: account`, `account:self:admin`, as `/account/delete` takes), or
- * their browser session (same origin, with the CSRF token). A key made for an app or an agent, or one held to part of
- * the vault, is refused (vault-words.ts `notThePersonsOwn`), and so is a token minted for a script. An app or an AI the person connected by OAuth holds a token
- * like their own Parachute's (the hub records no difference), so it can, as it can say their words (`/brief`).
+ * Only the person themself may: a request signed by a key linked to them (NIP-98, as accepting an invite), Parachute's
+ * own sign-in for `<v>` (a Bearer with `aud: vault.<v>` and a `vault:<v>:*` scope, {@link anotherApp}), their account's
+ * admin Bearer (`aud: account`, `account:self:admin`, as `/account/delete` takes), or their browser session (same
+ * origin, with the CSRF token). Refused: any other app or AI they signed in to by OAuth, a key made for an app or an
+ * agent, one held to part of the vault (vault-words.ts `notThePersonsOwn`), and a token minted for a script.
  * The hub's owner and the person who made the vault (`vault_owners`) can't leave it: 403 `owner_cannot_leave`.
  * Someone a bound channel's roster let in leaves by leaving the channel: 409 `channel_member` (its reconciler would
  * file the role again).
  *
  * Leaving ends the membership exactly as the owner ending it does (vault-grants.ts `endMembership`): the role, every
  * credential of theirs naming `<v>`, their consent, and the grants the vault keeps for their typed keys.
- * 200 `{ok, left}`; 404 `not_member` (cookie or account Bearer) or 401 (a vault sign-in, revoked once they left)
+ * 200 `{ok, left}`; 404 `not_member` (a key, cookie or account Bearer) or 401 (a vault sign-in, revoked once they left)
  * when there is nothing to leave.
  *
  * Carries no wildcard CORS itself: hub-server.ts adds the bearer-only CORS headers when no cookie came.
@@ -209,7 +233,17 @@ export async function handleVaultLeave(
   let userId: string;
   let isVaultBearer = false;
 
-  if (req.headers.has("authorization")) {
+  if (isNostrAuthorization(req)) {
+    try {
+      const event = extractNostrEvent(req);
+      const body = new Uint8Array(await req.arrayBuffer());
+      verifyNostrHttpEvent(req, event, { now, replay: deps.replay, body });
+      userId = (await resolveNostrPrincipal(deps.db, event, { autoProvision: false, now })).userId;
+    } catch (e) {
+      if (!(e instanceof NostrHttpAuthError)) throw e;
+      return refuse(401, "unauthorized", "Leaving a vault is signed with your own key.");
+    }
+  } else if (req.headers.has("authorization")) {
     let payload: Record<string, unknown>;
     try {
       payload = (await validateAccessToken(deps.db, extractBearerToken(req), deps.knownIssuers))
@@ -236,12 +270,15 @@ export async function handleVaultLeave(
         "Leaving a vault takes your own sign-in for it, or your account's own credential.",
       );
     }
-    const notYours = notThePersonsOwn(deps.db, payload) ?? mintedForAScript(deps.db, payload);
+    const notYours =
+      notThePersonsOwn(deps.db, payload) ??
+      mintedForAScript(deps.db, payload) ??
+      (isVaultBearer ? anotherApp(deps.db, payload, deps.knownIssuers) : null);
     if (notYours)
       return refuse(
         403,
         "insufficient_scope",
-        `${notYours}: leaving a vault is done by you, with your own sign-in.`,
+        `${notYours}: leaving a vault is done by you, with your own key or in Parachute.`,
       );
     userId = sub;
   } else {

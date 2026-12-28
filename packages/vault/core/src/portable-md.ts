@@ -2694,6 +2694,12 @@ export interface ImportOptions {
    * (`parachute/allowed`) are ALWAYS skipped on every import.
    */
   includeShell?: boolean;
+  /**
+   * With `blowAway`: the only vault id this import may take back from the export. A caller that has checked the id
+   * against other vaults (`parachute restore`) names it, and an export that now says another stops the import, with
+   * nothing written, rather than give two vaults one id.
+   */
+  expectVaultId?: string;
 }
 
 export interface ImportStats {
@@ -2926,6 +2932,8 @@ export interface ImportEngineOptions {
   /** Import shell records over the vault's own on a merge (default false: a merge into a vault with records keeps the
    *  vault's own and reports the import's; T-700 F5). Always true on blowAway. */
   includeShell?: boolean;
+  /** As {@link ImportOptions.expectVaultId}. */
+  expectVaultId?: string;
   /**
    * Awaited while the import replays: after each wipe batch, every
    * {@link IMPORT_CHECKPOINT_NOTES} notes and attachments, every
@@ -3790,6 +3798,9 @@ async function importVaultReplay(
   // A blow-away import into a fresh vault is a restore: the vault takes back the id it was exported with, so its links
   // keep their scope and a re-export reads the same.
   const adopt = !!(opts.blowAway && exportedVaultId && freshVault);
+  if (adopt && opts.expectVaultId !== undefined && exportedVaultId !== opts.expectVaultId) {
+    throw new Error("the export's vault id changed while it was being read; run this again once nothing is writing the export");
+  }
   if (adopt && !opts.dryRun) {
     vaultId(store.db);
     store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);
@@ -3924,7 +3935,7 @@ export async function importPortableVault(
     );
   }
   const source = new FsImportSource({ inDir: opts.inDir, assetsDir: opts.assetsDir });
-  return importVault(store, source, { blowAway: opts.blowAway, dryRun: opts.dryRun, includeShell: opts.includeShell });
+  return importVault(store, source, { blowAway: opts.blowAway, dryRun: opts.dryRun, includeShell: opts.includeShell, expectVaultId: opts.expectVaultId });
 }
 
 // ---------------------------------------------------------------------------

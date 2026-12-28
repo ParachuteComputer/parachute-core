@@ -81,6 +81,8 @@ Otherwise a held record is never left out: when its path is taken it lands at `<
 does: a record of the old `skill` type, or of a type under it (which keeps its name and loses `skill` as a parent).
 A path-only record at `Parachute/Settings/<Name>` becomes that applet's `parachute/applet-settings`, as there.
 
+`--expect-vault-id <id>`, with `--blow-away`: stop, with nothing written, if the export's `vault_id` is another. `parachute restore` passes the id it checked against the home's other vaults.
+
 `--blow-away` confirms by default — a yes/no prompt that defaults NO, so an accidental Enter cancels rather than proceeds. Pass `--yes` for unattended runs. The wipe deletes through the public Store API (`deleteNote`, `deleteTag`) so attachment-deleted and tag-deleted hooks fire and orphan-attachment cleanup runs the same way as a manual delete.
 
 ## Per-note frontmatter

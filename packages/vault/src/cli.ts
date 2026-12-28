@@ -2752,6 +2752,7 @@ function importUsage(): string {
     "  --include-shell  Into a vault that has records, import the export's settings, applet",
     "                   settings, pointers and receipts over the vault's own (by default the",
     "                   vault keeps its own and the summary lists each one it kept).",
+    "  --expect-vault-id <id>  With --blow-away: stop if the export's vault id is another.",
     "  --yes, -y        Skip the destructive-action confirm prompt.",
     "  --dry-run        Show what would be imported without writing.",
   ].join("\n");
@@ -2768,6 +2769,7 @@ async function cmdImport(args: string[]) {
   let sourcePath = "";
   let dryRun = false;
   let blowAway = false;
+  let expectVaultId: string | undefined;
   let includeShell = false;
   let assumeYes = false;
   // `--format <name>` / `--obsidian` retained as no-op hints — autodetect
@@ -2791,6 +2793,12 @@ async function cmdImport(args: string[]) {
       dryRun = true;
     } else if (arg === "--obsidian") {
       // no-op; autodetect.
+    } else if (arg === "--expect-vault-id") {
+      expectVaultId = args[++i];
+      if (!expectVaultId || expectVaultId.startsWith("--")) {
+        console.error("--expect-vault-id requires a vault id.");
+        process.exit(1);
+      }
     } else if (arg === "--blow-away") {
       blowAway = true;
     } else if (arg === "--include-shell") {
@@ -2908,6 +2916,7 @@ async function cmdImport(args: string[]) {
       stats = await importPortableVault(store, {
         inDir: fullPath,
         blowAway,
+        ...(expectVaultId !== undefined ? { expectVaultId } : {}),
         includeShell,
         assetsDir: assetsDir(vaultName),
         dryRun,

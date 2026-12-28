@@ -103,9 +103,11 @@ async function statements(method: "GET" | "DELETE", id?: string): Promise<{ stat
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-/** Leave the vault, with `token`. */
-async function leave(token: string): Promise<{ status: number; error?: string }> {
-  const res = await safeFetch(`${d.issuer}/account/vaults/${enc(d.vault)}/membership`, { method: "DELETE", headers: { authorization: `Bearer ${token}` } });
+/** Leave the vault: signed by a person's key, or with a token. */
+async function leave(as: { key: string } | { token: string }): Promise<{ status: number; error?: string }> {
+  const url = `${d.issuer}/account/vaults/${enc(d.vault)}/membership`;
+  const authorization = "key" in as ? await nostrAuth(as.key, url, "DELETE") : `Bearer ${as.token}`;
+  const res = await safeFetch(url, { method: "DELETE", headers: { authorization } });
   return { status: res.status, error: ((await res.json().catch(() => null)) as { error?: string } | null)?.error };
 }
 
@@ -283,7 +285,7 @@ describe.skipIf(lacks("share-a-vault") || !d.ownerKey)("a person in the list of 
     expect((await statements("DELETE", `person:${pubkey}`)).status).toBe(404);
   });
 
-  test("an invite can give read only; that person leaves by themself with their own sign-in, and is refused after", async () => {
+  test("an invite can give read only; that person leaves by themself with their own key, and is refused after", async () => {
     const owner = d.ownerKey!;
     expect((await tool(owner, "invite-to-vault", { vault: d.vault, name: "Fay", role: "admin" })).ok).toBe(false);
     const made = await tool(owner, "invite-to-vault", { vault: d.vault, name: "Fay", role: "read" });
@@ -299,13 +301,13 @@ describe.skipIf(lacks("share-a-vault") || !d.ownerKey)("a person in the list of 
     expect(held.token, `her vault token: ${held.status} ${held.step}`).toBeString();
     const read = () => safeFetch(`${d.issuer}/vault/${enc(d.vault)}/api/records?limit=1`, { headers: { authorization: `Bearer ${held.token}` } }).then((r) => r.status);
     expect(await read()).toBe(200);
-    expect((await leave(held.token!)).status).toBe(200);
+    expect((await leave({ key: fay })).status).toBe(200);
     expect(await read()).toBe(401);
     expect(await reaches(fay)).not.toContain(d.vault);
     expect((await theirToken(fay, `vault:${d.vault}:read`)).token).toBeNull();
   });
 
-  test("leaving is the person's own act: a token they minted for a script can't, and the owner can't leave", async () => {
+  test("leaving is the person's own act: an app they signed in to can't, nor a token minted for a script; the owner can't leave", async () => {
     const { schnorr } = await import("@noble/curves/secp256k1.js");
     const gus = newKey();
     const pub = Buffer.from(schnorr.getPublicKey(Buffer.from(gus, "hex"))).toString("hex");
@@ -315,10 +317,12 @@ describe.skipIf(lacks("share-a-vault") || !d.ownerKey)("a person in the list of 
     const minted = await safeFetch(`${d.issuer}/api/auth/mint-token`, { method: "POST", headers: { authorization: `Bearer ${admin.token}`, "content-type": "application/json" },
       body: JSON.stringify({ scope: `vault:${d.vault}:read`, label: `gus script ${randomBytes(3).toString("hex")}` }) });
     expect(minted.status, minted.ok ? "" : await minted.clone().text()).toBe(200);
-    expect((await leave(((await minted.json()) as { token: string }).token)).status).toBe(403);
+    expect((await leave({ token: ((await minted.json()) as { token: string }).token })).status).toBe(403);
+    // an app he signed in to by OAuth, even with admin on the vault
+    expect((await leave({ token: admin.token! })).status).toBe(403);
     expect(await reaches(gus)).toContain(d.vault);
-    expect((await leave(admin.token!)).status).toBe(200);
-    const owners = await leave(await accountToken());
+    expect((await leave({ key: gus })).status).toBe(200);
+    const owners = await leave({ token: await accountToken() });
     expect(owners.status).toBe(403);
     expect(owners.error).toBe("owner_cannot_leave");
   });

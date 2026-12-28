@@ -6,6 +6,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (restoring an export that carries a vault id)
+- `vault import --blow-away --expect-vault-id <id>` (`ImportOptions.expectVaultId`): the import stops, with nothing
+  written, when the export's `vault_id` is another. `parachute restore` checks the id against the home's other vaults
+  first, and the export could change in between.
+- An export's `vault_id` that isn't one a vault makes (a UUID) reads as none.
+
 ### Added (folders on door grants)
 - A door grant (`PUT /api/grants/<id>`) takes `paths`, a list of folders. It narrows every read, search, link, count,
   file, live update and write to records of the grant's types in those folders; `403 not_granted` for a create or move

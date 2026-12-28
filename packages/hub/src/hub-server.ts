@@ -2649,6 +2649,10 @@ export function hubFetch(
     // `server` is absent when a unit test calls this fn directly; `peerAddr`
     // is then null and `layerOf` fails closed to `public`.
     const peerAddr = server?.requestIP(req)?.address ?? null;
+    // The hub's own call to a vault, ending the grants kept for a person's typed keys once their place there has ended
+    // (vault-grants.ts endFiledGrants), so made from this machine whoever asked: a vault hidden from other machines
+    // (`publicExposure: "loopback"`) must hear it too.
+    const endsGrants = (fwd: Request) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, "127.0.0.1"));
     // hub#915: NIP-98 `requestAbsoluteUrl` consults the same peer `layerOf`
     // used for the publicExposure cloak, without threading `peerAddr` through
     // every auth call site. Bind the Request object handlers will authenticate.
@@ -4762,7 +4766,7 @@ export function hubFetch(
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
           manifestPath,
           // revoke-access ends the vault's grants for typed keys through the key door, as the statements route does
-          forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
+          forward: endsGrants,
         });
       }
       // Sharing a vault with a friend (T-476; api-share-invites.ts): the friend reads and accepts an invite; every
@@ -4854,7 +4858,7 @@ export function hubFetch(
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
           manifestPath,
           // the vault's own grants for their typed keys end too, through the key door (as the statements route)
-          forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
+          forward: endsGrants,
         });
         return withBearerCors(res);
       }
@@ -4884,7 +4888,7 @@ export function hubFetch(
           db: getDb(),
           issuer: oauthDeps(req).issuer,
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
-          forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
+          forward: endsGrants,
         });
         if (handled) return withBearerCors(handled);
       }
@@ -5118,7 +5122,7 @@ export function hubFetch(
             issuer: oauthDeps(req).issuer,
             knownIssuers: oauthDeps(req).hubBoundOrigins(),
             manifestPath,
-            forward: (fwd) => throughKeyDoor(fwd, getDb, () => proxyToVault(fwd, manifestPath, deps?.supervisor, peerAddr)),
+            forward: endsGrants,
           });
         }
         // The key door (T-414) on the root MCP door too: a vault key spent here is refused at once once revoked.

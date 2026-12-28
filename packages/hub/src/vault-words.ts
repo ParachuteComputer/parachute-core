@@ -75,14 +75,13 @@ export function sharedWith(db: Database, userId: string, vault: string, now: Dat
   if (!isHubAdmin(db, userId)) return all;
   if (db.query("SELECT 1 FROM users WHERE hub_role = 'admin' AND id <> ? LIMIT 1").get(userId)) return all;
   if (db.query("SELECT 1 FROM channel_vaults WHERE vault = ? LIMIT 1").get(vault)) return all;
-  if (openInvites(db, vault, now).length > 0) return all;
   const legacy = db
     .query<{ role: string }, [string, string]>(
       "SELECT role FROM invites WHERE vault_name = ? AND provision_vault = 0 AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses",
     )
     .all(vault, now.toISOString());
   const others = db.query<{ role: string }, [string, string]>("SELECT role FROM user_vaults WHERE vault_name = ? AND user_id <> ?").all(vault, userId);
-  const rows = [...legacy, ...others];
+  const rows = [...openInvites(db, vault, now), ...legacy, ...others];
   return { shared: rows.length > 0, othersWrite: rows.some((r) => r.role !== "read") };
 }
 

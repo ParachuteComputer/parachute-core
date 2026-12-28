@@ -57,6 +57,7 @@ import { readExportFormat, readExportVaultId } from "@openparachute/vault/core/s
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
+import { isLockBusy, takeFileLock } from "./file-lock.ts";
 import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
 import { exportChanged, holders } from "./takeover.ts";
@@ -84,8 +85,9 @@ function there(p: string): boolean {
   }
 }
 
-/** Every vault folder of a home, in any layout (`vault/data/<name>`, `vaults/<name>`, `vault/vaults/<name>`). */
-function vaultFolders(home: string): string[] {
+/** Every vault folder of a home, in any layout (`vault/data/<name>`, `vaults/<name>`, `vault/vaults/<name>`).
+ *  `unread` hears of each place that is there and can't be looked at. */
+function vaultFolders(home: string, unread: (rel: string) => void = () => {}): string[] {
   return ["vault/data", "vaults", "vault/vaults"].flatMap((folder) => {
     try {
       // A folder, or any link (a vault on another disk, mounted or not): every name but a one-vault restore's own
@@ -99,7 +101,8 @@ function vaultFolders(home: string): string[] {
             const st = lstatSync(p);
             if (st.isDirectory()) return true;
             link = st.isSymbolicLink();
-          } catch {
+          } catch (e) {
+            if (!gone(e)) unread(`${folder}/${n}`);
             return false; // gone since it was listed
           }
           if (!link) return false;
@@ -110,11 +113,15 @@ function vaultFolders(home: string): string[] {
           }
         })
         .map((n) => `${folder}/${n}`);
-    } catch {
+    } catch (e) {
+      if (!gone(e)) unread(folder);
       return [];
     }
   });
 }
+
+/** Nothing is there, as opposed to something that can't be read. */
+const gone = (e: unknown) => ["ENOENT", "ENOTDIR"].includes(String((e as { code?: unknown } | null)?.code));
 
 /** A vault's database, or any file of a vault, in any of the folders vaults have lived in (home.ts VAULT_FOLDERS). */
 const VAULT_DB = /^(vault\/data|vaults|vault\/vaults)\/([^/]+)\/vault\.db$/;
@@ -1128,12 +1135,13 @@ function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { c
 
 /**
  * Whether a vault already on `home` holds `id` (T-1137): `{held: <vault>}` when one does, `{unread: <vault>}` when one
- * can't be read to tell (a database that won't open or is missing, a link to a disk not mounted), else null. A restore takes the
+ * can't be read to tell (a database that won't open or is missing, a link to a disk not mounted, a folder of vaults that
+ * can't be listed), else null. A restore takes the
  * export's id only on null, so two vaults on one home never share an id because one of them couldn't be checked.
  */
 function vaultHoldingId(home: string, id: string, exclude: string): { held: string } | { unread: string } | null {
   let unread: string | null = null;
-  for (const rel of vaultFolders(home)) {
+  for (const rel of vaultFolders(home, (place) => (unread ??= basename(place)))) {
     if (rel === `vault/data/${exclude}`) continue;
     const folder = join(home, rel);
     const dbPath = join(folder, "vault.db");
@@ -1161,7 +1169,7 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
       const held = readDatabase(dbPath, (db) => {
         if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get()) return null;
         return (db.query("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null;
-      });
+      }, dirname(home));
       if (typeof held === "string" && held.toLowerCase() === id.toLowerCase()) return { held: basename(rel) };
     } catch {
       unread ??= basename(rel);
@@ -1170,7 +1178,29 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
   return unread === null ? null : { unread };
 }
 
-export function restorePortable(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
+/** One portable restore at a time per home: what it checks of the other vaults (their ids) holds until its import is done. */
+const RESTORE_LOCK = join("run", "restore.lock");
+
+export function restorePortable(...args: Parameters<typeof restorePortableLocked>): ReturnType<typeof restorePortableLocked> {
+  const home = real(resolve(args[0]));
+  newVaultName(home, args[2]); // a name it can't use leaves nothing behind, not even the lock's folder
+  mkdirSync(join(home, "run"), { recursive: true, mode: 0o700 });
+  let lock: Database;
+  try {
+    // its own lock, not the release lock: the vault commands this runs hold that one shared
+    lock = takeFileLock(join(home, RESTORE_LOCK), 0);
+  } catch (e) {
+    if (isLockBusy(e)) throw new RestoreError(EXIT.held, "another restore is running on this home; run this again when it has finished. Nothing was changed.");
+    throw e;
+  }
+  try {
+    return restorePortableLocked(...args);
+  } finally {
+    lock.close();
+  }
+}
+
+function restorePortableLocked(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
   home = real(resolve(home));
   const name = newVaultName(home, asName);
   // The import needs the new vault to itself (the vault's import refuses beside a running server, after the create).
@@ -1207,10 +1237,11 @@ export function restorePortable(home: string, src: string, asName: string | unde
     else if (clash) say(`  Note: the vault ${clash.unread} on this home couldn't be read to check it doesn't already have this export's vault id; ${without}`);
     else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
     // Taking the id back is the import's restore into a new, empty vault (`--blow-away` there wipes nothing: the vault
-    // was made a moment ago), and it runs as one transaction, so a failed import leaves the new vault empty.
+    // was made a moment ago), and it runs as one transaction, so a failed import leaves the new vault empty. The id is
+    // named: the import reads the export again, and stops if it now says another id than the one checked here.
     if (adoptVaultId) say(`  The new vault takes the export's vault id back, as a restore of that vault.`);
     // The import's own report (what it created, and every record it held or skipped, and why), line by line.
-    const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes"] : [])];
+    const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes", "--expect-vault-id", exportedVaultId] : [])];
     const imported = vaultCommand(home, importArgs, env);
     for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) {
       // taking the id back runs the import's blow-away over the vault made a moment ago, which wipes nothing: its
