@@ -701,7 +701,7 @@ describe("a scoped caller's vault stats look records up by index (#354)", () => 
     expect(getTagRecord(db, "entry/filed")?.parent_names).toEqual(["team"]);
 
     const by = { skillAuthority: "owner-below-door" as const };
-    const a = await store.createNote("alpha body", { ...by, path: "keep/a", tags: ["entry"], created_at: "2026-01-10T00:00:00.000Z" });
+    const a = await store.createNote("alpha body, é日本", { ...by, path: "keep/a", tags: ["entry"], created_at: "2026-01-10T00:00:00.000Z" });
     const hidden = await store.createNote("hidden body", { ...by, path: "secret/s1", tags: ["secret"], created_at: "2026-06-10T00:00:00.000Z" });
     const b = await store.createNote("beta links [[keep/a]] and [[secret/s1]]", { ...by, path: "keep/b", tags: ["entry"], created_at: "2026-02-10T00:00:00.000Z" });
     const sub = await store.createNote("sub body", { ...by, path: "other/sub", tags: ["entry/sub"], created_at: "2026-03-10T00:00:00.000Z" });
