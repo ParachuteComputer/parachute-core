@@ -1,7 +1,6 @@
 import { backupHealth } from "../backup-health.ts";
 import { asText } from "../shell-word.ts";
-import { vaultsMissingData } from "../vault-data-missing.ts";
-import { RESTORE_HINT, checkDatabases, vaultWayBack } from "./doctor-data.ts";
+import { RESTORE_HINT, checkDatabases, lostData } from "./doctor-data.ts";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
@@ -377,13 +376,15 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
   const backup = backupHealth();
   if (backup) print(`backup: ${backup.status}: ${backup.detail}`);
   // A vault whose vault.db is gone (T-700 P0-1): served as 503, never made again empty. Named here, and a failure.
-  const lost = vaultsMissingData(configDir);
+  // The ways back are decided for all that is lost together, as doctor does.
+  const data = lostData(configDir, !!backup?.last_ok_at, backup?.vaults_damaged);
+  const lost = data.missing;
   for (const v of lost) {
-    print(`vault ${asText(v)}: DATA MISSING: ${asText(v, join(configDir, "vault", "data", v, "vault.db"))} is gone; the vault answers 503 until it is back. ${RESTORE_HINT}. ${vaultWayBack(v).how}.`);
+    print(`vault ${asText(v)}: DATA MISSING: ${asText(v, join(configDir, "vault", "data", v, "vault.db"))} is gone; the vault answers 503 until it is back. ${RESTORE_HINT}. ${data.restores.get(v)!.how}.`);
   }
   // A database that is there but damaged (R3-P2-14): doctor's own read-only check (PRAGMA quick_check). The server
   // keeps serving the other vaults and answers 503 for this one (R3-P1-15); status names it, and fails.
-  const damaged = checkDatabases(configDir, false).filter((c) => c.status === "fail" && !lost.some((v) => c.name === `database:vault:${v}`));
+  const damaged = checkDatabases(configDir, false, data).filter((c) => c.status === "fail" && !lost.some((v) => c.name === `database:vault:${v}`));
   for (const c of damaged) {
     const v = c.name.startsWith("database:vault:") ? c.name.slice("database:vault:".length) : null;
     print(`${v ? `vault ${asText(v)}` : "hub.db"}: DAMAGED: ${c.detail}${c.fix ? ` Fix: \`${c.fix}\`.` : ""}`);

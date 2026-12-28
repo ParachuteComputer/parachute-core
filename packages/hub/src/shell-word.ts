@@ -2,6 +2,7 @@
  * Names and paths put into the commands Parachute suggests. The one place that quotes them, for the hub and core
  * (packages/cli): a folder's name can hold anything, and a suggested command is pasted into a shell.
  */
+import { dirname, join } from "node:path";
 
 /** One word of a shell command: as it is when plain, else in single quotes. */
 export const shellWord = (s: string): string => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
@@ -20,3 +21,11 @@ export const asText = (name: string, s = name): string => (commandName(name) ? s
 
 /** A path as text: as it is when one plain word, else quoted. */
 export const pathText = (path: string): string => (shellWord(path) === path ? path : quoted(path));
+
+/** The command that copies a vault's folder, its attachments with it, beside the home: a new name each second. */
+export const copyAside = (home: string, vault: string): string =>
+  `cp -a ${shellWord(join(home, "vault", "data", vault))} ${shellWord(join(dirname(home), `${vault}-kept-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "")}`))}`;
+
+/** The first step for a lost or damaged vault, before any backup or restore. A backup copies attachments by the vault's database. */
+export const keepFirst = (home: string, vault: string): string =>
+  `First copy its folder aside, since a backup doesn't copy the attachments of a vault whose database is lost or damaged: ${commandName(vault) ? `\`${copyAside(home, vault)}\`` : asText(vault, `vault/data/${vault}`)} (attachments kept elsewhere, by ASSETS_DIR or a link, stay where they are)`;

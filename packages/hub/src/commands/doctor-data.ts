@@ -11,10 +11,10 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { restoreWays } from "../backup-health.ts";
+import { restoreWays, type WayBack } from "../backup-health.ts";
 import { type ReapableClient, findReapableClients, reapClient } from "../clients.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
-import { asText, commandName } from "../shell-word.ts";
+import { asText, commandName, keepFirst } from "../shell-word.ts";
 import { vaultsMissingData } from "../vault-data-missing.ts";
 
 export interface DataDeps {
@@ -287,25 +287,53 @@ function registeredVaults(configDir: string): string[] {
 
 export const RESTORE_HINT = "`parachute backup verify` checks the newest snapshot; `parachute restore` lists them all";
 
-/** The whole-home restore, to run. With no core to ask, the plain one: `restore` itself says if ASSETS_DIR must be set. */
-const wholeHomeFix = () => `parachute stop && ${restoreWays()?.wholeHome ?? "parachute restore <snapshot>"}`;
-
 /**
- * How a lost vault comes back: `fix`, the command, and `how`, in words. Beside the others, or by the whole home where
- * core says `restore` refuses that; both, and why, when there is no core to ask.
+ * What a home has lost, and how it comes back: hub.db, and each vault whose vault.db is missing or fails quick_check
+ * (`more`: those the last backup found damaged). `restores` holds, for each lost vault, `fix`, the command, and `how`,
+ * in words. Decided for all of them together, since the whole home's restore replaces what a one-vault one made.
  */
-export function vaultWayBack(v: string): { fix: string; how: string } {
-  const ways = restoreWays(v);
-  if (ways?.as) {
-    const one = `parachute restore <snapshot> --vault ${v} --as ${ways.as}`;
-    return { fix: one, how: `\`${one}\` brings it back beside the others. ${ways.after}` };
+export interface LostData {
+  /** Why hub.db is lost. */
+  hub?: "missing" | { damaged: string };
+  missing: string[];
+  /** Each damaged vault.db, and what SQLite says of it. */
+  damaged: Map<string, string>;
+  /** The whole home's restore, to run. */
+  wholeHome: string;
+  restores: Map<string, { fix: string; how: string }>;
+}
+
+export function lostData(configDir: string, everBackedUp: boolean, more: string[] = []): LostData {
+  const missing = vaultsMissingData(configDir);
+  const damaged = new Map<string, string>();
+  for (const v of registeredVaults(configDir)) {
+    const bad = missing.includes(v) ? null : quickCheck(join(configDir, "vault", "data", v, "vault.db"));
+    if (bad) damaged.set(v, bad);
   }
-  const why = ways?.instead ??
+  const db = hubDbPath(configDir);
+  const bad = existsSync(db) ? quickCheck(db) : null;
+  const hub = bad ? { damaged: bad } : !existsSync(db) && everBackedUp ? "missing" : undefined;
+  const lost = [...new Set([...missing, ...damaged.keys(), ...more])];
+  const ways = restoreWays(lost, !!hub);
+  // With no core to ask, the plain one: `restore` itself says if ASSETS_DIR must be set.
+  const wholeHome = `parachute stop && ${ways?.wholeHome ?? "parachute restore <snapshot>"}`;
+  const restores = new Map(lost.map((v) => [v, wayBack(configDir, v, ways?.vaults.get(v), wholeHome)]));
+  return { ...(hub ? { hub } : {}), missing, damaged, wholeHome, restores };
+}
+
+/** One vault's: beside the others, or by the whole home; both, and why, when there is no core to ask. */
+function wayBack(configDir: string, v: string, way: WayBack | undefined, wholeHome: string): { fix: string; how: string } {
+  const first = `${keepFirst(configDir, v)}. `;
+  if (way?.as) {
+    const one = `parachute restore <snapshot> --vault ${v} --as ${way.as}`;
+    return { fix: one, how: `${first}Then \`${one}\` brings it back beside the others. ${way.after}` };
+  }
+  const why = way?.instead ??
     (commandName(v)
       ? `\`parachute restore <snapshot> --vault ${v} --as <new-name>\` brings it back beside the others, except where they share one folder of attachments (ASSETS_DIR): that is refused, so there restore the whole home (\`ASSETS_DIR=<its full path> parachute restore <snapshot>\`, with Parachute stopped), which puts every other vault back to that snapshot too`
       : `${asText(v)} isn't a valid vault name, so restore the whole home (every other vault goes back to that snapshot too)`);
   // No --yes for the whole home here: the other vaults may be fine, and go back to the snapshot too, so it asks.
-  return { fix: wholeHomeFix(), how: why.replace(/^[a-z]/, (c) => c.toUpperCase()) };
+  return { fix: wholeHome, how: `${first}Then: ${why}` };
 }
 
 /**
@@ -313,40 +341,35 @@ export function vaultWayBack(v: string): { fix: string; how: string } {
  * is named by its path with the restore that brings it back, so it is never taken for "the hub is not running" or "an
  * older hub database". A home with no hub.db and nothing backed up yet is a home not set up yet: that passes.
  */
-export function checkDatabases(configDir: string, everBackedUp: boolean): DbCheck[] {
+export function checkDatabases(configDir: string, everBackedUp: boolean, lost = lostData(configDir, everBackedUp)): DbCheck[] {
   const out: DbCheck[] = [];
   const hub = hubDbPath(configDir);
-  if (!existsSync(hub)) {
-    out.push(
-      everBackedUp
-        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is missing (a backup of this home holds one). ${RESTORE_HINT}.`, fix: `${wholeHomeFix()} --yes` }
-        : { name: "database:hub", title: "hub.db is there and whole", status: "pass", detail: `no hub.db yet (${hub}): nothing set up, and no backup holds one` },
-    );
+  const hubCheck = { name: "database:hub", title: "hub.db is there and whole" };
+  if (lost.hub === undefined || (lost.hub === "missing" && !everBackedUp)) {
+    out.push({ ...hubCheck, status: "pass", detail: existsSync(hub) ? `${hub} passes PRAGMA quick_check` : `no hub.db yet (${hub}): nothing set up, and no backup holds one` });
   } else {
-    const bad = quickCheck(hub);
-    out.push(
-      bad
-        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is damaged (${bad}). ${RESTORE_HINT}.`, fix: `${wholeHomeFix()} --yes` }
-        : { name: "database:hub", title: "hub.db is there and whole", status: "pass", detail: `${hub} passes PRAGMA quick_check` },
-    );
+    // With a vault lost too, its own check says which snapshot to use, and to copy its folder first: so this asks (no --yes).
+    const vaults = lost.restores.size > 0;
+    out.push({
+      ...hubCheck,
+      status: "fail",
+      detail: `${hub} is ${lost.hub === "missing" ? "missing (a backup of this home holds one)" : `damaged (${lost.hub.damaged})`}. ${RESTORE_HINT}.${vaults ? " Vaults are lost too: read what is said of them below before restoring." : ""}`,
+      fix: vaults ? lost.wholeHome : `${lost.wholeHome} --yes`,
+    });
   }
-  const missing = vaultsMissingData(configDir);
   for (const v of registeredVaults(configDir)) {
     const path = join(configDir, "vault", "data", v, "vault.db");
     const shown = asText(v, path);
-    const title = `vault ${inQuotes(v)}: vault.db is there and whole`;
-    if (missing.includes(v)) {
-      const { fix, how } = vaultWayBack(v);
-      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${shown} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}. ${how}.`, fix });
+    const check = { name: `database:vault:${v}`, title: `vault ${inQuotes(v)}: vault.db is there and whole` };
+    const missing = lost.missing.includes(v);
+    const bad = lost.damaged.get(v);
+    if (!missing && bad === undefined) {
+      out.push({ ...check, status: "pass", detail: `${shown} passes PRAGMA quick_check` });
       continue;
     }
-    const bad = quickCheck(path);
-    if (bad) {
-      const { fix, how } = vaultWayBack(v);
-      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${shown} is damaged (${bad}). ${RESTORE_HINT}. ${how}.`, fix });
-      continue;
-    }
-    out.push({ name: `database:vault:${v}`, title, status: "pass", detail: `${shown} passes PRAGMA quick_check` });
+    const { fix, how } = lost.restores.get(v)!;
+    const what = missing ? "missing: the vault is served as 503 vault_data_missing, and nothing was made in its place" : `damaged (${bad})`;
+    out.push({ ...check, status: "fail", detail: `${shown} is ${what}. ${RESTORE_HINT}. ${how}.`, fix });
   }
   return out;
 }

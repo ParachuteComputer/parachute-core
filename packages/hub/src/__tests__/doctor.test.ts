@@ -1442,7 +1442,10 @@ describe("doctor --fix — data housekeeping gate (stale history hints, unused O
 
 describe("doctor — each database checked by itself (T-700 P1-4)", () => {
   // What core tells the hub of a home whose vaults keep their own attachments.
-  beforeEach(() => setRestoreWaysProbe((v) => ({ wholeHome: "parachute restore <snapshot>", as: `${v}-recovered`, after: "Made-up steps after it" })));
+  beforeEach(() => setRestoreWaysProbe((lost) => ({
+      wholeHome: "parachute restore <snapshot>",
+      vaults: new Map(lost.map((v) => [v, { as: `${v}-recovered`, after: "Made-up steps after it" }])),
+    })));
   afterEach(() => {
     setRestoreWaysProbe(null);
     setBackupHealthProbe(null);
@@ -1464,18 +1467,34 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
       const hubDb = byName(checks, "database:hub");
       expect(hubDb?.status).toBe("fail");
       expect(hubDb?.detail).toContain(`${hubDbPath(h.configDir)} is damaged`);
-      expect(hubDb?.fix).toContain("parachute restore <snapshot> --yes");
+      // With a vault lost too, it asks first (no --yes): what is said of the vault comes before it.
+      expect(hubDb?.fix).toBe("parachute stop && parachute restore <snapshot>");
+      expect(hubDb?.detail).toContain("Vaults are lost too");
       const lost = byName(checks, "database:vault:lost");
       expect(lost?.status).toBe("fail");
       expect(lost?.detail).toContain(`${join(data, "lost", "vault.db")} is missing`);
       expect(lost?.fix).toBe("parachute restore <snapshot> --vault lost --as lost-recovered");
       expect(lost?.detail).toContain("Made-up steps after it"); // core's words (its own tests hold them)
+      expect(lost?.detail).toContain(`First copy its folder aside, since a backup doesn't copy the attachments`);
+      expect(lost?.detail).toContain(`\`cp -a ${join(data, "lost")} `);
       // Not "the hub is not running" alone, and not "an older hub database": the damaged file is the cause given.
       const hub = byName(checks, "hub-reachable");
       expect(hub?.detail).toContain("is damaged");
       expect(hub?.fix).toContain("parachute restore");
       expect(JSON.stringify(checks)).not.toContain("older hub database");
       expect(code).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a damaged hub.db alone: the whole home's restore, with no question asked", async () => {
+    const h = makeHarness();
+    try {
+      seedCurrentManifest(h.manifestPath);
+      writeFileSync(hubDbPath(h.configDir), "this is not a database, just made-up bytes ".repeat(200));
+      const { checks } = await runDoctor(h, healthyDeps());
+      expect(byName(checks, "database:hub")?.fix).toBe("parachute stop && parachute restore <snapshot> --yes");
     } finally {
       h.cleanup();
     }
@@ -1519,12 +1538,17 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
   }
 
   test("where core refuses one vault's restore, every fix is the whole home's, said once", async () => {
-    setRestoreWaysProbe(() => ({ wholeHome: "ASSETS_DIR=/made-up/shared parachute restore <snapshot>", instead: "vaults here share one folder" }));
+    // Core is asked once, of all that is lost (hub.db too), so it can answer with one restore.
+    const asked: [string[], boolean][] = [];
+    setRestoreWaysProbe((lost, hubLost) => {
+      asked.push([lost, hubLost]);
+      return { wholeHome: "ASSETS_DIR=/made-up/shared parachute restore <snapshot>", vaults: new Map(lost.map((v) => [v, { instead: "vaults here share one folder" }])) };
+    });
     const checks = await lostTwo();
     const fix = "parachute stop && ASSETS_DIR=/made-up/shared parachute restore <snapshot>";
-    expect(byName(checks, "database:hub")?.fix).toBe(`${fix} --yes`);
-    for (const name of ["database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
-    expect(byName(checks, "database:vault:lost")?.detail).toContain("Vaults here share one folder");
+    expect(asked).toEqual([[["gone", "lost"], true]]);
+    for (const name of ["database:hub", "database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
+    expect(byName(checks, "database:vault:lost")?.detail).toContain("vaults here share one folder");
     expect(JSON.stringify(checks)).not.toContain("-recovered");
   });
 

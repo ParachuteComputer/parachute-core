@@ -47,7 +47,7 @@
  * network/manager/db call — same discipline as `status.ts`.
  */
 
-import { backupHealth } from "../backup-health.ts";
+import { type BackupHealth, backupHealth } from "../backup-health.ts";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
@@ -99,13 +99,14 @@ import { shellWord } from "../shell-word.ts";
 import { scopedAdminProblem } from "../permissions-claim.ts";
 import {
   type DataDeps,
+  type LostData,
   applyDataFixes,
   checkDatabases,
   dataChecks,
   describeDataFixes,
   findDataProblems,
   hasDataFixes,
-  vaultWayBack,
+  lostData,
 } from "./doctor-data.ts";
 
 // ---------------------------------------------------------------------------
@@ -1664,7 +1665,10 @@ async function runChecks(
   const versionDrift = checkVersionDrift(manifest);
   // Each database by itself (T-700 P1-4): a missing or damaged one is what the hub and key checks trip over, so they
   // name it rather than "the hub is not running" or "an older hub database".
-  const dbs = checkDatabases(configDir, !!backupHealth()?.last_ok_at);
+  const backup = backupHealth();
+  const everBackedUp = !!backup?.last_ok_at;
+  const lost = lostData(configDir, everBackedUp, [...(backup?.vaults_missing ?? []), ...(backup?.vaults_damaged ?? [])]);
+  const dbs = checkDatabases(configDir, everBackedUp, lost);
   const brokenDb = dbs.find((c) => c.status === "fail");
   // What can stop serve: hub.db missing or damaged, or a damaged vault.db (a vault whose vault.db is gone is served as 503).
   const stopsServe = dbs.find((c) => c.status === "fail" && (c.name === "database:hub" || c.detail.includes(" is damaged")));
@@ -1685,7 +1689,7 @@ async function runChecks(
   add("Migration", [...migration, ...checkOldUnits(configDir)]);
   add("Exposure", [exposure, versionDrift]);
   add("Data", [...dbs, ...dataChecks(findDataProblems(configDir, deps.data))]);
-  add("Backups", checkBackup());
+  add("Backups", checkBackup(backup, lost));
   return grouped;
 }
 
@@ -1693,14 +1697,13 @@ async function runChecks(
  * The home's backup (T-700 F6, §5.5), from core's probe: ok passes; off, never, stale and same-disk warn; a failed last
  * run fails. Nothing when the hub runs without core.
  */
-function checkBackup(): CheckResult[] {
-  const b = backupHealth();
+function checkBackup(b: BackupHealth | null, data: LostData): CheckResult[] {
   if (!b) return [];
   const status: CheckStatus = b.status === "ok" ? "pass" : b.status === "failed" ? "fail" : "warn";
   // A vault with no vault.db, or a damaged one, needs a restore whatever else the backup says.
   const lost = [...(b.vaults_missing ?? []), ...(b.vaults_damaged ?? [])];
   const fix = lost.length
-    ? [...new Set(lost.map((v) => vaultWayBack(v).fix))].join("; ")
+    ? [...new Set(lost.map((v) => data.restores.get(v)!.fix))].join("; ")
     : b.status === "same-disk"
       ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
       : /encrypt_to/i.test(b.detail) && !b.detail.startsWith("the backup at")
@@ -1715,6 +1718,17 @@ function checkBackup(): CheckResult[] {
 
 const MARK: Record<CheckStatus, string> = { pass: "✓", warn: "⚠", fail: "✗" };
 
+/**
+ * A restore that several checks need is one restore, so it is given once: under Data, by the last vault that needs it,
+ * after each one's folder is said to be copied aside. The others point there.
+ */
+function restoreGivenElsewhere(c: GroupedCheck, checks: GroupedCheck[]): string | undefined {
+  if (!c.fix?.includes("parachute restore ")) return undefined;
+  const at = checks.findLast((o) => o.group === "Data" && o.fix === c.fix);
+  if (!at || at === c) return undefined;
+  return checks.indexOf(c) < checks.indexOf(at) ? "the restore given below, under Data" : "the same restore as above";
+}
+
 function renderHuman(checks: GroupedCheck[], print: (line: string) => void): void {
   print("parachute doctor — health check");
   print("");
@@ -1725,7 +1739,7 @@ function renderHuman(checks: GroupedCheck[], print: (line: string) => void): voi
     for (const c of inGroup) {
       print(`  ${MARK[c.status]} ${c.title}`);
       print(`      ${c.detail}`);
-      if (c.fix) print(`      fix: ${c.fix}`);
+      if (c.fix) print(`      fix: ${restoreGivenElsewhere(c, checks) ?? c.fix}`);
     }
     print("");
   }

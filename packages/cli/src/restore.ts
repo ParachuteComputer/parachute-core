@@ -62,13 +62,13 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
-import { asText, commandName, shellWord } from "@openparachute/hub/src/shell-word.ts";
+import { asText, commandName, copyAside, shellWord } from "@openparachute/hub/src/shell-word.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat, readExportManifest, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
 import { newVaultIdentity, storedVaultId, VAULT_ID_SHAPE } from "@openparachute/vault/core/src/vault-id.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
-import { assetsRoot, backupSettings, bringBack, envFile, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256Fd, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { assetsRoot, backupSettings, bringBack, envFile, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, restoreWays, sha256Fd, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
 import { isLockBusy, takeFileLock } from "./file-lock.ts";
 import { databases, readDatabase } from "./home.ts";
@@ -1080,7 +1080,8 @@ export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: 
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
   for (const u of r.not_rescued ?? []) say(`  Vault ${asText(u.vault)}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
-  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${asText(l.vault)} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(home, l.vault, env, undefined, "an earlier copy")}.`);
+  const ways = restoreWays(home, (r.lacks ?? []).map((l) => l.vault), { env, what: "an earlier copy" });
+  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${asText(l.vault)} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(l.vault, ways, "an earlier copy")}.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.revocations_kept !== null) {
@@ -1331,7 +1332,7 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
   // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
   // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
-  // backup, or, when SQLite refuses its vault.db (a backup leaves it out as damaged), by a copy beside the home; a bad page the
+  // backup, or, when its vault.db is gone or SQLite refuses it (a backup leaves it out), by a copy beside the home; a bad page the
   // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
@@ -1348,22 +1349,19 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
   const rename = `parachute vault rename ${name} ${vault} --yes`;
   const dir = join(home, "vault", "data", vault);
   if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
-  const keep = existsSync(join(dir, "vault.db")) && refusedDb(join(dir, "vault.db"))
+  // A backup copies attachments by the vault's database: with that gone or damaged, only a copy keeps the folder.
+  const keep = existsSync(dir) && (!existsSync(join(dir, "vault.db")) || refusedDb(join(dir, "vault.db")))
     ? copyAside(home, vault)
     : "parachute backup now";
   return [keep, `parachute vault rm ${vault} --yes`, rename];
 }
-
-/** Copy a damaged vault's folder beside the home, which a backup can't copy (it leaves a damaged vault.db out). */
-const copyAside = (home: string, vault: string) =>
-  `cp -a ${shellWord(join(home, "vault", "data", vault))} ${shellWord(join(dirname(home), `${vault}-damaged-${stamp()}`))}`;
 
 /**
  * Whether SQLite refuses a database outright (SQLITE_NOTADB / SQLITE_CORRUPT on opening and reading its schema): a
  * damaged header. Cheap on purpose, no full scan of a live vault. A bad page further in shows only when the backup
  * reads it, so the restore's words say what to do then. A busy or read-only-recovery open is not damage.
  */
-function refusedDb(path: string): boolean {
+export function refusedDb(path: string): boolean {
   try {
     const db = new Database(path, { readonly: true });
     try {

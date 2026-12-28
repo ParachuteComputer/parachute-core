@@ -7,7 +7,7 @@ import { mkdirSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, VaultDataMissingError, VaultDataUnreadableError, vaultUnavailableResponse } from "./vault-store.ts";
-import { copyFileSync, readFileSync, writeFileSync } from "fs";
+import { copyFileSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { existsSync } from "fs";
 import { writeVaultConfig } from "./config.ts";
 import { vaultDir, vaultDbPath } from "./config.ts";
@@ -176,6 +176,27 @@ describe("the way back core says is refused, or can't be asked about", () => {
       expect(bodies[1]!.hint, where).toBe(`parachute stop && ${whole}`);
       delete process.env.ASSETS_DIR;
       rmSync(join(home, "vault", ".env"), { force: true });
+    }
+  });
+
+  test("the folder is copied aside before the restore, by a command that names no path of the box and works as printed", async () => {
+    const user = join(home, "user");
+    mkdirSync(join(home, "vault", "data", "lost", "assets"), { recursive: true });
+    mkdirSync(user);
+    writeFileSync(join(home, "vault", "data", "lost", "assets", "since.png"), "a made-up photo");
+    for (const probe of [null, () => ({}), (v: string) => ({ as: `${v}-recovered`, after: "Made-up steps after it" })]) {
+      setRestoreWaysProbe(probe);
+      for (const body of await both("lost", "lost")) {
+        const copy = /`(cp -a [^`]*)`/.exec(body.message)![1]!;
+        expect(body.message.indexOf(copy)).toBeLessThan(body.message.indexOf("restore the whole home") + 1 || body.message.indexOf("restore it beside"));
+        expect(body.message).toContain("If more than one vault is lost, run `parachute doctor`");
+        expect(copy).not.toContain(home);
+        const r = Bun.spawnSync(["bash", "-c", copy], { env: { PATH: process.env.PATH, HOME: user, PARACHUTE_HOME: home } });
+        expect(r.exitCode, r.stderr.toString()).toBe(0);
+        const kept = readdirSync(user);
+        expect(readFileSync(join(user, kept[0]!, "assets", "since.png"), "utf8")).toBe("a made-up photo");
+        rmSync(join(user, kept[0]!), { recursive: true });
+      }
     }
   });
 

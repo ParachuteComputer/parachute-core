@@ -172,10 +172,13 @@ const named = (vault: string, path: string) => (commandName(vault) ? path : quot
  */
 function wayBack(vault: string): { command: string; how: string } {
   const named = commandName(vault);
+  // A backup copies attachments by the vault's database, and `vault rm` deletes the folder: so its folder is copied first.
+  const first = `first copy its folder aside, since a backup doesn't copy the attachments of a vault whose database is lost or damaged${named ? `: \`cp -a "\${PARACHUTE_HOME:-$HOME/.parachute}/vault/data/${vault}" "$HOME/${vault}-kept-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "")}"\`` : ""}. Then`;
+  const more = "If more than one vault is lost, run `parachute doctor` and do what it says for all of them.";
   const ways = restoreWays(vault);
   if (named && ways?.as) {
     const command = `parachute restore <snapshot> --vault ${vault} --as ${ways.as}`;
-    return { command, how: `restore it beside the others while Parachute runs: \`${command}\`. ${ways.after}.` };
+    return { command, how: `${first} restore it beside the others while Parachute runs: \`${command}\`. ${ways.after}. ${more}` };
   }
   // An ASSETS_DIR in vault/.env has to be said to the restore; one in the environment is the server's, maybe not the shell's.
   const sayDir = readEnvFile().ASSETS_DIR !== undefined || !!process.env.ASSETS_DIR;
@@ -187,7 +190,7 @@ function wayBack(vault: string): { command: string; how: string } {
       : `Or, unless the vaults here share one folder of attachments (ASSETS_DIR), which refuses it, restore just this one beside the others: \`parachute restore <snapshot> --vault ${vault} --as <new-name>\`.`;
   return {
     command: `parachute stop && ${whole}`,
-    how: `stop Parachute and restore the whole home: \`${whole}\`, with a snapshot that holds this vault (every other vault goes back to that snapshot too). ${why}`,
+    how: `${first} stop Parachute and restore the whole home: \`${whole}\`, with a snapshot that holds this vault (every other vault goes back to that snapshot too). ${why} ${more}`,
   };
 }
 

@@ -365,9 +365,15 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(n0).toBe(true);
 
       // R4-P2-01: the restore says how the copy takes back the vault's own name, and that its keys must be issued
-      // again; the 503 and doctor say it too. Those two commands, run as given, put the vault back under its name.
-      const reclaim = ["parachute backup now", `parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`];
-      expect(JSON.parse(back.stdout).reclaim).toEqual(reclaim);
+      // again; the 503 and doctor say it too. Its folder is copied aside first: a backup doesn't copy the attachments
+      // of a vault with no vault.db, and `vault rm` deletes them. Run as given, they put the vault back under its name.
+      const [copy, ...reclaim]: string[] = JSON.parse(back.stdout).reclaim;
+      const folder = join(h, "vault", "data", name);
+      expect(copy).toStartWith(`cp -a ${folder} `);
+      expect(reclaim).toEqual([`parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`]);
+      expect(notes.body.message).toContain("first copy its folder aside");
+      expect(notes.body.message).not.toContain(h); // a 503 names no path of the box
+      expect(check.detail).toContain(`cp -a ${folder} `);
       expect(back.stderr + back.stdout).toContain("issue new ones");
       for (const c of reclaim) {
         expect(notes.body.message).toContain(c);
@@ -377,6 +383,11 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       // address, and serve answers on a test port: rotate it, as the CLI's own refusal says to.
       const rot = await s.cli(["auth", "rotate-operator"]);
       expect(rot.code, tail(rot.stdout + rot.stderr)).toBe(0);
+      const photo = join("assets", "2026-12-28", "since.png"); // in no backup
+      mkdirSync(join(folder, "assets", "2026-12-28"), { recursive: true });
+      writeFileSync(join(folder, photo), "a made-up photo");
+      const cp = Bun.spawnSync(["bash", "-c", copy!]);
+      expect(cp.exitCode, cp.stderr.toString()).toBe(0);
       for (const c of reclaim) {
         const r = await s.cli(c.split(" ").slice(1));
         expect(r.code, `${c}: ${tail(r.stdout + r.stderr)}`).toBe(0);
@@ -384,6 +395,7 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       const home = await until(async () => (await s.ask(`${origin}/vault/${name}/api/notes/n0`, operator)).status === 200, 15_000);
       expect(home, tail(s.log())).toBe(true);
       expect((await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status).not.toBe(200);
+      expect(readFileSync(join(copy!.split(" ")[3]!, photo), "utf8")).toBe("a made-up photo");
     } finally {
       await s.stop();
     }
@@ -542,7 +554,7 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
       // R4-P2-01, damaged: a backup can't read the damaged vault.db (it leaves it out), so the first step copies the
       // folder aside; the 503 says so too. The copy, run as given, keeps the damaged file. (`vault rm` and `vault rename`
       // are run live in the missing-vault test above; here the damaged vault stays for the whole-home restore below.)
-      expect(bad.body.message).toContain("somewhere safe");
+      expect(bad.body.message).toContain("first copy its folder aside");
       expect(bad.body.message).not.toContain("backup now");
       const reclaim: string[] = JSON.parse(beside.stdout).reclaim;
       expect(reclaim).toHaveLength(3);

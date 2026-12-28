@@ -23,6 +23,12 @@ instead: see "A portable export" below. `parachute status`, `parachute doctor` a
 They run the restore's own check, so the name they give the copy is free, and for a folder whose name isn't a valid vault name
 they suggest only the whole home. An `ASSETS_DIR` set only for the server is seen only by the 503.)
 
+Each of them says first to copy the lost vault's folder aside, with the command. A backup copies attachments by the
+vault's database, so photos added since the last good snapshot are in that folder only, and `parachute vault rm`
+deletes it. When several vaults are lost and one of them needs the whole home's restore (or `hub.db` is lost too), all are
+given that one restore, once: it moves the home aside, and a vault restored beside the others before it would go with it.
+A 503 speaks of its own vault only, and sends you to `parachute doctor` when more than one is lost.
+
 A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
 The run copies `hub.db`, every other vault and the home's settings, leaves that vault out, names it in
 `vaults_damaged` (in the snapshot's manifest and `last-backup.json`), removes no file from `files/`, and keeps the

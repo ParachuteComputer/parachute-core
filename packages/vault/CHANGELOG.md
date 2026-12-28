@@ -30,7 +30,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `503 vault_data_missing` and `vault_data_unreadable` (its `hint` too) suggest restoring the whole home where
   `parachute restore <snapshot> --vault` would be refused (core answers, through `setRestoreWaysProbe` in `src/backup-health.ts`;
   without core they give both ways), and else a free name for the copy. They name no folder, and put a name
-  that isn't a valid vault name in no command.
+  that isn't a valid vault name in no command. They say first to copy the vault's folder aside, since a backup doesn't copy
+  a lost vault's attachments, and to ask `parachute doctor` when more than one is lost.
 - `include_stats` for a key held to some types is fast again on a big vault: on 33,000 records it could take 5 s or
   more, and now takes a fraction of a second. The counts are the same (#354).
 - A `path` that isn't text, on a create, a move or an `if_missing: create`, answers `400 invalid_path`. Before, it was a server error.

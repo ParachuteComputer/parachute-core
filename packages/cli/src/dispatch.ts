@@ -473,7 +473,7 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if (serving) {
     const { setRestoreWaysProbe } = await import("@openparachute/vault/src/backup-health.ts");
     const { restoreWays } = await import("./backup.ts");
-    setRestoreWaysProbe((vault) => restoreWays(home, vault));
+    setRestoreWaysProbe((vault) => restoreWays(home, [vault]).vaults.get(vault)!);
   }
   if (r.cli === "hub" && r.argv[0] === "serve") {
     const { processModel, serveInProcess } = await import("./serve.ts");
@@ -491,7 +491,7 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if (r.cli === "hub") {
     const [{ setBackupHealthProbe, setRestoreWaysProbe }, { backupHealth, restoreWays }] = await Promise.all([import("@openparachute/hub/src/backup-health.ts"), import("./backup.ts")]);
     setBackupHealthProbe(() => backupHealth(home));
-    setRestoreWaysProbe((vault) => restoreWays(home, vault));
+    setRestoreWaysProbe((lost, hubLost) => restoreWays(home, lost, { hubLost }));
   }
   const entry = r.cli === "hub" ? HUB_CLI : VAULT_CLI;
   // Both CLIs read process.argv.slice(2) when they load, and may start themselves again from process.argv[1].

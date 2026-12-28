@@ -34,6 +34,9 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - The name they suggest for the copy is one the restore takes: free, and no longer than 32 characters.
 - A folder whose name isn't a valid vault name (`lost; rm x`, `-x`) is shown as text, never put in a command doctor or status
   suggests. Other names and paths in them are quoted for the shell (`src/shell-word.ts`).
+- They say first to copy the lost vault's folder aside (`cp -a …`): a backup doesn't copy a lost vault's attachments.
+- What is lost is decided on together: where one vault, or a lost `hub.db`, needs the whole home's restore, `doctor` gives
+  only that one, once, and says it covers them all.
 - They say when a restored copy may be there already, and that a copy keeps its own name when the vault's name is reserved now.
 
 ### Added (folders on keys and consent)

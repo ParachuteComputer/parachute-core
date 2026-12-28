@@ -35,11 +35,9 @@ export function backupHealth(): BackupHealth | null {
   }
 }
 
-/** The restores that work on this home, as core's `parachute restore` decides (packages/cli/src/restore.ts). */
-export interface RestoreWays {
-  /** The command that restores the whole home, `<snapshot>` left to fill in. */
-  wholeHome: string;
-  /** The name `restore <snapshot> --vault <v> --as` takes; unset when it would refuse. */
+/** How one lost vault comes back. */
+export interface WayBack {
+  /** The name `restore <snapshot> --vault <v> --as` takes; unset when only the whole home's restore will do. */
   as?: string;
   /** With `as`: the steps that follow, for the copy to take back the vault's own name. */
   after?: string;
@@ -47,16 +45,25 @@ export interface RestoreWays {
   instead?: string;
 }
 
-let ways: ((vault?: string) => RestoreWays) | null = null;
+/** The restores that work on this home, as core's `parachute restore` decides (packages/cli/src/restore.ts). */
+export interface RestoreWays {
+  /** The command that restores the whole home, `<snapshot>` left to fill in. */
+  wholeHome: string;
+  /** Each lost vault's way back. Decided together: where one needs the whole home's restore, all have that one. */
+  vaults: Map<string, WayBack>;
+}
 
-export function setRestoreWaysProbe(p: ((vault?: string) => RestoreWays) | null): void {
+type Probe = (lost: string[], hubLost: boolean) => RestoreWays;
+let ways: Probe | null = null;
+
+export function setRestoreWaysProbe(p: Probe | null): void {
   ways = p;
 }
 
-/** The restores that work here, for the vault `vault` when named; null when nothing can tell. */
-export function restoreWays(vault?: string): RestoreWays | null {
+/** The restores that work here for these lost vaults (and a lost hub.db); null when nothing can tell. */
+export function restoreWays(lost: string[], hubLost: boolean): RestoreWays | null {
   try {
-    return ways?.(vault) ?? null;
+    return ways?.(lost, hubLost) ?? null;
   } catch {
     return null;
   }
