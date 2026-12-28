@@ -26,6 +26,20 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - An open share invite at `read` no longer makes the connect brief say others write to the vault.
 - `revoke-access` also ends the grants the vault keeps for the person's typed keys, as the statements route does.
 
+### Fixed (restore hints)
+- `parachute doctor` and `parachute status` suggest the whole home's restore for a lost or damaged vault where `parachute
+  restore <snapshot> --vault` is refused (vaults sharing `ASSETS_DIR`, or another vault's files leading into the copy's), with
+  `ASSETS_DIR=<folder>` in front when that restore needs it (a lost `hub.db` too). Core says which, by the restore's own check,
+  through `setRestoreWaysProbe` (`src/backup-health.ts`); with no core to ask, they give both ways.
+- The name they suggest for the copy is one the restore takes: free, and no longer than 32 characters.
+- A folder whose name isn't a valid vault name (`lost; rm x`, `-x`) is shown as text, never put in a command doctor or status
+  suggests. Other names and paths in them are quoted for the shell (`src/shell-word.ts`).
+- They say first to copy the lost vault's folder aside (`cp -a …`): a backup doesn't copy a lost vault's attachments.
+- What is lost is decided on together: where one vault, or a lost `hub.db`, needs the whole home's restore, `doctor` gives
+  only that one, once, and says it covers them all.
+- `doctor` calls `hub.db` missing only when a backup holds one. A home that never had one was told to restore it.
+- They say when a restored copy may be there already, and that a copy keeps its own name when the vault's name is reserved now.
+
 ### Added (folders on keys and consent)
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside
   `types`. The consent page says the folder, or shows several with a tick each; at least one must stay. The grant filed at the vault holds

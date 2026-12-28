@@ -9,7 +9,8 @@
 // beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
 // A vault whose vault.db is deleted (T-700 P0-1, P0-2): serve answers 503 vault_data_missing for it, never an empty
 // vault, and the next backup keeps the earlier good snapshot, which still verifies. The restore beside it says how the
-// copy takes back the vault's name (`vault rm`, then `vault rename`; R4-P2-01), and those commands do it.
+// copy takes back the vault's name (`vault rm`, then `vault rename`; R4-P2-01), and those commands do it. Where vaults
+// share one folder of attachments (ASSETS_DIR), which refuses that restore, the hints name the whole home's instead.
 // A vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16): serve starts and serves the other vaults, answers
 // 503 vault_data_unreadable for it, `status` flags it, and `restore <snapshot> --yes` puts it back byte for byte,
 // recording it "unreadable, not rescued".
@@ -18,7 +19,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cli, freePort, newHome, until } from "../candidate-lib.ts";
 import { serveInNs } from "./_ns-serve.ts";
@@ -364,9 +365,15 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(n0).toBe(true);
 
       // R4-P2-01: the restore says how the copy takes back the vault's own name, and that its keys must be issued
-      // again; the 503 and doctor say it too. Those two commands, run as given, put the vault back under its name.
-      const reclaim = ["parachute backup now", `parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`];
-      expect(JSON.parse(back.stdout).reclaim).toEqual(reclaim);
+      // again; the 503 and doctor say it too. Its folder is copied aside first: a backup doesn't copy the attachments
+      // of a vault with no vault.db, and `vault rm` deletes them. Run as given, they put the vault back under its name.
+      const [copy, ...reclaim]: string[] = JSON.parse(back.stdout).reclaim;
+      const folder = join(h, "vault", "data", name);
+      expect(copy).toStartWith(`cp -a ${folder} `);
+      expect(reclaim).toEqual([`parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`]);
+      expect(notes.body.message).toContain("first copy its folder aside");
+      expect(notes.body.message).not.toContain(h); // a 503 names no path of the box
+      expect(check.detail).toContain(`cp -a ${folder} `);
       expect(back.stderr + back.stdout).toContain("issue new ones");
       for (const c of reclaim) {
         expect(notes.body.message).toContain(c);
@@ -376,6 +383,11 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       // address, and serve answers on a test port: rotate it, as the CLI's own refusal says to.
       const rot = await s.cli(["auth", "rotate-operator"]);
       expect(rot.code, tail(rot.stdout + rot.stderr)).toBe(0);
+      const photo = join("assets", "2026-12-28", "since.png"); // in no backup
+      mkdirSync(join(folder, "assets", "2026-12-28"), { recursive: true });
+      writeFileSync(join(folder, photo), "a made-up photo");
+      const cp = Bun.spawnSync(["bash", "-c", copy!]);
+      expect(cp.exitCode, cp.stderr.toString()).toBe(0);
       for (const c of reclaim) {
         const r = await s.cli(c.split(" ").slice(1));
         expect(r.code, `${c}: ${tail(r.stdout + r.stderr)}`).toBe(0);
@@ -383,6 +395,89 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       const home = await until(async () => (await s.ask(`${origin}/vault/${name}/api/notes/n0`, operator)).status === 200, 15_000);
       expect(home, tail(s.log())).toBe(true);
       expect((await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status).not.toBe(200);
+      expect(readFileSync(join(copy!.split(" ")[3]!, photo), "utf8")).toBe("a made-up photo");
+    } finally {
+      await s.stop();
+    }
+  }, 240_000);
+
+  test("where vaults share one folder of attachments, the 503, status and doctor suggest the whole home, never the one-vault restore it refuses", async () => {
+    const { h, name } = await home("data-missing-shared");
+    seed(h, name, "n0", "made-up note 0");
+    const shared = join(dirname(h), "shared");
+    mkdirSync(shared);
+    writeFileSync(join(h, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
+    const good = await cli(h, ["backup", "now", "--json"]);
+    expect(good.code, tail(good.stderr)).toBe(0);
+    const snap = JSON.parse(good.stdout).snapshot as string;
+    for (const f of ["vault.db", "vault.db-wal", "vault.db-shm"]) rmSync(join(h, "vault", "data", name, f), { force: true });
+
+    const one = `parachute restore <snapshot> --vault ${name} --as ${name}-recovered`;
+    expect((await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered`])).code).toBe(1); // refused
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    let fix: string;
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
+      const notes = await s.ask(`${origin}/vault/${name}/api/notes`, operator);
+      expect(notes.status, JSON.stringify(notes.body)).toBe(503);
+      expect(notes.body.message).toContain("`ASSETS_DIR=<its full path> parachute restore <snapshot>`");
+      expect(notes.body.message).not.toContain("--vault");
+      expect(JSON.stringify(notes.body)).not.toContain(shared); // the folder isn't named to whoever asks
+      const st = await cli(h, ["status"], { env: { PORT: String(port) } });
+      expect(st.stdout).toContain(`vault ${name}: DATA MISSING`);
+      expect(st.stdout).not.toContain(`\`${one}`);
+      const doc = await cli(h, ["doctor", "--json"], { env: { PORT: String(port) } });
+      fix = JSON.parse(doc.stdout).checks.find((c: { name: string }) => c.name === `database:vault:${name}`).fix;
+      expect(fix).toBe(`parachute stop && ASSETS_DIR=${shared} parachute restore <snapshot>`);
+    } finally {
+      await s.stop();
+    }
+    // Stopped, the restore it suggests brings the vault back.
+    const back = await cli(h, ["restore", snap, "--yes"], { env: { ASSETS_DIR: shared } });
+    expect(back.code, tail(back.stderr)).toBe(0);
+    expect(existsSync(join(h, "vault", "data", name, "vault.db"))).toBe(true);
+  }, 240_000);
+
+  test("the 503 suggests only a restore this home takes: a free name, the whole home where another vault's files lead into it, no odd name in a command", async () => {
+    const { h, name } = await home("data-missing-hints");
+    const other = `${name}-recovered`; // the first name a restored copy would take
+    const linked = `${name}-linked`;
+    for (const v of [other, linked]) expect((await cli(h, ["create", v, "--no-mirror", "--json"], { vault: true })).code).toBe(0);
+    const odd = "lost;$(id)";
+    mkdirSync(join(h, "vault", "data", odd));
+    writeFileSync(join(h, "vault", "data", odd, "vault.yaml"), "name: made-up\n");
+    const snap = JSON.parse((await cli(h, ["backup", "now", "--json"])).stdout).snapshot as string;
+    for (const f of ["vault.db", "vault.db-wal", "vault.db-shm"]) rmSync(join(h, "vault", "data", name, f), { force: true });
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
+      const said = async (v: string) => {
+        const r = await s.ask(`${origin}/vault/${v}/api/notes`, operator);
+        expect(r.status, JSON.stringify(r.body)).toBe(503);
+        expect(JSON.stringify(r.body)).not.toContain(h);
+        return r.body.message as string;
+      };
+      expect(await said(name)).toContain(`parachute restore <snapshot> --vault ${name} --as ${name}-recovered-2`);
+      // The hub routes no such name; the server says it at its start.
+      const about = s.log().split("\n").find((l) => l.includes(`"${odd}" is registered`)) ?? "";
+      expect(about).toContain("`parachute restore <snapshot>`");
+      for (const [, cmd] of about.matchAll(/`([^`]*)`/g)) expect(cmd).not.toContain("$(id)");
+      // Another vault's assets lead where the restored one's would be: `restore --vault` refuses, so it isn't suggested.
+      const assets = join(h, "vault", "data", linked, "assets");
+      rmSync(assets, { recursive: true, force: true });
+      symlinkSync(join(h, "vault", "data", `${name}-recovered-2`, "assets"), assets);
+      expect((await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered-2`])).code).toBe(1);
+      const whole = await said(name);
+      expect(whole).toContain("`parachute restore <snapshot>`");
+      expect(whole).not.toContain("--vault");
     } finally {
       await s.stop();
     }
@@ -459,7 +554,7 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
       // R4-P2-01, damaged: a backup can't read the damaged vault.db (it leaves it out), so the first step copies the
       // folder aside; the 503 says so too. The copy, run as given, keeps the damaged file. (`vault rm` and `vault rename`
       // are run live in the missing-vault test above; here the damaged vault stays for the whole-home restore below.)
-      expect(bad.body.message).toContain("somewhere safe");
+      expect(bad.body.message).toContain("first copy its folder aside");
       expect(bad.body.message).not.toContain("backup now");
       const reclaim: string[] = JSON.parse(beside.stdout).reclaim;
       expect(reclaim).toHaveLength(3);

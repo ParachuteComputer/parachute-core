@@ -1,7 +1,8 @@
-import { describe, expect, test, beforeAll, afterAll } from "bun:test";
+import { describe, expect, test, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setBackupHealthProbe, setRestoreWaysProbe } from "../backup-health.ts";
 import { channelGrantVia } from "../channel-reconciler.ts";
 import { upsertChannelVault } from "../channel-vaults.ts";
 import {
@@ -1440,6 +1441,16 @@ describe("doctor --fix — data housekeeping gate (stale history hints, unused O
 });
 
 describe("doctor — each database checked by itself (T-700 P1-4)", () => {
+  // What core tells the hub of a home whose vaults keep their own attachments.
+  beforeEach(() => setRestoreWaysProbe((lost) => ({
+      wholeHome: "parachute restore <snapshot>",
+      vaults: new Map(lost.map((v) => [v, { as: `${v}-recovered`, after: "Made-up steps after it" }])),
+    })));
+  afterEach(() => {
+    setRestoreWaysProbe(null);
+    setBackupHealthProbe(null);
+  });
+
   test("a damaged hub.db and a vault whose vault.db is gone are named by path, with the restore that brings each back", async () => {
     const h = makeHarness();
     try {
@@ -1456,20 +1467,34 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
       const hubDb = byName(checks, "database:hub");
       expect(hubDb?.status).toBe("fail");
       expect(hubDb?.detail).toContain(`${hubDbPath(h.configDir)} is damaged`);
-      expect(hubDb?.fix).toContain("parachute restore <snapshot> --yes");
+      // With a vault lost too, it asks first (no --yes): what is said of the vault comes before it.
+      expect(hubDb?.fix).toBe("parachute stop && parachute restore <snapshot>");
+      expect(hubDb?.detail).toContain("Vaults are lost too");
       const lost = byName(checks, "database:vault:lost");
       expect(lost?.status).toBe("fail");
       expect(lost?.detail).toContain(`${join(data, "lost", "vault.db")} is missing`);
       expect(lost?.fix).toBe("parachute restore <snapshot> --vault lost --as lost-recovered");
-      // R4-P2-01: the detail says how the restored copy takes back the name, and that its keys must be issued again.
-      expect(lost?.detail).toContain("`parachute vault rm lost --yes`, then `parachute vault rename lost-recovered lost --yes`");
-      expect(lost?.detail).toContain("issued again");
+      expect(lost?.detail).toContain("Made-up steps after it"); // core's words (its own tests hold them)
+      expect(lost?.detail).toContain(`First copy its folder aside, since a backup doesn't copy the attachments`);
+      expect(lost?.detail).toContain(`\`cp -a ${join(data, "lost")} `);
       // Not "the hub is not running" alone, and not "an older hub database": the damaged file is the cause given.
       const hub = byName(checks, "hub-reachable");
       expect(hub?.detail).toContain("is damaged");
       expect(hub?.fix).toContain("parachute restore");
       expect(JSON.stringify(checks)).not.toContain("older hub database");
       expect(code).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a damaged hub.db alone: the whole home's restore, with no question asked", async () => {
+    const h = makeHarness();
+    try {
+      seedCurrentManifest(h.manifestPath);
+      writeFileSync(hubDbPath(h.configDir), "this is not a database, just made-up bytes ".repeat(200));
+      const { checks } = await runDoctor(h, healthyDeps());
+      expect(byName(checks, "database:hub")?.fix).toBe("parachute stop && parachute restore <snapshot> --yes");
     } finally {
       h.cleanup();
     }
@@ -1493,5 +1518,48 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
     } finally {
       h.cleanup();
     }
+  });
+
+  /** Doctor's checks on a home with a damaged hub.db and two vaults whose vault.db is gone. */
+  async function lostTwo() {
+    const h = makeHarness();
+    try {
+      seedCurrentManifest(h.manifestPath);
+      writeFileSync(hubDbPath(h.configDir), "this is not a database, just made-up bytes ".repeat(200));
+      for (const v of ["lost", "gone"]) {
+        mkdirSync(join(h.configDir, "vault", "data", v), { recursive: true });
+        writeFileSync(join(h.configDir, "vault", "data", v, "vault.yaml"), `name: ${v}\n`);
+      }
+      setBackupHealthProbe(() => ({ status: "degraded", detail: "made up", schedule: "03:00", dir: "/made-up", vaults_missing: ["gone", "lost"] }));
+      return (await runDoctor(h, healthyDeps())).checks;
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  test("where core refuses one vault's restore, every fix is the whole home's, said once", async () => {
+    // Core is asked once, of all that is lost (hub.db too), so it can answer with one restore.
+    const asked: [string[], boolean][] = [];
+    setRestoreWaysProbe((lost, hubLost) => {
+      asked.push([lost, hubLost]);
+      return { wholeHome: "ASSETS_DIR=/made-up/shared parachute restore <snapshot>", vaults: new Map(lost.map((v) => [v, { instead: "vaults here share one folder" }])) };
+    });
+    const checks = await lostTwo();
+    const fix = "parachute stop && ASSETS_DIR=/made-up/shared parachute restore <snapshot>";
+    expect(asked).toEqual([[["gone", "lost"], true]]);
+    for (const name of ["database:hub", "database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
+    expect(byName(checks, "database:vault:lost")?.detail).toContain("vaults here share one folder");
+    expect(JSON.stringify(checks)).not.toContain("-recovered");
+  });
+
+  test("with no core to ask, a lost vault's fix says both ways, and why", async () => {
+    setRestoreWaysProbe(null);
+    const checks = await lostTwo();
+    // The command is the one never refused; the words give both ways, and why, with no name made up for the copy.
+    for (const name of ["database:vault:lost", "backup"]) expect(byName(checks, name)?.fix, name).toBe("parachute stop && parachute restore <snapshot>");
+    const said = byName(checks, "database:vault:lost")?.detail;
+    expect(said).toContain("`parachute restore <snapshot> --vault lost --as <new-name>`");
+    expect(said).toContain("share one folder of attachments (ASSETS_DIR): that is refused");
+    expect(said).toContain("`ASSETS_DIR=<its full path> parachute restore <snapshot>`");
   });
 });

@@ -19,7 +19,16 @@ parachute backup schedule 04:30       daily at 04:30
 `backup status` exits 1 while a registered vault's `vault.db` is missing on disk (a data problem, as `parachute status`
 exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
 `parachute restore` that brings it back. (With a shared `ASSETS_DIR` that would be refused, so it names what works
-instead: see "A portable export" below.)
+instead: see "A portable export" below. `parachute status`, `parachute doctor` and the vault's own 503 do the same.
+They run the restore's own check, so the name they give the copy is free, and for a folder whose name isn't a valid vault name
+they suggest only the whole home. An `ASSETS_DIR` set only for the server is seen only by the 503.)
+
+Each of them says first to copy the lost vault's folder aside, with the command. A backup copies attachments by the
+vault's database, so photos added since the last good snapshot are in that folder only, and `parachute vault rm`
+deletes it. The copy goes beside the home, or inside it when the home is at the top of its disk (a container's volume), where
+the backups then hold its files too, all but its `vault.db`: remove it once the vault is right. When several vaults are lost and one of them needs the whole home's restore (or `hub.db` is lost too), all are
+given that one restore, once: it moves the home aside, and a vault restored beside the others before it would go with it.
+(A damaged `hub.db` makes it stop and ask for `--forget-revocations`: see below.) A 503 speaks of its own vault only, and sends you to `parachute doctor` when more than one is lost.
 
 A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
 The run copies `hub.db`, every other vault and the home's settings, leaves that vault out, names it in

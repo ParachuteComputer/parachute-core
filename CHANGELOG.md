@@ -37,8 +37,14 @@ the wire-level detail.
   the backup's own.
 - **One vault restored out of a snapshot beside its original gets a vault id of its own**, and links a limited key wrote are no
   longer held to that key's view, as for an export. Before, both vaults had one id.
-- **`parachute backup status` and `backup now` no longer suggest a one-vault restore where it would be refused**; they
-  name what works.
+- **`parachute backup status`, `backup now`, `status`, `doctor` and the vault's 503 no longer suggest a one-vault restore where it
+  would be refused**; they name what works. They ask the restore's own check, suggest a name for the copy that is free and short
+  enough, and put a folder's name that isn't a valid vault name in no command.
+- **The steps after a vault's `vault.db` is lost copy its folder aside first.** They said `parachute backup now` keeps what the
+  folder holds; it doesn't copy a lost vault's attachments, and `vault rm` then deleted those added since the last snapshot.
+  `restore --vault`'s `reclaim` always starts with that copy too, and backs up as well when the old `vault.db` is whole.
+- **Several lost vaults get steps that work together**: each a name of its own, or one restore of the whole home for all of them where
+  one needs it.
 - **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,
   and hung on a pipe.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**

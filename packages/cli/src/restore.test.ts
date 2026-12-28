@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { backupCommand, runBackup } from "./backup.ts";
+import { backupCommand, restoreWays, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
 import { addWhole, copyChecked, findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, restoreVault, untar, verifySnapshot } from "./restore.ts";
 import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
@@ -425,7 +425,9 @@ describe("parachute restore", () => {
     expect(r.code, r.err).toBe(0);
     expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "journal", as: "journal-back", attachments: { restored: 1 } });
     // R4-P2-01: how the copy takes back the vault's own name, and that keys made for it must be issued again.
-    expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+    const reclaim: string[] = JSON.parse(r.out).reclaim;
+    expect(reclaim[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(reclaim.slice(1)).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
     expect(r.err + r.out).toContain("`parachute vault rm journal --yes`, then `parachute vault rename journal-back journal --yes`");
     expect(r.err + r.out).toContain("issue new ones");
     const back = join(h.home, "vault", "data", "journal-back");
@@ -450,8 +452,8 @@ describe("parachute restore", () => {
   }, 60_000);
 
   // R4-P2-01: the reclaim steps keep what the old folder holds before `vault rm`. A backup can't read a damaged
-  // vault.db (one bad page anywhere stops VACUUM INTO, and the backup leaves the vault out), so then the first step copies the folder aside instead.
-  test("one vault beside a live one with a bad page: back it up first, and if the backup says it is damaged, copy it aside", () => {
+  // vault.db (one bad page anywhere stops VACUUM INTO, and the backup leaves the vault out), so the first step copies the folder aside instead.
+  test("one vault beside a live one with a bad page: its folder is copied aside first, never left to a backup that leaves it out", () => {
     const h = makeHome();
     const live = join(h.home, "vault", "data", "journal", "vault.db");
     const db = new Database(live);
@@ -471,10 +473,10 @@ describe("parachute restore", () => {
     check.close();
     const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
-    // The cheap check (no full scan of a live vault) can't see a bad page inside: backup first, the copy as fallback.
-    expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
-    expect(r.err + r.out).toContain(`If the backup exits 1 saying journal's vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`cp -a ${join(h.home, "vault", "data", "journal")} `);
-    // A damaged header SQLite refuses outright: the copy is the first step.
+    const first: string[] = JSON.parse(r.out).reclaim;
+    expect(first[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(first.slice(1)).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+    // A damaged header SQLite refuses outright: the same.
     bytes.fill(0x41, 0, 100);
     writeFileSync(live, bytes);
     const again = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back2", "--json"], h.home, {}, o, e));
@@ -1252,6 +1254,291 @@ describe("parachute restore", () => {
       expect(says(alone, "back")).toEqual({ id: has ? id : undefined, links: waiting });
     }
   }, 120_000);
+
+  test("a lost vault, where vaults share ASSETS_DIR: doctor and status suggest the whole home, and doctor's fix, run as given, works", () => {
+    const base = { ...process.env, PORT: "1" } as NodeJS.ProcessEnv; // no hub of this machine's is asked
+    delete base.ASSETS_DIR;
+    for (const where of ["environment", "vault/.env"]) {
+      const h = makeHome();
+      const shared = join(h.base, "shared files");
+      mkdirSync(join(shared, "2026-12-01"), { recursive: true });
+      copyFileSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), join(shared, "2026-12-01", "photo.png"));
+      const env = { ...base, HOME: join(h.base, "user"), PARACHUTE_HOME: h.home, PATH: `${join(import.meta.dir, "..", "bin")}:${process.env.PATH}` } as NodeJS.ProcessEnv;
+      if (where === "environment") env.ASSETS_DIR = shared;
+      else writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR="${shared}"\n`);
+      const snap = runBackup(h.home, { env: where === "environment" ? { ASSETS_DIR: shared } : {} });
+      expect(snap.result, snap.error).toBe("ok");
+      const db = join(h.home, "vault", "data", "journal", "vault.db");
+      for (const f of ["", "-wal", "-shm"]) rmSync(db + f, { force: true });
+      const run = (cmd: string) => {
+        const r = Bun.spawnSync(["bash", "-c", cmd], { env, stdout: "pipe", stderr: "pipe" });
+        return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+      };
+      expect(run(`parachute restore ${snap.snapshot} --vault journal --as journal-recovered`).err, where).toContain("ASSETS_DIR is"); // refused
+      const status = run("parachute status").out;
+      expect(status, where).toContain("vault journal: DATA MISSING");
+      expect(status, where).toContain("restoring the whole home");
+      const checks = JSON.parse(run("parachute doctor --json").out).checks as { name: string; detail: string; fix?: string }[];
+      const fixes = ["database:vault:journal", "backup"].map((n) => checks.find((c) => c.name === n)!.fix!);
+      const inHome = `(\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> `; // the one place the vault may go alone
+      for (const text of [status, JSON.stringify(checks)]) expect(text.split(inHome).join("").includes("`parachute restore <snapshot> --vault"), where).toBe(false);
+      expect(new Set(fixes).size, where).toBe(1);
+      expect(fixes[0], where).toStartWith("parachute stop && ");
+      // Nothing serves this home, so `parachute stop` has nothing to stop; the rest runs as printed.
+      const back = run(fixes[0]!.replace("parachute stop && ", "").replace("<snapshot>", snap.snapshot!) + " --yes"); // it asks first
+      expect(back.code, `${where}: ${fixes[0]}\n${back.err}`).toBe(0);
+      expect(existsSync(db), where).toBe(true);
+    }
+  }, 240_000);
+
+  /** A home whose vaults have lost their vault.db, and what status, doctor and `backup status` say of them, run from bash. */
+  function lost(h: ReturnType<typeof makeHome>, vaults: string[], extra: Record<string, string> = {}) {
+    const env = { ...process.env, PORT: "1", HOME: join(h.base, "user"), PARACHUTE_HOME: h.home, PATH: `${join(import.meta.dir, "..", "bin")}:${process.env.PATH}`, ...extra } as NodeJS.ProcessEnv;
+    if (!extra.ASSETS_DIR) delete env.ASSETS_DIR;
+    for (const v of vaults) for (const f of ["", "-wal", "-shm"]) rmSync(join(h.home, "vault", "data", v, "vault.db") + f, { force: true });
+    const run = (cmd: string) => {
+      const r = Bun.spawnSync(["bash", "-c", cmd], { env, cwd: h.base, stdout: "pipe", stderr: "pipe" });
+      return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+    };
+    const checks = JSON.parse(run("parachute doctor --json").out).checks as { name: string; detail: string; fix?: string }[];
+    const texts = [run("parachute status").out, run("parachute backup status").out, run("parachute doctor").out, run("parachute backup now").err];
+    return { run, texts, said: texts.join("\n"), checks, fix: (v: string) => checks.find((c) => c.name === `database:vault:${v}`)!.fix! };
+  }
+
+  test("a lost vault with a long name, or whose `-recovered` is taken: the name doctor suggests is one restore takes, and its steps work", () => {
+    const h = makeHome();
+    const long = "a-made-up-name-of-28-letters";
+    for (const v of [long, "journal-recovered"]) expect(core(h.home, ["vault", "create", v, "--no-mirror", "--json"]).code).toBe(0);
+    const snap = runBackup(h.home, { env: {} }).snapshot!;
+    const { run, fix, said, checks } = lost(h, [long, "journal"]);
+    expect(fix(long)).toBe(`parachute restore <snapshot> --vault ${long} --as a-made-up-name-of-28-l-recovered`);
+    expect(fix("journal")).toBe("parachute restore <snapshot> --vault journal --as journal-recovered-2");
+    for (const [v, as] of [[long, "a-made-up-name-of-28-l-recovered"], ["journal", "journal-recovered-2"]] as const) {
+      for (const text of [said, checks.find((c) => c.name === `database:vault:${v}`)!.detail]) expect(text).toContain(`parachute vault rename ${as} ${v} --yes`);
+      const r = run(fix(v).replace("<snapshot>", snap));
+      expect(r.code, r.err).toBe(0);
+    }
+    // Asked again before the copy has taken its name back: it says a copy is there already.
+    for (const text of [run("parachute status").out, run("parachute backup status").out]) {
+      expect(text).toContain("If journal-recovered-2 is already that copy, don't restore again: use its name in the steps below");
+    }
+  }, 240_000);
+
+  test("two lost vaults whose long names start the same: doctor's fix for both, run as given, brings back both", () => {
+    const h = makeHome();
+    const names = ["a-made-up-name-of-28-letters", "a-made-up-name-of-28-lookalike"];
+    for (const v of names) {
+      expect(core(h.home, ["vault", "create", v, "--no-mirror", "--json"]).code).toBe(0);
+      note(h.home, v, "n1", `made-up note of ${v}`); // a backup keeps the snapshot of a lost vault that held something
+    }
+    const snap = runBackup(h.home, { env: {} }).snapshot!;
+    const { run, checks } = lost(h, names);
+    const fix = checks.find((c) => c.name === "backup")!.fix!;
+    const r = run(`set -e; ${fix.replaceAll("<snapshot>", snap)}`);
+    expect(r.code, `${fix}\n${r.err}`).toBe(0);
+    // Asked again: neither vault is told that a copy, maybe the other's, is its own.
+    const again = run("parachute status").out;
+    expect(again.match(/If a copy of a-made-up-name-of-28-\w+ is here already \(look inside/g)).toHaveLength(2);
+    expect(again).not.toContain("is already that copy");
+    // Nor when the other is gone, with its copy still under the copy's name.
+    rmSync(join(h.home, "vault", "data", names[0]!), { recursive: true });
+    expect(run("parachute status").out).not.toContain("is already that copy");
+  }, 240_000);
+
+  test("a photo added to a lost or damaged vault since its last snapshot survives every step doctor, or the restore, prints", () => {
+    for (const how of ["lost", "damaged"]) for (const steps of ["doctor", "restore"]) {
+      const h = makeHome();
+      expect(core(h.home, ["vault", "create", "well", "--no-mirror", "--json"]).code).toBe(0); // a backup needs one it can copy
+      const snap = runBackup(h.home, { env: {} }).snapshot!;
+      const photo = join("assets", "2026-12-28", "since.png");
+      mkdirSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-28"), { recursive: true });
+      writeFileSync(join(h.home, "vault", "data", "journal", photo), "a made-up photo");
+      if (how === "damaged") for (const f of ["", "-wal", "-shm"]) f ? rmSync(join(h.home, "vault", "data", "journal", "vault.db") + f, { force: true }) : writeFileSync(join(h.home, "vault", "data", "journal", "vault.db"), "not a database ".repeat(600));
+      if (how === "damaged") runBackup(h.home, { env: {} }); // finds it: `backup status` names it from then on
+      const { run, texts, checks, fix } = lost(h, how === "lost" ? ["journal"] : []);
+      const copy = `cp -a ${join(h.home, "vault", "data", "journal")} `;
+      for (const text of texts) {
+        const at = text.indexOf(copy);
+        expect(at, `${how}: ${text}`).toBeGreaterThan(-1);
+        expect(at, text).toBeLessThan(text.indexOf("--vault journal --as")); // before the restore
+        expect(text).not.toContain("it keeps what its folder still holds");
+      }
+      const detail = checks.find((c) => c.name === "database:vault:journal")!.detail;
+      const printed = [...detail.matchAll(/`((?:cp -a|parachute restore <|parachute vault) ?[^`]*)`/g)].map((m) => m[1]!.replace("<snapshot>", snap));
+      expect(printed).toHaveLength(4); // copy, restore, rm, rename
+      let cmds = printed;
+      if (steps === "restore") {
+        const r = run(`${fix("journal").replace("<snapshot>", snap)} --json`);
+        expect(r.code, r.err).toBe(0);
+        cmds = JSON.parse(r.out).reclaim;
+      }
+      expect(cmds.at(-1)).toBe("parachute vault rename journal-recovered journal --yes");
+      for (const c of cmds.slice(0, -1)) {
+        // This home's hub.db holds made-up keys, so `vault rm` runs as the hub runs it, without asking the hub first, and
+        // the rename, which asks it too, is left out (box-backup.test.ts, in contracts/, runs both whole).
+        const r = run(c.replace("parachute vault rm", `${process.execPath} ${join(import.meta.dir, "..", "..", "vault", "src", "cli.ts")} rm`));
+        expect(r.code, `${how}, ${steps}: ${c}\n${r.err}`).toBe(0);
+      }
+      const kept = readdirSync(h.base).filter((n) => n.startsWith("journal-kept-"));
+      expect(kept, `${how}, ${steps}`).toHaveLength(1);
+      expect(readFileSync(join(h.base, kept[0]!, photo), "utf8")).toBe("a made-up photo");
+      expect(existsSync(join(h.home, "vault", "data", "journal"))).toBe(false); // `vault rm` deleted what was copied
+      expect(existsSync(join(h.home, "vault", "data", "journal-recovered", "vault.db"))).toBe(true);
+    }
+  }, 240_000);
+
+  test("a photo in a vault whose database was emptied survives the steps the restore prints: no backup lists it", () => {
+    const h = makeHome();
+    const dir = join(h.home, "vault", "data", "journal");
+    for (const f of ["", "-wal", "-shm"]) rmSync(join(dir, "vault.db") + f, { force: true });
+    writeFileSync(join(dir, "vault.db"), ""); // SQLite reads an empty file as a whole, empty database
+    writeFileSync(join(dir, "assets", "since.png"), "a made-up photo");
+    const { run } = lost(h, []);
+    const r = run(`parachute restore ${h.snapshot} --vault journal --as journal-back --json`);
+    expect(r.code, r.err).toBe(0);
+    const reclaim: string[] = JSON.parse(r.out).reclaim;
+    for (const c of reclaim.slice(0, reclaim.findIndex((c) => c.startsWith("parachute vault rm")))) expect(run(c).code, c).toBe(0);
+    rmSync(dir, { recursive: true }); // what `vault rm` does
+    const left = (d: string): string[] => readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.name === "since.png").map((e) => e.parentPath);
+    expect(left(h.base).map((p) => readFileSync(join(p, "since.png"), "utf8"))).toContain("a made-up photo");
+  }, 240_000);
+
+  test("two lost vaults whose long names start the same, where the copy's first name is taken: each gets a name of its own", () => {
+    const h = makeHome();
+    const names = ["a-made-up-name-of-28-letters", "a-made-up-name-of-28-lookalike"];
+    for (const v of [...names, "a-made-up-name-of-28-l-recovered"]) {
+      expect(core(h.home, ["vault", "create", v, "--no-mirror", "--json"]).code).toBe(0);
+      note(h.home, v, "n1", `made-up note of ${v}`);
+    }
+    const snap = runBackup(h.home, { env: {} }).snapshot!;
+    const { run, checks, fix } = lost(h, names);
+    expect(new Set(names.map((v) => /--as (\S+)/.exec(fix(v))![1])).size).toBe(2);
+    const all = checks.find((c) => c.name === "backup")!.fix!;
+    const r = run(`set -e; ${all.replaceAll("<snapshot>", snap)}`);
+    expect(r.code, `${all}\n${r.err}`).toBe(0);
+  }, 240_000);
+
+  test("two lost vaults, one of which needs the whole home (or a lost hub.db, which does): that one restore is offered, once, and brings back all", () => {
+    for (const other of ["vault", "hub.db"]) {
+      const h = makeHome();
+      for (const v of ["alpha", "beta", "other"]) {
+        expect(core(h.home, ["vault", "create", v, "--no-mirror", "--json"]).code).toBe(0);
+        note(h.home, v, "n1", `made-up note of ${v}`);
+      }
+      const snap = runBackup(h.home, { env: {} }).snapshot!;
+      if (other === "vault") {
+        const assets = join(h.home, "vault", "data", "other", "assets");
+        rmSync(assets, { recursive: true, force: true });
+        symlinkSync(join(h.home, "vault", "data", "beta-recovered", "assets"), assets);
+      } else for (const f of ["", "-wal", "-shm"]) rmSync(join(h.home, "hub.db") + f, { force: true });
+      const { run, texts, checks } = lost(h, ["alpha", "beta"]);
+      const fixes = checks.filter((c) => c.fix?.includes("parachute restore")).map((c) => c.fix!);
+      expect(fixes.length).toBeGreaterThanOrEqual(other === "vault" ? 3 : 4);
+      expect([...new Set(fixes)], other).toEqual(["parachute stop && parachute restore <snapshot>"]);
+      const [status, backup, doctor, now] = texts as [string, string, string, string];
+      expect(doctor.split("fix: parachute stop && parachute restore <snapshot>\n").length - 1, doctor).toBe(1);
+      // After every folder is said to be copied aside.
+      expect(doctor.indexOf("fix: parachute stop &&"), doctor).toBeGreaterThan(doctor.lastIndexOf("`cp -a "));
+      for (const text of [status, backup, doctor, now]) {
+        expect(text, other).toContain("ne restore of the whole home covers everything lost here (");
+        expect(text, other).toContain(other === "vault" ? "alpha, beta)" : "hub.db, alpha, beta)");
+        expect(text.split("covers everything lost here").length - 1, text).toBe(1);
+        expect(text).not.toContain("--vault alpha");
+        expect(text).not.toContain("--vault beta");
+      }
+      const r = run(`${fixes[0]!.replace("parachute stop && ", "").replace("<snapshot>", snap)} --yes`);
+      expect(r.code, r.err).toBe(0);
+      for (const v of ["alpha", "beta"]) expect(existsSync(join(h.home, "vault", "data", v, "vault.db")), v).toBe(true);
+      expect(existsSync(join(h.home, "hub.db"))).toBe(true);
+    }
+  }, 240_000);
+
+  test("what core gives a vault's 503 says nothing of a copy already here (a caller not yet known would learn its name)", () => {
+    const h = makeHome();
+    expect(core(h.home, ["vault", "create", "journal-recovered", "--no-mirror", "--json"]).code).toBe(0);
+    const after = (o: object) => restoreWays(h.home, ["journal"], { env: {}, ...o }).vaults.get("journal")!.after!;
+    expect(after({})).toContain("If journal-recovered is already that copy");
+    expect(after({ forAnyone: true })).not.toMatch(/journal-recovered\b(?!-2)|already/);
+  });
+
+  test("a damaged hub.db and a lost vault: the one restore offered says it needs --forget-revocations, and brings both back with it", () => {
+    const h = makeHome();
+    note(h.home, "journal", "n1", "made-up note");
+    const snap = runBackup(h.home, { env: {} }).snapshot!;
+    for (const f of ["-wal", "-shm"]) rmSync(join(h.home, "hub.db") + f, { force: true });
+    writeFileSync(join(h.home, "hub.db"), "not a database ".repeat(600));
+    const { run, texts, checks, fix } = lost(h, ["journal"]);
+    for (const text of texts.slice(0, 3)) expect(text).toContain("add `--forget-revocations`");
+    expect(checks.find((c) => c.name === "database:hub")!.detail).toContain("work again");
+    const cmd = `${fix("journal").replace("parachute stop && ", "").replace("<snapshot>", snap)} --yes`;
+    expect(run(cmd).err).toContain("add --forget-revocations"); // it stops, as said
+    const r = run(`${cmd} --forget-revocations`);
+    expect(r.code, r.err).toBe(0);
+    expect(existsSync(join(h.home, "vault", "data", "journal", "vault.db"))).toBe(true);
+  }, 240_000);
+
+  test("a lost vault in a home that never had a hub.db: nothing says hub.db is lost, and the vault comes back alone", () => {
+    const h = makeHome();
+    for (const f of ["", "-wal", "-shm"]) rmSync(join(h.home, "hub.db") + f, { force: true });
+    rmSync(h.dir, { recursive: true, force: true });
+    expect(runBackup(h.home, { env: {} }).result).toBe("ok");
+    const { said, checks, fix } = lost(h, ["journal"]);
+    expect(checks.find((c) => c.name === "database:hub")!.detail).toContain("no hub.db yet");
+    expect(fix("journal")).toBe("parachute restore <snapshot> --vault journal --as journal-recovered");
+    expect(said).not.toContain("restore of the whole home");
+  }, 240_000);
+
+  test("a lost vault whose name is reserved now: no step removes it for a rename that would be refused", () => {
+    const h = makeHome();
+    mkdirSync(join(h.home, "vault", "data", "notes"));
+    writeFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "name: notes\n");
+    const { said, fix } = lost(h, []);
+    expect(fix("notes")).toBe("parachute restore <snapshot> --vault notes --as notes-recovered");
+    expect(said).toContain("The copy keeps its own name, since notes is a reserved name now. Once it holds what you need, and the old folder is copied aside, remove the lost one");
+    expect(said).not.toContain("vault rename");
+  }, 240_000);
+
+  test("a folder of a vault named as a shell command is shown as text, and no command suggested holds it", () => {
+    const h = makeHome();
+    const names = ["lost; touch injected; #", "$(touch injected)", "it's `touch injected`", "-rf", "Work", "two\nfix: touch injected"];
+    for (const n of names) {
+      mkdirSync(join(h.home, "vault", "data", n));
+      writeFileSync(join(h.home, "vault", "data", n, "vault.yaml"), "name: made-up\n");
+      // Half of them damaged rather than lost: doctor's history check meets those too.
+      if (names.indexOf(n) % 2) writeFileSync(join(h.home, "vault", "data", n, "vault.db"), "not a database ".repeat(600));
+    }
+    const { run, texts, fix, checks } = lost(h, []);
+    for (const n of names) expect(fix(n), n).toBe("parachute stop && parachute restore <snapshot>");
+    // Every command the four print, between backticks or after `fix:`, holds none of the names.
+    for (const text of texts) {
+      expect(text).toContain('"lost; touch injected; #"');
+      expect(text).not.toContain("\nfix: touch");
+      const plain = names.reduce((t, n) => t.replaceAll(JSON.stringify(n), "NAME"), text);
+      for (const cmd of [...plain.matchAll(/`([^`]*)`|^ *fix: (.*)/gm)].map((m) => m[1] ?? m[2]!)) expect(cmd).not.toMatch(/injected|--vault (-rf|Work)/);
+    }
+    // Pasted whole, with only the snapshot filled in, doctor's fixes run nothing but Parachute.
+    for (const c of checks) if (c.name.startsWith("history-state:") && !/^[a-z]+$/.test(c.name.slice(14))) expect(c.fix, c.name).toBeUndefined();
+    for (const c of checks) if (c.fix && c.name.startsWith("database:")) run(c.fix.replace("parachute stop && ", "").replace("<snapshot>", "none"));
+    expect(existsSync(join(h.base, "injected"))).toBe(false);
+  }, 240_000);
+
+  test("a lost vault, with no ASSETS_DIR, where another vault's assets lead into the restored one's: only the whole home is suggested", () => {
+    const h = makeHome();
+    expect(core(h.home, ["vault", "create", "other", "--no-mirror", "--json"]).code).toBe(0);
+    const snap = runBackup(h.home, { env: {} }).snapshot!;
+    const assets = join(h.home, "vault", "data", "other", "assets");
+    rmSync(assets, { recursive: true, force: true });
+    symlinkSync(join(h.home, "vault", "data", "journal-recovered", "assets"), assets);
+    const { run, said, texts, fix } = lost(h, ["journal"]);
+    for (const text of texts) expect(text).toContain("puts every other vault back to that snapshot too, so use one that holds journal");
+    expect(run(`parachute restore ${snap} --vault journal --as journal-recovered`).err).toContain("the vault other reads its attachments in");
+    expect(fix("journal")).toBe("parachute stop && parachute restore <snapshot>");
+    expect(said).not.toContain("`parachute restore <snapshot> --vault");
+    expect(said).not.toContain("vaults here share one folder");
+    const r = run(`parachute restore ${snap} --yes`);
+    expect(r.code, r.err).toBe(0);
+    expect(existsSync(join(h.home, "vault", "data", "journal", "vault.db"))).toBe(true);
+  }, 240_000);
 
   test("a snapshot is read without following a link in it, and only from regular files: verify says so, both restores stop", () => {
     const h = makeHome();

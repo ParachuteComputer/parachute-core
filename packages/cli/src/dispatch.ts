@@ -469,6 +469,12 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if (role === "core" && r.cli === "hub" && (argv.length === 0 || ["help", "--help", "-h"].includes(argv[0]!))) {
     console.log(coreHelp());
   }
+  // A vault served here says in its 503s how a lost database comes back: only a restore this home takes (backup.ts).
+  if (serving) {
+    const { setRestoreWaysProbe } = await import("@openparachute/vault/src/backup-health.ts");
+    const { restoreWays } = await import("./backup.ts");
+    setRestoreWaysProbe((vault) => restoreWays(home, [vault], { forAnyone: true }).vaults.get(vault)!);
+  }
   if (r.cli === "hub" && r.argv[0] === "serve") {
     const { processModel, serveInProcess } = await import("./serve.ts");
     if (processModel() === "in-process") await serveInProcess(r.argv.slice(1));
@@ -480,10 +486,12 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
       process.on("exit", () => void backups.stop());
     }
   }
-  // `status` and `doctor` report the home's backup (backup.ts): the hub's code asks through this probe.
+  // `status` and `doctor` report the home's backup, and which restores work here (backup.ts): the hub's code asks
+  // through these probes.
   if (r.cli === "hub") {
-    const [{ setBackupHealthProbe }, { backupHealth }] = await Promise.all([import("@openparachute/hub/src/backup-health.ts"), import("./backup.ts")]);
+    const [{ setBackupHealthProbe, setRestoreWaysProbe }, { backupHealth, restoreWays }] = await Promise.all([import("@openparachute/hub/src/backup-health.ts"), import("./backup.ts")]);
     setBackupHealthProbe(() => backupHealth(home));
+    setRestoreWaysProbe((lost, hubLost) => restoreWays(home, lost, { hubLost }));
   }
   const entry = r.cli === "hub" ? HUB_CLI : VAULT_CLI;
   // Both CLIs read process.argv.slice(2) when they load, and may start themselves again from process.argv[1].
