@@ -103,7 +103,7 @@ import type { BuiltinWriteStanding } from "./store.js";
 import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
-import { vaultId, storedVaultId, vaultHasBeenUsed, vaultIsNew } from "./vault-id.js";
+import { VAULT_ID_SHAPE, vaultId, storedVaultId, vaultHasBeenUsed, vaultIsNew } from "./vault-id.js";
 import { restoreLinkScopes } from "./link-rewrites.js";
 import { hasRenamer, isExternalUri, scopeView } from "./wikilinks.js";
 import { walkNotesPaged } from "./notes.js";
@@ -4167,9 +4167,6 @@ export function readExportFormat(vaultYaml: string): { format: number } | { prob
   }
   return { format: version };
 }
-
-/** A vault's id as vault-id.ts makes it: a random UUID. */
-const VAULT_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * The `vault_id` declared in an export's `.parachute/vault.yaml`, or null when there is none or it isn't one a vault

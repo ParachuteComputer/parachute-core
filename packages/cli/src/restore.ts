@@ -32,6 +32,7 @@
 // A portable export (`--as <new-name>`) is imported by the vault's own commands into a vault in a staging home, in such
 // a folder too, and that vault is moved into place the same way, with the server stopped.
 import { Database } from "bun:sqlite";
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import {
   chmodSync,
   closeSync,
@@ -40,6 +41,7 @@ import {
   existsSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -55,7 +57,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,8 +65,9 @@ import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat, readExportManifest, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
+import { newVaultIdentity, storedVaultId, VAULT_ID_SHAPE } from "@openparachute/vault/core/src/vault-id.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
-import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256Fd, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { assetsRoot, backupSettings, bringBack, envFile, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256Fd, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
 import { isLockBusy, takeFileLock } from "./file-lock.ts";
 import { databases, readDatabase } from "./home.ts";
@@ -550,15 +553,89 @@ function mb(n: number): string {
 // ── staging ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Copy one file of the backup, below `top` (openPlain), into a staging folder (a reflink where the disk can), 0600, and
- * check it is what the manifest says. EEXIST when anything is there.
+ * Copy one file of the backup, below `top`, to a file this makes at `dest`, 0600: EEXIST when anything is there, a link
+ * too. It is read once, from the file openPlain opened and checked, and must be what the manifest says (`sha256`). One
+ * that can't be written whole goes again. `sync`: on the disk before this returns.
  */
-export function copyChecked(top: string, src: string, dest: string, sha256: string, shown: string): void {
-  closeSync(openPlain(top, src));
-  mkdir(dirname(dest));
-  copyFileSync(src, dest, fsc.COPYFILE_EXCL | fsc.COPYFILE_FICLONE);
-  chmodSync(dest, FILE_MODE);
-  if (sha256File(dest) !== sha256) throw new RestoreError(EXIT.failed, `${shown} doesn't match its manifest after copying; nothing was changed`);
+export function copyChecked(top: string, src: string, dest: string, sha256: string, shown: string, sync = false): void {
+  const from = openPlain(top, src);
+  try {
+    mkdir(dirname(dest));
+    const to = openSync(dest, "wx", FILE_MODE);
+    try {
+      const h = createHash("sha256");
+      const buf = Buffer.allocUnsafe(1 << 20);
+      for (let n; (n = readSync(from, buf, 0, buf.length, null)) > 0; ) {
+        h.update(buf.subarray(0, n));
+        for (let off = 0; off < n; ) off += writeSync(to, buf, off, n - off);
+      }
+      if (h.digest("hex") !== sha256) throw new Error(`${shown} doesn't match its manifest after copying`);
+      if (sync) fsyncSync(to); // a disk may say only now that it is full
+    } catch (e) {
+      const [made, now] = [fstatSync(to), lstatSync(dest, { throwIfNoEntry: false })];
+      if (now?.ino === made.ino && now.dev === made.dev) rmSync(dest);
+      throw e;
+    } finally {
+      closeSync(to);
+    }
+  } finally {
+    closeSync(from);
+  }
+}
+
+/** The start of the names a restore of `home` gives the files it is still writing in a shared folder (clearLeftovers). */
+const partMark = (home: string) => `.restoring-${createHash("sha256").update(home).digest("hex").slice(0, 16)}-`;
+const UUID_END = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/**
+ * Copy one file into a folder others use: written whole under a name of its own (`mark` and a random part), and only
+ * then given its name, never over anything there (EEXIST). So nothing ever reads half of it, however this ends.
+ */
+export function addWhole(mark: string, top: string, src: string, dest: string, sha256: string, shown: string, link: typeof linkSync = linkSync): void {
+  const part = join(dirname(dest), `${mark}${randomUUID()}`);
+  copyChecked(top, src, part, sha256, shown, true);
+  try {
+    try {
+      link(part, dest);
+    } catch (e) {
+      if ((e as { code?: unknown }).code === "EEXIST") throw e;
+      renameNew(part, dest, why(e)); // a disk without hard links
+    }
+  } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+/** Rename, but never over anything: EEXIST when `to` is there (renameat2 RENAME_NOREPLACE; renamex_np RENAME_EXCL on macOS). */
+function renameNew(from: string, to: string, first: string): void {
+  const [a, b] = [Buffer.from(`${from}\0`), Buffer.from(`${to}\0`)];
+  let failed: boolean;
+  try {
+    if (process.platform === "darwin") {
+      const lib = dlopen("libSystem.B.dylib", { renamex_np: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 } });
+      failed = lib.symbols.renamex_np(ptr(a), ptr(b), 4) !== 0;
+    } else {
+      const lib = dlopen("libc.so.6", { renameat2: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 } });
+      failed = lib.symbols.renameat2(-100, ptr(a), -100, ptr(b), 1) !== 0; // -100: AT_FDCWD
+    }
+  } catch {
+    failed = true;
+  }
+  if (!failed) return;
+  if (there(to)) throw Object.assign(new Error(`EEXIST: ${to} is there already`), { code: "EEXIST" });
+  throw new Error(`this disk has no way to add a file without risking another's (${first})`);
+}
+
+/** Delete what an interrupted restore of this home was still writing in `dir` (addWhole): files with its mark only. */
+function clearLeftovers(dir: string, mark: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (e) {
+    if (gone(e)) return;
+    throw e;
+  }
+  for (const n of names) if (n.startsWith(mark) && UUID_END.test(n.slice(mark.length)) && lstatSync(join(dir, n)).isFile()) rmSync(join(dir, n));
 }
 
 /** Attachment files a whole-home restore put back. */
@@ -598,7 +675,7 @@ const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * Put one attachment file in its place, made there with `make` only where nothing is. A file with the same bytes is left
  * and used; anything else there stops the restore.
  */
-function place(p: Place, make: typeof createFile, got: FilesBack): void {
+function place(p: Place, make: (top: string, src: string, dest: string, sha256: string, shown: string) => void, got: FilesBack): void {
   try {
     let found = lookAt(p, true);
     if (found === "none") {
@@ -691,35 +768,19 @@ function ownAssets(home: string, name: string, env: NodeJS.ProcessEnv): string {
   return relative(vault, at);
 }
 
+/** Whether a restore of one vault, as `name`, would be refused on this home as it is set up (ownAssets). */
+export function refusesOneVault(home: string, name: string, env: NodeJS.ProcessEnv): boolean {
+  try {
+    ownAssets(home, name, env);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Just before the vault appears: a vault, or an ASSETS_DIR, that came while this ran may have made its folder shared. */
 function stillOwn(home: string, name: string, env: NodeJS.ProcessEnv, was: string): void {
   if (ownAssets(home, name, env) !== was) throw new RestoreError(EXIT.failed, "ASSETS_DIR changed while this ran; run it again. Nothing was changed.");
-}
-
-/** Copy `src`, below `top` (openPlain), to a file this makes at `dest`, 0600: fails with EEXIST when anything is there, a link too. One that can't be written whole goes again. */
-export function createFile(top: string, src: string, dest: string, sha256: string, shown: string): void {
-  const from = openPlain(top, src);
-  try {
-    const to = openSync(dest, "wx", FILE_MODE);
-    try {
-      const h = createHash("sha256");
-      const buf = Buffer.allocUnsafe(1 << 20);
-      for (let n; (n = readSync(from, buf, 0, buf.length, null)) > 0; ) {
-        h.update(buf.subarray(0, n));
-        for (let off = 0; off < n; ) off += writeSync(to, buf, off, n - off);
-      }
-      fsyncSync(to); // a disk may say only now that it is full
-      if (h.digest("hex") !== sha256) throw new Error(`${shown} doesn't match its checksum`);
-    } catch (e) {
-      const [made, now] = [fstatSync(to), lstatSync(dest, { throwIfNoEntry: false })];
-      if (now?.ino === made.ino && now.dev === made.dev) rmSync(dest);
-      throw e;
-    } finally {
-      closeSync(to);
-    }
-  } finally {
-    closeSync(from);
-  }
 }
 
 /** `rel` under `root`, or a refusal: a manifest path never leads out of the folder it names a file in. */
@@ -849,13 +910,21 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     checkDatabases(staged, Object.keys(snap.manifest.files));
     // T-668 Phase 2.3: a restored vault never sends the notifications that were queued when the snapshot was taken.
     clearStagedOutboxes(staged);
+    // Where a folder is in the staged home, if it is in the home, by its own name or through a link.
+    const inHome = (root: string) =>
+      [relative(staged, root), relative(home, root), relative(home, real(root))].find((r) => r !== ".." && !r.startsWith(`..${sep}`));
+    // A snapshot may come from elsewhere: where outside the home files go is for the environment to say, not for it.
+    const set = snap.v2 || "vault/.env" in snap.manifest.files ? envFile(staged).ASSETS_DIR : undefined;
+    if (set && !env.ASSETS_DIR && !(isAbsolute(set) && inHome(resolve(set)) !== undefined)) {
+      throw new RestoreError(EXIT.failed, `the snapshot's vault/.env sets ASSETS_DIR to ${set}, which isn't a full path inside the home, and a restore writes there only if you say so. Nothing was changed. If your attachments are kept there, run this again with it set yourself: ASSETS_DIR=${isAbsolute(set) ? shellWord(set) : "<its full path>"} parachute restore ${shellWord(snap.name)}`);
+    }
     // Where each vault reads its files once restored: the restored settings say (vault/.env's ASSETS_DIR), or the env.
     if (snap.v2) {
       for (const vault of dbVaults) {
         const root = resolve(assetsRoot(staged, vault, env));
-        // Inside the home, by its own name or through a link: staged with it. Else a shared folder: looked at now, all
-        // of it before the first is written, and written last (step 3b), so little can fail after that.
-        const rel = [relative(staged, root), relative(home, root), relative(home, real(root))].find((r) => r !== ".." && !r.startsWith(`..${sep}`));
+        // Inside the home: staged with it. Else a shared folder: looked at now, all of it before the first is written,
+        // and written last (step 3b), so little can fail after that.
+        const rel = inHome(root);
         if (rel !== undefined) for (const p of placesOf(snap, vault, join(staged, rel))) place(p, copyChecked, got);
         else shared.push(...placesOf(snap, vault, real(root)));
       }
@@ -902,7 +971,9 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     }
 
     // 3b. The attachments kept in a shared folder: only what is missing there.
-    for (const p of shared) place(p, createFile, added);
+    const mark = partMark(home);
+    for (const dir of new Set(shared.map((p) => dirname(p.dest)))) clearLeftovers(dir, mark);
+    for (const p of shared) place(p, (...file) => addWhole(mark, ...file), added);
 
     // 4. The swap: the installed program goes along, the live home moves aside (never deleted), the staged one in.
     if (live) {
@@ -983,12 +1054,12 @@ function putBack(err: unknown, w: { home: string; staged: string; aside: string;
 }
 
 /** What a whole-home restore says: what came back, what was kept, and what the revocations do and don't cover. */
-export function sayHomeRestored(r: HomeRestored, say: (s: string) => void): void {
+export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: NodeJS.ProcessEnv = process.env): void {
   say(`Restored ${r.home} from ${r.snapshot}.`);
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
   for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
-  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; \`parachute restore <snapshot> --vault ${l.vault} --as ${l.vault}-recovered\` brings back an earlier copy.`);
+  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(r.home, l.vault, env)} an earlier copy.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.revocations_kept !== null) {
@@ -1206,6 +1277,10 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
     // A fresh registration: the copy keeps none of the old vault's own credential rows (they name the old vault).
     const db = new Database(join(staged, "vault.db"));
     try {
+      // Beside the vault it came from it is another vault: an id of its own, and none of that vault's keys' views.
+      const id = storedVaultId(db);
+      const beside = id !== null || vaultFolders(home).some((rel) => basename(rel) === vault);
+      if (beside && !takesIdBack(home, id, id !== null, "snapshot", say, vault)) newVaultIdentity(db);
       // Its triggers too: a copy must not fire the live vault's webhooks.
       // And its notification outbox (T-668 Phase 2.3): a copy never sends the old vault's queued pushes.
       for (const table of ["tokens", "oauth_codes", "mcp_mint_ledger", "triggers", "notification_outbox"]) {
@@ -1216,13 +1291,11 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
     }
     for (const s of ["-wal", "-shm"]) rmSync(join(staged, `vault.db${s}`), { force: true });
     checkDatabases(staged, ["vault.db"]);
-    try {
-      for (const p of placesOf(snap, vault, join(staged, assets))) place(p, copyChecked, got);
-    } catch (e) {
-      throw e instanceof RestoreError ? e : new RestoreError(EXIT.failed, `${why(e)}. Nothing was changed.`);
-    }
+    for (const p of placesOf(snap, vault, join(staged, assets))) place(p, copyChecked, got);
     stillOwn(home, name, env, assets);
     publishVault(staged, home, name);
+  } catch (e) {
+    throw e instanceof Exit ? e : new RestoreError(EXIT.failed, `${why(e)}. Nothing was changed.`);
   } finally {
     if (staged) rmSync(staged, { recursive: true, force: true }); // gone already when it was published
     lock.close();
@@ -1477,6 +1550,24 @@ function vaultHoldingId(home: string, id: string): { held: string } | { unread: 
 }
 
 /**
+ * Whether a vault being restored beside others, from an export or a snapshot (`source`), takes back the id it was saved
+ * with: no when a vault here has it, or may (vaultHoldingId), or it isn't one a vault makes. Then its links lose the
+ * views of the keys that wrote them, which are the other vault's keys, and this says so. `original`: the vault's name,
+ * when what was saved has no id to look for and a vault by that name is here.
+ */
+function takesIdBack(home: string, id: string | null, declared: boolean, source: "export" | "snapshot", say: (s: string) => void, original?: string): boolean {
+  const ok = id !== null && VAULT_ID_SHAPE.test(id);
+  const clash = ok ? vaultHoldingId(home, id) : null;
+  if (ok && !clash) return true;
+  const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
+  if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this ${source}'s vault id; ${without}`);
+  else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this ${source}'s vault id; ${without}`);
+  else if (declared) say(`  Note: this ${source}'s vault id isn't one Parachute makes; ${without}`);
+  else if (original) say(`  Note: the vault ${original} is on this home too, so links written by a narrow key are no longer held to that key's view.`);
+  return false;
+}
+
+/**
  * What the vault's commands need to know in a staging home: the home's own choices about a new vault, and that no server
  * is to be looked for (`embedded.json`: such a home names its server itself, and this one has none). No secret is copied.
  */
@@ -1533,13 +1624,8 @@ export function restorePortable(home: string, src: string, asName: string | unde
     // An id that isn't one a vault makes (a UUID) reads as none: the restore goes on without it (readExportVaultId).
     const exportedVaultId = fmt.format >= 4 ? readExportVaultId(vaultYaml) : null;
     const declaresId = fmt.format >= 4 && /^vault_id:/m.test(vaultYaml);
-    const clash = exportedVaultId ? vaultHoldingId(home, exportedVaultId) : null;
-    const adoptVaultId = exportedVaultId !== null && clash === null;
     say(`Importing ${from} as the new vault ${name}:`);
-    const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
-    if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this export's vault id; ${without}`);
-    else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this export's vault id; ${without}`);
-    else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
+    const adoptVaultId = takesIdBack(home, exportedVaultId, declaresId, "export", say);
     if (adoptVaultId) say(`  The new vault takes the export's vault id back, as a restore of that vault.`);
     // The vault is made and filled in a staging home of its own, which nothing else knows of, and only then moved into
     // this one. So nothing else can write to it before it is whole, and one that fails is deleted with its staging home.
@@ -1554,7 +1640,7 @@ export function restorePortable(home: string, src: string, asName: string | unde
     if (made.code !== 0) throw stopped(`making the vault ${name}`, made);
     // Taking the id back is the import's restore into a new vault (`--blow-away`, which wipes nothing here). The id is
     // named, so the import, which reads the export again, stops if it no longer says the id checked above.
-    const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes", "--expect-vault-id", exportedVaultId] : [])];
+    const importArgs = ["import", dir, "--vault", name, ...(adoptVaultId ? ["--blow-away", "--yes", "--expect-vault-id", exportedVaultId!] : [])];
     const imported = vaultCommand(stage, importArgs, stageEnv);
     // The import's own report (what it created, and every record it held or skipped, and why), line by line.
     for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) {
@@ -1686,7 +1772,7 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
     }
     const r = restoreHome(home, snap, { env, forget, say });
     if (json) out(JSON.stringify(r));
-    else sayHomeRestored(r, out);
+    else sayHomeRestored(r, out, env);
     return EXIT.ok;
   } catch (e) {
     return fail(e);

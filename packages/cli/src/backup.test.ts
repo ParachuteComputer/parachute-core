@@ -875,6 +875,33 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();
   }, 60_000); // the restore registers the copy through a child process
 
+  test("a lost vault: status and `backup now` suggest a one-vault restore only where it wouldn't be refused", () => {
+    const h = makeHome();
+    const shared = join(dirname(h.home), "shared");
+    runBackup(h.home, { env: h.env });
+    renameSync(join(h.vault, "vault.db"), join(dirname(h.home), "lost.db"));
+    const said = (env: NodeJS.ProcessEnv) => ["now", "status"].map((verb) => {
+      const lines: string[] = [];
+      expect(backupCommand([verb], h.home, env, (s) => lines.push(s), (s) => lines.push(s))).toBe(verb === "now" ? 0 : 1);
+      return lines.join("\n");
+    });
+    for (const text of said({})) expect(text).toContain("`parachute restore <snapshot> --vault notes --as notes-recovered`");
+    const refused = () => {
+      writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
+      return said({});
+    };
+    for (const text of [...said({ ASSETS_DIR: shared }), ...refused()]) {
+      expect(text).toContain("vault/data/notes/vault.db is missing");
+      expect(text).not.toContain("`parachute restore <snapshot> --vault");
+      expect(text).toContain(`PARACHUTE_HOME=<a new folder> parachute restore ${h.dir}/snapshots/<snapshot> --vault notes --as notes-recovered`);
+    }
+    // What it says instead works.
+    const snap = findSnapshot(h.home, {}, join(h.dir, "snapshots", listSnapshots(h.dir)[0]!));
+    const apart = join(dirname(h.home), "apart", ".parachute");
+    restoreVault(apart, snap, "notes", "notes-recovered", {});
+    expect(existsSync(join(apart, "vault", "data", "notes-recovered", "vault.db"))).toBe(true);
+  }, 60_000);
+
   test("a damaged hub.db, or every vault damaged, still fails the backup loudly", () => {
     const h = makeHome();
     const smash = (p: string) => writeFileSync(p, Buffer.alloc(16384, 0x5a));

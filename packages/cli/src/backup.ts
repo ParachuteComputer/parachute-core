@@ -341,6 +341,18 @@ export function sameDisk(home: string, dir: string): boolean {
 }
 
 /**
+ * How to bring back the vault `v` from a snapshot in `dir`, ending in "brings back": beside the others, or, where that is
+ * refused (vaults here share one folder of attachments), the ways that aren't.
+ */
+export function bringBack(home: string, v: string, env: NodeJS.ProcessEnv, dir = backupSettings(home, env).dir): string {
+  if (!restoreHalf().refusesOneVault(home, `${v}-recovered`, env)) return `\`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings back`;
+  return `vaults here share one folder of attachments (ASSETS_DIR), so restoring the whole home (\`parachute restore <snapshot>\`, with Parachute stopped), or the vault into a home of its own (\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> parachute restore ${dir}/snapshots/<snapshot> --vault ${v} --as ${v}-recovered\`), brings back`;
+}
+
+/** restore.ts, which loads this file: asked for only when needed. */
+const restoreHalf = () => require("./restore.ts") as typeof import("./restore.ts");
+
+/**
  * The home's backup health (§5.5): off (no schedule), never, failed (the last run), stale (no good backup for two
  * days), degraded (a registered vault's vault.db is missing on disk, or the last backup found it damaged), same-disk (the backups die
  * with the home's disk: cleared by a folder on another device or a post_hook that copies them off), else ok.
@@ -355,8 +367,10 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   const warnings = vaultsMissing.map(
     (v) =>
       `vault ${v}: vault/data/${v}/vault.db is missing${inSnapshot.has(v) ? ", and the newest snapshot has no copy of it" : ""}. ` +
-      `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
-      `then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again).`,
+      (restoreHalf().refusesOneVault(home, `${v}-recovered`, env)
+        ? `\`parachute restore\` lists the snapshots; ${bringBack(home, v, env, s.dir)} it.`
+        : `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
+      `then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again).`),
   );
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
   // read of the whole file; the next backup clears it once the vault reads again.
@@ -368,8 +382,10 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   for (const v of damaged) {
     warnings.push(
       `vault ${v}: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the newest snapshot has no copy of it; earlier snapshots holding it are kept. ` +
-        `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
-        `then copy vault/data/${v} somewhere safe, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again), ` +
+        (restoreHalf().refusesOneVault(home, `${v}-recovered`, env)
+          ? `\`parachute restore\` lists the snapshots; ${bringBack(home, v, env, s.dir)} it. Copy vault/data/${v} somewhere safe first, `
+          : `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
+        `then copy vault/data/${v} somewhere safe, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again), `) +
         `then \`parachute backup now\`: this holds until the next backup reads the vault again.`,
     );
   }
@@ -585,12 +601,12 @@ export function homeVaults(home: string): string[] {
 }
 
 /** `KEY=value` lines of the vault's .env (for ASSETS_DIR), as the vault reads them. */
-function envFile(home: string): Record<string, string> {
+export function envFile(home: string): Record<string, string> {
   const out: Record<string, string> = {};
   try {
     for (const line of readFileSync(join(home, "vault", ".env"), "utf8").split("\n")) {
       const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
-      if (m) out[m[1]!] = m[2]!.replace(/^(["'])(.*)\1$/, "$2");
+      if (m) out[m[1]!] = m[2]!.trim().replace(/^(["'])(.*)\1$/, "$2");
     }
   } catch {}
   return out;
@@ -1649,8 +1665,8 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       if (r.encryption_ended) err(`parachute backup: WARNING: ${ENDED}`);
       if (r.plain_snapshots) err(`parachute backup: WARNING: ${plainLeft(r.plain_snapshots)}`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
-      for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back.`);
-      for (const v of r.vaults_damaged ?? []) err(`parachute backup: WARNING: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the vault ${v} is not in this snapshot; every other vault is. Earlier snapshots holding it are kept, and no file was removed from files/. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back; once it is put right, \`parachute backup now\` again.`);
+      for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; ${bringBack(home, v, env, s.dir)} it.`);
+      for (const v of r.vaults_damaged ?? []) err(`parachute backup: WARNING: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the vault ${v} is not in this snapshot; every other vault is. Earlier snapshots holding it are kept, and no file was removed from files/. \`parachute restore\` lists them; ${bringBack(home, v, env, s.dir)} it; once it is put right, \`parachute backup now\` again.`);
       for (const h of r.held ?? []) err(`parachute backup: WARNING: kept ${h.snapshot}: ${h.why}`);
       const h = backupHealth(home, env);
       if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);

@@ -28,7 +28,15 @@ the wire-level detail.
   attachments** (`ASSETS_DIR`). Vaults there could show, or delete, each other's files. The restore says so and changes
   nothing: restore the whole home, or restore the vault into a home of its own.
 - **Restoring the whole home stops at a different file in a shared `ASSETS_DIR`, and names it.** It used to keep that file and
-  show it in the restored vault. It no longer writes or reads through a link below that folder.
+  show it in the restored vault. It no longer writes or reads through a link below that folder, and one that is killed no
+  longer leaves half a file there.
+- **A whole-home snapshot whose own `vault/.env` sets `ASSETS_DIR` to a folder outside the home is refused** unless you
+  set it yourself: `ASSETS_DIR=<that folder> parachute restore <snapshot>`. If your home is set up that way, this is now how you
+  restore it.
+- **One vault restored out of a snapshot beside its original gets a vault id of its own**, and links a limited key wrote are no
+  longer held to that key's view, as for an export. Before, both vaults had one id.
+- **`parachute backup status` and `backup now` no longer suggest a one-vault restore where it would be refused**; they
+  name what works.
 - **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,
   and hung on a pipe.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**

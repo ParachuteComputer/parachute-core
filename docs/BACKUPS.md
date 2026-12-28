@@ -18,7 +18,7 @@ parachute backup schedule 04:30       daily at 04:30
 
 `backup status` exits 1 while a registered vault's `vault.db` is missing on disk (a data problem, as `parachute status`
 exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
-`parachute restore` that brings it back. (With a shared `ASSETS_DIR` that one-vault restore is refused, and says what to do
+`parachute restore` that brings it back. (With a shared `ASSETS_DIR` that would be refused, so it names what works
 instead: see "A portable export" below.)
 
 A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
@@ -197,11 +197,19 @@ parachute restore <export.tar | folder> --as <new-name>      a portable export, 
 `<snapshot>` is a name from the list, or a snapshot folder's path (a copy elsewhere, or an upgrade's backup in
 `parachute-upgrade/`). Nothing a restore does deletes anything.
 
+**What a restore trusts.** You run it, on your own backup or export. That may be damaged, or come from elsewhere, so what
+is in it never decides where outside the home a restore writes, and a link in it is never followed. A program that can already write in your
+home (or the backup, or a shared `ASSETS_DIR`) while the restore runs isn't guarded against: it could change `vault.db` itself.
+
 **One vault back** (the everyday case: something was deleted last week). `--vault notes --as notes-back` adds the
 snapshot's `notes` as a new vault, `notes-back`, with its attachment files. The live `notes` is not touched, and the
 server can keep running: the new vault is registered and served at once. It has no git mirror, no triggers (a copy
 must not fire the live vault's webhooks) and none of the old vault's own keys; the box's admins reach it, and you share it like any vault. Copy back what you need, then remove it.
 A name that is already taken is refused.
+
+Beside the vault it came from, the new vault is a vault of its own: it gets a new vault id, and links a narrow key wrote are no
+longer held to that key's view, as when an export is restored beside its vault (below). The restore says so. Where that vault is
+gone, as in a new home, the restored one keeps both.
 
 **The whole home** (a broken disk, a bad change). Stop Parachute first: the restore refuses (exit 7) while anything
 holds the home's databases. Then it:
@@ -221,9 +229,12 @@ holds the home's databases. Then it:
 5. moves the installed program (`core/`, `bin/`, `transcription/`) into the restored home, moves the live home aside to
    `<home>.before-restore-<time>`, and puts the restored home in its place (0700).
 
-With `ASSETS_DIR` outside the home, only the attachments missing there are added. A file already there with other
-content stops the restore, which names it: move it away and run the restore again. So does a link below that folder
-(`ASSETS_DIR` itself may be one). If the restore stops after adding some, they stay there, and it says how many.
+With `ASSETS_DIR` outside the home, only the attachments missing there are added. The environment must set it: a
+snapshot whose own `vault/.env` names a folder outside the home is refused, and the restore says how to run it if that folder is
+yours. A file already there with other content stops the restore, which names it: move it away and run the restore again. So does
+a link below that folder (`ASSETS_DIR` itself may be one). If the restore stops after adding some, they stay there, and it says how
+many. Each file gets its name only once it is whole; one that was killed can leave a hidden `.restoring-…` file, which the
+next restore of that home deletes.
 
 Restores and `backup verify` read a snapshot's regular files only. A link inside the snapshot or under `files/` is refused,
 even one to the right bytes; the backup folder itself may be behind one.

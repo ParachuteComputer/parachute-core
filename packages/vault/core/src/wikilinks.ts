@@ -605,6 +605,30 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
   setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
 }
 
+/**
+ * Make every link the owner's: the views the rows name are another vault's keys' (a copy restored beside its vault). A
+ * link that waits is decided again, as an import of the text would. The links kept with deleted records too.
+ */
+export function forgetLinkScopes(db: Database): void {
+  const has = (table: string, col: string) => !!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, col);
+  if (has("links", "scope")) {
+    const rows = db.prepare(`SELECT ${ROW_COLS} FROM links WHERE scope IS NOT NULL`).all() as LinkRow[];
+    for (const row of rows) {
+      setScope(db, row, null);
+      redecide(db, { ...row, scope: null });
+    }
+  }
+  if (has("note_versions", "links")) {
+    const update = db.prepare("UPDATE note_versions SET links = ? WHERE note_id = ? AND version_ix = ?");
+    for (const v of db.prepare("SELECT note_id, version_ix, links FROM note_versions WHERE links LIKE '%\"scope\"%'").all() as { note_id: string; version_ix: number; links: string }[]) {
+      try {
+        const saved = JSON.parse(v.links) as (SavedLink | null)[];
+        update.run(JSON.stringify(saved.map((l) => (l?.scope ? { ...l, scope: null } : l))), v.note_id, v.version_ix);
+      } catch {} // not a list: no restore reads it
+    }
+  }
+}
+
 /** Whether a row with `scope` waits for `was`, its record, which is gone: by the words alone a renaming key's view decides. */
 function awaits(db: Database, scope: string | null, was: string | null | undefined): was is string {
   return !!was && !!scope && hasRenamer(scope) && !db.prepare("SELECT 1 FROM notes WHERE id = ?").get(was);

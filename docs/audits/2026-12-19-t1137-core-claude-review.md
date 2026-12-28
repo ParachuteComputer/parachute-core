@@ -54,16 +54,30 @@ failed first:
   vault's, by the vault's own answer (`assetsDir`). The code that added files to a shared folder for these is gone. The
   portable-export contract is unchanged.
 - The whole-home restore stops at a different file in a shared folder, before anything is written. It makes each file only
-  where there is none (`O_EXCL`), so it needs no hard links and never renames over one, and follows no link below the folder.
+  where there is none, never renames over one, and follows no link below the folder.
 - A snapshot's files are read one folder at a time, no link followed, and only from regular files, by `backup verify` too.
   A link under `files/` could bring in any file whose checksum the manifest gave, and a FIFO made it wait for ever.
 - Also found: with `ASSETS_DIR` naming a folder in the home through a link, a whole-home restore left the attachments
   in the home it moved aside.
 
-Known: these checks look at the path, then open it; something changing the backup or the shared folder in
-between isn't guarded against, but for the last step.
+**Codex's sixth round, 2026-12-28** (fix). Uni then set this threat model for `parachute restore`: the input is the owner's own
+backup or export, read by a program the owner runs. It may be damaged or come from elsewhere, so its contents aren't
+trusted for where they write. A process that can already write in the live home while a restore runs is out of scope,
+since it could edit `vault.db` itself. Fixed, each with a test that failed first:
+- A snapshot's own `vault/.env` could send its attachments to any folder outside the home. That is refused unless the
+  environment sets `ASSETS_DIR`.
+- A file was checked, closed and opened again by its path to be copied. It is now copied from what was opened and checked.
+- A killed restore left half a file in a shared folder, by its final name, which the next restore refused. Each is now
+  written under a name of its own, put on the disk, then linked into place (or renamed without replacing, where the disk has no
+  hard links). The next restore of that home deletes what was left.
+- One vault out of a snapshot, beside its original, kept the original's vault id and its keys' link views. It now gets an id of
+  its own and those views are dropped, by the check an export's restore uses.
+- `backup status` and `backup now` suggested a one-vault restore where it would be refused.
 
-Left as it is: a restore that is killed leaves its hidden staging folder (and a whole-home one can leave a partly copied file in a shared `ASSETS_DIR`, which the next restore names and stops at), and `vault new` doesn't take its name first, so
+Known limits, by that threat model: something that swaps a folder for a link in the backup or in a shared folder, between a check
+and the write, isn't guarded against.
+
+Left as it is: a restore that is killed leaves its hidden staging folder, and `vault new` doesn't take its name first, so
 on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
