@@ -2928,11 +2928,16 @@ export class FsImportSource implements ImportSource {
 /**
  * An export folder's `.parachute/vault.yaml`, read as the import reads every file of an export ({@link FsImportSource}):
  * only a regular file really inside the folder. Null when there is none; throws, having opened nothing, when it is a link
- * out of the export, or a pipe or anything else that is no file. For what checks an export before importing it.
+ * out of the export (or to nowhere), or a pipe or anything else that is no file. For what checks an export before
+ * importing it.
  */
 export function readExportManifest(inDir: string): string | null {
   const rel = `${SIDECAR_DIR}/vault.yaml`;
-  return existsSync(join(inDir, rel)) ? new FsImportSource({ inDir }).readContentFile(rel) : null;
+  const isLink = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+  // existsSync follows links, so one that leads nowhere is asked after by itself: it isn't "no manifest".
+  const side = join(inDir, SIDECAR_DIR);
+  if (!existsSync(join(inDir, rel)) && !(isLink(side) && !existsSync(side)) && !isLink(join(inDir, rel))) return null;
+  return new FsImportSource({ inDir }).readContentFile(rel);
 }
 
 /** Engine-level import options — the subset of `ImportOptions` that isn't

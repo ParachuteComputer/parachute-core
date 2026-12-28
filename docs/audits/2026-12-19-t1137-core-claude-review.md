@@ -30,6 +30,11 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
 - The restore, and `vault import`, read the export's `.parachute/vault.yaml` through a link out of the export, and hung
   on a pipe. Both now read it with the importer's own check: only a regular file inside the export.
 
+The fresh review of those fixes found that a restore that stopped could still delete the new vault while something else
+was writing to it. It now removes the vault only when it is as it was made and no one holds its write lock. Left as it
+is: a write that starts in the moment between that check and the removal is lost, and a restore that doesn't take the id
+back merges, so a record another writer made there with the export's own record id is replaced (its text stays in history).
+
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
 
 ## What was judged
@@ -39,7 +44,7 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
 | A guest leaving a vault, `DELETE /account/vaults/<v>/membership` | `api-share-invites.ts`, `hub-server.ts` |
 | Share invites at a role (`read` / `member` / `write`) | `share-invites.ts`, `account-mcp.ts`, `api-invites.ts`, `hub-db.ts`, `admin-login-ui.ts` |
 | Format 4 restore keeping the export's vault id and link scopes | `cli/src/restore.ts`, `vault/core/src/portable-md.ts` |
-| The `personal` door kind | `door-contract/src/{account-contract,conformance,index}.ts` |
+| The `personal` door kind (left out of this branch, see the top) | `door-contract/src/{account-contract,conformance,index}.ts` |
 
 ## Found and fixed
 
@@ -141,9 +146,9 @@ go red.
   - After leaving, the person's own `push_mutes` and `vault_words` rows stay. Push delivery checks membership at send
     time, and `vault_words` are read only for vaults the person reaches, so neither leaks anything. Re-invited, they
     get their own words back.
-- **Door contract:** `DoorKind` adds `"personal"` to `"hub" | "cloud"` and changes types only.
+- **Door contract (left out of this branch, see the top):** `DoorKind` adds `"personal"` to `"hub" | "cloud"` and changes types only.
   `checkAccountDescriptor` compares against the kind the caller expects, so `hub` and `cloud` doors conform as
-  before. Recorded in the door-contract CHANGELOG under Unreleased.
+  before.
 
 ## Open
 

@@ -86,10 +86,13 @@ function there(p: string): boolean {
   }
 }
 
+/** The folders vaults are in, or have been. */
+const VAULT_PARENTS = ["vault/data", "vaults", "vault/vaults"];
+
 /** Every vault folder of a home, in any layout (`vault/data/<name>`, `vaults/<name>`, `vault/vaults/<name>`).
  *  `unread` hears of each place that is there and can't be looked at. */
 function vaultFolders(home: string, unread: (rel: string) => void = () => {}): string[] {
-  return ["vault/data", "vaults", "vault/vaults"].flatMap((folder) => {
+  return VAULT_PARENTS.flatMap((folder) => {
     try {
       // A folder, or any link (a vault on another disk, mounted or not): every name but a one-vault restore's own
       // staging and plain files. Each entry on its own, so one that can't be read never hides the others.
@@ -1148,11 +1151,20 @@ export function untar(file: string, dest: string): number {
   return files;
 }
 
+/** Whether a folder has a `.parachute/vault.yaml`, one that will be refused (a link out of it, a pipe) included. */
+function isExport(dir: string): boolean {
+  try {
+    return readExportManifest(dir) !== null;
+  } catch {
+    return true;
+  }
+}
+
 /** The folder in `dir` that is a portable export (`.parachute/vault.yaml`): `dir` itself, or its one subfolder. */
 function exportRoot(dir: string): string | null {
-  if (existsSync(join(dir, ".parachute", "vault.yaml"))) return dir;
+  if (isExport(dir)) return dir;
   const subs = readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory());
-  if (subs.length === 1 && existsSync(join(dir, subs[0]!.name, ".parachute", "vault.yaml"))) return join(dir, subs[0]!.name);
+  if (subs.length === 1 && isExport(join(dir, subs[0]!.name))) return join(dir, subs[0]!.name);
   return null;
 }
 
@@ -1163,21 +1175,21 @@ function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { c
 }
 
 /**
- * Whether a vault already on `home` holds `id` (T-1137): `{held: <vault>}` when one does, `{unread: <vault>}` when one
+ * Whether a vault already on `home` holds `id` (T-1137): `{held: <vault>}` when one does, `{unread: <what>}` when one
  * can't be read to tell (a database that won't open or is missing, a link to a disk not mounted, a folder of vaults that
  * can't be listed), else null. A restore takes the
  * export's id only on null, so two vaults on one home never share an id because one of them couldn't be checked.
  */
 function vaultHoldingId(home: string, id: string, exclude: string): { held: string } | { unread: string } | null {
   let unread: string | null = null;
-  for (const rel of vaultFolders(home, (place) => (unread ??= basename(place)))) {
+  for (const rel of vaultFolders(home, (place) => (unread ??= VAULT_PARENTS.includes(place) ? `the folder ${place}` : `the vault ${basename(place)}`))) {
     if (rel === `vault/data/${exclude}`) continue;
     const folder = join(home, rel);
     const dbPath = join(folder, "vault.db");
     try {
       if (!statSync(folder).isDirectory()) continue;
     } catch {
-      unread ??= basename(rel); // a link that leads nowhere now: a vault we can't see
+      unread ??= `the vault ${basename(rel)}`; // a link that leads nowhere now: a vault we can't see
       continue;
     }
     // what the folder holds, read for certain: a folder that can't be listed might be a vault holding the id
@@ -1185,13 +1197,13 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
     try {
       names = readdirSync(folder);
     } catch {
-      unread ??= basename(rel);
+      unread ??= `the vault ${basename(rel)}`;
       continue;
     }
     if (!names.includes("vault.db")) {
       // a vault (it has its vault.yaml) whose database is missing can't be checked either; a folder with neither is
       // no vault (as the vault's own listVaults reads it) and holds no id
-      if (names.includes("vault.yaml")) unread ??= basename(rel);
+      if (names.includes("vault.yaml")) unread ??= `the vault ${basename(rel)}`;
       continue;
     }
     try {
@@ -1201,20 +1213,24 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
       }, dirname(home));
       if (typeof held === "string" && held.toLowerCase() === id.toLowerCase()) return { held: basename(rel) };
     } catch {
-      unread ??= basename(rel);
+      unread ??= `the vault ${basename(rel)}`;
     }
   }
   return unread === null ? null : { unread };
 }
 
-/** Whether a vault's database is as it was made; false when it can't be read to tell. */
-function stillNew(dbPath: string): boolean {
+/**
+ * Whether a vault is as it was made, with nobody in the middle of writing to it: false when another holds the write lock
+ * (what it is writing can't be seen yet), or when the database can't be read to tell.
+ */
+function untouched(dbPath: string): boolean {
   try {
-    const db = new Database(dbPath, { readonly: true });
+    const db = new Database(dbPath, { readwrite: true, create: false });
     try {
+      db.exec("BEGIN IMMEDIATE");
       return vaultIsNew(db);
     } finally {
-      db.close();
+      db.close(); // rolls back
     }
   } catch {
     return false;
@@ -1245,7 +1261,7 @@ export function restorePortable(home: string, src: string, asName: string | unde
     try {
       vaultYaml = readExportManifest(dir) ?? "";
     } catch (e) {
-      throw new RestoreError(EXIT.failed, `${from}: ${e instanceof Error ? e.message : String(e)} Nothing was changed.`);
+      throw new RestoreError(EXIT.failed, `${from}: ${e instanceof Error ? e.message : String(e)}. Nothing was changed.`);
     }
     const fmt = readExportFormat(vaultYaml);
     if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
@@ -1263,7 +1279,7 @@ export function restorePortable(home: string, src: string, asName: string | unde
     say(`Created the vault ${name}; importing ${from} into it:`);
     const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
     if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this export's vault id; ${without}`);
-    else if (clash) say(`  Note: the vault ${clash.unread} on this home couldn't be read to check it doesn't already have this export's vault id; ${without}`);
+    else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this export's vault id; ${without}`);
     else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
     // Taking the id back is the import's restore into a new, empty vault, and it runs as one transaction, so a failed
     // import leaves the vault as it found it. The id is named, so the import checks, in that transaction, that the export
@@ -1281,17 +1297,12 @@ export function restorePortable(home: string, src: string, asName: string | unde
     }
     const code = imported.code;
     if (code !== 0) {
-      // A vault this restore made that the import left empty goes again: no empty vault stays behind.
-      const dbPath = join(home, "vault", "data", name, "vault.db");
-      const empty = adoptVaultId ? stillNew(dbPath) : recordsIn(dbPath) === 0;
-      if (empty && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
+      // A vault this restore made that is still as it was made goes again: no empty vault stays behind. Any other stays,
+      // since what is in it may be something else's.
+      if (untouched(join(home, "vault", "data", name, "vault.db")) && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
         throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} was removed again. Nothing was changed.`);
       }
-      if (adoptVaultId && !empty) {
-        // the import wrote nothing (one transaction), so what is there came from something else
-        throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} is no longer empty (something else wrote to it while this ran) or can't be read, so it was kept. Restore the export under another name.`);
-      }
-      throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}); the vault ${name} holds what it imported so far. Remove it before trying again.`);
+      throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}). The new vault ${name} isn't empty, or is in use, so it was kept: it may hold part of the export, or what something else wrote to it. Look before you remove it; to try again, use another name.`);
     }
     say(`Restored ${from} as the vault ${name}.`);
     return { restored: true, from, as: name, import_exit: code };
@@ -1377,8 +1388,8 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
     }
     // A portable export: a .tar file, or a folder with .parachute/vault.yaml.
     const path = resolve(target);
-    const isExport = existsSync(path) && !existsSync(join(path, "manifest.json")) && (statSync(path).isFile() || existsSync(join(path, ".parachute", "vault.yaml")));
-    if (isExport) {
+    const portable = existsSync(path) && !existsSync(join(path, "manifest.json")) && (statSync(path).isFile() || isExport(path));
+    if (portable) {
       if (vault.value) throw new RestoreError(EXIT.usage, "--vault is for a snapshot; an export is one vault already: give it --as <new-name>");
       const r = restorePortable(home, target, as.value, env, say);
       if (json) out(JSON.stringify(r));

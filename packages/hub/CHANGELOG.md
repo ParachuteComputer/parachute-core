@@ -11,13 +11,17 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 ### Added (leaving a shared vault; share invites at a role)
 - `DELETE /account/vaults/<v>/membership`: a person leaves a vault shared with them. Takes a request signed by a
   key linked to them (NIP-98, `DELETE`), Parachute's own sign-in for `<v>` (a client that returns only to Parachute's web
-  addresses, or the hub's own pages), their account's `account:self:admin` Bearer, or the browser session (same origin,
+  addresses, or the hub's own pages), their account's `account:self:admin` Bearer (on a box only a hub admin is given one, and admins can't leave), or the browser session (same origin,
   CSRF token). `403 insufficient_scope` for any other OAuth app's token, a key made for an app or agent, a token minted
   for a script, or a credential held to part of the vault; `403
-  owner_cannot_leave` for the vault's maker and the hub's owner; `409 channel_member` when a bound channel's roster let
-  them in. It ends the membership as `DELETE …/statements/person:<their key>` does.
-- `invite-to-vault` takes `role` (`read`, `member` by default, `write`). `look`, `accept` and `list-access`'s `invites`
-  carry `role`. `share_invites` gains a `role` column at open (hub.db's schema version doesn't move); 0.9.1 ignores it
+  owner_cannot_leave` for the vault's maker and the hub's admins; `409 channel_member` when a bound channel's roster let
+  them in; `404 not_member` (`401` with a vault sign-in) when there is nothing to leave. Answers `200 {ok, left}`. The browser
+  session sends `X-CSRF-Token`, else `403 csrf_failed`, or `403 foreign_origin` from another site. It ends the membership
+  as `DELETE …/statements/person:<their key>` does. Someone who joined by invite and is also on the roster of a syncing
+  channel bound to the vault is let back in on its next pass, unless they leave the channel too.
+- `invite-to-vault` takes `role` (`read`, `member` by default, `write`). `look`, `accept`, `list-access`'s `invites` and
+  `invite-to-vault`'s own answer carry `role`. `can` in `look` and `accept` was always `read and write`; it is now that,
+  `read only` or `read, write and manage`. `share_invites` gains a `role` column at open (hub.db's schema version doesn't move); 0.9.1 ignores it
   and accepts every invite as `member`.
 - An open share invite at `read` no longer makes the connect brief say others write to the vault.
 - `revoke-access` also ends the grants the vault keeps for the person's typed keys, as the statements route does.

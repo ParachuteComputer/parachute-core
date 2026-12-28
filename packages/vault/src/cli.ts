@@ -2872,10 +2872,18 @@ async function cmdImport(args: string[]) {
     }
   }
 
-  // Autodetect: portable-md export → `.parachute/vault.yaml` present.
-  const isPortableMd = existsSync(join(fullPath, ".parachute", "vault.yaml"));
+  // Autodetect: portable-md export → `.parachute/vault.yaml` present. Read as the import reads it, so a link out of the
+  // export, or a pipe, is refused here, before anything is opened.
+  const { readExportFormat, readExportManifest } = await import("../core/src/portable-md.ts");
+  let manifest: string | null;
+  try {
+    manifest = readExportManifest(fullPath);
+  } catch (err) {
+    console.error(`error: ${err instanceof Error ? err.message : String(err)}. Nothing was imported.`);
+    process.exit(1);
+  }
 
-  if (isPortableMd) {
+  if (manifest !== null) {
     // New lossless path. Supports --blow-away for disaster recovery.
     const { importPortableVault } = await import("../core/src/portable-md.ts");
     const { INDEXED_FIELD_LIMIT } = await import("../core/src/indexed-fields.ts");
@@ -2883,14 +2891,7 @@ async function cmdImport(args: string[]) {
     const { assetsDir } = await import("./routes.ts");
 
     // The export's format first, before any prompt, before the vault is opened or anything is read (T-700 P1-5).
-    const { readExportFormat, readExportManifest } = await import("../core/src/portable-md.ts");
-    let fmt: ReturnType<typeof readExportFormat>;
-    try {
-      fmt = readExportFormat(readExportManifest(fullPath) ?? "");
-    } catch (err) {
-      console.error(`error: ${err instanceof Error ? err.message : String(err)} Nothing was imported.`); // a link out of the export, or no file
-      process.exit(1);
-    }
+    const fmt = readExportFormat(manifest);
     if ("problem" in fmt) {
       console.error(`error: ${fmt.problem} Nothing was imported.`);
       process.exit(1);

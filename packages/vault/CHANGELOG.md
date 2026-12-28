@@ -12,7 +12,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   takes an id back, so nothing is wiped. `parachute restore` checks the id against the home's other vaults
   first, and the export could change in between.
 - An export's `vault_id` that isn't one a vault makes (a UUID) reads as none.
-- `vault import` refuses an export whose `.parachute/vault.yaml` is a link out of the export, or isn't a file, as it
+- `vault import` refuses an export whose `.parachute/vault.yaml` is a link out of the export or to nowhere, or isn't a file, as it
   does the export's other files (`readExportManifest`). It read the link's target, and hung on a pipe.
 
 ### Added (folders on door grants)

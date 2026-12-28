@@ -11,16 +11,19 @@ the wire-level detail.
 - **Someone you shared a vault with can leave it** (`DELETE /account/vaults/<name>/membership`), signed by their own
   key, in Parachute's web app or in their browser session on the hub. Another app or AI they signed in to can't do it
   for them, nor a key made for an app or an agent, nor a token minted for a script. Leaving ends what you removing them
-  ends: their role, their sign-ins and keys for that vault, and their consent. The vault's maker and the hub's owner
-  can't leave; someone let in by a channel leaves the channel instead.
+  ends: their role, their sign-ins and keys for that vault (a key that also reaches another vault stops there too), and
+  their consent. The vault's maker and the hub's admins can't leave; someone let in by a channel leaves the channel
+  instead. Someone who joined by invite and is also in a channel bound to the vault leaves both, or the channel lets
+  them back in.
 - **`invite-to-vault` takes a `role`**: `read`, `member` (read and write, as before; the default) or `write` (runs the
   vault with you). `list-access` shows each open invite's role.
 - **`revoke-access` also ends the vault's own grants for that person's keys held to types.** They used to stay behind,
   unused.
-- **Restoring a portable export into a new home keeps the vault's id**, so links a limited key wrote stay held to what
+- **Restoring a portable export (Format 4) into a new home keeps the vault's id**, so links a limited key wrote stay held to what
   that key could see. If another vault there has the id, or can't be read to tell, the restore goes on without it and
-  says so. One vault is restored at a time on a home. An id that isn't one Parachute makes is now ignored, by `import` too.
-  If something else writes to the new vault before the import, the restore stops and keeps what was written.
+  says so; those links are then no longer held to that. A second restore of one vault is refused while one runs. An id that isn't one Parachute makes is now ignored, by `import` too.
+  A restore that keeps the id stops if something else has written to the new vault. A restore that stops removes the
+  new vault only when nothing has been written there.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**
   They used to read it, and hung on a pipe.
 - **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.

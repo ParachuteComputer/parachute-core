@@ -238,10 +238,12 @@ where everything is.
 and runs the vault's import into it, printing its report: what it created, and each record it held or skipped, and
 why. Stop Parachute first; the import needs the new vault to itself. A Format 4 export carries its vault's id, and
 the new vault takes it back as a restore of that vault, so links a narrow key wrote stay held to that key's view.
-It doesn't when another vault on this home already has that id (or can't be read to tell), or when the id isn't one
-Parachute makes; the restore still runs, and says so. One vault is restored at a time on a home; and if the export's
-id changes between the check and the import, the restore stops and leaves no vault behind. If something else writes to
-the new vault before the import, the restore stops and keeps that vault as it is; restore under another name. An export
+It doesn't when another vault on this home already has that id (as when you restore beside the original), when one can't
+be read to tell, or when the id isn't one Parachute makes. The restore still runs and says so, but links a narrow key
+wrote are then no longer held to that key's view. When the vault takes its id back, the restore stops if the export's id
+changes between the check and the import, or if something else has written to the new vault. A restore that stops removes
+the new vault again only when nothing has been written there and nothing is writing; otherwise it keeps it and says so. A
+second restore of one vault, from an export or a snapshot, is refused (exit 7) while one runs on the same home. An export
 whose `.parachute/vault.yaml` is a link out of it, or isn't a file, is refused before anything is made.
 
 ## Settings

@@ -711,6 +711,50 @@ describe("parachute restore", () => {
     }
   }, 120_000);
 
+  test("a failed restore keeps the new vault when something else is writing to it, or has, whether or not it takes the id", () => {
+    const h = makeHome();
+    const folder = join(h.base, "export");
+    const exp = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
+    expect(exp.code, exp.stderr).toBe(0);
+    const yamlPath = join(folder, ".parachute", "vault.yaml");
+    const yaml = readFileSync(yamlPath, "utf8");
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const dbOf = (name: string) => join(h.home, "vault", "data", name, "vault.db");
+    const theirs = "INSERT INTO types (name, origin) VALUES ('theirs', 'user')";
+    const after = (name: string) => {
+      const db = new Database(dbOf(name), { readonly: true });
+      const found = db.query("SELECT name FROM types WHERE origin = 'user'").all();
+      db.close();
+      return found;
+    };
+
+    // taking the id back, while another writer is in the middle of a transaction nobody else can see into
+    writeFileSync(yamlPath, yaml.replace(/^vault_id: .*$/m, "vault_id: 11111111-2222-4333-8444-555555555555"));
+    let writer: Database | undefined;
+    const during = (s: string) => {
+      if (!s.startsWith("Created the vault")) return;
+      writer = new Database(dbOf("busy"));
+      writer.exec("BEGIN IMMEDIATE");
+      writer.run(theirs);
+    };
+    expect(() => restorePortable(h.home, folder, "busy", env, during)).toThrow("so it was kept");
+    writer!.exec("COMMIT");
+    writer!.close();
+    expect(after("busy")).toEqual([{ name: "theirs" }]);
+
+    // without the id (journal here has it), when the import stops after another writer added only a type
+    writeFileSync(yamlPath, yaml);
+    const stopped = (s: string) => {
+      if (!s.startsWith("Created the vault")) return;
+      const db = new Database(dbOf("merged"));
+      db.run(theirs);
+      db.close();
+      writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+    };
+    expect(() => restorePortable(h.home, folder, "merged", env, stopped)).toThrow("so it was kept");
+    expect(after("merged")).toEqual([{ name: "theirs" }]);
+  }, 120_000);
+
   test("an export whose vault.yaml is a link out of it, or no file, is refused before anything is read or made", () => {
     const h = makeHome();
     const folder = join(h.base, "export");
@@ -734,6 +778,9 @@ describe("parachute restore", () => {
     rmSync(yamlPath);
     symlinkSync(outside, yamlPath);
     refused("a link to a file outside");
+    rmSync(yamlPath);
+    symlinkSync(join(h.base, "no-such-disk", "vault.yaml"), yamlPath);
+    refused("a link to nowhere");
 
     if (process.platform !== "win32") {
       const pipe = join(h.base, "pipe");
@@ -752,6 +799,8 @@ describe("parachute restore", () => {
     renameSync(side, join(h.base, "side"));
     symlinkSync(join(h.base, "side"), side);
     refused("a linked .parachute");
+    renameSync(join(h.base, "side"), join(h.base, "side-gone"));
+    refused("a .parachute linked to nowhere");
   }, 240_000);
 
   test("Format 4 restore takes the export's vault id only when it can tell no vault here has it, and only a real id", () => {
@@ -846,7 +895,7 @@ describe("parachute restore", () => {
     // them may hold the id. (`vaults` a link to a folder here with no vault in it is looked into, and holds none.)
     for (const where of ["vaults", "vault/vaults"]) {
       const away = restoreBeside((data) => symlinkSync(join(root, "no-such-disk", "vaults"), join(data, "..", "..", where)));
-      expect(away.err, where).toContain("on this home couldn't be read");
+      expect(away.err, where).toContain(`the folder ${where} on this home couldn't be read`);
       expect(away.id, where).not.toBe(exportedId);
     }
     const looked = restoreBeside((data) => {

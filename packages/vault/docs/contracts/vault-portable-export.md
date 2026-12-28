@@ -83,7 +83,7 @@ A path-only record at `Parachute/Settings/<Name>` becomes that applet's `parachu
 
 `--expect-vault-id <id>`, with `--blow-away`: stop, with nothing written, if the export's `vault_id` is another, or missing, or if the vault isn't new and empty (it has records, live or deleted, an id, or types, fields or tags of its own): only a new vault takes an id back, so with this flag nothing is ever wiped. `parachute restore` passes the id it checked against the home's other vaults.
 
-`.parachute/vault.yaml` must be a regular file inside the export. `vault import` and `parachute restore` refuse one that is a link out of the export, a pipe or anything else, before they read it.
+`.parachute/vault.yaml` must be a regular file inside the export. `vault import` and `parachute restore` refuse one that is a link out of the export or to nowhere, a pipe or anything else, before they read it.
 
 `--blow-away` confirms by default — a yes/no prompt that defaults NO, so an accidental Enter cancels rather than proceeds. Pass `--yes` for unattended runs. The wipe deletes through the public Store API (`deleteNote`, `deleteTag`) so attachment-deleted and tag-deleted hooks fire and orphan-attachment cleanup runs the same way as a manual delete.
 
@@ -181,7 +181,7 @@ body or a field are not written here: they come back from the text and the field
 link's target does; one that matches nothing waits for its record, so no link is skipped. `scope` (the narrow view a
 link was written in) is kept only when the export's `vault_id` (in `vault.yaml`) is the importing vault's; a blow-away
 import into a fresh vault (no records, no history and no id of its own yet: a restore) takes the export's `vault_id`
-(only an export of a vault that has had records, live or deleted, makes and carries an id); a blow-away over a
+(only an export of a vault that has had records, live or deleted, makes and carries an id); a `vault_id` that isn't a UUID reads as none, so it is never taken and no `scope` is kept; a blow-away over a
 vault already in use keeps its own, so it doesn't claim another vault's identity. A body or field link a narrow key wrote is listed under
 `parachute.link_scopes` as `{via, relationship, words, scope}` (the link itself comes back from the text or field); an
 import into the same vault resolves it in that key's view again, so a link that waited for a record the key can't see
