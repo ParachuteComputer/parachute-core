@@ -1421,8 +1421,7 @@ describe("parachute restore", () => {
       expect(doctor.split("fix: parachute stop && parachute restore <snapshot>\n").length - 1, doctor).toBe(1);
       // After every folder is said to be copied aside.
       expect(doctor.indexOf("fix: parachute stop &&"), doctor).toBeGreaterThan(doctor.lastIndexOf("`cp -a "));
-      // A home with no hub.db can't be backed up: `backup now` says that instead.
-      for (const text of [status, backup, doctor, ...(other === "vault" ? [now] : [])]) {
+      for (const text of [status, backup, doctor, now]) {
         expect(text, other).toContain("ne restore of the whole home covers everything lost here (");
         expect(text, other).toContain(other === "vault" ? "alpha, beta)" : "hub.db, alpha, beta)");
         expect(text.split("covers everything lost here").length - 1, text).toBe(1);

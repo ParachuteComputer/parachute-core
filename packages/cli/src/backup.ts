@@ -441,6 +441,9 @@ function hubMissing(home: string, dir: string): boolean {
   });
 }
 
+/** Whether hub.db is there but damaged: read whole, as doctor does. */
+const hubDamaged = (home: string): boolean => existsSync(join(home, "hub.db")) && restoreHalf().integrity(join(home, "hub.db")) !== null;
+
 /** restore.ts, which loads this file: asked for only when needed. */
 const restoreHalf = () => require("./restore.ts") as typeof import("./restore.ts");
 
@@ -465,10 +468,8 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
     ? (last.vaults_damaged ?? []).filter((v) => !vaultsMissing.includes(v) && existsSync(join(home, "vault", "data", v, "vault.db")))
     : [];
   const lost = [...vaultsMissing, ...damaged];
-  const hubGone = !!last?.last_ok_at && hubMissing(home, s.dir);
-  const hubDb = join(home, "hub.db");
-  const hubLost = hubGone || (existsSync(hubDb) && restoreHalf().refusedDb(hubDb));
-  const ways = lost.length ? restoreWays(home, lost, { hubLost, env, dir: s.dir }) : null;
+  const hubGone = hubMissing(home, s.dir);
+  const ways = lost.length ? restoreWays(home, lost, { hubLost: hubGone || hubDamaged(home), env, dir: s.dir }) : null;
   const recover = (v: string) => {
     const { as, after, instead } = ways!.vaults.get(v)!;
     return `${keepFirst(home, v)}. ${as ? `Then run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${as}\` to recover. ${after}.` : `Then: \`parachute restore\` lists the snapshots; ${instead}.`}`;
@@ -1757,7 +1758,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       if (r.plain_snapshots) err(`parachute backup: WARNING: ${plainLeft(r.plain_snapshots)}`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
       const lost = [...(r.vaults_missing ?? []), ...(r.vaults_damaged ?? [])];
-      const ways = restoreWays(home, lost, { env, dir: s.dir });
+      const ways = restoreWays(home, lost, { hubLost: lost.length > 0 && (hubMissing(home, s.dir) || hubDamaged(home)), env, dir: s.dir });
       for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${asText(v)} is registered but ${asText(v, `vault/data/${v}/vault.db`)} is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. ${keepFirst(home, v)}. Then: \`parachute restore\` lists them; ${bringBack(v, ways)}.`);
       for (const v of r.vaults_damaged ?? []) err(`parachute backup: WARNING: ${asText(v, `vault/data/${v}/vault.db`)} is damaged (SQLite can't read it), so the vault ${asText(v)} is not in this snapshot; every other vault is. Earlier snapshots holding it are kept, and no file was removed from files/. ${keepFirst(home, v)}. Then: \`parachute restore\` lists them; ${bringBack(v, ways)}. Once it is put right, \`parachute backup now\` again.`);
       for (const h of r.held ?? []) err(`parachute backup: WARNING: kept ${h.snapshot}: ${h.why}`);

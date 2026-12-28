@@ -251,7 +251,7 @@ export interface Verified {
 const isDb = (rel: string) => rel === "hub.db" || /(^|\/)vault\.db$/.test(rel);
 
 /** PRAGMA integrity_check, read-only (nothing is written beside the file): null when ok, else what it says. */
-function integrity(path: string): string | null {
+export function integrity(path: string): string | null {
   try {
     const rows = readDatabase(path, (db) => db.query("PRAGMA integrity_check").all() as { integrity_check: string }[]);
     const said = rows.map((r) => r.integrity_check);
@@ -1354,25 +1354,6 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
     ? copyAside(home, vault)
     : "parachute backup now";
   return [keep, `parachute vault rm ${vault} --yes`, rename];
-}
-
-/**
- * Whether SQLite refuses a database outright (SQLITE_NOTADB / SQLITE_CORRUPT on opening and reading its schema): a
- * damaged header. Cheap: `backup status` asks it of hub.db; doctor reads the whole file. A busy or
- * read-only-recovery open is not damage.
- */
-export function refusedDb(path: string): boolean {
-  try {
-    const db = new Database(path, { readonly: true });
-    try {
-      db.query("SELECT count(*) FROM sqlite_master").get();
-      return false;
-    } finally {
-      db.close();
-    }
-  } catch (err) {
-    return /SQLITE_(NOTADB|CORRUPT)/.test(`${(err as { code?: string }).code ?? ""} ${err instanceof Error ? err.message : ""}`);
-  }
 }
 
 /** Whether services.json still routes /vault/<vault> (the hub refuses a rename onto a name it lists). */
