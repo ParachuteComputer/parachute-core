@@ -20,8 +20,8 @@ parachute backup schedule 04:30       daily at 04:30
 exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
 `parachute restore` that brings it back. (With a shared `ASSETS_DIR` that would be refused, so it names what works
 instead: see "A portable export" below. `parachute status`, `parachute doctor` and the vault's own 503 do the same.
-They run the restore's own check, so the name they give the copy is free, and a vault whose folder has a name no command can
-take is only brought back with the whole home. An `ASSETS_DIR` set only for the server is seen only by the 503.)
+They run the restore's own check, so the name they give the copy is free, and for a folder whose name isn't a valid vault name
+they suggest only the whole home. An `ASSETS_DIR` set only for the server is seen only by the 503.)
 
 A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
 The run copies `hub.db`, every other vault and the home's settings, leaves that vault out, names it in

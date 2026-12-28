@@ -39,7 +39,7 @@ the wire-level detail.
   longer held to that key's view, as for an export. Before, both vaults had one id.
 - **`parachute backup status`, `backup now`, `status`, `doctor` and the vault's 503 no longer suggest a one-vault restore where it
   would be refused**; they name what works. They ask the restore's own check, suggest a name for the copy that is free and short
-  enough, and put no vault name a command can't take (a folder made by hand) into a command.
+  enough, and put a folder's name that isn't a valid vault name in no command.
 - **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,
   and hung on a pipe.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**

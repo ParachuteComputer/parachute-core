@@ -30,15 +30,21 @@ export function backupHealthForHttp(): { status: BackupStatus; last_at: string |
   }
 }
 
-let ways: ((vault: string) => { as?: string }) | null = null;
+/** What core says of the vault: `as`, the name that restore takes, and `after`, the steps then; neither when it refuses. */
+export interface RestoreWays {
+  as?: string;
+  after?: string;
+}
+
+let ways: ((vault: string) => RestoreWays) | null = null;
 
 /** Core's answer to "would `parachute restore <snapshot> --vault` take this vault back here?" (packages/cli/src/backup.ts). */
-export function setRestoreWaysProbe(p: ((vault: string) => { as?: string }) | null): void {
+export function setRestoreWaysProbe(p: ((vault: string) => RestoreWays) | null): void {
   ways = p;
 }
 
-/** `{ as }`, the name that restore takes; `{}` when it refuses; null when nothing can tell (a vault without core). */
-export function restoreWays(vault: string): { as?: string } | null {
+/** Core's answer; null when nothing can tell (a vault without core). */
+export function restoreWays(vault: string): RestoreWays | null {
   try {
     return ways?.(vault) ?? null;
   } catch {

@@ -1685,7 +1685,7 @@ async function runChecks(
   add("Migration", [...migration, ...checkOldUnits(configDir)]);
   add("Exposure", [exposure, versionDrift]);
   add("Data", [...dbs, ...dataChecks(findDataProblems(configDir, deps.data))]);
-  add("Backups", checkBackup(configDir));
+  add("Backups", checkBackup());
   return grouped;
 }
 
@@ -1693,14 +1693,14 @@ async function runChecks(
  * The home's backup (T-700 F6, §5.5), from core's probe: ok passes; off, never, stale and same-disk warn; a failed last
  * run fails. Nothing when the hub runs without core.
  */
-function checkBackup(configDir: string): CheckResult[] {
+function checkBackup(): CheckResult[] {
   const b = backupHealth();
   if (!b) return [];
   const status: CheckStatus = b.status === "ok" ? "pass" : b.status === "failed" ? "fail" : "warn";
   // A vault with no vault.db, or a damaged one, needs a restore whatever else the backup says.
   const lost = [...(b.vaults_missing ?? []), ...(b.vaults_damaged ?? [])];
   const fix = lost.length
-    ? [...new Set(lost.map((v) => vaultWayBack(configDir, v).fix))].join("; ")
+    ? [...new Set(lost.map((v) => vaultWayBack(v).fix))].join("; ")
     : b.status === "same-disk"
       ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
       : /encrypt_to/i.test(b.detail) && !b.detail.startsWith("the backup at")

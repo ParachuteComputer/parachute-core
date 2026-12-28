@@ -770,7 +770,7 @@ describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
     ["each with its own attachments", undefined],
     ["sharing one folder of them", "vaults here share one folder"],
   ])("one DATA MISSING line with the file and a restore that isn't refused, vaults %s; exit 1 though the hub is up", async (_, instead) => {
-    setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>", ...(instead ? { instead } : { as: "lost-recovered" }) }));
+    setRestoreWaysProbe(() => ({ wholeHome: "parachute restore <snapshot>", ...(instead ? { instead } : { as: "lost-recovered", after: "Made-up steps after it" }) }));
     const { path, configDir, cleanup } = makeTempPath();
     try {
       mkdirSync(join(configDir, "vault", "data", "lost"), { recursive: true });
@@ -791,7 +791,7 @@ describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
         expect(out).not.toContain("-recovered");
       } else {
         expect(out).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
-        expect(out).toContain("`parachute vault rename lost-recovered lost --yes`");
+        expect(out).toContain("Made-up steps after it");
       }
       expect(code).toBe(1);
     } finally {

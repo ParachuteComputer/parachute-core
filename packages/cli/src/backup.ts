@@ -67,6 +67,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import { asText, commandName, shellWord } from "@openparachute/hub/src/shell-word.ts";
 import { vaultsMissingData } from "@openparachute/hub/src/vault-data-missing.ts";
 import { canonicalAssetPath, confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
@@ -348,7 +349,9 @@ export interface RestoreWays {
   wholeHome: string;
   /** The name `restore <snapshot> --vault <v> --as` takes; unset when it would refuse, or `v` can't be given in a command. */
   as?: string;
-  /** Without `as`: why, and what works instead, ending in "brings `what` back". */
+  /** With `as`: the steps that follow, for the copy to take back the vault's own name. */
+  after?: string;
+  /** Without `as`: why, what works instead ("brings `what` back"), and what the whole home's restore does to the others. */
   instead?: string;
 }
 
@@ -357,14 +360,32 @@ export function restoreWays(home: string, v?: string, env: NodeJS.ProcessEnv = p
   const { refusesOneVault, wholeHome } = restoreHalf();
   const whole = wholeHome(home, env);
   if (v === undefined) return { wholeHome: whole };
-  if (!commandName(v)) return { wholeHome: whole, instead: `${asText(v)} isn't a name a command can take, so restoring the whole home (\`${whole}\`, with Parachute stopped) brings ${what} back` };
+  const others = `Restoring the whole home puts every other vault back to that snapshot too, so use one that holds ${asText(v)} (\`parachute restore\` lists the vaults in each)`;
+  if (!commandName(v)) return { wholeHome: whole, instead: `${asText(v)} isn't a valid vault name, so no command is given for it alone; restoring the whole home (\`${whole}\`, with Parachute stopped) brings ${what} back. ${others}` };
   const as = recoveredName(home, v);
-  if (!refusesOneVault(home, as, env)) return { wholeHome: whole, as };
+  if (!refusesOneVault(home, as, env)) return { wholeHome: whole, as, after: afterRestore(home, v, as) };
   const snapshot = `${shellWord(dir ?? backupSettings(home, env).dir)}/snapshots/<snapshot>`;
   return {
     wholeHome: whole,
-    instead: `a vault restored beside the others here wouldn't keep its attachments to itself (ASSETS_DIR, or a link, leads elsewhere), so restoring the whole home (\`${whole}\`, with Parachute stopped), or the vault into a home of its own (\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> parachute restore ${snapshot} --vault ${v} --as ${as}\`), brings ${what} back`,
+    instead: `a vault restored beside the others here wouldn't keep its attachments to itself (ASSETS_DIR, or a link, leads elsewhere), so restoring the whole home (\`${whole}\`, with Parachute stopped), or the vault into a home of its own (\`env -u ASSETS_DIR PARACHUTE_HOME=<a new folder> parachute restore ${snapshot} --vault ${v} --as ${as}\`), brings ${what} back. ${others}`,
   };
+}
+
+/**
+ * R4-P2-01: how the copy `as` takes back the name of `v`, and that keys made for the old vault don't carry over (`vault
+ * rm` revokes them; a copy holds none). What the old folder still holds is kept first: by a backup, or by hand when its
+ * vault.db is there but damaged (a backup leaves that out). No path of the home: a vault's 503 says this too.
+ */
+function afterRestore(home: string, v: string, as: string): string {
+  // Someone who has restored once and asks again: the name offered now is the next one.
+  const n = Number(/-recovered-(\d+)$/.exec(as)?.[1] ?? 1) - 1;
+  const had = n > 0 ? copyName(v, n) : undefined;
+  const again = had && existsSync(join(home, "vault", "data", had, "vault.db")) ? `If ${had} is already that copy, don't restore again: use its name in the steps below. ` : "";
+  if (!validateVaultName(v).ok) return `${again}The copy keeps the name ${as}: ${v} is a reserved name now, which no vault can be renamed to`;
+  const keep = existsSync(join(home, "vault", "data", v, "vault.db"))
+    ? `copy its folder (vault/data/${v} in the Parachute home) somewhere safe`
+    : "`parachute backup now` (it keeps what its folder still holds)";
+  return `${again}To give the copy the name ${v}: ${keep}, \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${as} ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
 }
 
 /** How to bring back the vault `v`, in words: beside the others, or, where that is refused, the ways that aren't. */
@@ -373,12 +394,20 @@ export function bringBack(home: string, v: string, env: NodeJS.ProcessEnv, dir?:
   return instead ?? `\`parachute restore <snapshot> --vault ${v} --as ${as}\` brings ${what} back`;
 }
 
-/** The name to bring a vault back as, beside the others: `<v>-recovered`, cut to the 32 characters a name may have, and free. */
+/** `<v>-recovered`, or `-recovered-<n>`, cut to the 32 characters a name may have. */
+const copyName = (v: string, n: number): string => {
+  const end = n === 1 ? "-recovered" : `-recovered-${n}`;
+  return v.slice(0, 32 - end.length) + end;
+};
+
+/** The name to bring a vault back as, beside the others: a free `copyName`, and not one offered for another vault here. */
 export function recoveredName(home: string, v: string): string {
-  for (let n = 1; ; n++) {
-    const end = n === 1 ? "-recovered" : `-recovered-${n}`;
-    const as = v.slice(0, 32 - end.length) + end;
-    if (!there(join(home, "vault", "data", as))) return as;
+  const data = join(home, "vault", "data");
+  // Long names that start the same are cut to one name: each takes a number of its own, in order.
+  const alike = v.length <= 20 || !existsSync(data) ? [] : readdirSync(data).filter((u) => u < v && u.length > 20 && u.slice(0, 20) === v.slice(0, 20) && !/-recovered(-\d+)?$/.test(u));
+  for (let n = 1 + alike.length; ; n++) {
+    const as = copyName(v, n);
+    if (!there(join(data, as))) return as;
   }
 }
 
@@ -404,13 +433,12 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   const inSnapshot = new Set(last?.result === "ok" ? (last.vaults_missing ?? []) : []);
   const file = (v: string) => asText(v, `vault/data/${v}/vault.db`);
   const folder = (v: string) => asText(v, `vault/data/${v}`);
-  const reclaim = (v: string, as: string) => `\`parachute vault rm ${v} --yes\` and \`parachute vault rename ${as} ${v} --yes\` to give it back its name (issue its keys again)`;
-  const recover = (v: string, as: string) => `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${as}\` to recover, then`;
-  const warnings = vaultsMissing.map((v) => {
-    const { as, instead } = restoreWays(home, v, env, s.dir);
-    return `vault ${asText(v)}: ${file(v)} is missing${inSnapshot.has(v) ? ", and the newest snapshot has no copy of it" : ""}. ` +
-      (as ? `${recover(v, as)} \`parachute backup now\`, ${reclaim(v, as)}.` : `\`parachute restore\` lists the snapshots; ${instead}.`);
-  });
+  const recover = (v: string) => {
+    const { as, after, instead } = restoreWays(home, v, env, s.dir);
+    return as ? `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${as}\` to recover. ${after}.` : `\`parachute restore\` lists the snapshots; ${instead}.`;
+  };
+  const warnings = vaultsMissing.map((v) =>
+    `vault ${asText(v)}: ${file(v)} is missing${inSnapshot.has(v) ? ", and the newest snapshot has no copy of it" : ""}. ${recover(v)}`);
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
   // read of the whole file; the next backup clears it once the vault reads again.
   // Named until the next backup reads it again (one that is put right is cleared by `parachute backup now`), unless
@@ -419,11 +447,9 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
     ? (last.vaults_damaged ?? []).filter((v) => !vaultsMissing.includes(v) && existsSync(join(home, "vault", "data", v, "vault.db")))
     : [];
   for (const v of damaged) {
-    const { as, instead } = restoreWays(home, v, env, s.dir);
     warnings.push(
       `vault ${asText(v)}: ${file(v)} is damaged (SQLite can't read it), so the newest snapshot has no copy of it; earlier snapshots holding it are kept. ` +
-        (as ? `${recover(v, as)} copy ${folder(v)} somewhere safe, ${reclaim(v, as)}, ` : `\`parachute restore\` lists the snapshots; ${instead}. Copy ${folder(v)} somewhere safe first, `) +
-        `then \`parachute backup now\`: this holds until the next backup reads the vault again.`,
+        `${recover(v)} Keep a copy of ${folder(v)} before anything is removed. Once it is put right, \`parachute backup now\`: this holds until the next backup reads the vault again.`,
     );
   }
   const missingMeta = {
@@ -920,7 +946,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       say(`  ${rel}`);
     }
     if (damaged.length) {
-      if (damaged.length === vaults.length) throw new BackupError(`no vault can be copied: vault.db is damaged for ${damaged.join(", ")}; nothing was backed up. \`parachute doctor\` checks each; \`parachute restore\` lists the snapshots that hold a good copy`);
+      if (damaged.length === vaults.length) throw new BackupError(`no vault can be copied: vault.db is damaged for ${damaged.map((v) => asText(v)).join(", ")}; nothing was backed up. \`parachute doctor\` checks each; \`parachute restore\` lists the snapshots that hold a good copy`);
       manifest.vaults_damaged = damaged;
       result.vaults_damaged = damaged; // `backup now` warns about each
     }
@@ -1066,7 +1092,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     result.pruned = prune(s.dir, now, RETENTION, held);
     if (held.length) result.held = held; // `backup now` says which and why
     // A damaged vault's files are named only by earlier snapshots and its unreadable database: none is removed.
-    const sweep = damaged.length ? { removed: 0, skipped: `the vault${damaged.length > 1 ? "s" : ""} ${damaged.join(", ")} can't be read (vault.db damaged)` } : sweepFiles(home, s.dir, env, sealed);
+    const sweep = damaged.length ? { removed: 0, skipped: `the vault${damaged.length > 1 ? "s" : ""} ${damaged.map((v) => asText(v)).join(", ")} can't be read (vault.db damaged)` } : sweepFiles(home, s.dir, env, sealed);
     if (seal) saveIndex(); // the sweep takes out what is gone
     const kept = listSnapshots(s.dir);
     const locked = kept.filter((n) => (readJson(join(s.dir, "snapshots", n, "manifest.json")) as Manifest | undefined)?.version === SEALED_VERSION).length;
@@ -1344,7 +1370,7 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
       if (before === 0) continue; // a vault that held nothing loses nothing
       const vanished = !now.missing.has(v);
       const reason = vanished ? `and gone from the home at ${newest}` : now.damaged.has(v) ? `and its vault.db was damaged at ${newest}` : `and its vault.db was missing at ${newest}`;
-      lost.push({ vault: v, records: before, vanished, why: `the vault ${v} is in it${had}, ${reason}`, reason });
+      lost.push({ vault: v, records: before, vanished, why: `the vault ${asText(v)} is in it${had}, ${reason}`, reason });
       continue;
     }
     const after = now.counts.get(v);
@@ -1353,12 +1379,12 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
       // The newest copy can't be read (a damaged vault.db): treated like a missing one.
       if (before === 0) continue;
       const reason = `and its records can't be read in ${newest}`;
-      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, ${reason}`, reason });
+      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${asText(v)} is in it${had}, ${reason}`, reason });
       continue;
     }
     if (before > 0 && (after === 0 || (before - after >= SHRINK_MIN_LOST && after * 2 <= before))) {
       const reason = `and has ${after} in ${newest}`;
-      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, ${reason}`, reason });
+      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${asText(v)} is in it${had}, ${reason}`, reason });
     }
   }
   return lost;
@@ -1429,11 +1455,11 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
       for (const snap of new Set([latest.get(v), unreadable.get(v), fullest.get(v)?.snapshot])) {
         if (!snap) continue;
         const n = records.get(snap)?.get(v);
-        hold(snap, `the vault ${v} is in it${n ? ` (${plural(n, "record")})` : ""}, ${reason} (${until})`);
+        hold(snap, `the vault ${asText(v)} is in it${n ? ` (${plural(n, "record")})` : ""}, ${reason} (${until})`);
       }
       if (l.vanished) {
-        hold(lastSeen.get(v), `the last snapshot listing the vault ${v}, which was gone from the home at ${gone} (kept while the snapshots holding it are)`);
-        hold(gone, `when the vault ${v} was found gone from the home (its ${VANISHED_GRACE_DAYS} days count from here)`);
+        hold(lastSeen.get(v), `the last snapshot listing the vault ${asText(v)}, which was gone from the home at ${gone} (kept while the snapshots holding it are)`);
+        hold(gone, `when the vault ${asText(v)} was found gone from the home (its ${VANISHED_GRACE_DAYS} days count from here)`);
       }
     }
     for (const [name, why] of whys) {
@@ -1476,7 +1502,7 @@ export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = p
     try {
       paths = attachmentsIn(join(home, "vault", "data", v, "vault.db"));
     } catch (err) {
-      return { removed: 0, skipped: `the live vault ${v} can't be read (${err instanceof Error ? err.message : String(err)})` };
+      return { removed: 0, skipped: `the live vault ${asText(v)} can't be read (${err instanceof Error ? err.message : String(err)})` };
     }
     // The live vault names a path: its current copy stays (the path's own place, should the index not know it).
     for (const [p, released] of paths) {
@@ -1701,7 +1727,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       if (r.plain_snapshots) err(`parachute backup: WARNING: ${plainLeft(r.plain_snapshots)}`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
       for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${asText(v)} is registered but ${asText(v, `vault/data/${v}/vault.db`)} is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; ${bringBack(home, v, env, s.dir)}.`);
-      for (const v of r.vaults_damaged ?? []) err(`parachute backup: WARNING: ${asText(v, `vault/data/${v}/vault.db`)} is damaged (SQLite can't read it), so the vault ${asText(v)} is not in this snapshot; every other vault is. Earlier snapshots holding it are kept, and no file was removed from files/. \`parachute restore\` lists them; ${bringBack(home, v, env, s.dir)}; once it is put right, \`parachute backup now\` again.`);
+      for (const v of r.vaults_damaged ?? []) err(`parachute backup: WARNING: ${asText(v, `vault/data/${v}/vault.db`)} is damaged (SQLite can't read it), so the vault ${asText(v)} is not in this snapshot; every other vault is. Earlier snapshots holding it are kept, and no file was removed from files/. \`parachute restore\` lists them; ${bringBack(home, v, env, s.dir)}. Once it is put right, \`parachute backup now\` again.`);
       for (const h of r.held ?? []) err(`parachute backup: WARNING: kept ${h.snapshot}: ${h.why}`);
       const h = backupHealth(home, env);
       if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);

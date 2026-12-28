@@ -1079,7 +1079,7 @@ export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: 
   say(`Restored ${r.home} from ${r.snapshot}.`);
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
-  for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
+  for (const u of r.not_rescued ?? []) say(`  Vault ${asText(u.vault)}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
   for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${asText(l.vault)} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(home, l.vault, env, undefined, "an earlier copy")}.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
@@ -1278,10 +1278,10 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   const prefix = `vault/data/${vault}/`;
   if (!snap.manifest.files[`${prefix}vault.db`]) {
     const has = Object.keys(snap.manifest.files).flatMap((rel) => /^vault\/data\/([^/]+)\/vault\.db$/.exec(rel)?.[1] ?? []);
-    throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} has no vault ${vault}${has.length ? ` (it has ${has.join(", ")})` : ""}`);
+    throw new RestoreError(EXIT.failed, `the snapshot ${snap.name} has no vault ${asText(vault)}${has.length ? ` (it has ${has.map((v) => asText(v)).join(", ")})` : ""}`);
   }
   const v = verifySnapshot(snap, { prefix, vault });
-  if (!v.ok) throw new RestoreError(EXIT.failed, `the snapshot's ${vault} doesn't check out (${v.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}); nothing was changed`);
+  if (!v.ok) throw new RestoreError(EXIT.failed, `the snapshot's ${asText(vault)} doesn't check out (${v.problems.slice(0, 3).map((p) => `${p.path}: ${p.problem}`).join("; ")}); nothing was changed`);
   const lock = takeRestoreLock(home);
   let staged: string | undefined;
   const got: FilesBack = { restored: 0, already: 0 };
@@ -1325,7 +1325,7 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   }
   // Registered as `vault create` registers a vault: its path in services.json, which the hub routes /vault/<name> by.
   const registered = register(home);
-  say(`Restored ${vault} from ${snap.name} as a new vault, ${name} (${got.restored} attachment file${got.restored === 1 ? "" : "s"}). The vault ${vault} was not touched.`);
+  say(`Restored ${asText(vault)} from ${snap.name} as a new vault, ${name} (${got.restored} attachment file${got.restored === 1 ? "" : "s"}). The vault ${asText(vault)} was not touched.`);
   if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
   say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
@@ -1335,16 +1335,16 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
-  if (!reclaim.length) say(`  Its old name, ${asText(vault)}, isn't one a vault can have, so it keeps the name ${name}.`);
+  if (!reclaim.length) say(`  Its old name, ${asText(vault)}, isn't one a vault can be given now, so it keeps the name ${name}.`);
   else say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
   if (live && reclaim[0] === "parachute backup now") say(`  If the backup exits 1 saying ${vault}'s vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: join(home, "vault", "data", name), attachments_backed_up: snap.v2, attachments: { restored: got.restored }, reclaim };
 }
 
-/** The commands that give the restored copy `name` the vault's own name, replacing the vault (R4-P2-01); none for a name no command takes. */
+/** The commands that give the restored copy `name` the vault's own name, replacing the vault (R4-P2-01); none for a name no vault can be given (now). */
 function reclaimSteps(home: string, vault: string, name: string): string[] {
-  if (!commandName(vault)) return [];
+  if (!commandName(vault) || !validateVaultName(vault).ok) return [];
   const rename = `parachute vault rename ${name} ${vault} --yes`;
   const dir = join(home, "vault", "data", vault);
   if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
@@ -1765,8 +1765,8 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
         out(`Snapshots in ${l.dir}, newest first:`);
         for (const s of l.snapshots) {
           const files = s.manifest_version < 2 ? "databases only" : `${s.attachments} attachment file${s.attachments === 1 ? "" : "s"}${s.attachments_absent ? ` (${s.attachments_absent} missing from files/)` : ""}`;
-          const lacks = s.lacks?.length ? `; lacks ${s.lacks.map((l) => `${l.vault} (${l.why})`).join(", ")}` : "";
-          out(`  ${s.name}  ${mb(s.bytes).padStart(7)}  vaults: ${s.vaults.join(", ") || "none"}; ${files}; manifest v${s.manifest_version}${s.encrypted ? "; encrypted" : ""}${s.complete ? "" : "; incomplete"}${lacks}`);
+          const lacks = s.lacks?.length ? `; lacks ${s.lacks.map((l) => `${asText(l.vault)} (${l.why})`).join(", ")}` : "";
+          out(`  ${s.name}  ${mb(s.bytes).padStart(7)}  vaults: ${s.vaults.map((v) => asText(v)).join(", ") || "none"}; ${files}; manifest v${s.manifest_version}${s.encrypted ? "; encrypted" : ""}${s.complete ? "" : "; incomplete"}${lacks}`);
         }
       }
       return EXIT.ok;
@@ -1791,7 +1791,7 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
     if (!yes) {
       if (!process.stdin.isTTY) throw new RestoreError(EXIT.usage, `restoring ${snap.name} replaces the whole home (the live one moves aside); add --yes to go ahead`);
       const lacks = lacking(snap.manifest as Partial<Manifest>);
-      const without = lacks.length ? ` It has no copy of ${lacks.map((l) => `${l.vault} (${l.why} when it ran)`).join(", ")}.` : "";
+      const without = lacks.length ? ` It has no copy of ${lacks.map((l) => `${asText(l.vault)} (${l.why} when it ran)`).join(", ")}.` : "";
       const answer = ask(`Put the whole home back as it was at ${snap.manifest.at ?? snap.name}? The live home moves aside and notes changed since are exported first.${without} [y/N]`);
       if (!/^y(es)?$/i.test((answer ?? "").trim())) throw new RestoreError(EXIT.usage, "not confirmed; nothing was changed");
     }

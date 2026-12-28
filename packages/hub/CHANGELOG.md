@@ -32,8 +32,10 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   `ASSETS_DIR=<folder>` in front when that restore needs it (a lost `hub.db` too). Core says which, by the restore's own check,
   through `setRestoreWaysProbe` (`src/backup-health.ts`); with no core to ask, they give both ways.
 - The name they suggest for the copy is one the restore takes: free, and no longer than 32 characters.
-- A vault folder whose name no command can take (`lost; rm x`, `-x`) is shown as text, never put in a suggested command. Names and
-  paths in doctor's commands are quoted for the shell (`src/shell-word.ts`).
+- A folder whose name isn't a valid vault name (`lost; rm x`, `-x`) is shown as text, never put in a command doctor or status
+  suggests. Other names and paths in them are quoted for the shell (`src/shell-word.ts`).
+- They say when a restored copy is there already, and don't suggest removing a vault whose name is reserved now, which the copy
+  couldn't take back.
 
 ### Added (folders on keys and consent)
 - `POST /account/keys` takes `paths` beside `types`, and `/oauth/authorize` takes `paths` (separated by spaces) beside

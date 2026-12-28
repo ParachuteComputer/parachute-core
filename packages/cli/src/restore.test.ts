@@ -1316,6 +1316,34 @@ describe("parachute restore", () => {
       const r = run(fix(v).replace("<snapshot>", snap));
       expect(r.code, r.err).toBe(0);
     }
+    // Asked again before the copy has taken its name back: it says a copy is there already.
+    for (const text of [run("parachute status").out, run("parachute backup status").out]) {
+      expect(text).toContain("If journal-recovered-2 is already that copy, don't restore again: use its name in the steps below");
+    }
+  }, 240_000);
+
+  test("two lost vaults whose long names start the same: doctor's fix for both, run as given, brings back both", () => {
+    const h = makeHome();
+    const names = ["a-made-up-name-of-28-letters", "a-made-up-name-of-28-lookalike"];
+    for (const v of names) {
+      expect(core(h.home, ["vault", "create", v, "--no-mirror", "--json"]).code).toBe(0);
+      note(h.home, v, "n1", `made-up note of ${v}`); // a backup keeps the snapshot of a lost vault that held something
+    }
+    const snap = runBackup(h.home, { env: {} }).snapshot!;
+    const { run, checks } = lost(h, names);
+    const fix = checks.find((c) => c.name === "backup")!.fix!;
+    const r = run(`set -e; ${fix.replaceAll("<snapshot>", snap)}`);
+    expect(r.code, `${fix}\n${r.err}`).toBe(0);
+  }, 240_000);
+
+  test("a lost vault whose name is reserved now: no step removes it for a rename that would be refused", () => {
+    const h = makeHome();
+    mkdirSync(join(h.home, "vault", "data", "notes"));
+    writeFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "name: notes\n");
+    const { said, fix } = lost(h, []);
+    expect(fix("notes")).toBe("parachute restore <snapshot> --vault notes --as notes-recovered");
+    expect(said).toContain("The copy keeps the name notes-recovered");
+    expect(said).not.toContain("vault rm notes");
   }, 240_000);
 
   test("a folder of a vault named as a shell command is shown as text, and no command suggested holds it", () => {
@@ -1324,6 +1352,8 @@ describe("parachute restore", () => {
     for (const n of names) {
       mkdirSync(join(h.home, "vault", "data", n));
       writeFileSync(join(h.home, "vault", "data", n, "vault.yaml"), "name: made-up\n");
+      // Half of them damaged rather than lost: doctor's history check meets those too.
+      if (names.indexOf(n) % 2) writeFileSync(join(h.home, "vault", "data", n, "vault.db"), "not a database ".repeat(600));
     }
     const { run, texts, fix, checks } = lost(h, []);
     for (const n of names) expect(fix(n), n).toBe("parachute stop && parachute restore <snapshot>");
@@ -1335,6 +1365,7 @@ describe("parachute restore", () => {
       for (const cmd of [...plain.matchAll(/`([^`]*)`|^ *fix: (.*)/gm)].map((m) => m[1] ?? m[2]!)) expect(cmd).not.toMatch(/injected|--vault (-rf|Work)/);
     }
     // Pasted whole, with only the snapshot filled in, doctor's fixes run nothing but Parachute.
+    for (const c of checks) if (c.name.startsWith("history-state:") && !/^[a-z]+$/.test(c.name.slice(14))) expect(c.fix, c.name).toBeUndefined();
     for (const c of checks) if (c.fix && c.name.startsWith("database:")) run(c.fix.replace("parachute stop && ", "").replace("<snapshot>", "none"));
     expect(existsSync(join(h.base, "injected"))).toBe(false);
   }, 240_000);
@@ -1346,7 +1377,8 @@ describe("parachute restore", () => {
     const assets = join(h.home, "vault", "data", "other", "assets");
     rmSync(assets, { recursive: true, force: true });
     symlinkSync(join(h.home, "vault", "data", "journal-recovered", "assets"), assets);
-    const { run, said, fix } = lost(h, ["journal"]);
+    const { run, said, texts, fix } = lost(h, ["journal"]);
+    for (const text of texts) expect(text).toContain("puts every other vault back to that snapshot too, so use one that holds journal");
     expect(run(`parachute restore ${snap} --vault journal --as journal-recovered`).err).toContain("the vault other reads its attachments in");
     expect(fix("journal")).toBe("parachute stop && parachute restore <snapshot>");
     expect(said).not.toContain("`parachute restore <snapshot> --vault");

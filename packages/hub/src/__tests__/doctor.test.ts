@@ -1442,7 +1442,7 @@ describe("doctor --fix — data housekeeping gate (stale history hints, unused O
 
 describe("doctor — each database checked by itself (T-700 P1-4)", () => {
   // What core tells the hub of a home whose vaults keep their own attachments.
-  beforeEach(() => setRestoreWaysProbe((v) => ({ wholeHome: "parachute restore <snapshot>", as: `${v}-recovered` })));
+  beforeEach(() => setRestoreWaysProbe((v) => ({ wholeHome: "parachute restore <snapshot>", as: `${v}-recovered`, after: "Made-up steps after it" })));
   afterEach(() => {
     setRestoreWaysProbe(null);
     setBackupHealthProbe(null);
@@ -1469,9 +1469,7 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
       expect(lost?.status).toBe("fail");
       expect(lost?.detail).toContain(`${join(data, "lost", "vault.db")} is missing`);
       expect(lost?.fix).toBe("parachute restore <snapshot> --vault lost --as lost-recovered");
-      // R4-P2-01: the detail says how the restored copy takes back the name, and that its keys must be issued again.
-      expect(lost?.detail).toContain("`parachute vault rm lost --yes`, then `parachute vault rename lost-recovered lost --yes`");
-      expect(lost?.detail).toContain("issued again");
+      expect(lost?.detail).toContain("Made-up steps after it"); // core's words (its own tests hold them)
       // Not "the hub is not running" alone, and not "an older hub database": the damaged file is the cause given.
       const hub = byName(checks, "hub-reachable");
       expect(hub?.detail).toContain("is damaged");
@@ -1527,7 +1525,6 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
     expect(byName(checks, "database:hub")?.fix).toBe(`${fix} --yes`);
     for (const name of ["database:vault:lost", "database:vault:gone", "backup"]) expect(byName(checks, name)?.fix, name).toBe(fix);
     expect(byName(checks, "database:vault:lost")?.detail).toContain("Vaults here share one folder");
-    expect(byName(checks, "database:vault:lost")?.detail).toContain("every other vault back to that snapshot too, so use one that holds lost");
     expect(JSON.stringify(checks)).not.toContain("-recovered");
   });
 

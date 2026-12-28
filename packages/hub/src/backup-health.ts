@@ -41,6 +41,8 @@ export interface RestoreWays {
   wholeHome: string;
   /** The name `restore <snapshot> --vault <v> --as` takes; unset when it would refuse. */
   as?: string;
+  /** With `as`: the steps that follow, for the copy to take back the vault's own name. */
+  after?: string;
   /** Without `as`: why, and what works instead. */
   instead?: string;
 }
