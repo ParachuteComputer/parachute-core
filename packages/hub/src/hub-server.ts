@@ -2580,6 +2580,15 @@ export function hubFetch(
         return db;
       }
     : undefined;
+  /** The hub's origins as set by its owner or its host, never one taken from the request's Host. */
+  const setOrigins = (req: Request): readonly string[] =>
+    linkageBoundOrigins({
+      issuerSource: resolveIssuerSource(getDb?.(), configuredIssuer, loadExposeHubOrigin),
+      issuer: resolveIssuer(req, getDb?.(), configuredIssuer, loadExposeHubOrigin),
+      loopbackPort,
+      exposeHubOrigin: loadExposeHubOrigin(),
+      platformOrigin: process.env.RENDER_EXTERNAL_URL ?? flyDefaultOrigin(process.env),
+    });
   const oauthDeps = (req: Request) => {
     // Embedded: the issuer serve decided, exactly (v0.8 PLAN §3 "Issuer").
     const issuer =
@@ -3983,13 +3992,7 @@ export function hubFetch(
           // we drop the request-sourced (Host-derived) issuer via
           // `linkageBoundOrigins` — an attacker who controls Host must not be
           // able to choose the origin a stored proof commits to.
-          hubBoundOrigins: linkageBoundOrigins({
-            issuerSource: resolveIssuerSource(getDb(), configuredIssuer, loadExposeHubOrigin),
-            issuer: resolveIssuer(req, getDb(), configuredIssuer, loadExposeHubOrigin),
-            loopbackPort,
-            exposeHubOrigin: loadExposeHubOrigin(),
-            platformOrigin: process.env.RENDER_EXTERNAL_URL ?? flyDefaultOrigin(process.env),
-          }),
+          hubBoundOrigins: setOrigins(req),
         });
       }
 
@@ -4205,13 +4208,7 @@ export function hubFetch(
         const subpath = pathname.slice("/api/auth/nostr".length);
         return handleNostrLogin(req, subpath, {
           db: getDb(),
-          hubBoundOrigins: linkageBoundOrigins({
-            issuerSource: resolveIssuerSource(getDb(), configuredIssuer, loadExposeHubOrigin),
-            issuer: resolveIssuer(req, getDb(), configuredIssuer, loadExposeHubOrigin),
-            loopbackPort,
-            exposeHubOrigin: loadExposeHubOrigin(),
-            platformOrigin: process.env.RENDER_EXTERNAL_URL ?? flyDefaultOrigin(process.env),
-          }),
+          hubBoundOrigins: setOrigins(req),
         });
       }
 
@@ -4856,6 +4853,7 @@ export function hubFetch(
           db: getDb(),
           issuer: oauthDeps(req).issuer,
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
+          setOrigins: setOrigins(req),
           manifestPath,
           // the vault's own grants for their typed keys end too, through the key door (as the statements route)
           forward: endsGrants,

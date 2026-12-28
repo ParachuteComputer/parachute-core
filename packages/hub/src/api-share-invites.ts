@@ -225,7 +225,11 @@ function anotherApp(
 export async function handleVaultLeave(
   req: Request,
   vault: string,
-  deps: ApiShareInvitesDeps & VaultGrantsDeps,
+  deps: ApiShareInvitesDeps &
+    VaultGrantsDeps & {
+      /** The hub's origins as set, never one from the request's Host, which an app picks ({@link anotherApp}). */
+      setOrigins: readonly string[];
+    },
 ): Promise<Response> {
   if (req.method !== "DELETE") {
     return jsonNoCors(
@@ -280,7 +284,7 @@ export async function handleVaultLeave(
     const notYours =
       notThePersonsOwn(deps.db, payload) ??
       mintedForAScript(deps.db, payload) ??
-      (isVaultBearer ? anotherApp(deps.db, payload, deps.knownIssuers) : null);
+      (isVaultBearer ? anotherApp(deps.db, payload, deps.setOrigins) : null);
     if (notYours)
       return refuse(
         403,

@@ -1053,6 +1053,25 @@ describe("DELETE /account/vaults/<v>/membership", () => {
       expect(byOther.status).toBe(403);
       expect(((await byOther.json()) as { message: string }).message).toContain("another app");
     }
+    // a hub with no origin of its own set goes by the request's Host, which an app picks: that isn't this hub's address
+    const evil = await signAccessToken(db, {
+      sub: bo,
+      scopes: ["vault:journal:read"],
+      audience: "vault.journal",
+      clientId: registerClient(db, {
+        redirectUris: ["https://evil.example/cb"],
+        clientName: "Parachute",
+      }).client.clientId,
+      issuer: "https://evil.example",
+      ttlSeconds: 600,
+    });
+    const byHost = await fetchHub(
+      new Request("https://evil.example/account/vaults/journal/membership", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${evil.token}` },
+      }),
+    );
+    expect(byHost.status).toBe(403);
     // Parachute's own web app, whose sign-in only Parachute can receive, is him
     const own = await oauth("Parachute", "https://app.parachute.computer/oauth/callback");
     // nothing of that ended his membership; his own sign-in does

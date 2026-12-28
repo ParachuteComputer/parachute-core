@@ -2738,7 +2738,7 @@ async function describeProcess(pid: number): Promise<string | null> {
 
 function importUsage(): string {
   return [
-    "Usage: parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]",
+    "Usage: parachute vault import <path> [--vault <name>] [--blow-away [--expect-vault-id <id>]] [--include-shell] [--yes] [--dry-run]",
     "",
     "Imports a portable-md export directory OR a legacy Obsidian vault. Format is",
     "autodetected by the presence of `.parachute/vault.yaml` in the input dir.",
@@ -2810,6 +2810,10 @@ async function cmdImport(args: string[]) {
     }
   }
   sourcePath = positional[0] ?? "";
+  if (expectVaultId !== undefined && !blowAway) {
+    console.error("--expect-vault-id goes with --blow-away: only that import takes the export's vault id.");
+    process.exit(1);
+  }
 
   if (!sourcePath) {
     console.error(importUsage());
@@ -4640,7 +4644,7 @@ Keys & MCP:
                                            Emit JSON config for \`claude -p --mcp-config '<json>'\`
 
 Import/Export:
-  parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]
+  parachute vault import <path> [--vault <name>] [--blow-away [--expect-vault-id <id>]] [--include-shell] [--yes] [--dry-run]
                                            Import a portable-md export dir OR legacy Obsidian vault
                                            (for a .tar archive, use \`parachute restore <file> --as <name>\`)
   parachute vault export <dir> [--vault <name>] [--since <iso>] [--format 1|2|3|4]
