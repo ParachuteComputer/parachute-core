@@ -249,8 +249,8 @@ partly copied `.restoring-…` file beside them).
 A Format 4 export carries its vault's id, and the new vault takes it back as a restore of that vault, so links a narrow
 key wrote stay held to that key's view. It doesn't when another vault on this home already has that id (as when you
 restore beside the original), when one can't be read to tell, or when the id isn't one Parachute makes. The restore still
-runs and says so, but links a narrow key wrote are then no longer held to that key's view. If the export's id changes
-while it is being read, the restore stops. A second restore of one vault, from an export or a snapshot, is refused (exit
+runs and says so, but links a narrow key wrote are then no longer held to that key's view. If the id the vault
+is to take back changes in the export while it is being read, the restore stops. A second restore of one vault, from an export or a snapshot, is refused (exit
 7) while one runs on the same home. An export whose `.parachute/vault.yaml` is a link out of it, or isn't a file, is
 refused before anything is made.
 
