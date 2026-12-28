@@ -618,7 +618,7 @@ function placeFiles(files: VaultFile[], home: string, name: string, staged: stri
     const set = assetsOf(home, name, env);
     if (!isAbsolute(set)) throw new Error(`ASSETS_DIR is ${set ? `"${set}"` : "set to nothing"}, so where this vault's attachments are read depends on the folder the server starts in; set it to a full path, or not at all`);
     const root = real(resolve(set));
-    const final = join(home, "vault", "data", name);
+    const final = real(join(home, "vault", "data", name)); // vault/, or vault/data, may be a link to another disk
     const places = files.flatMap(({ path, file }) => {
       const dest = confineAssetPath(root, path);
       if (!dest && file) throw new Error(`the attachment ${path} would leave its folder`);
@@ -658,7 +658,7 @@ function placeFiles(files: VaultFile[], home: string, name: string, staged: stri
 
 /**
  * What is at `dest`, looked at one step at a time from `top` down and never through a link, which is refused: nothing,
- * a file of these bytes, or something else. `make` makes the folders on the way.
+ * a file of these bytes, or something else (a folder is nothing to a record without a file: it can't show it). `make` makes the folders on the way.
  */
 function lookAt(top: string, dest: string, sha256: string | undefined, make = false): "none" | "same" | "other" {
   if (make) mkdir(top);
@@ -677,6 +677,7 @@ function lookAt(top: string, dest: string, sha256: string | undefined, make = fa
     }
     if (st!.isSymbolicLink()) throw new Error(`${at} is a link, and attachments aren't restored through one`);
     if (!last && !st!.isDirectory()) throw new Error(`${at} isn't a folder`);
+    if (last && sha256 === undefined && st!.isDirectory()) return "none";
     if (last) return st!.isFile() && sha256 !== undefined && sha256File(at) === sha256 ? "same" : "other";
   }
   return "other";
@@ -1471,7 +1472,7 @@ function writeStagingHome(home: string, stage: string): void {
 function importedFiles(from: string, db: string): VaultFile[] {
   return [...attachmentsIn(db).keys()].map((path) => {
     const src = confineAssetPath(from, path);
-    return src && existsSync(src) ? { path, file: { src, sha256: sha256File(src), shown: path } } : { path };
+    return src && statSync(src, { throwIfNoEntry: false })?.isFile() ? { path, file: { src, sha256: sha256File(src), shown: path } } : { path };
   });
 }
 

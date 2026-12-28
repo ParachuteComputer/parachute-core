@@ -974,6 +974,25 @@ describe("parachute restore", () => {
         expect(served(h, name, env), name).toEqual(["made-up image bytes"]);
       }
     }
+    // vault/, or vault/data, on another disk behind a link; and a record whose attachment names a folder, not a file.
+    const db = new Database(join(data, "journal", "vault.db"));
+    db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES ('a-folder', 'n1', '2026-12-01', 'image/png', '2026-12-01')");
+    db.close();
+    for (const [kind, at] of [["data", data], ["vault", join(h.home, "vault")]] as const) {
+      renameSync(at, join(h.base, `disk-${kind}`));
+      symlinkSync(join(h.base, `disk-${kind}`), at);
+      for (const ASSETS_DIR of [undefined, join(h.base, "shared")]) {
+        for (const [way, restore] of bothWays(h, { ...base, ...(ASSETS_DIR ? { ASSETS_DIR } : {}) })) {
+          const name = `on-${kind}-${way}-${ASSETS_DIR ? "shared" : "own"}`;
+          restore(name);
+          expect(readFileSync(join(ASSETS_DIR ?? join(data, name, "assets"), "2026-12-01", "photo.png"), "utf8"), name).toBe("made-up image bytes");
+          expect(existsSync(join(data, name, "assets")), name).toBe(!ASSETS_DIR);
+        }
+      }
+    }
+    const undo = new Database(join(data, "journal", "vault.db"));
+    undo.run("DELETE FROM attachments WHERE id = 'a-folder'");
+    undo.close();
     // Set in vault/.env, and the restore run from that folder, whose .env Bun loads into every program started there.
     const { folder } = exportJournal(h, OTHER_ID);
     const fromFile = join(h.base, "from-file");

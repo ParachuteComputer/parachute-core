@@ -249,7 +249,8 @@ same `ASSETS_DIR` as the server (both also read `vault/.env`), written as a full
 Files it added before it stopped stay there, and the message says how many. One that was killed can leave a partly
 copied file, which the next restore names and stops at: delete it and run the restore again.
 
-The whole-home restore is different: it keeps a file in the shared folder that differs from the snapshot's, and says so.
+A snapshot from before manifest version 2 says nothing about attachment files, so nothing is checked: a vault restored
+from one shows whatever is at its paths in the shared folder. The whole-home restore is different: it keeps a file in the shared folder that differs from the snapshot's, and says so.
 
 A Format 4 export carries its vault's id, and the new vault takes it back as a restore of that vault, so links a narrow
 key wrote stay held to that key's view. It doesn't when another vault on this home already has that id (as when you
