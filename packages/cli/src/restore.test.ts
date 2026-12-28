@@ -4,12 +4,13 @@
 // Made-up data only.
 import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
-import { findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, restoreVault, untar, verifySnapshot } from "./restore.ts";
+import { createFile, findSnapshot, renamedVaultYaml, restoreCommand, restorePortable, restoreVault, untar, verifySnapshot } from "./restore.ts";
 import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
@@ -842,38 +843,154 @@ describe("parachute restore", () => {
     }
   }, 240_000);
 
-  test("an export's files go into a shared ASSETS_DIR only once it is imported, never over a file there", () => {
+  /** The shared-ASSETS_DIR tests restore both ways: from an export, and one vault out of a snapshot. */
+  const bothWays = (h: { base: string; home: string }, env: NodeJS.ProcessEnv) => {
+    const { folder } = exportJournal(h, OTHER_ID);
+    const snap = findSnapshot(h.home, {}, runBackup(h.home, { env: {} }).snapshot!);
+    return [
+      ["export", (as: string) => restorePortable(h.home, folder, as, env)],
+      ["snapshot", (as: string) => restoreVault(h.home, snap, "journal", as, env)],
+    ] as const;
+  };
+  /** What a vault's own server would hand out for an attachment row of the restored vault. */
+  const served = (h: { base: string; home: string }, vault: string, env: NodeJS.ProcessEnv) => {
+    const script = `const c = require("@openparachute/vault/src/config.ts"); c.loadEnvFile();
+      const { confineAssetPath } = require("@openparachute/vault/src/asset-paths.ts");
+      const db = new (require("bun:sqlite").Database)(c.vaultDbPath("${vault}"), { readonly: true });
+      const { readFileSync } = require("node:fs");
+      console.log(JSON.stringify(db.query("SELECT path FROM attachments ORDER BY path").all().map((a) => readFileSync(confineAssetPath(c.assetsDir("${vault}"), a.path), "utf8"))));`;
+    const r = Bun.spawnSync([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...env, PARACHUTE_HOME: h.home }, stdout: "pipe", stderr: "pipe" });
+    expect(r.exitCode, r.stderr.toString()).toBe(0);
+    return JSON.parse(r.stdout.toString()) as string[];
+  };
+
+  test("an attachment whose place in a shared ASSETS_DIR holds other bytes stops the restore, named, before anything is written", () => {
     const h = makeHome();
-    attach(h.home, "journal", "n1", "2026-12-01/other.png", "made-up other bytes");
-    const { folder, yamlPath, yaml } = exportJournal(h, OTHER_ID);
+    attach(h.home, "journal", "n1", "2026-12-01/./other.png", "made-up other bytes"); // one file, spelled another way
     const shared = join(h.base, "shared");
+    const day = join(shared, "2026-12-01");
+    const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR: shared };
+    const ways = bothWays(h, env);
+    const before = dataOf(h.home);
+    mkdirSync(day, { recursive: true });
+    writeFileSync(join(day, "photo.png"), "somebody else's bytes");
+    for (const [way, restore] of ways) {
+      expect(() => restore(way), way).toThrow(/2026-12-01\/photo\.png .*other content.*Nothing was changed/s);
+      expect(readdirSync(day), way).toEqual(["photo.png"]);
+      expect(readFileSync(join(day, "photo.png"), "utf8"), way).toBe("somebody else's bytes");
+      expect(dataOf(h.home), way).toEqual(before);
+    }
+
+    // The same bytes there: used as they are, and nothing is written.
+    writeFileSync(join(day, "photo.png"), "made-up image bytes");
+    for (const [way, restore] of ways) {
+      restore(way);
+      expect(readdirSync(day).sort(), way).toEqual(["other.png", "photo.png"]);
+      expect(served(h, way, env), way).toEqual(["made-up other bytes", "made-up image bytes"]);
+      expect(existsSync(join(h.home, "vault", "data", way, "assets", "2026-12-01")), way).toBe(false);
+    }
+  }, 240_000);
+
+  test("an attachment the copy has no file for stops the restore when another file is in its place", () => {
+    const h = makeHome();
+    rmSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"));
+    const shared = join(h.base, "shared");
+    const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR: shared };
+    const ways = bothWays(h, env);
+    for (const [way, restore] of ways) restore(`${way}-without`); // nothing there: restored without it, as before
     mkdirSync(join(shared, "2026-12-01"), { recursive: true });
     writeFileSync(join(shared, "2026-12-01", "photo.png"), "somebody else's bytes");
-    const env = { ...process.env, HOME: join(h.base, "user"), ASSETS_DIR: shared };
-    const files = () => readdirSync(join(shared, "2026-12-01")).sort();
-    const stop = (s: string) => {
-      if (s.startsWith("Importing ")) writeFileSync(yamlPath, yaml.replace(OTHER_ID, "11111111-2222-4333-8444-999999999999"));
-    };
-    expect(() => restorePortable(h.home, folder, "shared", env, stop)).toThrow("Nothing was changed");
-    expect(files()).toEqual(["photo.png"]);
-    writeFileSync(yamlPath, yaml);
-    const said: string[] = [];
-    restorePortable(h.home, folder, "shared", env, (s) => said.push(s));
-    expect(files()).toEqual(["other.png", "photo.png"]);
-    expect(readFileSync(join(shared, "2026-12-01", "other.png"), "utf8")).toBe("made-up other bytes");
-    expect(readFileSync(join(shared, "2026-12-01", "photo.png"), "utf8")).toBe("somebody else's bytes");
-    expect(said.join("\n")).toContain("the live one was kept: shared/2026-12-01/photo.png");
-    expect(existsSync(join(h.home, "vault", "data", "shared", "assets"))).toBe(false);
+    for (const [way, restore] of ways) {
+      expect(() => restore(way), way).toThrow(/photo\.png .*Nothing was changed/s);
+      expect(existsSync(join(h.home, "vault", "data", way)), way).toBe(false);
+    }
+  }, 240_000);
 
-    // set in vault/.env, and the restore run from that folder, whose .env Bun loads into every program started there
-    rmSync(join(shared, "2026-12-01", "other.png"));
-    writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${shared}\n`);
-    const { ASSETS_DIR: _set, ...bare } = env;
-    const there = Bun.spawnSync([process.execPath, CORE, "restore", folder, "--as", "from-there"], { cwd: join(h.home, "vault"), env: { ...bare, PARACHUTE_HOME: h.home }, stdout: "pipe", stderr: "pipe" });
+  test("a link below a shared ASSETS_DIR stops the restore: nothing is written or read through it", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const outside = join(h.base, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "same.png"), "made-up image bytes");
+    for (const [kind, lay] of [
+      ["folder", (shared: string) => symlinkSync(outside, join(shared, "2026-12-01"))],
+      ["file", (shared: string) => (mkdirSync(join(shared, "2026-12-01")), symlinkSync(join(outside, "same.png"), join(shared, "2026-12-01", "photo.png")))],
+      ["dangling", (shared: string) => (mkdirSync(join(shared, "2026-12-01")), symlinkSync(join(outside, "new.png"), join(shared, "2026-12-01", "photo.png")))],
+    ] as const) {
+      const shared = join(h.base, `shared-${kind}`);
+      mkdirSync(shared);
+      lay(shared);
+      for (const [way, restore] of bothWays(h, { ...env, ASSETS_DIR: shared })) {
+        const name = `${kind}-${way}`;
+        expect(() => restore(name), name).toThrow(/is a link.*Nothing was changed/s);
+        expect(readdirSync(outside), name).toEqual(["same.png"]);
+        expect(existsSync(join(h.home, "vault", "data", name)), name).toBe(false);
+      }
+    }
+    // ASSETS_DIR itself may be a link (to a data disk): that is where the vault keeps its files.
+    const disk = join(h.base, "disk");
+    mkdirSync(disk);
+    symlinkSync(disk, join(h.base, "to-disk"));
+    const linked = { ...env, ASSETS_DIR: join(h.base, "to-disk") };
+    for (const [way, restore] of bothWays(h, linked)) {
+      restore(way);
+      expect(served(h, way, linked), way).toEqual(["made-up image bytes"]);
+    }
+  }, 240_000);
+
+  test("a file is made only where there is none: one that came meanwhile, or a link, is left as it is", () => {
+    const dir = join(root, `exclusive-${++seq}`);
+    mkdirSync(dir);
+    const src = join(dir, "src");
+    writeFileSync(src, "made-up bytes");
+    const sha = createHash("sha256").update("made-up bytes").digest("hex");
+    writeFileSync(join(dir, "taken"), "came meanwhile");
+    symlinkSync(join(dir, "nowhere"), join(dir, "link"));
+    for (const name of ["taken", "link"]) expect(() => createFile(src, join(dir, name), sha, name), name).toThrow("EEXIST");
+    expect(readFileSync(join(dir, "taken"), "utf8")).toBe("came meanwhile");
+    expect(() => createFile(src, join(dir, "bad"), "0".repeat(64), "bad")).toThrow("doesn't match");
+    createFile(src, join(dir, "new"), sha, "new");
+    expect(statSync(join(dir, "new")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dir).sort()).toEqual(["link", "new", "src", "taken"]);
+  });
+
+  test("the attachments are where the restored vault's server reads them, wherever ASSETS_DIR says that is", () => {
+    const h = makeHome();
+    symlinkSync(h.home, join(h.base, "home-link"));
+    const base = { ...process.env, HOME: join(h.base, "user") } as NodeJS.ProcessEnv;
+    delete base.ASSETS_DIR;
+    const data = join(h.home, "vault", "data");
+    for (const [kind, at] of [
+      ["default", () => undefined],
+      ["files", (name: string) => join(data, name, "files")], // inside the new vault, not its default folder
+      ["nested", (name: string) => join(data, name, "assets", "deep")],
+      ["linked", (name: string) => join(h.base, "home-link", "vault", "data", name, "files")], // the same, by another spelling
+      ["shared", () => join(h.base, "shared")],
+    ] as const) {
+      for (const way of [0, 1]) {
+        const name = `${kind}-${way}`;
+        const env = { ...base, ...(at(name) ? { ASSETS_DIR: at(name) } : {}) };
+        bothWays(h, env)[way]![1](name);
+        expect(served(h, name, env), name).toEqual(["made-up image bytes"]);
+      }
+    }
+    // Set in vault/.env, and the restore run from that folder, whose .env Bun loads into every program started there.
+    const { folder } = exportJournal(h, OTHER_ID);
+    const fromFile = join(h.base, "from-file");
+    writeFileSync(join(h.home, "vault", ".env"), `ASSETS_DIR=${fromFile}\n`);
+    const there = Bun.spawnSync([process.execPath, CORE, "restore", folder, "--as", "from-there"], { cwd: join(h.home, "vault"), env: { ...base, PARACHUTE_HOME: h.home }, stdout: "pipe", stderr: "pipe" });
     expect(there.exitCode, there.stderr.toString()).toBe(0);
-    expect(files()).toEqual(["other.png", "photo.png"]);
-    expect(readFileSync(join(shared, "2026-12-01", "photo.png"), "utf8")).toBe("somebody else's bytes");
-  }, 120_000);
+    expect(readFileSync(join(fromFile, "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    expect(served(h, "from-there", base)).toEqual(["made-up image bytes"]);
+    rmSync(join(h.home, "vault", ".env"));
+    // A relative (or empty) ASSETS_DIR is under whatever folder the server starts in: this can't know it.
+    for (const ASSETS_DIR of ["files", ""]) {
+      for (const [way, restore] of bothWays(h, { ...base, ASSETS_DIR })) {
+        expect(() => restore(`relative-${way}`), way).toThrow(/ASSETS_DIR.*full path.*Nothing was changed/s);
+        expect(existsSync(join(data, `relative-${way}`)), way).toBe(false);
+      }
+    }
+  }, 400_000);
 
   test("a shared ASSETS_DIR takes a file with a long name, and one that holds every file already needs no writing", () => {
     const h = makeHome();
@@ -889,7 +1006,7 @@ describe("parachute restore", () => {
     chmodSync(day, 0o500);
     try {
       restorePortable(h.home, folder, "again", env);
-      expect(restoreVault(h.home, snap, "journal", "copy", env).attachments).toEqual({ restored: 0, already: 2, kept_live: [] });
+      expect(restoreVault(h.home, snap, "journal", "copy", env).attachments).toEqual({ restored: 0, already: 2 });
     } finally {
       chmodSync(day, 0o700);
     }
@@ -910,7 +1027,7 @@ describe("parachute restore", () => {
     const r = Bun.spawnSync(["unshare", "-rm", "bash", "-c", script], { env: { ...process.env, PARACHUTE_HOME: h.home, HOME: join(h.base, "user"), ASSETS_DIR: shared }, stdout: "pipe", stderr: "pipe" });
     const said = r.stdout.toString().split("\n").filter((l) => l.startsWith("exit ") || l.startsWith(shared));
     expect(said, r.stderr.toString()).toEqual(["exit 1", "exit 1", "exit 1", "exit 1"]);
-    expect(r.stderr.toString()).toContain("couldn't be added to the shared assets folder");
+    expect(r.stderr.toString()).toContain("2026-12-01/big.bin can't be put in its place: ENOSPC");
     expect(existsSync(join(h.home, "vault", "data", "full"))).toBe(false);
   }, 120_000);
 

@@ -24,7 +24,10 @@ the wire-level detail.
   says so; those links are then no longer held to that. A second restore of one vault is refused while one runs. An id that isn't one Parachute makes is now ignored, by `import` too.
 - **A portable export is imported out of sight, and its vault appears only once it is whole.** A restore that stops
   leaves no vault; before, a half-imported one could stay. With a shared `ASSETS_DIR` (also one set in
-  `vault/.env`, which this restore ignored), its attachment files are added there and never overwrite one.
+  `vault/.env`, which this restore ignored), its attachment files are added there.
+- **Restoring an export, or one vault out of a snapshot, never shows another vault's file as its own.** If a different
+  file is at an attachment's path in a shared `ASSETS_DIR`, or a link is on the way to it, the restore stops and names
+  it. One vault out of a snapshot used to keep the file there and show it. A relative `ASSETS_DIR` is refused.
 - **`restore` and `vault import` refuse an export whose `.parachute/vault.yaml` is a link out of it, or isn't a file.**
   They used to read it, and hung on a pipe.
 - **Going back to 0.9.1:** take back open invites first. 0.9.1 ignores their role and lets everyone in as `member`.

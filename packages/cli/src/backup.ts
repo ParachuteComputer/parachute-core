@@ -703,7 +703,7 @@ export function recordsIn(dbPath: string): number | null {
 }
 
 /** The attachment paths a vault database names, each with whether every row naming it let its file go. */
-function attachmentsIn(dbPath: string): Map<string, boolean> {
+export function attachmentsIn(dbPath: string): Map<string, boolean> {
   const db = new Database(dbPath, { readonly: true });
   try {
     const has = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get();

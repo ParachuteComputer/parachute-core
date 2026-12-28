@@ -166,8 +166,8 @@ export function vaultConfigPath(name: string): string {
  * and `usage.ts` (footprint dir-walk) import without a cycle. `routes.ts`
  * re-exports it for the existing callers (mirror-deps, server, triggers, …).
  */
-export function assetsDir(name: string): string {
-  return process.env.ASSETS_DIR ?? join(vaultDir(name), "assets");
+export function assetsDir(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  return env.ASSETS_DIR ?? join(vaultDir(name), "assets");
 }
 
 // ---------------------------------------------------------------------------
@@ -2097,13 +2097,13 @@ export function unsetEnvVar(key: string): void {
 }
 
 /**
- * Load .env file into process.env (for server startup).
+ * Load .env file into process.env (for server startup), or into `into`: a restore asks what a server would read.
  */
-export function loadEnvFile(): void {
+export function loadEnvFile(into: NodeJS.ProcessEnv = process.env): void {
   const env = readEnvFile();
   for (const [key, val] of Object.entries(env)) {
-    if (process.env[key] === undefined) {
-      process.env[key] = val;
+    if (into[key] === undefined) {
+      into[key] = val;
     }
   }
 }

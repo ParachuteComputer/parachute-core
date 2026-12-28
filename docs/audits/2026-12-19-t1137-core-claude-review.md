@@ -46,7 +46,21 @@ A second one found two faults with a shared `ASSETS_DIR`: a file that didn't fit
 next restore took it for a good one (also for one vault out of a snapshot, before this branch); and a restore started in
 a folder whose `.env` sets `ASSETS_DIR` wrote over files there. Files are now added whole or not at all.
 
-Left as it is: a restore that is killed leaves its hidden staging folder (and may leave one partly copied `.restoring-…` file in a shared `ASSETS_DIR`), and `vault new` doesn't take its name first, so
+**Codex's fourth round, 2026-12-28** (fix), found four faults in how a restore puts attachments in a shared
+`ASSETS_DIR`. The portable-export contract stays as it is (a file goes back to its own path), so the restore of an export,
+and of one vault out of a snapshot, now stops where it can't do that safely. Each has a test that failed first:
+- Another vault's file at an attachment's path was kept, and the restored vault showed it. Other bytes there now stop
+  the restore before anything is written. So does a file at the path of an attachment the copy has no file for.
+- A link below the folder led the restore to write outside it. Any link from there down is now refused.
+- Where the disk has no hard links, a file that came at the last moment was replaced by a rename. Each file is now
+  made only where there is none (`O_EXCL`).
+- With `ASSETS_DIR` inside the new vault but not at `assets/`, the files went where the vault doesn't read. The restore
+  now asks the vault's own `assetsDir`, and refuses a relative path, which depends on where the server starts.
+
+The whole-home restore is unchanged by that decision: it still keeps a different file in a shared folder and says so,
+follows links there, and falls back to a rename where there are no hard links.
+
+Left as it is: a restore that is killed leaves its hidden staging folder (and may leave one partly copied file in a shared `ASSETS_DIR`, which stops the next restore), and `vault new` doesn't take its name first, so
 on a host-managed home (which has no release lock) one that has just checked the name can still open the restored vault as its own.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.

@@ -241,10 +241,15 @@ whole. A restore that stops leaves no vault; one that was killed can leave that 
 no restore is running. If something takes the name `notes-2` meanwhile, the restore stops and leaves it alone. If another
 `parachute` command is still running on the home when the import is done, it stops too (exit 7); run it again.
 
-With a shared `ASSETS_DIR`, the attachment files go there once the import is done. A file already there is never
-overwritten: where one differs from the export's, the new vault shows the one that was there, and the restore says how
-many differ. A restore that stops after that point can leave files it added there (and one that was killed, a
-partly copied `.restoring-…` file beside them).
+**With a shared `ASSETS_DIR`,** the attachments of an export, or of one vault out of a snapshot, go back to their own
+paths in that folder. A file already there is never changed. If it has the same bytes, it is used. If it has other bytes,
+or the copy has no file for that attachment, the restore stops and names it; it would otherwise show
+another vault's file. A link below the folder stops it too (`ASSETS_DIR` itself may be one). Run the restore with the
+same `ASSETS_DIR` as the server (both also read `vault/.env`), written as a full path: a relative one stops the restore.
+Files it added before it stopped stay there, and the message says how many. One that was killed can leave a partly
+copied file, which the next restore names and stops at: delete it and run the restore again.
+
+The whole-home restore is different: it keeps a file in the shared folder that differs from the snapshot's, and says so.
 
 A Format 4 export carries its vault's id, and the new vault takes it back as a restore of that vault, so links a narrow
 key wrote stay held to that key's view. It doesn't when another vault on this home already has that id (as when you
