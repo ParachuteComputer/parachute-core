@@ -58,7 +58,7 @@ and of one vault out of a snapshot, now stops where it can't do that safely. Eac
   now asks the vault's own `assetsDir`, and refuses a relative path, which depends on where the server starts.
 
 One vault out of a snapshot from before manifest version 2 isn't checked: such a snapshot says nothing about files. A
-fresh review of this found that a home whose `vault/data` is a link could no longer take a restored vault; fixed.
+fresh review of this found that a home whose `vault/data` is a link could no longer take a restored vault, and that a record naming a place no file can be at stopped one; both fixed.
 
 The whole-home restore is unchanged by that decision: it still keeps a different file in a shared folder and says so,
 follows links there, and falls back to a rename where there are no hard links.

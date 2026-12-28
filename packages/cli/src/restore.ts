@@ -146,6 +146,8 @@ function leadsNowhere(home: string, rel: string): boolean {
 /** Nothing is there, as opposed to something that can't be read. */
 const gone = (e: unknown) => ["ENOENT", "ENOTDIR"].includes(String((e as { code?: unknown } | null)?.code));
 
+const tooLong = (e: unknown) => (e as { code?: unknown } | null)?.code === "ENAMETOOLONG";
+
 /** A vault's database, or any file of a vault, in any of the folders vaults have lived in (home.ts VAULT_FOLDERS). */
 const VAULT_DB = /^(vault\/data|vaults|vault\/vaults)\/([^/]+)\/vault\.db$/;
 const VAULT_FILE = /^(vault\/data|vaults|vault\/vaults)\/([^/]+)\//;
@@ -583,7 +585,7 @@ function addShared(src: string, dest: string, sha256: string, shown: string, as:
 interface VaultFile {
   path: string;
   /** Absent when what is being restored holds no copy of it. */
-  file?: { src: string; sha256: string; shown: string };
+  file?: { src: string; sha256: string; shown: string; /** This restore's own copy: moved, where it can be. */ staged?: true };
 }
 
 export interface FilesPlaced {
@@ -636,7 +638,8 @@ function placeFiles(files: VaultFile[], home: string, name: string, staged: stri
       let found = lookAt(top, dest, file.sha256, true);
       if (found === "none") {
         try {
-          if (own) copyChecked(file.src, dest, file.sha256, file.shown); // nothing else writes in the staging folder
+          if (own && file.staged) renameSync(file.src, dest);
+          else if (own) copyChecked(file.src, dest, file.sha256, file.shown); // nothing else writes in the staging folder
           else createFile(file.src, dest, file.sha256, file.shown);
           got.restored++;
           if (!own) shared++;
@@ -658,7 +661,7 @@ function placeFiles(files: VaultFile[], home: string, name: string, staged: stri
 
 /**
  * What is at `dest`, looked at one step at a time from `top` down and never through a link, which is refused: nothing,
- * a file of these bytes, or something else (a folder is nothing to a record without a file: it can't show it). `make` makes the folders on the way.
+ * a file of these bytes, or something else. For a record without a file (no `sha256`), a place no file can be at is nothing. `make` makes the folders on the way.
  */
 function lookAt(top: string, dest: string, sha256: string | undefined, make = false): "none" | "same" | "other" {
   if (make) mkdir(top);
@@ -672,12 +675,12 @@ function lookAt(top: string, dest: string, sha256: string | undefined, make = fa
     try {
       st = lstatSync(at);
     } catch (e) {
-      if (gone(e)) return "none";
+      if (gone(e) || (sha256 === undefined && tooLong(e))) return "none";
       throw e;
     }
     if (st!.isSymbolicLink()) throw new Error(`${at} is a link, and attachments aren't restored through one`);
+    if (sha256 === undefined && last === st!.isDirectory()) return "none"; // a folder in its place, or a file on the way to it
     if (!last && !st!.isDirectory()) throw new Error(`${at} isn't a folder`);
-    if (last && sha256 === undefined && st!.isDirectory()) return "none";
     if (last) return st!.isFile() && sha256 !== undefined && sha256File(at) === sha256 ? "same" : "other";
   }
   return "other";
@@ -1138,7 +1141,7 @@ function publishVault(staged: string, home: string, name: string, sharedFiles: n
   } catch (e) {
     const left = sharedFiles ? ` The shared assets folder has ${sharedFiles} attachment file${sharedFiles === 1 ? "" : "s"} more.` : " Nothing was changed.";
     if (taken(e)) throw new RestoreError(EXIT.failed, `a vault or folder named ${name} appeared while this ran, and was left alone; choose another name for --as.${left}`);
-    throw e;
+    throw new RestoreError(EXIT.failed, `the restored vault couldn't be moved into place (${e instanceof Error ? e.message : String(e)}).${left}`);
   }
 }
 
@@ -1468,11 +1471,20 @@ function writeStagingHome(home: string, stage: string): void {
   writeFileSync(join(stage, "embedded.json"), "{}\n", { mode: FILE_MODE });
 }
 
+function isFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch (e) {
+    if (gone(e) || tooLong(e)) return false;
+    throw e;
+  }
+}
+
 /** The attachments an imported vault's records (`db`) name, with the file the import put in `from` for each it had. */
 function importedFiles(from: string, db: string): VaultFile[] {
   return [...attachmentsIn(db).keys()].map((path) => {
     const src = confineAssetPath(from, path);
-    return src && statSync(src, { throwIfNoEntry: false })?.isFile() ? { path, file: { src, sha256: sha256File(src), shown: path } } : { path };
+    return src && isFile(src) ? { path, file: { src, sha256: sha256File(src), shown: path, staged: true } } : { path };
   });
 }
 

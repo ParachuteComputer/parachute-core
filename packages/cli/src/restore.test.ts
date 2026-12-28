@@ -14,7 +14,7 @@ import { createFile, findSnapshot, renamedVaultYaml, restoreCommand, restorePort
 import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSync(root, { recursive: true, force: true }), 60_000);
 const CORE = join(import.meta.dir, "parachute-core.ts");
 let seq = 0;
 
@@ -974,9 +974,11 @@ describe("parachute restore", () => {
         expect(served(h, name, env), name).toEqual(["made-up image bytes"]);
       }
     }
-    // vault/, or vault/data, on another disk behind a link; and a record whose attachment names a folder, not a file.
+    // vault/, or vault/data, on another disk behind a link; and records whose attachments no file can be at.
     const db = new Database(join(data, "journal", "vault.db"));
-    db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES ('a-folder', 'n1', '2026-12-01', 'image/png', '2026-12-01')");
+    for (const [i, path] of ["2026-12-01", "2026-12-01/photo.png/x", `2026-12-01/${"n".repeat(300)}`].entries()) {
+      db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES (?, 'n1', ?, 'image/png', '2026-12-01')", [`odd-${i}`, path]);
+    }
     db.close();
     for (const [kind, at] of [["data", data], ["vault", join(h.home, "vault")]] as const) {
       renameSync(at, join(h.base, `disk-${kind}`));
@@ -991,7 +993,7 @@ describe("parachute restore", () => {
       }
     }
     const undo = new Database(join(data, "journal", "vault.db"));
-    undo.run("DELETE FROM attachments WHERE id = 'a-folder'");
+    undo.run("DELETE FROM attachments WHERE id LIKE 'odd-%'");
     undo.close();
     // Set in vault/.env, and the restore run from that folder, whose .env Bun loads into every program started there.
     const { folder } = exportJournal(h, OTHER_ID);
