@@ -26,8 +26,8 @@ export function vaultHasBeenUsed(db: Database): boolean {
 }
 
 /**
- * Whether the vault is as it was made: no records, live or deleted, no id of its own, and no types, fields or tags but
- * the built-in ones. A blow-away import into it wipes nothing.
+ * Whether a blow-away import into the vault wipes nothing and may take an id back: no records, live or deleted, no id of
+ * its own, and no types, fields or tags but the built-in ones.
  */
 export function vaultIsNew(db: Database): boolean {
   return !vaultHasBeenUsed(db)

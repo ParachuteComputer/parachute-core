@@ -753,6 +753,26 @@ describe("parachute restore", () => {
     };
     expect(() => restorePortable(h.home, folder, "merged", env, stopped)).toThrow("so it was kept");
     expect(after("merged")).toEqual([{ name: "theirs" }]);
+
+    // nor when what they left is no record or type: an edit in place, or a file beside the database
+    const others: [string, (dir: string) => void][] = [
+      ["row", (dir) => {
+        const db = new Database(join(dir, "vault.db"));
+        db.run("UPDATE types SET description = 'theirs' WHERE name = 'parachute/view'");
+        db.close();
+      }],
+      ["file", (dir) => writeFileSync(join(dir, "theirs.txt"), "theirs")],
+    ];
+    for (const [name, write] of others) {
+      writeFileSync(yamlPath, yaml);
+      const then = (s: string) => {
+        if (!s.startsWith("Created the vault")) return;
+        write(dirname(dbOf(name)));
+        writeFileSync(yamlPath, yaml.replace(/^export_format_version: .*$/m, "export_format_version: 99"));
+      };
+      expect(() => restorePortable(h.home, folder, name, env, then), name).toThrow("so it was kept");
+      expect(existsSync(dbOf(name)), name).toBe(true);
+    }
   }, 120_000);
 
   test("an export whose vault.yaml is a link out of it, or no file, is refused before anything is read or made", () => {
@@ -775,6 +795,14 @@ describe("parachute restore", () => {
       }
       expect(existsSync(join(h.home, "vault", "data", "linked")), how).toBe(false);
     };
+    // a folder whose `.parachute` is a plain file is no export, and still imports as a folder of notes
+    const notes = join(h.base, "notes");
+    mkdirSync(notes);
+    writeFileSync(join(notes, ".parachute"), "not a folder");
+    writeFileSync(join(notes, "a.md"), "a made-up note");
+    const plain = core(h.home, ["vault", "import", notes, "--vault", "journal"]);
+    expect(plain.code, plain.stderr).toBe(0);
+
     rmSync(yamlPath);
     symlinkSync(outside, yamlPath);
     refused("a link to a file outside");

@@ -2933,7 +2933,14 @@ export class FsImportSource implements ImportSource {
  */
 export function readExportManifest(inDir: string): string | null {
   const rel = `${SIDECAR_DIR}/vault.yaml`;
-  const isLink = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+  const isLink = (p: string) => {
+    try {
+      return lstatSync(p).isSymbolicLink();
+    } catch (e) {
+      if (["ENOENT", "ENOTDIR"].includes((e as { code?: string }).code ?? "")) return false; // nothing there
+      throw e;
+    }
+  };
   // existsSync follows links, so one that leads nowhere is asked after by itself: it isn't "no manifest".
   const side = join(inDir, SIDECAR_DIR);
   if (!existsSync(join(inDir, rel)) && !(isLink(side) && !existsSync(side)) && !isLink(join(inDir, rel))) return null;

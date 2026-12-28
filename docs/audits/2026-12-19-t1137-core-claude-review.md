@@ -31,9 +31,9 @@ takes `door-contract` from npm, and CI holds the source to the published 0.7.0, 
   on a pipe. Both now read it with the importer's own check: only a regular file inside the export.
 
 The fresh review of those fixes found that a restore that stopped could still delete the new vault while something else
-was writing to it. It now removes the vault only when it is as it was made and no one holds its write lock. Left as it
+was writing to it. It now removes the vault only when every row and file in it is as it was made and no one holds its write lock. Left as it
 is: a write that starts in the moment between that check and the removal is lost, and a restore that doesn't take the id
-back merges, so a record another writer made there with the export's own record id is replaced (its text stays in history).
+back merges, so a record another writer made there with the export's own record id is replaced (its text stays in history), and a type of theirs that the export also has takes the export's definition.
 
 **Verdict: ship after these fixes**, with the open items below for whoever takes it to a pull request.
 

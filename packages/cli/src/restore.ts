@@ -54,7 +54,6 @@ import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat, readExportManifest, readExportVaultId } from "@openparachute/vault/core/src/portable-md.ts";
-import { vaultIsNew } from "@openparachute/vault/core/src/vault-id.ts";
 import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { findAge, readIdentity, runTool, SEALED_ARCHIVE, SEALED_VERSION } from "./backup-age.ts";
@@ -1220,20 +1219,30 @@ function vaultHoldingId(home: string, id: string, exclude: string): { held: stri
 }
 
 /**
- * Whether a vault is as it was made, with nobody in the middle of writing to it: false when another holds the write lock
- * (what it is writing can't be seen yet), or when the database can't be read to tell.
+ * Everything a new vault holds, as one hash: every row of its database and every file beside it. Taken when a restore has
+ * made the vault, and again before it removes the vault. Null when another holds the database's write lock (what it is
+ * writing can't be seen yet), or when something can't be read.
  */
-function untouched(dbPath: string): boolean {
+function vaultPrint(dir: string): string | null {
   try {
-    const db = new Database(dbPath, { readwrite: true, create: false });
+    const h = new Bun.CryptoHasher("sha256");
+    const files = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => !/^vault\.db(-wal|-shm|-journal)?$/.test(f)).sort();
+    for (const f of files) {
+      const st = lstatSync(join(dir, f));
+      if (st.isDirectory()) continue; // the import makes some; what matters is what is in them
+      h.update(JSON.stringify([f, st.isFile() ? readFileSync(join(dir, f), "base64") : "not a file"]));
+    }
+    const db = new Database(join(dir, "vault.db"), { readwrite: true, create: false });
     try {
       db.exec("BEGIN IMMEDIATE");
-      return vaultIsNew(db);
+      const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[];
+      for (const { name } of tables) h.update(JSON.stringify([name, db.query(`SELECT * FROM "${name}"`).values()]));
     } finally {
       db.close(); // rolls back
     }
+    return h.digest("hex");
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -1276,6 +1285,8 @@ export function restorePortable(home: string, src: string, asName: string | unde
     const adoptVaultId = exportedVaultId !== null && clash === null;
     const made = vaultCommand(home, ["create", name, "--json"], env);
     if (made.code !== 0) throw new RestoreError(EXIT.failed, `creating the vault ${name} failed: ${made.stderr.trim().slice(-500)}`);
+    const madeDir = join(home, "vault", "data", name);
+    const asMade = vaultPrint(madeDir);
     say(`Created the vault ${name}; importing ${from} into it:`);
     const without = "restoring without it, so links written by a narrow key are no longer held to that key's view.";
     if (clash && "held" in clash) say(`  Note: the vault ${clash.held} on this home already has this export's vault id; ${without}`);
@@ -1299,7 +1310,9 @@ export function restorePortable(home: string, src: string, asName: string | unde
     if (code !== 0) {
       // A vault this restore made that is still as it was made goes again: no empty vault stays behind. Any other stays,
       // since what is in it may be something else's.
-      if (untouched(join(home, "vault", "data", name, "vault.db")) && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
+      if (asMade !== null && vaultPrint(madeDir) === asMade) {
+        const removed = vaultCommand(home, ["remove", name, "--yes"], env);
+        if (removed.code !== 0) throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything, and removing the new, empty vault ${name} failed too: ${removed.stderr.trim().slice(-500)}`);
         throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} was removed again. Nothing was changed.`);
       }
       throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}). The new vault ${name} isn't empty, or is in use, so it was kept: it may hold part of the export, or what something else wrote to it. Look before you remove it; to try again, use another name.`);
