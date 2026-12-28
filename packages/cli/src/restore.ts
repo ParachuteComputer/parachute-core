@@ -744,6 +744,24 @@ function assetsOf(home: string, name: string, env: NodeJS.ProcessEnv): string {
   });
 }
 
+/** Where a folder is in the first of `homes` it is in, by its own name or (in the last) through a link; undefined in none. */
+function placeIn(root: string, ...homes: string[]): string | undefined {
+  return [...homes.map((h) => relative(h, root)), relative(homes.at(-1)!, real(root))].find((r) => r !== ".." && !r.startsWith(`..${sep}`));
+}
+
+/** Whether an ASSETS_DIR that a home's own vault/.env sets is a full path inside it. */
+const staysIn = (set: string, ...homes: string[]) => isAbsolute(set) && placeIn(resolve(set), ...homes) !== undefined;
+
+/** `ASSETS_DIR=<folder> parachute restore <snapshot>`, to type: the folder is left to fill in where it can't be told. */
+const saying = (set: string, snapshot: string) =>
+  `ASSETS_DIR=${isAbsolute(set) && !/\p{C}|\p{Zl}|\p{Zp}/u.test(set) ? shellWord(resolve(set)) : "<its full path>"} parachute restore ${snapshot}`;
+
+/** The command that restores a whole snapshot of this home: with its ASSETS_DIR said, where only its vault/.env does. */
+export function wholeHome(home: string, env: NodeJS.ProcessEnv): string {
+  const set = envFile(home).ASSETS_DIR;
+  return set === undefined || env.ASSETS_DIR || staysIn(set, home) ? "parachute restore <snapshot>" : saying(set, "<snapshot>");
+}
+
 /**
  * The folder, inside the folder of the vault `name`, that the vault will read its attachments in, for a restore of that
  * one vault. Refused when it isn't the vault's alone (ASSETS_DIR outside the vault, or another vault reading there): the
@@ -751,7 +769,7 @@ function assetsOf(home: string, name: string, env: NodeJS.ProcessEnv): string {
  */
 function ownAssets(home: string, name: string, env: NodeJS.ProcessEnv): string {
   const refuse = (what: string) =>
-    new RestoreError(EXIT.failed, `${what}. Nothing was changed. Restore the whole home (\`parachute restore <snapshot>\`), or restore this vault into a home where ASSETS_DIR isn't set (PARACHUTE_HOME=<a new folder>).`);
+    new RestoreError(EXIT.failed, `${what}. Nothing was changed. Restore the whole home (\`${wholeHome(home, env)}\`), or restore this vault into a home where ASSETS_DIR isn't set (PARACHUTE_HOME=<a new folder>).`);
   const set = assetsOf(home, name, env);
   const own = join(home, "vault", "data", name);
   if (!isAbsolute(set)) throw refuse(`ASSETS_DIR is ${set ? `"${set}"` : "set to nothing"}, not a full path, so where ${name} would read its attachments depends on the folder the server starts in`);
@@ -910,13 +928,11 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     checkDatabases(staged, Object.keys(snap.manifest.files));
     // T-668 Phase 2.3: a restored vault never sends the notifications that were queued when the snapshot was taken.
     clearStagedOutboxes(staged);
-    // Where a folder is in the staged home, if it is in the home, by its own name or through a link.
-    const inHome = (root: string) =>
-      [relative(staged, root), relative(home, root), relative(home, real(root))].find((r) => r !== ".." && !r.startsWith(`..${sep}`));
     // A snapshot may come from elsewhere: where outside the home files go is for the environment to say, not for it.
     const set = snap.v2 || "vault/.env" in snap.manifest.files ? envFile(staged).ASSETS_DIR : undefined;
-    if (set && !env.ASSETS_DIR && !(isAbsolute(set) && inHome(resolve(set)) !== undefined)) {
-      throw new RestoreError(EXIT.failed, `the snapshot's vault/.env sets ASSETS_DIR to ${set}, which isn't a full path inside the home, and a restore writes there only if you say so. Nothing was changed. If your attachments are kept there, run this again with it set yourself: ASSETS_DIR=${isAbsolute(set) ? shellWord(set) : "<its full path>"} parachute restore ${shellWord(snap.name)}`);
+    if (set !== undefined && !env.ASSETS_DIR && !staysIn(set, staged, home)) {
+      const listed = snap.path === join(backupSettings(home, env).dir, "snapshots", snap.name);
+      throw new RestoreError(EXIT.failed, `the snapshot's vault/.env sets ASSETS_DIR to ${set ? JSON.stringify(set) : "nothing"}, which isn't a full path inside the home, and a restore writes there only if you say so. Nothing was changed. If your attachments are kept there, run this again with it set yourself: ${saying(set, shellWord(listed ? snap.name : snap.path))}`);
     }
     // Where each vault reads its files once restored: the restored settings say (vault/.env's ASSETS_DIR), or the env.
     if (snap.v2) {
@@ -924,7 +940,7 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
         const root = resolve(assetsRoot(staged, vault, env));
         // Inside the home: staged with it. Else a shared folder: looked at now, all of it before the first is written,
         // and written last (step 3b), so little can fail after that.
-        const rel = inHome(root);
+        const rel = placeIn(root, staged, home);
         if (rel !== undefined) for (const p of placesOf(snap, vault, join(staged, rel))) place(p, copyChecked, got);
         else shared.push(...placesOf(snap, vault, real(root)));
       }
@@ -1059,7 +1075,7 @@ export function sayHomeRestored(r: HomeRestored, say: (s: string) => void, env: 
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
   for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
-  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(r.home, l.vault, env)} an earlier copy.`);
+  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; ${bringBack(r.home, l.vault, env, undefined, "an earlier copy")}.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.revocations_kept !== null) {
@@ -1362,7 +1378,7 @@ function listedInServices(home: string, vault: string): boolean {
   }
 }
 
-const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+export const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
 
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not.
  *  `made` becomes the default vault when the home has none, as a vault made by `vault create` does. */

@@ -895,7 +895,9 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
       expect(text).not.toContain("`parachute restore <snapshot> --vault");
       expect(text).toContain(`PARACHUTE_HOME=<a new folder> parachute restore ${h.dir}/snapshots/<snapshot> --vault notes --as notes-recovered`);
     }
-    // What it says instead works.
+    // What it says instead works: with only vault/.env naming the folder, the whole home needs it said.
+    for (const text of refused()) expect(text).toContain(`(\`ASSETS_DIR=${shared} parachute restore <snapshot>\`, with Parachute stopped)`);
+    for (const text of said({ ASSETS_DIR: shared })) expect(text).toContain("(`parachute restore <snapshot>`, with Parachute stopped)");
     const snap = findSnapshot(h.home, {}, join(h.dir, "snapshots", listSnapshots(h.dir)[0]!));
     const apart = join(dirname(h.home), "apart", ".parachute");
     restoreVault(apart, snap, "notes", "notes-recovered", {});

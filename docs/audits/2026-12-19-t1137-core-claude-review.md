@@ -69,10 +69,16 @@ since it could edit `vault.db` itself. Fixed, each with a test that failed first
 - A file was checked, closed and opened again by its path to be copied. It is now copied from what was opened and checked.
 - A killed restore left half a file in a shared folder, by its final name, which the next restore refused. Each is now
   written under a name of its own, put on the disk, then linked into place (or renamed without replacing, where the disk has no
-  hard links). The next restore of that home deletes what was left.
+  hard links). The next restore of that home that puts a file in the same folder deletes what was left.
 - One vault out of a snapshot, beside its original, kept the original's vault id and its keys' link views. It now gets an id of
   its own and those views are dropped, by the check an export's restore uses.
 - `backup status` and `backup now` suggested a one-vault restore where it would be refused.
+
+A fresh Claude reviewer then read the whole restore change against this threat model: fix first. The new check read
+`vault/.env` with a parser of its own, so a carriage return in the value, or an empty one, got past it: backup and restore now read it
+with the vault's (`env-file.ts`). The commands suggested for a whole home left out the `ASSETS_DIR=` they needed, and named a
+snapshot given by its path only by its name. All fixed, tests first. Kept on purpose: a vault recovered beside its own folder with no
+readable `vault.db` gets a new id, as for an export, since that folder may hold the same one.
 
 Known limits, by that threat model: something that swaps a folder for a link in the backup or in a shared folder, between a check
 and the write, isn't guarded against.

@@ -209,7 +209,8 @@ A name that is already taken is refused.
 
 Beside the vault it came from, the new vault is a vault of its own: it gets a new vault id, and links a narrow key wrote are no
 longer held to that key's view, as when an export is restored beside its vault (below). The restore says so. Where that vault is
-gone, as in a new home, the restored one keeps both.
+gone, as in a new home, the restored one keeps both; a vault folder whose `vault.db` is missing or can't be read isn't gone, since it may
+have the same id.
 
 **The whole home** (a broken disk, a bad change). Stop Parachute first: the restore refuses (exit 7) while anything
 holds the home's databases. Then it:
@@ -230,11 +231,11 @@ holds the home's databases. Then it:
    `<home>.before-restore-<time>`, and puts the restored home in its place (0700).
 
 With `ASSETS_DIR` outside the home, only the attachments missing there are added. The environment must set it: a
-snapshot whose own `vault/.env` names a folder outside the home is refused, and the restore says how to run it if that folder is
+snapshot whose own `vault/.env` names a folder outside the home, or no full path, is refused, and the restore says how to run it if that folder is
 yours. A file already there with other content stops the restore, which names it: move it away and run the restore again. So does
 a link below that folder (`ASSETS_DIR` itself may be one). If the restore stops after adding some, they stay there, and it says how
 many. Each file gets its name only once it is whole; one that was killed can leave a hidden `.restoring-…` file, which the
-next restore of that home deletes.
+next restore of that home that puts a file in the same folder deletes.
 
 Restores and `backup verify` read a snapshot's regular files only. A link inside the snapshot or under `files/` is refused,
 even one to the right bytes; the backup folder itself may be behind one.
@@ -262,7 +263,8 @@ no restore is running. If something takes the name `notes-2` meanwhile, the rest
 
 **With a shared `ASSETS_DIR`** (one folder of attachments for every vault), an export, or one vault out of a snapshot,
 isn't restored: vaults there can show each other's files, and one that lets go of a file deletes it for the other. The
-restore says so and changes nothing. Restore the whole home instead, or restore the vault into a home of its own:
+restore says so and changes nothing. Restore the whole home instead (with `ASSETS_DIR=<that folder>` in front, if
+only `vault/.env` sets it and it is outside the home), or restore the vault into a home of its own:
 `PARACHUTE_HOME=<a new folder> parachute restore <the snapshot's path, or the export> …`, with `ASSETS_DIR` not set. Run
 a restore with the same `ASSETS_DIR` as the server (both also read `vault/.env`): one set only for the server can't be seen.
 

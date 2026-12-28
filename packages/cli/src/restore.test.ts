@@ -5,7 +5,7 @@
 import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
@@ -1127,7 +1127,7 @@ describe("parachute restore", () => {
     };
     renameSync(join(h.home, "vault", "data", "journal", "assets"), outside);
     const whole = (snap: string, env: NodeJS.ProcessEnv) => run((o, e) => restoreCommand([snap, "--yes"], h.home, env, o, e));
-    for (const set of [`ASSETS_DIR=${outside}`, `ASSETS_DIR = "${outside}" `, `ASSETS_DIR=${join(h.home, "..", "outside")}`, "ASSETS_DIR=files"]) {
+    for (const set of [`ASSETS_DIR=${outside}`, `ASSETS_DIR = "${outside}" `, `ASSETS_DIR=${join(h.home, "..", "outside")}`, "ASSETS_DIR=files", "ASSETS_DIR=", `ASSETS_DIR=/any\r/..${outside}`]) {
       const snap = backed(set);
       const kept = join(h.base, "kept");
       renameSync(outside, kept);
@@ -1137,8 +1137,15 @@ describe("parachute restore", () => {
       expect(r.err, set).toMatch(/vault\/\.env sets ASSETS_DIR to .*isn't a full path inside the home.*Nothing was changed.*ASSETS_DIR=/s);
       expect(existsSync(outside), set).toBe(false);
       untouched(h);
-      if (set.includes(outside)) {
-        const said = whole(snap, { ...base, ASSETS_DIR: outside });
+      if (/^ASSETS_DIR ?= ?"?\//.test(set) && !set.includes("\r")) {
+        // The command it says to run works, for a snapshot named by its path too.
+        const path = join(h.base, "copy", "snapshots", snap);
+        cpSync(join(h.dir, "snapshots", snap), path, { recursive: true });
+        cpSync(join(h.dir, "files"), join(h.base, "copy", "files"), { recursive: true });
+        const [, dir, arg] = /: ASSETS_DIR=(\S+) parachute restore (\S+)\s*$/.exec(whole(path, base).err)!;
+        expect([dir, arg]).toEqual([outside, path]);
+        expect(r.err).toMatch(new RegExp(`parachute restore ${snap}\\s*$`));
+        const said = whole(snap, { ...base, ASSETS_DIR: dir });
         expect(said.code, said.err).toBe(0);
         expect(readFileSync(join(outside, "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
         for (const n of readdirSync(h.base)) if (/before-restore|rescue/.test(n)) rmSync(join(h.base, n), { recursive: true });
