@@ -42,7 +42,7 @@ the wire-level detail.
   enough, and put a folder's name that isn't a valid vault name in no command.
 - **The steps after a vault's `vault.db` is lost copy its folder aside first.** They said `parachute backup now` keeps what the
   folder holds; it doesn't copy a lost vault's attachments, and `vault rm` then deleted those added since the last snapshot.
-  `restore --vault`'s `reclaim` starts with that copy too, now for a missing `vault.db` as for a damaged one.
+  `restore --vault`'s `reclaim` always starts with that copy too, and backs up as well when the old `vault.db` is whole.
 - **Several lost vaults get steps that work together**: each a name of its own, or one restore of the whole home for all of them where
   one needs it.
 - **`restore` and `backup verify` refuse a link, or anything but a regular file, inside a backup.** They followed links,

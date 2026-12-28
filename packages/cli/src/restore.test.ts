@@ -425,7 +425,9 @@ describe("parachute restore", () => {
     expect(r.code, r.err).toBe(0);
     expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "journal", as: "journal-back", attachments: { restored: 1 } });
     // R4-P2-01: how the copy takes back the vault's own name, and that keys made for it must be issued again.
-    expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+    const reclaim: string[] = JSON.parse(r.out).reclaim;
+    expect(reclaim[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(reclaim.slice(1)).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
     expect(r.err + r.out).toContain("`parachute vault rm journal --yes`, then `parachute vault rename journal-back journal --yes`");
     expect(r.err + r.out).toContain("issue new ones");
     const back = join(h.home, "vault", "data", "journal-back");
@@ -1383,6 +1385,22 @@ describe("parachute restore", () => {
       expect(existsSync(join(h.home, "vault", "data", "journal"))).toBe(false); // `vault rm` deleted what was copied
       expect(existsSync(join(h.home, "vault", "data", "journal-recovered", "vault.db"))).toBe(true);
     }
+  }, 240_000);
+
+  test("a photo in a vault whose database was emptied survives the steps the restore prints: no backup lists it", () => {
+    const h = makeHome();
+    const dir = join(h.home, "vault", "data", "journal");
+    for (const f of ["", "-wal", "-shm"]) rmSync(join(dir, "vault.db") + f, { force: true });
+    writeFileSync(join(dir, "vault.db"), ""); // SQLite reads an empty file as a whole, empty database
+    writeFileSync(join(dir, "assets", "since.png"), "a made-up photo");
+    const { run } = lost(h, []);
+    const r = run(`parachute restore ${h.snapshot} --vault journal --as journal-back --json`);
+    expect(r.code, r.err).toBe(0);
+    const reclaim: string[] = JSON.parse(r.out).reclaim;
+    for (const c of reclaim.slice(0, reclaim.findIndex((c) => c.startsWith("parachute vault rm")))) expect(run(c).code, c).toBe(0);
+    rmSync(dir, { recursive: true }); // what `vault rm` does
+    const left = (d: string): string[] => readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.name === "since.png").map((e) => e.parentPath);
+    expect(left(h.base).map((p) => readFileSync(join(p, "since.png"), "utf8"))).toContain("a made-up photo");
   }, 240_000);
 
   test("two lost vaults whose long names start the same, where the copy's first name is taken: each gets a name of its own", () => {

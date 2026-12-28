@@ -1104,7 +1104,7 @@ export interface VaultRestored {
   path: string;
   attachments_backed_up: boolean;
   attachments: { restored: number };
-  /** The two commands that give the copy the vault's own name, replacing it (R4-P2-01). */
+  /** The commands that give the copy the vault's own name, replacing it, its folder kept first (R4-P2-01). */
   reclaim: string[];
 }
 
@@ -1332,8 +1332,7 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
   // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
   // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
-  // backup, or, when its vault.db is gone or damaged (a backup leaves it out), by a copy beside the home. With no vault of
-  // that name left, the rename alone.
+  // copy beside the home, and a backup when its vault.db is whole. With no vault of that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
   if (!reclaim.length) say(`  Its old name, ${asText(vault)}, isn't one a vault can be given now, so it keeps the name ${name}.`);
@@ -1348,12 +1347,12 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
   const rename = `parachute vault rename ${name} ${vault} --yes`;
   const dir = join(home, "vault", "data", vault);
   if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
-  // A backup copies attachments by the vault's database: with that gone or damaged, only a copy keeps the folder. The whole
-  // file is read to tell (one bad page stops the backup of it): a script may run these without looking at how each ends.
-  const keep = existsSync(dir) && (!existsSync(join(dir, "vault.db")) || integrity(join(dir, "vault.db")) !== null)
-    ? copyAside(home, vault)
-    : "parachute backup now";
-  return [keep, `parachute vault rm ${vault} --yes`, rename];
+  // A backup copies attachments by the vault's database, so it leaves out those of one that is gone, damaged or emptied:
+  // the folder is always copied. A whole database (read in full to tell: one bad page stops its backup) is backed up
+  // too, since a copy of files that a server is writing may not hold the last notes.
+  const db = join(dir, "vault.db");
+  const keep = [...(existsSync(dir) ? [copyAside(home, vault)] : []), ...(existsSync(db) && integrity(db) === null ? ["parachute backup now"] : [])];
+  return [...keep, `parachute vault rm ${vault} --yes`, rename];
 }
 
 /** Whether services.json still routes /vault/<vault> (the hub refuses a rename onto a name it lists). */
