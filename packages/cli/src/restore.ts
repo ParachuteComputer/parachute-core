@@ -1293,7 +1293,7 @@ export function restorePortable(home: string, src: string, asName: string | unde
     else if (clash) say(`  Note: ${clash.unread} on this home couldn't be read to check that no vault here already has this export's vault id; ${without}`);
     else if (declaresId && exportedVaultId === null) say(`  Note: this export's vault id isn't one Parachute makes; ${without}`);
     // Taking the id back is the import's restore into a new, empty vault, and it runs as one transaction, so a failed
-    // import leaves the vault as it found it. The id is named, so the import checks, in that transaction, that the export
+    // import leaves its database as it found it (attachment files it had copied stay, and the vault with them). The id is named, so the import checks, in that transaction, that the export
     // still says the id checked here, and that the vault is still new and empty (`--blow-away` then wipes nothing: what
     // something else wrote there since it was made stops the import instead).
     if (adoptVaultId) say(`  The new vault takes the export's vault id back, as a restore of that vault.`);
