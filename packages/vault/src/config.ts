@@ -138,6 +138,7 @@ export const ENV_PATH = join(VAULT_HOME, ".env");
 export const LOG_PATH = join(LOGS_DIR, "vault.log");
 export const ERR_PATH = join(LOGS_DIR, "vault.err");
 export const DEFAULT_PORT = 1940;
+export const DEFAULT_HUB_LOOPBACK_PORT = 1939;
 export const ASSETS_DIR = join(VAULT_HOME, "assets");
 
 // Filesystem sentinel for graceful shutdown. `parachute-vault stop` writes
@@ -2092,6 +2093,121 @@ export function loadEnvFile(into: NodeJS.ProcessEnv = process.env): void {
     if (into[key] === undefined) {
       into[key] = val;
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Port resolution (vault + hub)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a TCP port strictly as a base-10 integer in 1..65535.
+ * Rejects empty/whitespace strings, floats, trailing garbage (`"1940foo"`),
+ * `0`, negatives, and values above 65535 so every caller agrees on fallback.
+ */
+export function parsePort(raw: string | number | undefined | null): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : undefined;
+  }
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const n = Number(trimmed);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : undefined;
+}
+
+/**
+ * Resolve the vault's own port. Every command and the daemon go through here.
+ *
+ * Precedence: `PORT` (process env, then `~/.parachute/vault/.env`) →
+ * `config.yaml` `port` → `DEFAULT_PORT`. Invalid values fall through.
+ *
+ * With no `env`, this is a CLI command asking "where is the vault?". It sources
+ * vault/.env first, and skips an inherited `PORT` that is the hub's own: hub
+ * containers export `PORT` for the hub's listener (1939, or whatever the host
+ * injects) and spawn the vault CLI with that env. The same value written in
+ * vault/.env is deliberate and counts.
+ *
+ * Pass `env` to take its `PORT` at face value: the daemon passes `process.env`
+ * (it binds what it is told), and `savedVaultPort` passes the .env file's values.
+ */
+export function resolveVaultPort(opts: {
+  env?: Record<string, string | undefined>;
+  globalConfig?: Pick<GlobalConfig, "port">;
+} = {}): number {
+  let envPort: number | undefined;
+  if (opts.env) {
+    envPort = parsePort(opts.env.PORT);
+  } else {
+    loadEnvFile();
+    envPort = parsePort(process.env.PORT);
+    if (envPort !== undefined && isHubPort(envPort)) {
+      envPort = parsePort(readEnvFile().PORT);
+    }
+  }
+  return envPort ?? parsePort((opts.globalConfig ?? readGlobalConfig()).port) ?? DEFAULT_PORT;
+}
+
+/**
+ * The port a managed (launchd/systemd) daemon binds: vault/.env, then
+ * config.yaml. Ignores the calling shell's `PORT`, which that daemon never sees.
+ */
+export function savedVaultPort(): number {
+  return resolveVaultPort({ env: readEnvFile() });
+}
+
+/**
+ * Resolve the co-located Parachute Hub's loopback port.
+ *
+ * Precedence: explicit `port` argument → `PARACHUTE_HUB_PORT` →
+ * `<parachute-home>/parachute.yaml` `server.port` (the hub's settings file) →
+ * `DEFAULT_HUB_LOOPBACK_PORT`. Invalid values fall through, and a missing or
+ * broken file counts as no file: the hub reports its own syntax errors.
+ *
+ * The vault also ships without the hub and cli packages (its Dockerfile), so it can't import their readers of
+ * this file (hub `readParachuteYamlServerPort`, cli `loadSettings`); `config.test.ts` holds the three together.
+ */
+export function resolveHubPort(
+  explicitPort?: number,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return (
+    parsePort(explicitPort) ??
+    parsePort(env.PARACHUTE_HUB_PORT) ??
+    readHubPortFromParachuteYaml(env) ??
+    DEFAULT_HUB_LOOPBACK_PORT
+  );
+}
+
+/** Is `port` the co-located hub's: the configured one, or one a running hub recorded (the host may inject any)? */
+function isHubPort(port: number): boolean {
+  // server.port even when PARACHUTE_HUB_PORT differs: core's hub commands copy it into PORT (cli src/settings.ts).
+  if (port === resolveHubPort() || port === readHubPortFromParachuteYaml(process.env)) return true;
+  const recorded = (file: string, port: (text: string) => string | number | undefined): number | undefined => {
+    try {
+      return parsePort(port(readFileSync(join(configDirPath(), file), "utf-8")));
+    } catch {
+      return undefined;
+    }
+  };
+  // The files the hub's `runningHubPort` reads (hub src/hub-control.ts).
+  return (
+    port === recorded("run/ready.json", (t) => /:(\d+)$/.exec(JSON.parse(t).listen)?.[1]) ||
+    port === recorded("hub/run/hub.port", (t) => t) ||
+    port === recorded("hub-instance.json", (t) => JSON.parse(t).port)
+  );
+}
+
+function readHubPortFromParachuteYaml(env: Record<string, string | undefined>): number | undefined {
+  try {
+    const path = join(env.PARACHUTE_HOME || configDirPath(), "parachute.yaml");
+    if (!existsSync(path)) return undefined;
+    const doc = Bun.YAML.parse(readFileSync(path, "utf-8")) as
+      | { server?: { port?: string | number } | null }
+      | null;
+    return parsePort(doc?.server?.port);
+  } catch {
+    return undefined;
   }
 }
 

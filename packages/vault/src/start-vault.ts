@@ -19,7 +19,7 @@ import { assertVaultNotPaused, VaultImportPausedError, MirrorRetiredError } from
  * or the hub's vault child) is a few lines around the same call.
  */
 
-import { readVaultConfig, readGlobalConfig, writeGlobalConfig, writeVaultConfig, listVaults, DEFAULT_PORT, ensureConfigDirSync, loadEnvFile, stopSignalPath, bootAutoCreateAllowed } from "./config.ts";
+import { readVaultConfig, readGlobalConfig, writeGlobalConfig, writeVaultConfig, listVaults, parsePort, resolveVaultPort, ensureConfigDirSync, loadEnvFile, stopSignalPath, bootAutoCreateAllowed } from "./config.ts";
 import { existsSync, rmSync } from "fs";
 import { migrateVaultKeys } from "./token-store.ts";
 import { resolveFirstBootVaultName, reservedNameSquatWarnings } from "./vault-name.ts";
@@ -689,14 +689,6 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     const createdOnFirstBoot =
       opts.firstBoot === false ? false : await firstBootCreate(opts.firstBootVaultName ?? process.env.PARACHUTE_VAULT_NAME);
 
-    // vault#266 — self-register manifest + installDir into services.json so
-    // hub's discovery / admin SPA can find vault without a `parachute install
-    // vault` round-trip. Idempotent (re-runs produce the same row when nothing
-    // changed); never throws (boot must not fail on bookkeeping). The merge-
-    // preserving `upsertService` ensures any hub-stamped fields on the row
-    // survive — see self-register.ts header for the v0.6 vs v0.7 design note.
-    if (opts.selfRegister !== false && ((opts.selfRegister ?? true) === true || createdOnFirstBoot)) selfRegister({ version: pkg.version });
-
     // Loud boot warning for vaults squatting a shadowed reserved name (B2 of the
     // 2026-06-09 hub-module-boundary migration). A vault named `admin`/`new`/
     // `assets` (created before the names were reserved) has its entire
@@ -760,8 +752,10 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       undo.push(() => clearLiveTriggers());
     }
 
-    const globalConfig = readGlobalConfig();
-    const port = opts.port ?? (parseInt(process.env.PORT ?? "") || globalConfig.port || DEFAULT_PORT);
+    const port = opts.port ?? resolveVaultPort({ env: process.env });
+    if (opts.port === undefined && process.env.PORT?.trim() && parsePort(process.env.PORT) === undefined) {
+      console.warn(`[config] PORT=${JSON.stringify(process.env.PORT)} is not a port from 1 to 65535; using ${port}`);
+    }
     const hostname = opts.hostname ?? resolveBindHostname();
 
     // ---------------------------------------------------------------------------
@@ -1112,6 +1106,18 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     const startedAt = new Date().toISOString();
 
     console.log(`Parachute Vault server listening on http://${hostname}:${server.port}`);
+
+    // vault#266 — self-register manifest + installDir into services.json so
+    // hub's discovery / admin SPA can find vault without a `parachute install
+    // vault` round-trip. Idempotent (re-runs produce the same row when nothing
+    // changed); never throws (boot must not fail on bookkeeping). The merge-
+    // preserving `upsertService` ensures any hub-stamped fields on the row
+    // survive — see self-register.ts header for the v0.6 vs v0.7 design note.
+    // Runs after the bind: a serve that fails on a taken port must not leave that
+    // port on the row, which is where the hub looks for the vault.
+    if (opts.selfRegister !== false && ((opts.selfRegister ?? true) === true || createdOnFirstBoot)) {
+      selfRegister({ version: pkg.version, port: server.port });
+    }
 
     // Filesystem-sentinel shutdown: `parachute-vault stop` writes
     // `~/.parachute/vault/stop.signal`; we poll for it and stop when it

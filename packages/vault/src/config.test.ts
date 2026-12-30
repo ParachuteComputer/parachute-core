@@ -1,7 +1,13 @@
 import { describe, test, expect } from "bun:test";
-import { statSync, readFileSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, statSync, readFileSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import {
+  DEFAULT_HUB_LOOPBACK_PORT,
+  DEFAULT_PORT,
+  parsePort,
+  resolveHubPort,
+  resolveVaultPort,
   writeVaultConfig,
   vaultDir,
   readVaultConfig,
@@ -870,4 +876,101 @@ test("name-only YAML update preserves CRLF and indented name text", () => {
   const source = "name: before\r\ndescription: |\r\n  name: keep\r\nfuture: value\r\n";
   writeVaultConfig({ name: "crlf-rename", description: "", api_keys: [], created_at: "now" }, source);
   expect(readFileSync(join(vaultDir("crlf-rename"), "vault.yaml"), "utf8")).toBe(source.replace("name: before", "name: crlf-rename"));
+});
+
+describe("parsePort", () => {
+  test("accepts valid 1..65535 integers and base-10 numeric strings", () => {
+    expect(parsePort(1)).toBe(1);
+    expect(parsePort(1940)).toBe(1940);
+    expect(parsePort(65535)).toBe(65535);
+    expect(parsePort("1")).toBe(1);
+    expect(parsePort(" 1955 ")).toBe(1955);
+    expect(parsePort("65535")).toBe(65535);
+  });
+
+  test("rejects malformed, out-of-range, and non-integer inputs", () => {
+    for (const bad of [
+      undefined,
+      null,
+      "",
+      "   ",
+      "abc",
+      "0",
+      0,
+      -1,
+      "-1",
+      65536,
+      "65536",
+      "1940foo",
+      "1940.5",
+      1940.5,
+      "1e3",
+      "0x793",
+      "+1940",
+      NaN,
+      Infinity,
+    ]) {
+      expect(parsePort(bad as never)).toBeUndefined();
+    }
+  });
+});
+
+describe("resolveVaultPort", () => {
+  test("precedence: valid PORT > valid config.yaml port > DEFAULT_PORT", () => {
+    expect(resolveVaultPort({ env: { PORT: "2001" }, globalConfig: { port: 2002 } })).toBe(2001);
+    expect(resolveVaultPort({ env: { PORT: "abc" }, globalConfig: { port: 2002 } })).toBe(2002);
+    expect(resolveVaultPort({ env: { PORT: "0" }, globalConfig: { port: 2002 } })).toBe(2002);
+    expect(resolveVaultPort({ env: { PORT: "   " }, globalConfig: { port: 2002 } })).toBe(2002);
+    expect(resolveVaultPort({ env: { PORT: "1940foo" }, globalConfig: { port: 2002 } })).toBe(2002);
+    expect(resolveVaultPort({ env: { PORT: "1940.5" }, globalConfig: { port: 2002 } })).toBe(2002);
+    expect(resolveVaultPort({ env: {}, globalConfig: { port: 0 } })).toBe(DEFAULT_PORT);
+  });
+});
+
+describe("resolveHubPort", () => {
+  test("precedence: explicit arg > PARACHUTE_HUB_PORT > parachute.yaml server.port > 1939", async () => {
+    // The hub's and the cli's own readers of the file: the vault can't import them (it ships alone too), but must agree.
+    const { readParachuteYamlServerPort } = await import("../../hub/src/hub-control.ts");
+    const { loadSettings } = await import("../../cli/src/parachute-yaml.ts");
+    const dir = mkdtempSync(join(tmpdir(), "hub-port-resolve-"));
+    try {
+      const yamlPath = join(dir, "parachute.yaml");
+      writeFileSync(yamlPath, "server:\n  port: 2939\n");
+
+      expect(resolveHubPort(4939, { PARACHUTE_HUB_PORT: "3939", PARACHUTE_HOME: dir })).toBe(4939);
+      expect(resolveHubPort(undefined, { PARACHUTE_HUB_PORT: "3939", PARACHUTE_HOME: dir })).toBe(3939);
+      expect(resolveHubPort(undefined, { PARACHUTE_HUB_PORT: "bad", PARACHUTE_HOME: dir })).toBe(2939);
+      expect(resolveHubPort(undefined, { PARACHUTE_HOME: dir })).toBe(2939);
+
+      // Only a valid top-level server.port counts; a broken file counts as no file.
+      for (const [yaml, port] of [
+        ['# c\nserver:\n  bind: 127.0.0.1\n  port: "2945" # quoted\n', 2945],
+        ["vault:\n  port: 1\nserver:\n  tls:\n    port: 2\n  port: 2947\n", 2947],
+        ["vaults:\n  notes:\n    description: x\n", DEFAULT_HUB_LOOPBACK_PORT],
+        ["server:\n  port: 0\n", DEFAULT_HUB_LOOPBACK_PORT],
+        ["server:\n", DEFAULT_HUB_LOOPBACK_PORT],
+        ["", DEFAULT_HUB_LOOPBACK_PORT],
+        ["server: [unclosed\n", DEFAULT_HUB_LOOPBACK_PORT],
+      ] as const) {
+        writeFileSync(yamlPath, yaml);
+        expect(resolveHubPort(undefined, { PARACHUTE_HOME: dir })).toBe(port);
+        expect(readParachuteYamlServerPort(dir) ?? DEFAULT_HUB_LOOPBACK_PORT).toBe(port);
+        let cli: number | undefined;
+        try {
+          cli = Number(loadSettings(dir).get("server.port")) || undefined;
+        } catch {} // a broken file or a bad value: the cli says so and goes on without the file
+        expect(cli ?? DEFAULT_HUB_LOOPBACK_PORT).toBe(port);
+      }
+
+      // Missing parachute.yaml falls back to 1939
+      const emptyDir = mkdtempSync(join(tmpdir(), "hub-port-empty-"));
+      try {
+        expect(resolveHubPort(undefined, { PARACHUTE_HOME: emptyDir })).toBe(DEFAULT_HUB_LOOPBACK_PORT);
+      } finally {
+        rmSync(emptyDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

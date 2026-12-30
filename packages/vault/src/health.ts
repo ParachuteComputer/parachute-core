@@ -15,7 +15,7 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
-import { DEFAULT_PORT } from "./config.ts";
+import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
 export type HealthStatus =
   | "healthy"         // port bound + /health 200
@@ -106,13 +106,13 @@ export async function waitForHealthy(
  * no vault that could be running. The import guard probes each and refuses if any answers.
  *
  *   1. a live `<home>/run/ready.json` (`vault_listen`, while its `pid` is alive), at the address it names
- *   2. non-embedded, as well: the `services.json` row (it may be stale) and the `port:` in `vault/config.yaml`
- *      (`globalPort`), else the default port, where a standalone vault for this home listens
+ *   2. non-embedded, as well: the `services.json` row (it may be stale) and each valid port in `ports` (where this
+ *      home's settings say a standalone vault listens), else the default port
  *
  * An embedded `PARACHUTE_HOME` (`bootstrap --embedded`) omits `port:` and its vault never listens on the default
  * port, so it never probes an unrelated daemon on `127.0.0.1:1940`.
  */
-export function vaultOriginsForHome(home: string, globalPort?: number): string[] {
+export function vaultOriginsForHome(home: string, ...ports: Array<number | undefined>): string[] {
   const out = new Set<string>();
   const ready = discoverRunningVaultUrl({ homeDir: home, existsImpl: (p) => !p.endsWith("services.json") && existsSync(p) });
   if (ready) out.add(ready);
@@ -121,9 +121,31 @@ export function vaultOriginsForHome(home: string, globalPort?: number): string[]
   // A standalone home: also its registered row and its own port (a ready.json's pid may have been reused).
   const registered = discoverRunningVaultUrl({ homeDir: home, existsImpl: (p) => !p.endsWith("ready.json") && existsSync(p) });
   if (registered) out.add(registered);
-  const port = typeof globalPort === "number" && Number.isInteger(globalPort) && globalPort > 0 && globalPort <= 65535 ? globalPort : DEFAULT_PORT;
-  out.add(`http://127.0.0.1:${port}`);
+  const valid = ports.filter((p) => parsePort(p) !== undefined);
+  for (const port of valid.length > 0 ? valid : [DEFAULT_PORT]) out.add(`http://127.0.0.1:${port}`);
   return [...out];
+}
+
+/**
+ * Probe every origin where this home's vault daemon could be listening ({@link vaultOriginsForHome}), and return
+ * the ones that answer (or time out).
+ *
+ * The ports are the saved one (`vault/.env` → `config.yaml` → 1940, what a managed launchd/systemd daemon binds)
+ * and `resolveVaultPort()` (a foreground `serve` given `PORT`, which can equally belong to an unrelated server).
+ * Health responses don't say whose they are, so callers get them all. Commands that must not run beside a live
+ * daemon rely on this.
+ */
+export async function probeVaultPorts(): Promise<Array<{ origin: string; port: string; health: HealthResult }>> {
+  const origins = vaultOriginsForHome(configRoot(), savedVaultPort(), resolveVaultPort());
+  const probes = await Promise.all(
+    origins.map(async (origin) => ({
+      origin,
+      port: new URL(origin).port || origin,
+      health: await checkHealth(origin),
+    })),
+  );
+  // A vault always has /health, so a 404 is some other server.
+  return probes.filter((p) => p.health.status !== "not-listening" && p.health.statusCode !== 404);
 }
 
 /**

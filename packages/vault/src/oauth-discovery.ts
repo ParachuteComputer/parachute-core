@@ -21,9 +21,9 @@
  * Operators who need OAuth install the hub and front vault with it.
  *
  * `PARACHUTE_HUB_ORIGIN` is required for these endpoints to advertise the
- * right issuer URL. Without it we fall back to the canonical loopback
- * (`http://127.0.0.1:1939`) since the hub binds that port by default — that
- * keeps single-host installs working without explicit configuration.
+ * right issuer URL. Without it we fall back to loopback on `resolveHubPort()`
+ * (`PARACHUTE_HUB_PORT` → `~/.parachute/parachute.yaml` `server.port` → 1939)
+ * — that keeps single-host installs working without explicit configuration.
  */
 
 import { getHubOrigin } from "./hub-jwt.ts";
