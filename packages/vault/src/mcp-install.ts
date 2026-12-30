@@ -27,6 +27,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { resolveHubPort } from "./config.ts";
 
 /**
  * Strip every vault MCP entry from ~/.claude.json (user-scope + every
@@ -221,14 +222,6 @@ export function readOperatorToken(env: NodeJS.ProcessEnv = process.env): string 
 // ---------------------------------------------------------------------------
 
 /**
- * Default loopback port the hub binds. Mirrors `hub-jwt.ts`'s
- * `DEFAULT_HUB_LOOPBACK` (`http://127.0.0.1:1939`). When no hub origin is
- * configured (the common fresh-box case), this is where a co-located hub
- * answers.
- */
-export const DEFAULT_HUB_LOOPBACK_PORT = 1939;
-
-/**
  * Best-effort: is a hub actually present on this host *right now*?
  *
  * This is distinct from {@link InstallContext.hubReachable}, which only asks
@@ -244,29 +237,36 @@ export const DEFAULT_HUB_LOOPBACK_PORT = 1939;
  *   1. A configured non-loopback hub origin (`PARACHUTE_HUB_ORIGIN` /
  *      expose-state) → a hub origin exists, treat as present without a probe.
  *   2. A live `GET http://127.0.0.1:<hubPort>/health` returning a 2xx. The
- *      hub binds its own fixed loopback port (1939 by default), independent of
+ *      hub binds its own loopback port (1939 by default), independent of
  *      the vault's listen port — so the probe always targets the hub port, not
  *      `chooseHubOrigin`'s vault-loopback fallback. Short timeout; any error →
  *      not present.
  *
- * `port` is the hub's loopback port (defaults to `$PARACHUTE_HUB_PORT`, else
+ * `port` is the hub's loopback port (resolved via `resolveHubPort`: explicit
+ * arg → `$PARACHUTE_HUB_PORT` → `~/.parachute/parachute.yaml` `server.port` →
  * 1939). `fetchImpl` is an injectable test seam; `timeoutMs` keeps a dead port
  * from stalling init. Never throws — returns `false` on any failure.
  */
 export async function detectHubPresence(opts: {
   port?: number;
-  env?: { PARACHUTE_HUB_ORIGIN?: string | undefined; PARACHUTE_HUB_PORT?: string | undefined };
+  env?: {
+    PARACHUTE_HUB_ORIGIN?: string | undefined;
+    PARACHUTE_HUB_PORT?: string | undefined;
+    PARACHUTE_HOME?: string | undefined;
+  };
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 } = {}): Promise<boolean> {
   const env =
-    opts.env ?? (process.env as { PARACHUTE_HUB_ORIGIN?: string; PARACHUTE_HUB_PORT?: string });
-  // Port precedence: explicit arg → `$PARACHUTE_HUB_PORT` → 1939. The env
-  // override keeps the probe deterministic for tests + non-default-port hubs,
-  // so it never accidentally hits an unrelated hub on the host's 1939.
-  const envPort = env.PARACHUTE_HUB_PORT ? Number(env.PARACHUTE_HUB_PORT) : undefined;
-  const hubPort =
-    opts.port ?? (envPort !== undefined && Number.isFinite(envPort) ? envPort : DEFAULT_HUB_LOOPBACK_PORT);
+    opts.env ??
+    (process.env as {
+      PARACHUTE_HUB_ORIGIN?: string;
+      PARACHUTE_HUB_PORT?: string;
+      PARACHUTE_HOME?: string;
+    });
+  // Port precedence: explicit arg → `$PARACHUTE_HUB_PORT` →
+  // `~/.parachute/parachute.yaml` `server.port` → 1939.
+  const hubPort = resolveHubPort(opts.port, env);
   // 1. A configured hub origin (env / expose-state) is itself a present-hub
   //    signal — no need to probe. We pass `hubPort` purely as the loopback
   //    fallback arg; its only role here is the source discriminator.

@@ -24,8 +24,7 @@ import {
   type ScopeGuard,
   type ValidateHubJwtOptions,
 } from "@openparachute/scope-guard";
-
-const DEFAULT_HUB_LOOPBACK = "http://127.0.0.1:1939";
+import { resolveHubPort } from "./config.ts";
 
 /**
  * In-process JWKS reader shape (T-1003): returns the hub's current JSON Web Key Set directly from hub.db
@@ -124,10 +123,11 @@ export function isShellClaimRequired(): boolean {
  * Resolve the hub origin used to validate the token's `iss` claim. Strips a
  * trailing slash so we get a single canonical form.
  *
- * Order: env var → loopback fallback. We deliberately don't read
- * `~/.parachute/services.json` — the hub is the dispatcher, not a registered
- * service in that file. If a deployment exposes the hub on a non-default
- * origin, the env var is the contract.
+ * Order: `PARACHUTE_HUB_ORIGIN` env var → loopback on `resolveHubPort()`
+ * (`PARACHUTE_HUB_PORT` → `~/.parachute/parachute.yaml` `server.port` → 1939).
+ * We deliberately don't read `~/.parachute/services.json` — the hub is the
+ * dispatcher, not a registered service in that file. If a deployment exposes
+ * the hub on a non-default origin, the env var is the contract.
  *
  * `parachute expose` pins `PARACHUTE_HUB_ORIGIN` to the PUBLIC FQDN so the
  * `iss` we validate against matches what the hub stamps on the tokens it
@@ -138,7 +138,7 @@ export function getHubOrigin(): string {
   if (passedIn.hubOrigin) return passedIn.hubOrigin.replace(/\/$/, "");
   const env = process.env.PARACHUTE_HUB_ORIGIN?.replace(/\/$/, "");
   if (env && env.length > 0) return env;
-  return DEFAULT_HUB_LOOPBACK;
+  return `http://127.0.0.1:${resolveHubPort()}`;
 }
 
 /**
@@ -153,16 +153,17 @@ export function getHubOrigin(): string {
  * VPS) and 401s the first MCP connect after expose. So we always read keys
  * from the LOCAL hub on loopback instead.
  *
- * Order: `PARACHUTE_HUB_JWKS_ORIGIN` override → loopback default. The override
- * exists for the rare non-co-located case — a vault running on a DIFFERENT box
- * than its hub sets `PARACHUTE_HUB_JWKS_ORIGIN` to the hub's reachable
- * internal address. Trailing-slash-stripped, matching `getHubOrigin()`.
+ * Order: `PARACHUTE_HUB_JWKS_ORIGIN` override → loopback on `resolveHubPort()`
+ * (`PARACHUTE_HUB_PORT` → `~/.parachute/parachute.yaml` `server.port` → 1939).
+ * The override exists for the rare non-co-located case — a vault running on a
+ * DIFFERENT box than its hub sets `PARACHUTE_HUB_JWKS_ORIGIN` to the hub's
+ * reachable internal address. Trailing-slash-stripped, matching `getHubOrigin()`.
  */
 export function getJwksOrigin(): string {
   if (passedIn.jwksOrigin) return passedIn.jwksOrigin.replace(/\/$/, "");
   const env = process.env.PARACHUTE_HUB_JWKS_ORIGIN?.replace(/\/$/, "");
   if (env && env.length > 0) return env;
-  return DEFAULT_HUB_LOOPBACK;
+  return `http://127.0.0.1:${resolveHubPort()}`;
 }
 
 /**

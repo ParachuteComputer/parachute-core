@@ -387,6 +387,55 @@ describe("detectHubPresence", () => {
     expect(present).toBe(true);
     expect(calls[0]).toBe("http://127.0.0.1:59399/health");
   });
+
+  test("reads server.port from parachute.yaml when port arg and PARACHUTE_HUB_PORT are unset", async () => {
+    fs.writeFileSync(
+      path.join(tmpHome, "parachute.yaml"),
+      "server:\n  host: 127.0.0.1\n  port: 2945\n",
+    );
+    const calls: string[] = [];
+    const mockFetch: typeof fetch = async (url) => {
+      calls.push(String(url));
+      return new Response("ok", { status: 200 });
+    };
+    const present = await detectHubPresence({
+      env: {},
+      fetchImpl: mockFetch,
+    });
+    expect(present).toBe(true);
+    expect(calls[0]).toBe("http://127.0.0.1:2945/health");
+  });
+
+  test("hub port precedence: explicit port > PARACHUTE_HUB_PORT > parachute.yaml > 1939", async () => {
+    fs.writeFileSync(
+      path.join(tmpHome, "parachute.yaml"),
+      "server:\n  port: 2945\n",
+    );
+    const calls: string[] = [];
+    const mockFetch: typeof fetch = async (url) => {
+      calls.push(String(url));
+      return new Response("ok", { status: 200 });
+    };
+
+    await detectHubPresence({
+      port: 3945,
+      env: { PARACHUTE_HUB_PORT: "4945" },
+      fetchImpl: mockFetch,
+    });
+    await detectHubPresence({
+      env: { PARACHUTE_HUB_PORT: "4945" },
+      fetchImpl: mockFetch,
+    });
+    await detectHubPresence({
+      env: {},
+      fetchImpl: mockFetch,
+    });
+    expect(calls).toEqual([
+      "http://127.0.0.1:3945/health",
+      "http://127.0.0.1:4945/health",
+      "http://127.0.0.1:2945/health",
+    ]);
+  });
 });
 
 describe("noOperatorTokenGuidance (#445)", () => {

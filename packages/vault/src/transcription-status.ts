@@ -16,6 +16,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { processAlive } from "./config.ts";
 import type { TranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
 import { httpBaseUrl, type HttpHealthResult } from "./transcription/providers/http.ts";
@@ -40,16 +41,6 @@ export interface DiscoverVaultUrlOpts {
   readFileImpl?: (path: string, encoding: "utf8") => string;
 }
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM: alive, owned by someone else.
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 function isLoopback(origin: string): boolean {
   try {
     const host = new URL(origin).hostname;
@@ -62,9 +53,13 @@ function isLoopback(origin: string): boolean {
 function normalizeHttpOrigin(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed) return undefined;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^[A-Za-z0-9.\-:\[\]]+:\d{1,5}$/.test(trimmed)) return `http://${trimmed}`;
-  return undefined;
+  const origin = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^[A-Za-z0-9.\-:\[\]]+:\d{1,5}$/.test(trimmed)
+      ? `http://${trimmed}`
+      : undefined;
+  // A port above 65535 makes no URL.
+  return origin && URL.canParse(origin) ? origin : undefined;
 }
 
 /**

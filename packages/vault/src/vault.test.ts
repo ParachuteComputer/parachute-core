@@ -9512,6 +9512,33 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
     closeAllStores();
   });
 
+  test("with no hub origin set, mint and revoke go to the hub's port, never the vault's own", async () => {
+    installHubStub();
+    const { vaultName, auth } = await setupAdminSession("mint-hub-port");
+    const { closeAllStores } = await import("./vault-store.ts");
+    const keys = ["PARACHUTE_HUB_ORIGIN", "PARACHUTE_HUB_JWKS_ORIGIN", "PARACHUTE_HUB_PORT", "PORT"] as const;
+    const was = keys.map((k) => process.env[k]);
+    const yaml = join(process.env.PARACHUTE_HOME!, "parachute.yaml");
+    for (const k of keys) delete process.env[k];
+    process.env.PORT = "2477";
+    writeFileSync(yaml, "server:\n  port: 2939\n");
+    try {
+      const { parsed } = await callTool(vaultName, auth, "manage-token", { action: "mint", scope: "vault:read" });
+      await callTool(vaultName, auth, "manage-token", { action: "revoke", jti: parsed.jti });
+      expect(hubCalls.map((c) => c.url)).toEqual([
+        "http://127.0.0.1:2939/api/auth/mint-token",
+        "http://127.0.0.1:2939/api/auth/revoke-token",
+      ]);
+    } finally {
+      rmSync(yaml, { force: true });
+      keys.forEach((k, i) => {
+        if (was[i] === undefined) delete process.env[k];
+        else process.env[k] = was[i];
+      });
+      closeAllStores();
+    }
+  });
+
   test("mint with custom TTL=3600 forwards expires_in=3600", async () => {
     installHubStub();
     const { vaultName, auth } = await setupAdminSession("mint-max");

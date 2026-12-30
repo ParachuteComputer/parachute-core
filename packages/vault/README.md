@@ -235,6 +235,8 @@ parachute-vault config unset KEY           # remove an env var
 parachute-vault restart                    # apply config changes (bounces the daemon)
 # Env vars live in ~/.parachute/vault/.env. Notable ones:
 #   PORT                          — server port (default 1940)
+#   PARACHUTE_HUB_PORT            — the local hub's port (default: server.port in
+#                                   ~/.parachute/parachute.yaml, else 1939)
 #   PARACHUTE_GITHUB_CLIENT_ID +
 #   PARACHUTE_GITHUB_APP_SLUG     — bring-your-own GitHub App for the mirror
 #                                   "Back up to GitHub" flow (defaults to the

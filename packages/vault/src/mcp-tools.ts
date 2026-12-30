@@ -56,8 +56,8 @@ import {
   markMcpMintLedgerRevoked,
 } from "./token-store.ts";
 import { chooseHubOrigin, mintHubJwt, revokeHubJwt } from "./mcp-install.ts";
-import { looksLikeJwt } from "./hub-jwt.ts";
-import { readGlobalConfig, globalConfigFile, DEFAULT_PORT } from "./config.ts";
+import { getJwksOrigin, looksLikeJwt } from "./hub-jwt.ts";
+import { readGlobalConfig, globalConfigFile, DEFAULT_PORT, resolveVaultPort } from "./config.ts";
 import { statSync } from "node:fs";
 import { getBaseUrl } from "./oauth-discovery.ts";
 import { getSharedAttachmentTicketProvider, storeTicketUpload } from "./attachment-tickets.ts";
@@ -797,20 +797,30 @@ const MANAGE_TOKEN_MAX_TTL_SECONDS = 3600; // 1 hour
 const MANAGE_TOKEN_LONG_TTL_MAX_SECONDS = 7776000; // 90 days; opt-in ceiling for `long_lived: true`, matching hub's API_MINT_TOKEN_DEFAULT_TTL_SECONDS
 
 /**
- * Resolve the bare hub origin for the mint/revoke proxy calls. Reuses
- * `chooseHubOrigin` (PARACHUTE_HUB_ORIGIN → expose-state FQDN → loopback) so
- * the manage-token proxy targets the same hub the rest of vault talks to.
- * The port is read from global config (same source the server binds on).
+ * The bare origin this vault is reached at, for the addresses it hands out:
+ * `chooseHubOrigin` (PARACHUTE_HUB_ORIGIN → expose-state FQDN → loopback, which
+ * is the vault's own listener). Hub API calls use {@link hubApiOrigin}.
+ * The port comes from `resolveVaultPort`, as a standalone server binds it.
  */
 function resolveHubOrigin(): { url: string; source: string } {
   let port = DEFAULT_PORT;
   try {
-    port = readGlobalConfig().port || DEFAULT_PORT;
+    port = resolveVaultPort({ env: process.env });
   } catch {
     // Config unreadable (fresh / test fixture) — fall back to the default
     // port; chooseHubOrigin still honors PARACHUTE_HUB_ORIGIN / expose-state.
   }
   return chooseHubOrigin(port);
+}
+
+/**
+ * Where the mint/revoke calls go, with the caller's bearer: the same origin,
+ * except that on loopback it is the local hub's (where the vault reads its
+ * signing keys), not the vault's own port.
+ */
+function hubApiOrigin(): string {
+  const { url, source } = resolveHubOrigin();
+  return source === "loopback" ? getJwksOrigin() : url;
 }
 
 /**
@@ -1107,9 +1117,6 @@ async function mintAction(
   }
   const label = (name as string | undefined) ?? description ?? `mcp-mint (parent=${auth.caller_jti ?? "unknown"})`;
 
-  // Resolve hub origin (PARACHUTE_HUB_ORIGIN → expose-state FQDN → loopback).
-  const hub = resolveHubOrigin();
-
   // Build the mint-token request. Scopes are narrowed to the resource-named
   // `vault:<name>:<verb>` form hub's attenuation guard requires. Tag-scoping
   // (when the caller is tag-scoped) rides along as `permissions.scoped_tags`
@@ -1125,7 +1132,7 @@ async function mintAction(
   const permissions = Object.keys(carried).length > 0 ? carried : undefined;
 
   const minted = await mintHubJwt({
-    hubOrigin: hub.url,
+    hubOrigin: hubApiOrigin(),
     operatorToken: callerBearer,
     scope: narrowedScopes.join(" "),
     expiresInSeconds: ttl,
@@ -1255,9 +1262,8 @@ async function revokeAction(
   // surface the hub failure so the caller knows the registry-side revoke may
   // not have landed (the short TTL is the backstop either way).
   if (callerBearer && looksLikeJwt(callerBearer)) {
-    const hub = resolveHubOrigin();
     const revoked = await revokeHubJwt({
-      hubOrigin: hub.url,
+      hubOrigin: hubApiOrigin(),
       operatorToken: callerBearer,
       jti,
     });

@@ -41,7 +41,9 @@ import {
   vaultDir,
   vaultDbPath,
   vaultConfigPath,
-  DEFAULT_PORT,
+  resolveVaultPort,
+  savedVaultPort,
+  resolveHubPort,
   CONFIG_DIR,
   ASSETS_DIR,
   ENV_PATH,
@@ -58,7 +60,6 @@ import {
   buildMcpEntryPlan,
   chooseHubOrigin,
   chooseMcpUrl,
-  DEFAULT_HUB_LOOPBACK_PORT,
   detectHubPresence,
   detectInstallContext,
   mintHubJwt,
@@ -76,7 +77,7 @@ import {
 import { buildInitSummaryLines } from "./init-summary.ts";
 import { retireLaunchdBackupAgent } from "./backup-health.ts";
 import { installSystemdService, uninstallSystemdService, restartSystemdService, isSystemdAvailable, isServiceActive } from "./systemd.ts";
-import { checkHealth, vaultOriginsForHome, waitForHealthy, tailFile } from "./health.ts";
+import { checkHealth, probeVaultPorts, waitForHealthy, tailFile } from "./health.ts";
 import type { HealthResult } from "./health.ts";
 import {
   WRAPPER_PATH,
@@ -353,10 +354,11 @@ switch (command) {
  * Resolve the origin to use for the web setup wizard link (`<origin>/admin/setup`).
  *
  * The wizard is served by the HUB, not by vault, so the loopback fallback must
- * target the hub's fixed loopback port (1939 / $PARACHUTE_HUB_PORT) — NOT
- * vault's listen port. `chooseHubOrigin` returns vault's loopback as its
- * fallback, so we only reuse it when a real (env / expose-state) hub origin is
- * configured; otherwise we synthesize the hub's loopback URL.
+ * target the hub's loopback port (`resolveHubPort()`: `$PARACHUTE_HUB_PORT` →
+ * `~/.parachute/parachute.yaml` `server.port` → 1939) — NOT vault's listen
+ * port. `chooseHubOrigin` returns vault's loopback as its fallback, so we only
+ * reuse it when a real (env / expose-state) hub origin is configured; otherwise
+ * we synthesize the hub's loopback URL.
  *
  * `vaultPort` is vault's listen port — passed only so `chooseHubOrigin`'s
  * loopback branch is well-formed; we discard that loopback URL in favor of the
@@ -365,13 +367,7 @@ switch (command) {
 function resolveHubOriginForWizard(vaultPort: number): string {
   const { url, source } = chooseHubOrigin(vaultPort);
   if (source === "loopback") {
-    // Guard against a non-numeric PARACHUTE_HUB_PORT producing
-    // `http://127.0.0.1:NaN` — mirror detectHubPresence's Number.isFinite guard.
-    const envPort = process.env.PARACHUTE_HUB_PORT
-      ? Number(process.env.PARACHUTE_HUB_PORT)
-      : undefined;
-    const hubPort = Number.isFinite(envPort) ? (envPort as number) : DEFAULT_HUB_LOOPBACK_PORT;
-    return `http://127.0.0.1:${hubPort}`;
+    return `http://127.0.0.1:${resolveHubPort()}`;
   }
   return url;
 }
@@ -509,8 +505,13 @@ async function cmdInit(args: string[] = []) {
   // well-known and paraclaw's attach picker see every vault on this server.
   // Re-running init re-registers the full set; that doubles as the
   // recovery path for installs whose services.json is stale (#208).
+  //
+  // The first run saves the resolved port (step 4); later runs use the saved
+  // one, which the daemon binds whatever `PORT` this shell has.
+  const port = isFirstRun ? resolveVaultPort() : savedVaultPort();
   selfRegister({
     version: pkg.version,
+    port,
     warn: (msg) => console.error(`  Warning: ${msg}`),
     log: () => {}, // CLI init has its own status lines; suppress duplicate noise.
   });
@@ -533,7 +534,7 @@ async function cmdInit(args: string[] = []) {
   // 4. Create .env with sensible defaults if it doesn't exist
   const envVars: Record<string, string> = {};
   if (isFirstRun) {
-    envVars.PORT = String(globalConfig.port || DEFAULT_PORT);
+    envVars.PORT = String(port);
   }
 
   // 5. Write env file (first run only)
@@ -567,7 +568,7 @@ async function cmdInit(args: string[] = []) {
   //
   // The hub probe runs only when neither flag was passed AND no value is
   // persisted — i.e. only when the hub signal can actually change the outcome.
-  // It targets the hub's fixed loopback port (1939 / $PARACHUTE_HUB_PORT) and
+  // It targets the hub's loopback port (`resolveHubPort()`) and
   // never throws (see detectHubPresence). We skip it when a flag/persisted
   // value already decides, to avoid an 800ms wait on a flagged run.
   //
@@ -635,7 +636,7 @@ async function cmdInit(args: string[] = []) {
     }
   }
   const bindHost = resolveBindHostname(process.env);
-  console.log(`  Listening on http://${bindHost}:${globalConfig.port || DEFAULT_PORT}`);
+  console.log(`  Listening on http://${bindHost}:${port}`);
 
   // 7. Optionally write the Claude Code MCP config (~/.claude.json). This is
   // OPT-IN as of 2026-06-23 (see the flag-parsing note above). init's job is
@@ -709,7 +710,7 @@ async function cmdInit(args: string[] = []) {
     const { entryKey, url, source } = buildMcpEntryPlan({
       vaultName: defaultVault,
       vaultExplicit: false,
-      port: globalConfig.port || DEFAULT_PORT,
+      port,
     });
     installMcpConfig({
       targetPath: target.path,
@@ -728,7 +729,6 @@ async function cmdInit(args: string[] = []) {
   // "skipped" line — that's the self-serve path.
 
   // 8. Summary
-  const port = globalConfig.port || DEFAULT_PORT;
   // Connector URL surfaced for self-serve copy-paste. Hub-origin / expose-state
   // aware (chooseMcpUrl), so it's the URL a remote Claude Code / other client
   // actually reaches, not a bare loopback. The init-summary prints a
@@ -736,7 +736,7 @@ async function cmdInit(args: string[] = []) {
   const { url: connectorUrl } = chooseMcpUrl(defaultVault, port);
   // Web setup wizard lives on the hub at <hub-origin>/admin/setup. Resolve the
   // hub origin the same way (env / expose-state / loopback); the loopback form
-  // points at the co-located hub's fixed port (1939), not vault's listen port.
+  // points at the co-located hub's port (`resolveHubPort()`), not vault's listen port.
   const wizardUrl = `${resolveHubOriginForWizard(port)}/admin/setup`;
   // Probe whether a hub is present so the summary's "opted into a token but
   // none minted" copy reflects reality: under a hub the vault is reachable via
@@ -1195,7 +1195,7 @@ async function cmdCreate(args: string[]) {
     ? "Using the bearer you supplied via --token."
     : credential.guidance;
 
-  const endpoint = chooseMcpUrl(name, globalConfig.port || DEFAULT_PORT).url;
+  const endpoint = chooseMcpUrl(name, resolveVaultPort()).url;
 
   if (jsonMode) {
     // Contract (hub's admin-vaults.ts requires `typeof token === "string"`):
@@ -1439,7 +1439,7 @@ async function cmdMcpInstall(args: string[]): Promise<void> {
 async function cmdMcpInstallInteractive(): Promise<void> {
   const globalConfig = readGlobalConfig();
   const defaultVault = globalConfig.default_vault || "default";
-  const port = globalConfig.port || DEFAULT_PORT;
+  const port = resolveVaultPort();
   const ctx = detectInstallContext({
     vaults: listVaults(),
     defaultVault,
@@ -1542,8 +1542,7 @@ async function cmdMcpConfig(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const globalConfig = readGlobalConfig();
-  const port = globalConfig.port || DEFAULT_PORT;
+  const port = resolveVaultPort();
   let baseUrl: string;
   if (baseUrlArg.value) {
     baseUrl = baseUrlArg.value;
@@ -1613,7 +1612,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
   const { entryKey, url, source } = buildMcpEntryPlan({
     vaultName,
     vaultExplicit,
-    port: globalConfig.port || DEFAULT_PORT,
+    port: resolveVaultPort(),
     ...(existingEntryKey ? { existingEntryKey } : {}),
   });
 
@@ -1669,7 +1668,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
       );
       process.exit(1);
     }
-    const port = globalConfig.port || DEFAULT_PORT;
+    const port = resolveVaultPort();
     const hub = chooseHubOrigin(port);
     if (hub.source === "loopback") {
       console.error(
@@ -1824,13 +1823,13 @@ async function cmdConfig(args: string[]) {
   // parachute-vault config — show current config
   if (!subcmd) {
     loadEnvFile();
+    const port = resolveVaultPort();
     const env = readEnvFile();
-    const globalConfig = readGlobalConfig();
 
     console.log("Parachute Vault Configuration");
     console.log(`  Config dir: ${CONFIG_DIR}`);
     console.log(`  Env file:   ${ENV_PATH}`);
-    console.log(`  Port:       ${globalConfig.port}`);
+    console.log(`  Port:       ${port}`);
     console.log();
 
     if (Object.keys(env).length === 0) {
@@ -2007,8 +2006,7 @@ async function cmdLogs() {
 }
 
 async function cmdRestart() {
-  loadEnvFile();
-  const port = readGlobalConfig().port || DEFAULT_PORT;
+  const port = savedVaultPort();
 
   console.log("Restarting daemon...");
   if (process.platform === "darwin") {
@@ -2040,8 +2038,7 @@ async function cmdRestart() {
 }
 
 async function cmdStop() {
-  loadEnvFile();
-  const port = readGlobalConfig().port || DEFAULT_PORT;
+  loadEnvFile(); // it may name the home the daemon serves
   const sentinel = stopSignalPath();
 
   // Health check first: avoid leaving a stale sentinel that would kill the
@@ -2049,9 +2046,11 @@ async function cmdStop() {
   // startup, but only after it loads — a sentinel written between launch
   // and the first poll could still win the race. Skipping the write when
   // nothing is listening is the cheap, obvious guard.
-  const health = await checkHealth(port);
-  if (health.status === "not-listening" || health.status === "error") {
-    console.log(`Vault is not running (${health.status}${health.error ? `: ${health.error}` : ""}).`);
+  const probes = await probeVaultPorts();
+  const up = probes.filter((p) => p.health.status !== "error");
+  if (up.length === 0) {
+    const error = probes[0]?.health.error;
+    console.log(`Vault is not running (${error ? `error: ${error}` : "not-listening"}).`);
     return;
   }
 
@@ -2061,11 +2060,17 @@ async function cmdStop() {
 
   // Wait briefly for the server to pick up the sentinel and stop responding.
   // Polls match the server's 500ms cadence; give it ~5s before giving up.
+  // With several ports in use, only our vault takes the signal file away as it stops: until then a port gone quiet is
+  // another server's, and after it we watch the port that answered as a vault. A timeout counts only for a single port.
+  const several = probes.length > 1;
+  const vaults = probes.filter((p) => p.health.vault);
+  const watched = vaults.length > 0 ? vaults : probes;
   const start = Date.now();
   while (Date.now() - start < 5_000) {
     await new Promise((r) => setTimeout(r, 600));
-    const h = await checkHealth(port);
-    if (h.status === "not-listening" || h.status === "error") {
+    if (several && existsSync(sentinel)) continue;
+    const now = await Promise.all(watched.map((p) => checkHealth(p.origin)));
+    if (now.some((h) => h.status === "not-listening" || (h.status === "error" && !several))) {
       console.log(`Vault stopped (${Math.round((Date.now() - start) / 100) / 10}s).`);
       return;
     }
@@ -2076,8 +2081,8 @@ async function cmdStop() {
 
 async function cmdStatus() {
   loadEnvFile();
+  const port = resolveVaultPort();
   const globalConfig = readGlobalConfig();
-  const port = globalConfig.port || DEFAULT_PORT;
   const vaults = listVaults();
 
   // Three distinct states:
@@ -2383,6 +2388,7 @@ async function cmdDoctor() {
   // present", "port matches vault", "daemon reachable over MCP URL". A
   // common failure is "entry exists but port is stale" after the user
   // changed PORT without re-running `mcp-install`.
+  loadEnvFile(); // the checks below read other settings from it
   const port = resolveVaultPort();
   const mcpEntry = readMcpEntry();
   if (!mcpEntry.found) {
@@ -2498,18 +2504,6 @@ async function cmdDoctor() {
 function cmdUrl() {
   // Intentionally minimal — scripts parse this, so print only the URL.
   console.log(`http://127.0.0.1:${resolveVaultPort()}`);
-}
-
-/**
- * Resolve the vault's port the way `status`, `restart`, `url`, and `doctor`
- * all need to agree on: env override (~/.parachute/vault/.env) wins, then
- * config.yaml, then DEFAULT_PORT. Sources .env as a side effect so callers
- * running this before any env read still see PORT.
- */
-function resolveVaultPort(): number {
-  loadEnvFile();
-  const envPort = process.env.PORT ? Number(process.env.PORT) : undefined;
-  return envPort ?? readGlobalConfig().port ?? DEFAULT_PORT;
 }
 
 // ---------------------------------------------------------------------------
@@ -2857,19 +2851,26 @@ async function cmdImport(args: string[]) {
   // Daemon-busy guard (vault#323, F-05): the import opens its own bun:sqlite
   // connection, but a running daemon for *this* PARACHUTE_HOME already holds
   // the writer lock. Probe where this PARACHUTE_HOME's vault answers
-  // (`vaultOriginsForHome`): an embedded home never probes the default port 1940,
-  // which another home's daemon may hold.
-  const globalConfig = readGlobalConfig();
-  for (const origin of vaultOriginsForHome(process.env.PARACHUTE_HOME || CONFIG_DIR, globalConfig.port)) {
-    const health = await checkHealth(origin);
-    if (health.status === "healthy" || health.status === "unhealthy") {
-      console.error(
-        `error: vault daemon is running on port ${new URL(origin).port || origin}; stop it first with:\n` +
-          `  parachute stop\n` +
-          `the import requires exclusive write access to the SQLite database.`,
-      );
-      process.exit(1);
-    }
+  // (`probeVaultPorts`): an embedded home probes only `run/ready.json` and
+  // never the default port 1940, while a standalone home probes its live
+  // `run/ready.json`, saved port, `services.json` row, and resolved `PORT`.
+  const answering = await probeVaultPorts();
+  const running = answering.find((p) => p.health.status !== "error");
+  if (!running && answering[0]) {
+    console.error(
+      `error: port ${answering[0].port} is in use, and what is there didn't answer (${answering[0].health.error}). It may be this home's vault daemon.\n` +
+        `Once it answers, stop it with \`parachute stop\`; if that port is another server's, change what names it (PORT, vault/.env or config.yaml).\n` +
+        `The import requires exclusive write access to the SQLite database.`,
+    );
+    process.exit(1);
+  }
+  if (running) {
+    console.error(
+      `error: vault daemon is running on port ${running.port}; stop it first with:\n` +
+        `  parachute stop\n` +
+        `the import requires exclusive write access to the SQLite database.`,
+    );
+    process.exit(1);
   }
 
   // Autodetect: portable-md export → `.parachute/vault.yaml` present. Read as the import reads it, so a link out of the
@@ -4219,7 +4220,7 @@ async function mintBootstrapCredential(
       guidance: noOperatorTokenGuidance(hubPresent),
     };
   }
-  const port = readGlobalConfig().port || DEFAULT_PORT;
+  const port = resolveVaultPort();
   // An embedded home (v0.8 PLAN §3): the running `serve --embedded` says where its hub listens, whatever issuer
   // the host chose (PARACHUTE_HUB_ORIGIN need not be that address, and may be unset), so the mint goes there.
   const embeddedHub = embeddedHubListen();

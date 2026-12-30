@@ -29,9 +29,10 @@ The hub signs JWTs (RS256, keys advertised at `<hub>/.well-known/jwks.json`).
 Vault validates them via `validateHubJwt` (`src/hub-jwt.ts`):
 
 - `iss` must equal the hub origin (`PARACHUTE_HUB_ORIGIN`, defaulting to
-  `http://127.0.0.1:1939`).
+  loopback `http://127.0.0.1:<hubPort>` where `<hubPort>` resolves via
+  `PARACHUTE_HUB_PORT` → `~/.parachute/parachute.yaml` `server.port` → `1939`).
 - The JWKS used to verify the signature is fetched from the **local** hub
-  (loopback `http://127.0.0.1:1939` by default), **not** from the `iss`
+  (loopback `http://127.0.0.1:<hubPort>`, default `1939`), **not** from the `iss`
   origin. The two are separate concerns: `iss` validates against the public
   origin the hub mints with, while the keys are read from the co-located hub
   to avoid hairpinning the fetch out through the public Cloudflare tunnel and

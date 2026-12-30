@@ -49,7 +49,7 @@ import {
   readManifest,
   upsertService,
 } from "./services-manifest.ts";
-import { listVaults, readGlobalConfig, DEFAULT_PORT } from "./config.ts";
+import { listVaults, parsePort, readGlobalConfig, resolveVaultPort } from "./config.ts";
 
 /**
  * Compute the `paths` array for the parachute-vault services.json entry.
@@ -98,6 +98,15 @@ export interface SelfRegisterDeps {
   warn?: (msg: string) => void;
   /** Vault's runtime version (from `package.json`). Required — no default. */
   version: string;
+  /**
+   * The daemon passes the port it bound, and `init` the saved one, so a re-run
+   * repairs a stale row. `create`, `remove` and `rename` omit it:
+   * they keep the port already on the row, or use the saved one (vault/.env,
+   * then config.yaml) for a new row. They never use a `PORT` they inherited:
+   * under a hub that is often the hub's, and the hub starts the vault on the
+   * port in this row.
+   */
+  port?: number;
 }
 
 /** Result of a `selfRegister` call, surfaced to callers for observability. */
@@ -165,7 +174,25 @@ export function selfRegister(deps: SelfRegisterDeps): SelfRegisterResult {
   }
 
   const paths = buildVaultServicePaths(globalConfig.default_vault, vaults);
-  const port = globalConfig.port ?? DEFAULT_PORT;
+
+  let priorRow: (ServiceEntry & { installDir?: string }) | undefined;
+  try {
+    const current = (deps.readServicesManifest ?? readManifest)();
+    priorRow = current.services.find((s) => s.name === manifest.manifestName) as
+      | (ServiceEntry & { installDir?: string })
+      | undefined;
+  } catch (err) {
+    // Read failure here is non-fatal — we'll still attempt the write below.
+    // services.json may not exist yet (fresh boot); upsertService creates it.
+    if (err instanceof ServicesManifestError) {
+      warn(`[self-register] services.json read warning: ${err.message}`);
+    } else {
+      warn(`[self-register] services.json read warning: ${String(err)}`);
+    }
+  }
+
+  const port =
+    deps.port ?? parsePort(priorRow?.port) ?? resolveVaultPort({ env: {}, globalConfig });
 
   // Derive the health path from the primary path (paths[0]) rather than
   // using `manifest.health` verbatim. The manifest's `health` is
@@ -206,26 +233,6 @@ export function selfRegister(deps: SelfRegisterDeps): SelfRegisterResult {
   // Carry the live-query WS capability onto the row so the hub ws-bridge admits
   // upgrades without having to read module.json (the row is its first source).
   if (manifest.websocket !== undefined) entry.websocket = manifest.websocket;
-
-  // Detect whether the existing row already matches (no-op idempotency
-  // signal). We don't gate the write on this — `upsertService` itself is
-  // already idempotent at the byte level — but reporting `changed: false`
-  // lets the boot log say "already registered" instead of restamping noise.
-  let priorRow: (ServiceEntry & { installDir?: string }) | undefined;
-  try {
-    const current = (deps.readServicesManifest ?? readManifest)();
-    priorRow = current.services.find((s) => s.name === manifest.manifestName) as
-      | (ServiceEntry & { installDir?: string })
-      | undefined;
-  } catch (err) {
-    // Read failure here is non-fatal — we'll still attempt the write below.
-    // services.json may not exist yet (fresh boot); upsertService creates it.
-    if (err instanceof ServicesManifestError) {
-      warn(`[self-register] services.json read warning: ${err.message}`);
-    } else {
-      warn(`[self-register] services.json read warning: ${String(err)}`);
-    }
-  }
 
   const changed =
     !priorRow ||

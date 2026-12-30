@@ -13,6 +13,9 @@
  * the previous origin's getter and miss test rotations.
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
 import {
   resetJwksCache,
@@ -125,8 +128,13 @@ let kp: Keypair;
 let prevHubOrigin: string | undefined;
 let prevJwksOrigin: string | undefined;
 let prevHubOrigins: string | undefined;
+let prevHubPort: string | undefined;
 
 beforeAll(async () => {
+  prevHubOrigin = process.env.PARACHUTE_HUB_ORIGIN;
+  prevJwksOrigin = process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+  prevHubOrigins = process.env.PARACHUTE_HUB_ORIGINS;
+  prevHubPort = process.env.PARACHUTE_HUB_PORT;
   fixture = startJwksFixture();
   kp = await makeKeypair("k1");
   fixture.setKeys([kp]);
@@ -140,6 +148,8 @@ afterAll(() => {
   else process.env.PARACHUTE_HUB_JWKS_ORIGIN = prevJwksOrigin;
   if (prevHubOrigins === undefined) delete process.env.PARACHUTE_HUB_ORIGINS;
   else process.env.PARACHUTE_HUB_ORIGINS = prevHubOrigins;
+  if (prevHubPort === undefined) delete process.env.PARACHUTE_HUB_PORT;
+  else process.env.PARACHUTE_HUB_PORT = prevHubPort;
 });
 
 beforeEach(() => {
@@ -147,9 +157,7 @@ beforeEach(() => {
   // origin is resolved separately from the iss-validation origin, so point the
   // JWKS fetch at the fixture too — otherwise the guard would read keys from
   // the loopback default (no JWKS server there) and every case would fail.
-  prevHubOrigin = process.env.PARACHUTE_HUB_ORIGIN;
-  prevJwksOrigin = process.env.PARACHUTE_HUB_JWKS_ORIGIN;
-  prevHubOrigins = process.env.PARACHUTE_HUB_ORIGINS;
+  delete process.env.PARACHUTE_HUB_PORT;
   process.env.PARACHUTE_HUB_ORIGIN = fixture.origin;
   process.env.PARACHUTE_HUB_JWKS_ORIGIN = fixture.origin;
   // Default each case to the single-origin (env-unset) world so the multi-origin
@@ -219,6 +227,46 @@ describe("origin resolvers — iss/jwks split (vault#464)", () => {
   test("getJwksOrigin honors PARACHUTE_HUB_JWKS_ORIGIN and strips trailing slash", () => {
     process.env.PARACHUTE_HUB_JWKS_ORIGIN = "http://10.0.0.5:1939/";
     expect(getJwksOrigin()).toBe("http://10.0.0.5:1939");
+  });
+
+  test("getHubOrigin and getJwksOrigin honor PARACHUTE_HUB_PORT when origin envs are unset", () => {
+    const prevPort = process.env.PARACHUTE_HUB_PORT;
+    try {
+      delete process.env.PARACHUTE_HUB_ORIGIN;
+      delete process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+      process.env.PARACHUTE_HUB_PORT = "2940";
+      expect(getHubOrigin()).toBe("http://127.0.0.1:2940");
+      expect(getJwksOrigin()).toBe("http://127.0.0.1:2940");
+    } finally {
+      if (prevPort === undefined) delete process.env.PARACHUTE_HUB_PORT;
+      else process.env.PARACHUTE_HUB_PORT = prevPort;
+    }
+  });
+
+  test("getHubOrigin and getJwksOrigin read server.port from parachute.yaml when envs are unset", () => {
+    const prevPort = process.env.PARACHUTE_HUB_PORT;
+    const prevHome = process.env.PARACHUTE_HOME;
+    const dir = mkdtempSync(join(tmpdir(), "hub-jwt-yaml-"));
+    try {
+      writeFileSync(join(dir, "parachute.yaml"), "server:\n  host: 127.0.0.1\n  port: 2945\n");
+      delete process.env.PARACHUTE_HUB_ORIGIN;
+      delete process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+      delete process.env.PARACHUTE_HUB_PORT;
+      process.env.PARACHUTE_HOME = dir;
+      expect(getHubOrigin()).toBe("http://127.0.0.1:2945");
+      expect(getJwksOrigin()).toBe("http://127.0.0.1:2945");
+
+      // PARACHUTE_HUB_PORT wins over parachute.yaml
+      process.env.PARACHUTE_HUB_PORT = "2950";
+      expect(getHubOrigin()).toBe("http://127.0.0.1:2950");
+      expect(getJwksOrigin()).toBe("http://127.0.0.1:2950");
+    } finally {
+      if (prevPort === undefined) delete process.env.PARACHUTE_HUB_PORT;
+      else process.env.PARACHUTE_HUB_PORT = prevPort;
+      if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+      else process.env.PARACHUTE_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("jwks fetch is decoupled from the iss origin: keys served ONLY at the jwks origin still validate a token whose iss is the (separate) public origin", async () => {
