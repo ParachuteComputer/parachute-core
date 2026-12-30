@@ -128,6 +128,7 @@ let kp: Keypair;
 let prevHubOrigin: string | undefined;
 let prevJwksOrigin: string | undefined;
 let prevHubOrigins: string | undefined;
+let prevHubPort: string | undefined;
 
 beforeAll(async () => {
   fixture = startJwksFixture();
@@ -143,6 +144,8 @@ afterAll(() => {
   else process.env.PARACHUTE_HUB_JWKS_ORIGIN = prevJwksOrigin;
   if (prevHubOrigins === undefined) delete process.env.PARACHUTE_HUB_ORIGINS;
   else process.env.PARACHUTE_HUB_ORIGINS = prevHubOrigins;
+  if (prevHubPort === undefined) delete process.env.PARACHUTE_HUB_PORT;
+  else process.env.PARACHUTE_HUB_PORT = prevHubPort;
 });
 
 beforeEach(() => {
@@ -153,6 +156,8 @@ beforeEach(() => {
   prevHubOrigin = process.env.PARACHUTE_HUB_ORIGIN;
   prevJwksOrigin = process.env.PARACHUTE_HUB_JWKS_ORIGIN;
   prevHubOrigins = process.env.PARACHUTE_HUB_ORIGINS;
+  prevHubPort = process.env.PARACHUTE_HUB_PORT;
+  delete process.env.PARACHUTE_HUB_PORT;
   process.env.PARACHUTE_HUB_ORIGIN = fixture.origin;
   process.env.PARACHUTE_HUB_JWKS_ORIGIN = fixture.origin;
   // Default each case to the single-origin (env-unset) world so the multi-origin

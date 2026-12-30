@@ -1117,8 +1117,6 @@ async function mintAction(
   }
   const label = (name as string | undefined) ?? description ?? `mcp-mint (parent=${auth.caller_jti ?? "unknown"})`;
 
-  // Resolve hub origin (PARACHUTE_HUB_ORIGIN → expose-state FQDN → loopback).
-
   // Build the mint-token request. Scopes are narrowed to the resource-named
   // `vault:<name>:<verb>` form hub's attenuation guard requires. Tag-scoping
   // (when the caller is tag-scoped) rides along as `permissions.scoped_tags`

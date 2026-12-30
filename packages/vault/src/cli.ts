@@ -2856,8 +2856,8 @@ async function cmdImport(args: string[]) {
   if (!running && answering[0]) {
     console.error(
       `error: port ${answering[0].port} is in use, and what is there didn't answer (${answering[0].health.error}). It may be this home's vault daemon.\n` +
-        `Stop it first (\`parachute stop\`), or unset PORT if that port is another server's:\n` +
-        `the import requires exclusive write access to the SQLite database.`,
+        `Once it answers, stop it with \`parachute stop\`; if that port is another server's, unset PORT.\n` +
+        `The import requires exclusive write access to the SQLite database.`,
     );
     process.exit(1);
   }

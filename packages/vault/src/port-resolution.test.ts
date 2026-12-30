@@ -488,6 +488,7 @@ test("stop and status follow a vault/.env that names another home, as the daemon
   writeFileSync(join(a, ".parachute", "vault", ".env"), `PORT=${port}\nPARACHUTE_HOME=${b}\n`);
   mkdirSync(join(b, "vault", "data", "inb"), { recursive: true });
   writeFileSync(join(b, "vault", "data", "inb", "vault.yaml"), "name: inb\n");
+  writeFileSync(join(b, "vault", "config.yaml"), `port: ${freePort()}\n`); // else `stop` also asks 1940
   // Without NODE_ENV=test an unset PARACHUTE_HOME is HOME/.parachute, which is `a`'s.
   const env = { HOME: a, PARACHUTE_HOME: undefined, NODE_ENV: undefined, PORT: undefined, PARACHUTE_HUB_PORT: "59399" };
   const full: Record<string, string | undefined> = { ...process.env, ...env };
@@ -859,6 +860,9 @@ describe("real serve + status + doctor + stop on alternate PORT in temp HOME", (
     delete baseEnv.PARACHUTE_HUB_PORT;
     baseEnv.HOME = tempHome;
     baseEnv.PORT = String(altPort);
+    // A saved port, or `stop` would also ask 1940, where this machine's own vault may be.
+    mkdirSync(join(tempHome, ".parachute", "vault"), { recursive: true });
+    writeFileSync(join(tempHome, ".parachute", "vault", "config.yaml"), `port: ${freePort()}\n`);
 
     const proc = Bun.spawn({
       cmd: ["bun", SERVER],
