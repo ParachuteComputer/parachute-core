@@ -475,6 +475,30 @@ test("finding the vault's port leaves this process's environment alone", async (
   }
 });
 
+test("stop and status follow a vault/.env that names another home, as the daemon does", async () => {
+  const a = mkdtempSync(join(tmpdir(), "vault-home-a-"));
+  const b = mkdtempSync(join(tmpdir(), "vault-home-b-"));
+  const port = freePort();
+  mkdirSync(join(a, ".parachute", "vault"), { recursive: true });
+  writeFileSync(join(a, ".parachute", "vault", ".env"), `PORT=${port}\nPARACHUTE_HOME=${b}\n`);
+  mkdirSync(join(b, "vault", "data", "inb"), { recursive: true });
+  writeFileSync(join(b, "vault", "data", "inb", "vault.yaml"), "name: inb\n");
+  // Without NODE_ENV=test an unset PARACHUTE_HOME is HOME/.parachute, which is `a`'s.
+  const env = { HOME: a, PARACHUTE_HOME: undefined, NODE_ENV: undefined, PORT: undefined, PARACHUTE_HUB_PORT: "59399" };
+  const full: Record<string, string | undefined> = { ...process.env, ...env };
+  const proc = Bun.spawn({ cmd: ["bun", SERVER], env: full, stdout: "ignore", stderr: "ignore" });
+  try {
+    expect(await waitForHealth(port)).toBe(true);
+    expect((await runSubprocess({ cmd: ["bun", CLI, "status"], env })).stdout).toMatch(/Vaults: +1\n +inb/);
+    expect((await runSubprocess({ cmd: ["bun", CLI, "stop"], env })).stdout).toContain("Vault stopped");
+  } finally {
+    proc.kill();
+    await proc.exited;
+    rmSync(a, { recursive: true, force: true });
+    rmSync(b, { recursive: true, force: true });
+  }
+}, 20_000);
+
 describe("a server on the shell's PORT is this vault only if it answers as one", () => {
   for (const status of [200, 401, 404, 500]) {
     test(`with the vault stopped, an unrelated ${status} stops neither import nor writes a stop signal`, async () => {

@@ -1822,6 +1822,7 @@ async function cmdConfig(args: string[]) {
 
   // parachute-vault config — show current config
   if (!subcmd) {
+    loadEnvFile();
     const port = resolveVaultPort();
     const env = readEnvFile();
 
@@ -2037,6 +2038,7 @@ async function cmdRestart() {
 }
 
 async function cmdStop() {
+  loadEnvFile(); // it may name the home the daemon serves
   const sentinel = stopSignalPath();
 
   // Health check first: avoid leaving a stale sentinel that would kill the
@@ -2074,6 +2076,7 @@ async function cmdStop() {
 }
 
 async function cmdStatus() {
+  loadEnvFile();
   const port = resolveVaultPort();
   const globalConfig = readGlobalConfig();
   const vaults = listVaults();
