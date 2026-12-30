@@ -2206,8 +2206,8 @@ function isHubPort(port: number): boolean {
   return (
     port === recorded("run/ready.json", (t) => ofLive(JSON.parse(t), /:(\d+)$/.exec(JSON.parse(t).listen)?.[1])) ||
     port === recorded("hub/run/hub.port", (t) => {
-      const pid = join(configDirPath(), "hub/run/hub.pid");
-      return existsSync(pid) ? ofLive({ pid: Number(readFileSync(pid, "utf-8")) }, t) : t;
+      // The hub writes its pid first, so a port without one is a leftover.
+      return ofLive({ pid: Number(readFileSync(join(configDirPath(), "hub/run/hub.pid"), "utf-8")) }, t);
     }) ||
     port === recorded("hub-instance.json", (t) => ofLive(JSON.parse(t), JSON.parse(t).port))
   );

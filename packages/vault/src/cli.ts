@@ -2063,8 +2063,9 @@ async function cmdStop() {
   const start = Date.now();
   while (Date.now() - start < 5_000) {
     await new Promise((r) => setTimeout(r, 600));
-    // If several ports answered, the others are not ours; ours is the one that stops listening. A timeout says so
-    // only when a single port answered: an unrelated server may just be slow.
+    // If several ports answered, only ours takes the signal file away as it stops; until then, a port gone quiet is
+    // another server's. A timeout counts only when a single port answered: another server may just be slow.
+    if (up.length > 1 && existsSync(sentinel)) continue;
     const now = await Promise.all(up.map((p) => checkHealth(p.origin)));
     if (now.some((h) => h.status === "not-listening" || (h.status === "error" && up.length === 1))) {
       console.log(`Vault stopped (${Math.round((Date.now() - start) / 100) / 10}s).`);
@@ -2850,7 +2851,16 @@ async function cmdImport(args: string[]) {
   // (`probeVaultPorts`): an embedded home probes only `run/ready.json` and
   // never the default port 1940, while a standalone home probes its live
   // `run/ready.json`, saved port, `services.json` row, and resolved `PORT`.
-  const running = (await probeVaultPorts()).find((p) => p.health.status !== "error");
+  const answering = await probeVaultPorts();
+  const running = answering.find((p) => p.health.status !== "error");
+  if (!running && answering[0]) {
+    console.error(
+      `error: port ${answering[0].port} is in use, and what is there didn't answer (${answering[0].health.error}). It may be this home's vault daemon.\n` +
+        `Stop it first (\`parachute stop\`), or unset PORT if that port is another server's:\n` +
+        `the import requires exclusive write access to the SQLite database.`,
+    );
+    process.exit(1);
+  }
   if (running) {
     console.error(
       `error: vault daemon is running on port ${running.port}; stop it first with:\n` +

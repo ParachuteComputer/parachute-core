@@ -14,7 +14,7 @@
 
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
-import { discoverRunningVaultUrl, fetchLiveTranscriptionStatus } from "./transcription-status.ts";
+import { discoverRunningVaultUrl } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
 export type HealthStatus =
@@ -28,6 +28,12 @@ export interface HealthResult {
   statusCode?: number;
   error?: string;
   latencyMs?: number;
+  /** The 200 has the shape of a vault's `/health`. */
+  vault?: boolean;
+}
+
+function vaultShaped(body: any): boolean {
+  return body?.status === "ok" && (typeof body.embeddings?.enabled === "boolean" || typeof body.transcription?.status === "string");
 }
 
 /**
@@ -44,10 +50,16 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
     const base = typeof port === "string" ? port.replace(/\/+$/, "") : `http://127.0.0.1:${port}`;
     const resp = await fetch(`${base}/health`, {
       signal: controller.signal,
+      redirect: "manual", // a vault never redirects, and another server must not send us elsewhere
     });
     const latencyMs = Date.now() - start;
     if (resp.ok) {
-      return { status: "healthy", statusCode: resp.status, latencyMs };
+      const text = await resp.text();
+      let vault = false;
+      try {
+        vault = vaultShaped(JSON.parse(text));
+      } catch {} // not JSON: not a vault
+      return { status: "healthy", statusCode: resp.status, latencyMs, vault };
     }
     return { status: "unhealthy", statusCode: resp.status, latencyMs };
   } catch (err: any) {
@@ -132,21 +144,23 @@ export function vaultOriginsForHome(home: string, ...ports: Array<number | undef
  *
  * Anything answering where this home's own files put its vault counts: commands that must not run beside a live
  * daemon rely on this. The port only the shell's `PORT` names (a foreground `serve` whose services.json row was
- * rewritten since) is as likely an unrelated server's, so there an answer that isn't shaped like a vault's doesn't count.
+ * rewritten since) is as likely an unrelated server's, so there an answer that isn't shaped like a vault's doesn't
+ * count. Each origin is asked once, so no second answer can contradict the first. No answer in time, or a 503 there,
+ * says neither: it comes back as `error`, and the imports refuse on it.
  */
 export async function probeVaultPorts(): Promise<Array<{ origin: string; port: string; health: HealthResult }>> {
   const own = vaultOriginsForHome(configRoot(), savedVaultPort());
   const origins = vaultOriginsForHome(configRoot(), savedVaultPort(), resolveVaultPort());
   const probes = await Promise.all(
-    origins.map(async (origin) => ({
-      origin,
-      port: new URL(origin).port || origin,
-      health: await checkHealth(origin),
-      // No env: this home's token isn't for a server we can't name.
-      shaped: own.includes(origin) || (await fetchLiveTranscriptionStatus({ vaultUrl: origin, env: {}, timeoutMs: 2000 })) !== null,
-    })),
+    origins.map(async (origin) => {
+      let health = await checkHealth(origin);
+      if (health.statusCode === 503 && !own.includes(origin)) health = { ...health, status: "error", error: "answered 503" };
+      return { origin, port: new URL(origin).port || origin, health };
+    }),
   );
-  return probes.filter((p) => p.health.status === "error" || (p.shaped && p.health.status !== "not-listening"));
+  return probes.filter(
+    ({ origin, health }) => health.status === "error" || health.vault || (own.includes(origin) && health.status !== "not-listening"),
+  );
 }
 
 /**
