@@ -131,6 +131,10 @@ let prevHubOrigins: string | undefined;
 let prevHubPort: string | undefined;
 
 beforeAll(async () => {
+  prevHubOrigin = process.env.PARACHUTE_HUB_ORIGIN;
+  prevJwksOrigin = process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+  prevHubOrigins = process.env.PARACHUTE_HUB_ORIGINS;
+  prevHubPort = process.env.PARACHUTE_HUB_PORT;
   fixture = startJwksFixture();
   kp = await makeKeypair("k1");
   fixture.setKeys([kp]);
@@ -153,10 +157,6 @@ beforeEach(() => {
   // origin is resolved separately from the iss-validation origin, so point the
   // JWKS fetch at the fixture too — otherwise the guard would read keys from
   // the loopback default (no JWKS server there) and every case would fail.
-  prevHubOrigin = process.env.PARACHUTE_HUB_ORIGIN;
-  prevJwksOrigin = process.env.PARACHUTE_HUB_JWKS_ORIGIN;
-  prevHubOrigins = process.env.PARACHUTE_HUB_ORIGINS;
-  prevHubPort = process.env.PARACHUTE_HUB_PORT;
   delete process.env.PARACHUTE_HUB_PORT;
   process.env.PARACHUTE_HUB_ORIGIN = fixture.origin;
   process.env.PARACHUTE_HUB_JWKS_ORIGIN = fixture.origin;

@@ -615,19 +615,21 @@ describe("a server on the shell's PORT is this vault only if it answers as one",
   }, 20_000);
 });
 
-test("stop doesn't take another server's exit for the vault's", async () => {
+for (const [how, takesSignal, answer] of [
+  ["answering", false, () => Response.json({ status: "ok", embeddings: { enabled: false, state: "off" } })],
+  ["too busy to answer", false, () => new Promise<Response>(() => {})],
+  ["slow to close after taking the signal", true, () => Response.json({ status: "ok", embeddings: { enabled: false, state: "off" } })],
+] as Array<[string, boolean, () => Response | Promise<Response>]>) test(`stop doesn't take another server's exit for the vault's, ${how}`, async () => {
   const home = mkdtempSync(join(tmpdir(), "vault-two-up-"));
   const stopFile = join(home, "vault", "stop.signal");
   // The vault on its registered port never stops; the server on the saved port goes once the signal is written.
-  const vault = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok", embeddings: { enabled: false, state: "off" } }) });
-  const other = Bun.serve({
-    port: 0,
-    hostname: "127.0.0.1",
-    fetch: () => {
-      if (existsSync(stopFile)) queueMicrotask(() => other.stop(true));
-      return Response.json({ status: "ok" });
-    },
-  });
+  const vault = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => answer() });
+  const other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
+  const watch = setInterval(() => {
+    if (!existsSync(stopFile)) return;
+    other.stop(true);
+    if (takesSignal) rmSync(stopFile, { force: true });
+  }, 50);
   try {
     mkdirSync(join(home, "vault"), { recursive: true });
     writeFileSync(join(home, "vault", ".env"), `PORT=${other.port}\n`);
@@ -639,11 +641,12 @@ test("stop doesn't take another server's exit for the vault's", async () => {
     expect(stop.stdout).not.toContain("Vault stopped");
     expect(stop.exitCode).toBe(1);
   } finally {
+    clearInterval(watch);
     vault.stop(true);
     other.stop(true);
     rmSync(home, { recursive: true, force: true });
   }
-}, 15_000);
+}, 20_000);
 
 test("a ready.json with an impossible port doesn't hide the daemon on the saved port", async () => {
   const home = mkdtempSync(join(tmpdir(), "vault-bad-ready-"));

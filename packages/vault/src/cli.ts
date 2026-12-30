@@ -2060,14 +2060,17 @@ async function cmdStop() {
 
   // Wait briefly for the server to pick up the sentinel and stop responding.
   // Polls match the server's 500ms cadence; give it ~5s before giving up.
+  // With several ports in use, only our vault takes the signal file away as it stops: until then a port gone quiet is
+  // another server's, and after it we watch the port that answered as a vault. A timeout counts only for a single port.
+  const several = probes.length > 1;
+  const vaults = probes.filter((p) => p.health.vault);
+  const watched = vaults.length > 0 ? vaults : probes;
   const start = Date.now();
   while (Date.now() - start < 5_000) {
     await new Promise((r) => setTimeout(r, 600));
-    // If several ports answered, only ours takes the signal file away as it stops; until then, a port gone quiet is
-    // another server's. A timeout counts only when a single port answered: another server may just be slow.
-    if (up.length > 1 && existsSync(sentinel)) continue;
-    const now = await Promise.all(up.map((p) => checkHealth(p.origin)));
-    if (now.some((h) => h.status === "not-listening" || (h.status === "error" && up.length === 1))) {
+    if (several && existsSync(sentinel)) continue;
+    const now = await Promise.all(watched.map((p) => checkHealth(p.origin)));
+    if (now.some((h) => h.status === "not-listening" || (h.status === "error" && !several))) {
       console.log(`Vault stopped (${Math.round((Date.now() - start) / 100) / 10}s).`);
       return;
     }
@@ -2856,7 +2859,7 @@ async function cmdImport(args: string[]) {
   if (!running && answering[0]) {
     console.error(
       `error: port ${answering[0].port} is in use, and what is there didn't answer (${answering[0].health.error}). It may be this home's vault daemon.\n` +
-        `Once it answers, stop it with \`parachute stop\`; if that port is another server's, unset PORT.\n` +
+        `Once it answers, stop it with \`parachute stop\`; if that port is another server's, change what names it (PORT, vault/.env or config.yaml).\n` +
         `The import requires exclusive write access to the SQLite database.`,
     );
     process.exit(1);
