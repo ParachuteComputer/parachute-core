@@ -2381,6 +2381,7 @@ async function cmdDoctor() {
   // present", "port matches vault", "daemon reachable over MCP URL". A
   // common failure is "entry exists but port is stale" after the user
   // changed PORT without re-running `mcp-install`.
+  loadEnvFile(); // the checks below read other settings from it
   const port = resolveVaultPort();
   const mcpEntry = readMcpEntry();
   if (!mcpEntry.found) {

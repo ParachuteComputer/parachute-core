@@ -49,7 +49,7 @@ import {
   readManifest,
   upsertService,
 } from "./services-manifest.ts";
-import { listVaults, parsePort, readEnvFile, readGlobalConfig, resolveVaultPort } from "./config.ts";
+import { listVaults, parsePort, readGlobalConfig, resolveVaultPort } from "./config.ts";
 
 /**
  * Compute the `paths` array for the parachute-vault services.json entry.
@@ -192,7 +192,7 @@ export function selfRegister(deps: SelfRegisterDeps): SelfRegisterResult {
   }
 
   const port =
-    deps.port ?? parsePort(priorRow?.port) ?? resolveVaultPort({ env: readEnvFile(), globalConfig });
+    deps.port ?? parsePort(priorRow?.port) ?? resolveVaultPort({ env: {}, globalConfig });
 
   // Derive the health path from the primary path (paths[0]) rather than
   // using `manifest.health` verbatim. The manifest's `health` is

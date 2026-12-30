@@ -2120,32 +2120,31 @@ export function parsePort(raw: string | number | undefined | null): number | und
  * Resolve the vault's own port. Every command and the daemon go through here.
  *
  * Precedence: `PORT` (process env, then `~/.parachute/vault/.env`) →
- * `config.yaml` `port` → `DEFAULT_PORT`. Invalid values fall through.
+ * `config.yaml` `port` → `DEFAULT_PORT`. Invalid values fall through. It only
+ * reads: vault/.env may set `PARACHUTE_HOME`, and loading it here would move the
+ * home between checking for a daemon and writing.
  *
- * With no `env`, this is a CLI command asking "where is the vault?". It sources
- * vault/.env first, and skips an inherited `PORT` that is the hub's own: hub
- * containers export `PORT` for the hub's listener (1939, or whatever the host
- * injects) and spawn the vault CLI with that env. The same value written in
- * vault/.env is deliberate and counts.
+ * With no `env`, this is a CLI command asking "where is the vault?". It skips
+ * an inherited `PORT` that is the hub's own: hub containers export `PORT` for
+ * the hub's listener (1939, or whatever the host injects) and spawn the vault
+ * CLI with that env. The same value written in vault/.env is deliberate and
+ * counts.
  *
  * Pass `env` to take its `PORT` at face value: the daemon passes `process.env`
- * (it binds what it is told), and `savedVaultPort` passes the .env file's values.
+ * (it binds what it is told), and `savedVaultPort` passes none.
  */
 export function resolveVaultPort(opts: {
   env?: Record<string, string | undefined>;
   globalConfig?: Pick<GlobalConfig, "port">;
 } = {}): number {
-  let envPort: number | undefined;
-  if (opts.env) {
-    envPort = parsePort(opts.env.PORT);
-  } else {
-    loadEnvFile();
-    envPort = parsePort(process.env.PORT);
-    if (envPort !== undefined && isHubPort(envPort)) {
-      envPort = parsePort(readEnvFile().PORT);
-    }
-  }
-  return envPort ?? parsePort((opts.globalConfig ?? readGlobalConfig()).port) ?? DEFAULT_PORT;
+  let envPort = parsePort((opts.env ?? process.env).PORT);
+  if (!opts.env && envPort !== undefined && isHubPort(envPort)) envPort = undefined;
+  return (
+    envPort ??
+    parsePort(readEnvFile().PORT) ??
+    parsePort((opts.globalConfig ?? readGlobalConfig()).port) ??
+    DEFAULT_PORT
+  );
 }
 
 /**
@@ -2153,13 +2152,13 @@ export function resolveVaultPort(opts: {
  * config.yaml. Ignores the calling shell's `PORT`, which that daemon never sees.
  */
 export function savedVaultPort(): number {
-  return resolveVaultPort({ env: readEnvFile() });
+  return resolveVaultPort({ env: {} });
 }
 
 /**
  * Resolve the co-located Parachute Hub's loopback port.
  *
- * Precedence: explicit `port` argument → `PARACHUTE_HUB_PORT` →
+ * Precedence: explicit `port` argument → `PARACHUTE_HUB_PORT` (process env, then vault/.env) →
  * `<parachute-home>/parachute.yaml` `server.port` (the hub's settings file) →
  * `DEFAULT_HUB_LOOPBACK_PORT`. Invalid values fall through, and a missing or
  * broken file counts as no file: the hub reports its own syntax errors.
@@ -2174,9 +2173,20 @@ export function resolveHubPort(
   return (
     parsePort(explicitPort) ??
     parsePort(env.PARACHUTE_HUB_PORT) ??
+    (env === process.env ? parsePort(readEnvFile().PARACHUTE_HUB_PORT) : undefined) ??
     readHubPortFromParachuteYaml(env) ??
     DEFAULT_HUB_LOOPBACK_PORT
   );
+}
+
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: alive, owned by someone else.
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 /** Is `port` the co-located hub's: the configured one, or one a running hub recorded (the host may inject any)? */
@@ -2190,11 +2200,16 @@ function isHubPort(port: number): boolean {
       return undefined;
     }
   };
-  // The files the hub's `runningHubPort` reads (hub src/hub-control.ts).
+  const ofLive = (record: { pid?: unknown }, value: string | number | undefined) =>
+    typeof record.pid === "number" && record.pid > 0 && processAlive(record.pid) ? value : undefined;
+  // The files the hub's `runningHubPort` reads (hub src/hub-control.ts), while the pid each names (hub.port's is beside it) lives.
   return (
-    port === recorded("run/ready.json", (t) => /:(\d+)$/.exec(JSON.parse(t).listen)?.[1]) ||
-    port === recorded("hub/run/hub.port", (t) => t) ||
-    port === recorded("hub-instance.json", (t) => JSON.parse(t).port)
+    port === recorded("run/ready.json", (t) => ofLive(JSON.parse(t), /:(\d+)$/.exec(JSON.parse(t).listen)?.[1])) ||
+    port === recorded("hub/run/hub.port", (t) => {
+      const pid = join(configDirPath(), "hub/run/hub.pid");
+      return existsSync(pid) ? ofLive({ pid: Number(readFileSync(pid, "utf-8")) }, t) : t;
+    }) ||
+    port === recorded("hub-instance.json", (t) => ofLive(JSON.parse(t), JSON.parse(t).port))
   );
 }
 

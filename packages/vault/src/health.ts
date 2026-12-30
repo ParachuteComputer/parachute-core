@@ -14,7 +14,7 @@
 
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
-import { discoverRunningVaultUrl } from "./transcription-status.ts";
+import { discoverRunningVaultUrl, fetchLiveTranscriptionStatus } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
 export type HealthStatus =
@@ -130,22 +130,23 @@ export function vaultOriginsForHome(home: string, ...ports: Array<number | undef
  * Probe every origin where this home's vault daemon could be listening ({@link vaultOriginsForHome}), and return
  * the ones that answer (or time out).
  *
- * The ports are the saved one (`vault/.env` → `config.yaml` → 1940, what a managed launchd/systemd daemon binds)
- * and `resolveVaultPort()` (a foreground `serve` given `PORT`, which can equally belong to an unrelated server).
- * Health responses don't say whose they are, so callers get them all. Commands that must not run beside a live
- * daemon rely on this.
+ * Anything answering where this home's own files put its vault counts: commands that must not run beside a live
+ * daemon rely on this. The port only the shell's `PORT` names (a foreground `serve` whose services.json row was
+ * rewritten since) is as likely an unrelated server's, so there an answer that isn't shaped like a vault's doesn't count.
  */
 export async function probeVaultPorts(): Promise<Array<{ origin: string; port: string; health: HealthResult }>> {
+  const own = vaultOriginsForHome(configRoot(), savedVaultPort());
   const origins = vaultOriginsForHome(configRoot(), savedVaultPort(), resolveVaultPort());
   const probes = await Promise.all(
     origins.map(async (origin) => ({
       origin,
       port: new URL(origin).port || origin,
       health: await checkHealth(origin),
+      // No env: this home's token isn't for a server we can't name.
+      shaped: own.includes(origin) || (await fetchLiveTranscriptionStatus({ vaultUrl: origin, env: {}, timeoutMs: 2000 })) !== null,
     })),
   );
-  // A vault always has /health, so a 404 is some other server.
-  return probes.filter((p) => p.health.status !== "not-listening" && p.health.statusCode !== 404);
+  return probes.filter((p) => p.health.status === "error" || (p.shaped && p.health.status !== "not-listening"));
 }
 
 /**

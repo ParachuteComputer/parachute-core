@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { dirname, join, resolve } from "path";
 import { runSubprocess } from "./test-support/spawn.ts";
+import { probeVaultPorts } from "./health.ts";
 import { runHistoryImport } from "./history-import.ts";
 
 const CLI = resolve(import.meta.dir, "cli.ts");
@@ -360,9 +361,9 @@ describe("the hub's PORT, inherited by a vault CLI child, is not the vault's por
 
   // A host (Render) injects its own PORT; only the running hub's record says it is the hub's.
   for (const [file, text] of [
-    ["hub-instance.json", '{"pid":1,"port":8080}'],
+    ["hub-instance.json", `{"pid":${process.pid},"port":8080}`],
     ["hub/run/hub.port", "8080\n"],
-    ["run/ready.json", '{"pid":1,"listen":"0.0.0.0:8080"}'],
+    ["run/ready.json", `{"pid":${process.pid},"listen":"0.0.0.0:8080"}`],
     ["parachute.yaml", "server:\n  port: 8080\n"],
   ] as const) {
     test(`an inherited PORT that ${file} says is the hub's is not the vault's`, async () => {
@@ -378,6 +379,26 @@ describe("the hub's PORT, inherited by a vault CLI child, is not the vault's por
       }
     });
   }
+
+  test("a record a stopped hub left doesn't claim a PORT the vault now uses", async () => {
+    const { home } = hubHome();
+    const gone = Bun.spawn({ cmd: ["true"] });
+    await gone.exited;
+    try {
+      mkdirSync(join(home, "run"));
+      writeFileSync(join(home, "hub-instance.json"), JSON.stringify({ pid: gone.pid, port: 8080 }));
+      writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ pid: gone.pid, listen: "127.0.0.1:8081" }));
+      mkdirSync(join(home, "hub", "run"), { recursive: true });
+      writeFileSync(join(home, "hub", "run", "hub.port"), "8082\n");
+      writeFileSync(join(home, "hub", "run", "hub.pid"), `${gone.pid}\n`);
+      for (const PORT of ["8080", "8081", "8082"]) {
+        const url = await runSubprocess({ cmd: ["bun", CLI, "url"], env: { HOME: home, PARACHUTE_HOME: home, PORT, PARACHUTE_HUB_PORT: "59399" } });
+        expect(url.stdout.trim()).toBe(`http://127.0.0.1:${PORT}`);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   test("first-run init seeds vault/.env with the vault's port, not the hub's", async () => {
     const home = mkdtempSync(join(tmpdir(), "vault-hub-init-port-"));
@@ -431,6 +452,108 @@ test("an unrelated PORT in the shell does not hide a running daemon from import,
   }
 }, 20_000);
 
+test("finding the vault's port leaves this process's environment alone", async () => {
+  const home = mkdtempSync(join(tmpdir(), "vault-pure-port-"));
+  const daemon = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
+  const was = { HOME: process.env.PARACHUTE_HOME, PORT: process.env.PORT };
+  try {
+    mkdirSync(join(home, "vault"), { recursive: true });
+    // As a vault/.env that names another home would: a later vaultDir() must still be in the home that was probed.
+    writeFileSync(join(home, "vault", ".env"), `PORT=${daemon.port}\nVAULT_PORT_TEST_LEAK=/elsewhere\n`);
+    process.env.PARACHUTE_HOME = home;
+    delete process.env.PORT;
+    expect((await probeVaultPorts()).map((p) => p.port)).toEqual([String(daemon.port)]);
+    expect(process.env.PORT).toBeUndefined();
+    expect(process.env.VAULT_PORT_TEST_LEAK).toBeUndefined();
+  } finally {
+    daemon.stop(true);
+    delete process.env.VAULT_PORT_TEST_LEAK;
+    process.env.PARACHUTE_HOME = was.HOME;
+    if (was.PORT === undefined) delete process.env.PORT;
+    else process.env.PORT = was.PORT;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+describe("a server on the shell's PORT is this vault only if it answers as one", () => {
+  for (const status of [200, 401, 404, 500]) {
+    test(`with the vault stopped, an unrelated ${status} stops neither import nor writes a stop signal`, async () => {
+      const home = mkdtempSync(join(tmpdir(), "vault-unrelated-"));
+      const other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }, { status }) });
+      const env = { HOME: home, PARACHUTE_HOME: home, PORT: String(other.port), PARACHUTE_HUB_PORT: "59399" };
+      try {
+        mkdirSync(join(home, "vault", "data", "default"), { recursive: true });
+        writeFileSync(join(home, "vault", "data", "default", "vault.yaml"), "name: default\n");
+        writeFileSync(join(home, "vault", ".env"), `PORT=${freePort()}\n`);
+        const stop = await runSubprocess({ cmd: ["bun", CLI, "stop"], env });
+        expect(stop.stdout).toContain("Vault is not running");
+        expect(existsSync(join(home, "vault", "stop.signal"))).toBe(false);
+        const imp = await runSubprocess({ cmd: ["bun", CLI, "import", home, "--vault", "default", "--dry-run"], env });
+        expect(imp.stderr).not.toContain("vault daemon is running");
+      } finally {
+        other.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("a server there that doesn't answer in time may be a busy vault: it is kept as undecided", async () => {
+    const home = mkdtempSync(join(tmpdir(), "vault-slow-"));
+    const slow = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Promise<Response>(() => {}) });
+    try {
+      mkdirSync(join(home, "vault", "data", "default"), { recursive: true });
+      writeFileSync(join(home, "vault", "data", "default", "vault.yaml"), "name: default\n");
+      writeFileSync(join(home, "vault", ".env"), `PORT=${freePort()}\n`);
+      const env = { HOME: home, PARACHUTE_HOME: home, PORT: String(slow.port), PARACHUTE_HUB_PORT: "59399" };
+      const hist = await runSubprocess({ cmd: ["bun", CLI, "history-import", "prepare", "--vault", "default"], env });
+      expect(hist.stderr).toContain("Stop the vault daemon before history import");
+    } finally {
+      slow.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("a real vault there, which no file names any more, still stops import", async () => {
+    const home = mkdtempSync(join(tmpdir(), "vault-unregistered-"));
+    const port = freePort();
+    const env = { HOME: home, PARACHUTE_HOME: home, PORT: String(port), PARACHUTE_HUB_PORT: "59399" };
+    mkdirSync(join(home, "vault", "data", "default"), { recursive: true });
+    writeFileSync(join(home, "vault", "data", "default", "vault.yaml"), "name: default\n");
+    writeFileSync(join(home, "vault", "config.yaml"), `port: ${freePort()}\n`);
+    const proc = Bun.spawn({ cmd: ["bun", SERVER], env: { ...process.env, ...env }, stdout: "ignore", stderr: "ignore" });
+    try {
+      expect(await waitForHealth(port)).toBe(true);
+      rmSync(join(home, "services.json"));
+      const imp = await runSubprocess({ cmd: ["bun", CLI, "import", home, "--vault", "default", "--yes"], env });
+      expect(imp.stderr).toContain(`vault daemon is running on port ${port}`);
+    } finally {
+      proc.kill();
+      await proc.exited;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+test("a ready.json with an impossible port doesn't hide the daemon on the saved port", async () => {
+  const home = mkdtempSync(join(tmpdir(), "vault-bad-ready-"));
+  const daemon = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
+  try {
+    mkdirSync(join(home, "vault", "data", "default"), { recursive: true });
+    mkdirSync(join(home, "run"));
+    writeFileSync(join(home, "vault", "data", "default", "vault.yaml"), "name: default\n");
+    writeFileSync(join(home, "vault", ".env"), `PORT=${daemon.port}\n`);
+    const env = { HOME: home, PARACHUTE_HOME: home, PORT: undefined, PARACHUTE_HUB_PORT: "59399" };
+    for (const vault_listen of ["127.0.0.1:99999", "http://127.0.0.1:99999"]) {
+      writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ pid: process.pid, vault_listen }));
+      const imp = await runSubprocess({ cmd: ["bun", CLI, "import", home, "--vault", "default", "--yes"], env });
+      expect(imp.stderr).toContain(`vault daemon is running on port ${daemon.port}`);
+    }
+  } finally {
+    daemon.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 async function waitForHealth(port: number): Promise<boolean> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -447,6 +570,24 @@ describe("serve registers only the port it bound", () => {
     (JSON.parse(readFileSync(join(home, "services.json"), "utf-8")) as {
       services: Array<{ name: string; port: number }>;
     }).services.find((s) => s.name === "parachute-vault")?.port;
+
+  test("a malformed PORT falls to vault/.env's before config.yaml's, for url and serve alike", async () => {
+    const home = mkdtempSync(join(tmpdir(), "vault-bad-env-port-"));
+    const port = freePort();
+    mkdirSync(join(home, "vault"), { recursive: true });
+    writeFileSync(join(home, "vault", ".env"), `PORT=${port}\n`);
+    writeFileSync(join(home, "vault", "config.yaml"), `port: ${freePort()}\n`);
+    const env = { ...process.env, HOME: home, PARACHUTE_HOME: home, PORT: "abc", PARACHUTE_HUB_PORT: "59399" };
+    const proc = Bun.spawn({ cmd: ["bun", SERVER], env, stdout: "ignore", stderr: "ignore" });
+    try {
+      expect((await runSubprocess({ cmd: ["bun", CLI, "url"], env })).stdout.trim()).toBe(`http://127.0.0.1:${port}`);
+      expect(await waitForHealth(port)).toBe(true);
+    } finally {
+      proc.kill();
+      await proc.exited;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   test("a malformed PORT binds the config.yaml port; a later serve on a taken port leaves the row alone", async () => {
     const home = mkdtempSync(join(tmpdir(), "vault-serve-bind-"));
@@ -549,6 +690,22 @@ describe("hub port resolution in init wizard URL", () => {
       expect(res.stdout).toContain("http://127.0.0.1:2939/admin/setup");
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("PARACHUTE_HUB_PORT in vault/.env counts too, before parachute.yaml", async () => {
+    const home = mkdtempSync(join(tmpdir(), "vault-hub-dotenv-"));
+    try {
+      mkdirSync(join(home, "vault"));
+      writeFileSync(join(home, "vault", ".env"), "PARACHUTE_HUB_PORT=3940\n");
+      writeFileSync(join(home, "parachute.yaml"), "server:\n  port: 2939\n");
+      const res = await runSubprocess({
+        cmd: ["bun", CLI, "init", "--no-autostart", "--no-token", "--vault-name", "hubdotenv"],
+        env: { HOME: home, PARACHUTE_HOME: home, PARACHUTE_HUB_ORIGIN: undefined, PARACHUTE_HUB_PORT: undefined },
+      });
+      expect(res.stdout).toContain("http://127.0.0.1:3940/admin/setup");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 

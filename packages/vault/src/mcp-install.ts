@@ -27,7 +27,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { DEFAULT_HUB_LOOPBACK_PORT, resolveHubPort } from "./config.ts";
+import { resolveHubPort } from "./config.ts";
 
 /**
  * Strip every vault MCP entry from ~/.claude.json (user-scope + every
@@ -220,12 +220,6 @@ export function readOperatorToken(env: NodeJS.ProcessEnv = process.env): string 
 // ---------------------------------------------------------------------------
 // Hub-presence probe
 // ---------------------------------------------------------------------------
-
-/**
- * Default loopback port the hub binds (1939). Re-exported from `config.ts` so
- * existing callers importing `DEFAULT_HUB_LOOPBACK_PORT` here keep working.
- */
-export { DEFAULT_HUB_LOOPBACK_PORT };
 
 /**
  * Best-effort: is a hub actually present on this host *right now*?

@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { mkdtempSync, rmSync, statSync, readFileSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -916,14 +916,26 @@ describe("parsePort", () => {
 });
 
 describe("resolveVaultPort", () => {
-  test("precedence: valid PORT > valid config.yaml port > DEFAULT_PORT", () => {
-    expect(resolveVaultPort({ env: { PORT: "2001" }, globalConfig: { port: 2002 } })).toBe(2001);
-    expect(resolveVaultPort({ env: { PORT: "abc" }, globalConfig: { port: 2002 } })).toBe(2002);
-    expect(resolveVaultPort({ env: { PORT: "0" }, globalConfig: { port: 2002 } })).toBe(2002);
-    expect(resolveVaultPort({ env: { PORT: "   " }, globalConfig: { port: 2002 } })).toBe(2002);
-    expect(resolveVaultPort({ env: { PORT: "1940foo" }, globalConfig: { port: 2002 } })).toBe(2002);
-    expect(resolveVaultPort({ env: { PORT: "1940.5" }, globalConfig: { port: 2002 } })).toBe(2002);
-    expect(resolveVaultPort({ env: {}, globalConfig: { port: 0 } })).toBe(DEFAULT_PORT);
+  test("precedence: valid PORT > vault/.env's PORT > valid config.yaml port > DEFAULT_PORT", () => {
+    const home = process.env.PARACHUTE_HOME;
+    const dir = mkdtempSync(join(tmpdir(), "vault-port-resolve-"));
+    process.env.PARACHUTE_HOME = dir; // no vault/.env there: other tests write one in the shared home
+    try {
+      expect(resolveVaultPort({ env: { PORT: "2001" }, globalConfig: { port: 2002 } })).toBe(2001);
+      expect(resolveVaultPort({ env: { PORT: "abc" }, globalConfig: { port: 2002 } })).toBe(2002);
+      expect(resolveVaultPort({ env: { PORT: "0" }, globalConfig: { port: 2002 } })).toBe(2002);
+      expect(resolveVaultPort({ env: { PORT: "   " }, globalConfig: { port: 2002 } })).toBe(2002);
+      expect(resolveVaultPort({ env: { PORT: "1940foo" }, globalConfig: { port: 2002 } })).toBe(2002);
+      expect(resolveVaultPort({ env: { PORT: "1940.5" }, globalConfig: { port: 2002 } })).toBe(2002);
+      expect(resolveVaultPort({ env: {}, globalConfig: { port: 0 } })).toBe(DEFAULT_PORT);
+      mkdirSync(join(dir, "vault"));
+      writeFileSync(join(dir, "vault", ".env"), "PORT=2003\n");
+      expect(resolveVaultPort({ env: { PORT: "2001" }, globalConfig: { port: 2002 } })).toBe(2001);
+      expect(resolveVaultPort({ env: { PORT: "abc" }, globalConfig: { port: 2002 } })).toBe(2003);
+    } finally {
+      process.env.PARACHUTE_HOME = home;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
