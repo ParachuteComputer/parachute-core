@@ -902,8 +902,9 @@ export async function exposeCloudflareUp(
       toKill.set(pid, r.configPath);
     }
   }
+  const priorConfigRoot = opts.configPath === undefined ? r.configDir : dirname(r.configPath);
   for (const [deadPid, expectedConfigPath] of toKill) {
-    if (!r.processOwned(deadPid, cloudflaredMarker(expectedConfigPath))) {
+    if (!r.processOwned(deadPid, cloudflaredMarker(expectedConfigPath, priorConfigRoot))) {
       r.log(
         `Refusing to signal PID ${deadPid}: process is not a cloudflared connector for this tunnel.`,
       );
@@ -942,7 +943,7 @@ export async function exposeCloudflareUp(
       for (const line of legacyRemoval.messages) r.log(line);
       if (r.alive(legacy.pid)) {
         const legacyConfigPath = cloudflaredPathsFor(DEFAULT_TUNNEL_NAME, r.configDir).configPath;
-        if (r.processOwned(legacy.pid, cloudflaredMarker(legacyConfigPath))) {
+        if (r.processOwned(legacy.pid, cloudflaredMarker(legacyConfigPath, r.configDir))) {
           try {
             r.kill(legacy.pid, "SIGTERM");
           } catch {
@@ -1196,12 +1197,12 @@ export async function exposeCloudflareUp(
   return 0;
 }
 
-function cloudflaredMarker(configPath: string): ProcessOwnerMarker {
+function cloudflaredMarker(configPath: string, allowedRoot: string): ProcessOwnerMarker {
   return {
     executable: "cloudflared",
     argvAt: { 1: "tunnel" },
     argvTokens: ["run"],
-    argvFlags: [{ flag: "--config", value: configPath, isPath: true }],
+    argvFlags: [{ flag: "--config", value: configPath, isPath: true, allowedRoot }],
   };
 }
 
@@ -1226,7 +1227,7 @@ function teardownOne(
     return { state, code: 1 };
   }
   const expectedConfigPath = cloudflaredPathsFor(record.tunnelName, r.configDir).configPath;
-  const marker = cloudflaredMarker(expectedConfigPath);
+  const marker = cloudflaredMarker(expectedConfigPath, r.configDir);
   // Remove the reboot-persistent connector service FIRST (when one owns this
   // tunnel) so a still-enabled launchd/systemd service doesn't immediately
   // restart the connector we SIGTERM below. `removeConnectorService` is

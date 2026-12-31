@@ -1,7 +1,12 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
-import { readPidNoFollow, readPidWithStatNoFollow, writeFileAtomicNoFollow } from "./fs-trust.ts";
+import {
+  readPidNoFollow,
+  readPidWithStatNoFollow,
+  unlinkNoFollow,
+  writeFileAtomicNoFollow,
+} from "./fs-trust.ts";
 
 /**
  * Per-service state lives under `<configDir>/<svc>/...`. `svc` is the
@@ -54,8 +59,7 @@ export function writePid(svc: string, pid: number, configDir: string = CONFIG_DI
 }
 
 export function clearPid(svc: string, configDir: string = CONFIG_DIR): void {
-  const p = pidPath(svc, configDir);
-  if (existsSync(p)) rmSync(p, { force: true });
+  unlinkNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
 }
 
 export function ensureLogPath(svc: string, configDir: string = CONFIG_DIR): string {

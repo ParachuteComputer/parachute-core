@@ -53,9 +53,16 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
-import { type ProcessOwnerMarker, processOwnedBy } from "../fs-trust.ts";
+import {
+  type ProcessOwnerMarker,
+  type ServiceCommandSpec,
+  processGroupOwnedBy,
+  processOwnedBy,
+  readRegularFileNoFollowResult,
+} from "../fs-trust.ts";
 import {
   HUB_DEFAULT_PORT,
   HUB_SVC,
@@ -87,7 +94,7 @@ import {
 import { type OwnerProbeFn, orphanAttributable } from "../orphan-attribution.ts";
 import { type PortListeningFn, defaultPortListening } from "../port-probe.ts";
 import { type AliveFn, clearPid, readPid } from "../process-state.ts";
-import { shortNameForManifest } from "../service-spec.ts";
+import { getSpec, shortNameForManifest } from "../service-spec.ts";
 import { type ServiceEntry, readManifestLenient } from "../services-manifest.ts";
 import { enrichedUnitPath } from "../spawn-path.ts";
 import {
@@ -162,6 +169,8 @@ export interface CutoverDeps {
   ownerOfPid: OwnerProbeFn;
   /** Ownership verification before signalling any pid/process group (defaults to `processOwnedBy`). */
   processOwned: (pid: number, marker: ProcessOwnerMarker) => boolean;
+  /** Group-aware ownership check (defaults to `processGroupOwnedBy`, handling exited wrapper leaders). */
+  processGroupOwned: (pgid: number, marker: ProcessOwnerMarker) => boolean;
   /** TCP connect-probe for the verify-ports-free + verify-hub-ready steps. */
   portListening: PortListeningFn;
   /** Stop the detached hub (SIGTERM→SIGKILL + 1939 orphan adoption). */
@@ -346,6 +355,7 @@ export const defaultCutoverDeps: CutoverDeps = {
   pidOnPort: defaultPidOnPort,
   ownerOfPid: defaultOwnerOfPid,
   processOwned: processOwnedBy,
+  processGroupOwned: processGroupOwnedBy,
   portListening: defaultPortListening,
   stopHub,
   installAndStartHubUnit,
@@ -395,13 +405,34 @@ export interface CutoverResult {
   messages: string[];
 }
 
-/** A module's short name + the port it declares in services.json. */
+/** A module's short name, declared port, and configured service commands (for ownership matching). */
 interface ModuleTarget {
   short: string;
   port: number;
+  serviceCommands: ServiceCommandSpec[];
 }
 
-/** Read each services.json module's short name + declared port (lenient). */
+function readModuleStartCmdSafe(installDir: string): readonly string[] | undefined {
+  const manifestPath = join(installDir, ".parachute", "module.json");
+  const res = readRegularFileNoFollowResult(manifestPath, {
+    allowedRoot: installDir,
+    maxBytes: 256 * 1024,
+  });
+  if (!res.ok) return undefined;
+  try {
+    const parsed = JSON.parse(res.content) as { startCmd?: unknown };
+    if (
+      Array.isArray(parsed.startCmd) &&
+      parsed.startCmd.length > 0 &&
+      parsed.startCmd.every((tok) => typeof tok === "string" && tok.length > 0 && !tok.includes("\0"))
+    ) {
+      return parsed.startCmd as string[];
+    }
+  } catch {}
+  return undefined;
+}
+
+/** Read each services.json module's short name, declared port, and configured start commands (lenient). */
 function moduleTargets(manifestPath: string): ModuleTarget[] {
   let services: ServiceEntry[];
   try {
@@ -412,7 +443,24 @@ function moduleTargets(manifestPath: string): ModuleTarget[] {
   const out: ModuleTarget[] = [];
   for (const entry of services) {
     const short = shortNameForManifest(entry.name) ?? entry.name;
-    out.push({ short, port: entry.port });
+    const serviceCommands: ServiceCommandSpec[] = [];
+    // Built-in hub and vault roles use strict exact script matchers; never widen them from module.json.
+    if (short !== HUB_SVC && short !== "vault") {
+      if (entry.installDir) {
+        const startCmd = readModuleStartCmdSafe(entry.installDir);
+        if (startCmd) {
+          serviceCommands.push({ argv: startCmd, cwd: entry.installDir });
+        }
+      }
+      const specCmd = getSpec(short)?.startCmd?.(entry);
+      if (specCmd && specCmd.length > 0) {
+        serviceCommands.push({
+          argv: specCmd,
+          ...(entry.installDir ? { cwd: entry.installDir } : {}),
+        });
+      }
+    }
+    out.push({ short, port: entry.port, serviceCommands });
   }
   return out;
 }
@@ -440,8 +488,9 @@ async function stopDetachedModule(
     home: configDir,
     role: "module",
     moduleShort: target.short,
+    ...(target.serviceCommands.length > 0 ? { serviceCommands: target.serviceCommands } : {}),
   };
-  if (!deps.processOwned(pid, marker)) {
+  if (!deps.processGroupOwned(pid, marker)) {
     log(
       `  ⚠ refusing to signal PID ${pid} from ${target.short}.pid: process is not owned by this Parachute home (${configDir}).`,
     );
@@ -460,7 +509,7 @@ async function stopDetachedModule(
     else break;
   }
   if (deps.alive(pid)) {
-    if (!deps.processOwned(pid, marker)) {
+    if (!deps.processGroupOwned(pid, marker)) {
       log(
         `  ⚠ PID ${pid} is no longer owned by this Parachute home (${configDir}); skipping SIGKILL.`,
       );
@@ -484,18 +533,17 @@ async function stopDetachedModule(
 
 /**
  * §7.2 orphan sweep: lsof a port, and if a live process is bound to it, adopt +
- * kill it (mirrors stopHub's 1939 orphan-adoption, per-module-port). A
- * stale-pidfile-but-alive module won't be found by `readPid` → without this it
- * stays bound → the supervised re-spawn hits EADDRINUSE.
+ * kill it only when ownership is verified for both the hub port and module
+ * ports. A stale-pidfile-but-alive module won't be found by `readPid` → without
+ * this it stays bound → the supervised re-spawn hits EADDRINUSE.
  *
- * MUST-FIX 2 — OWNERSHIP CHECK (module ports only): for a declared MODULE port,
- * we refuse to kill an orphan unless it's plausibly attributable to that
- * parachute module (`orphanAttributable`). An operator's own dev server squatting
- * a module's port must NOT be nuked by the cutover — we emit a clear warning and
- * leave it; the subsequent verify-ports-free step turns the still-held port into
- * a `port-stuck` outcome the operator resolves. The HUB port retains the
- * pre-existing blind-adopt behavior (mirrors `stopHub`'s 1939 orphan-adoption) —
- * that scope is unchanged; pass `attribute: undefined` for it.
+ * `attribute` is required on every port (including the hub port): an orphan is
+ * refused unless `orphanAttributable` passes (or a configured module
+ * `serviceCommands` entry is provided) AND `deps.processOwned` confirms the
+ * process belongs to this Parachute home and role/command. A recorded PID alone
+ * is never trusted. Unattributable squatters are left running with a warning,
+ * and the subsequent verify-ports-free step turns the still-held port into a
+ * `port-stuck` outcome the operator resolves.
  *
  * Returns true when the orphan was adopted + signalled (or there was no orphan),
  * false when an UNATTRIBUTABLE process was found + deliberately left running.
@@ -505,7 +553,12 @@ function sweepOrphanOnPort(
   label: string,
   deps: CutoverDeps,
   log: (line: string) => void,
-  attribute: { short: string; startCmdHint: string | undefined; home: string },
+  attribute: {
+    short: string;
+    startCmdHint: string | undefined;
+    home: string;
+    serviceCommands?: readonly ServiceCommandSpec[];
+  },
 ): boolean {
   const orphan = deps.pidOnPort(port);
   if (orphan === undefined) return true;
@@ -520,11 +573,20 @@ function sweepOrphanOnPort(
     startCmdHint: attribute.startCmdHint,
     ownerOfPid: deps.ownerOfPid,
   });
+  const hasServiceCommands =
+    attribute.short !== HUB_SVC &&
+    attribute.short !== "vault" &&
+    Boolean(attribute.serviceCommands && attribute.serviceCommands.length > 0);
   const ownerMarker: ProcessOwnerMarker =
     attribute.short === HUB_SVC
       ? { home: attribute.home, role: "hub" }
-      : { home: attribute.home, role: "module", moduleShort: attribute.short };
-  const owned = attributable && deps.processOwned(orphan, ownerMarker);
+      : {
+          home: attribute.home,
+          role: "module",
+          moduleShort: attribute.short,
+          ...(hasServiceCommands ? { serviceCommands: attribute.serviceCommands } : {}),
+        };
+  const owned = (attributable || hasServiceCommands) && deps.processOwned(orphan, ownerMarker);
   if (!owned) {
     const desc = cmdline ? `${cmdline}` : "command line unavailable";
     log(
@@ -611,6 +673,11 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const pollMs = opts.pollMs ?? 250;
   const deps: CutoverDeps = { ...defaultCutoverDeps, ...(opts.deps ?? {}) };
+  // If a caller overrides `processOwned` without overriding `processGroupOwned`,
+  // keep both checks on the injected seam instead of falling through to /proc.
+  if (opts.deps?.processOwned !== undefined && opts.deps?.processGroupOwned === undefined) {
+    deps.processGroupOwned = opts.deps.processOwned;
+  }
 
   const targets = moduleTargets(manifestPath);
 
@@ -699,12 +766,11 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
   deps.disableStaleModuleUnits({ deps: deps.hubUnitDeps, log: (l) => log(l) });
 
   // --- Step 4: §7.2 ORPHAN SWEEP — per services.json port + the hub port. ---
-  // The HUB port keeps the pre-existing blind-adopt (mirrors stopHub's 1939
-  // orphan-adoption — out of scope for MUST-FIX 2). The MODULE ports get the
-  // ownership check: we read the module's recorded pid (so a still-alive process
-  // we already know about is trivially attributable) and only adopt+kill an
-  // orphan we can attribute to that parachute module; an UNATTRIBUTABLE squatter
-  // is left running with a warning, and the verify-ports-free step turns the
+  // Every port (hub and module) requires ownership verification: recorded PIDs
+  // are never trusted alone, and an orphan is signalled only when it matches
+  // this Parachute home and exact role/service command (via `orphanAttributable`
+  // or configured `serviceCommands`, plus `deps.processOwned`). Any unowned
+  // squatter is left running with a warning, and verify-ports-free turns the
   // still-held port into `port-stuck`.
   log("Sweeping orphaned processes still bound to declared ports…");
   sweepOrphanOnPort(port, "hub", deps, log, {
@@ -717,6 +783,7 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
       short: target.short,
       startCmdHint: undefined,
       home: configDir,
+      serviceCommands: target.serviceCommands,
     });
   }
 

@@ -22,6 +22,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readlinkSync,
   readSync,
   realpathSync,
@@ -29,7 +30,7 @@ import {
   writeSync,
   type Stats,
 } from "node:fs";
-import { constants as osConstants, tmpdir } from "node:os";
+import { constants as osConstants, endianness, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
@@ -564,6 +565,51 @@ export function writeFileAtomicNoFollow(
   }
 }
 
+/**
+ * Unlink a file inside `opts.allowedRoot` without following any symlinked
+ * parent directory or leaf. Walks every parent segment below
+ * `realpath(allowedRoot)` via `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)`
+ * and removes the entry with `unlinkat`. Returns `true` when unlinked, `false`
+ * when absent, refused (e.g. symlinked parent), or unavailable.
+ */
+export function unlinkNoFollow(path: string, opts: { allowedRoot: string }): boolean {
+  const oNofollow = requireNoFollowFlag();
+  const oDirectory = fsConstants.O_DIRECTORY;
+  const ops = getDirOps();
+  if (oNofollow === null || typeof oDirectory !== "number" || oDirectory === 0 || !ops) {
+    return false;
+  }
+  let dirFd: number | undefined;
+  try {
+    const target = relativeSegments(path, opts.allowedRoot);
+    if (!target) return false;
+    dirFd = openSync(target.root, fsConstants.O_RDONLY | oDirectory | oNofollow);
+    for (let i = 0; i < target.segments.length - 1; i++) {
+      const nextFd = ops.openat(
+        dirFd,
+        target.segments[i]!,
+        fsConstants.O_RDONLY | oDirectory | oNofollow,
+      );
+      if (nextFd < 0) return false;
+      const prev = dirFd;
+      dirFd = nextFd;
+      try {
+        closeSync(prev);
+      } catch {}
+    }
+    const baseName = target.segments[target.segments.length - 1]!;
+    return ops.unlinkat(dirFd, baseName, 0) === 0;
+  } catch {
+    return false;
+  } finally {
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {}
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // PID reading & ownership verification
 // ---------------------------------------------------------------------------
@@ -613,6 +659,15 @@ export interface ProcessArgvFlagSpec {
   flag: string;
   value: string;
   isPath?: boolean;
+  /** When `isPath` is true, walk segments below `allowedRoot` with `lstat` and refuse symlinks. */
+  allowedRoot?: string;
+}
+
+export interface ServiceCommandSpec {
+  /** Configured command argv (e.g. `["node", "server.js"]` from `module.json`). */
+  argv: readonly string[];
+  /** Configured working directory (e.g. `entry.installDir`). */
+  cwd?: string;
 }
 
 export interface ProcessOwnerMarker {
@@ -636,6 +691,8 @@ export interface ProcessOwnerMarker {
   moduleShort?: string;
   /** Optional explicit executable/entrypoint paths allowed for `role` (from our config). */
   entryPaths?: readonly string[];
+  /** Optional configured service commands allowed for `role === "module"` (from our config / module.json). */
+  serviceCommands?: readonly ServiceCommandSpec[];
 }
 
 export interface ProcessInspectDeps {
@@ -648,6 +705,137 @@ function canonicalPath(p: string): string {
   } catch {
     return resolve(p);
   }
+}
+
+/**
+ * Resolve a path under `allowedRoot` without following any symlink below
+ * `realpath(allowedRoot)`. Existing segments are checked via `lstatSync`;
+ * symlinks, non-directory intermediates, and non-regular leaves return `null`.
+ * Missing suffixes (e.g. already-deleted config during teardown) return the
+ * normalized path under `realpath(allowedRoot)`.
+ */
+function canonicalPathNoFollowUnder(path: string, allowedRoot: string): string | null {
+  try {
+    const target = relativeSegments(path, allowedRoot);
+    if (!target) return null;
+    let cur = target.root;
+    for (let i = 0; i < target.segments.length; i++) {
+      cur = join(cur, target.segments[i]!);
+      try {
+        const st = lstatSync(cur);
+        if (st.isSymbolicLink()) return null;
+        if (i < target.segments.length - 1) {
+          if (!st.isDirectory()) return null;
+        } else if (!st.isFile()) {
+          return null;
+        }
+      } catch (err) {
+        if (errnoCode(err) === "ENOENT") break;
+        return null;
+      }
+    }
+    return join(target.root, ...target.segments);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalPathNoFollowLeaf(path: string): string | null {
+  if (!path || path.includes("\0") || path.endsWith(sep)) return null;
+  const abs = isAbsolute(path) ? path : resolve(path);
+  const base = basename(abs);
+  if (!base || base === "." || base === "..") return null;
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch (err) {
+    if (errnoCode(err) !== "ENOENT") return null;
+  }
+  return join(canonicalPath(dirname(abs)), base);
+}
+
+export interface ParsedKernProcArgs2 {
+  execPath: string;
+  argv: string[];
+  environ: Record<string, string>;
+}
+
+/**
+ * Parse a macOS `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` buffer into its
+ * executable path, exact structured `argv`, and `environ` map. Fails closed
+ * (returns `null`) on truncated buffers or invalid `argc`.
+ */
+export function parseKernProcArgs2(buf: Buffer): ParsedKernProcArgs2 | null {
+  if (buf.length < 4) return null;
+  const argc = endianness() === "BE" ? buf.readInt32BE(0) : buf.readInt32LE(0);
+  if (argc <= 0 || argc > 100_000) return null;
+
+  let pos = 4;
+  const execEnd = buf.indexOf(0, pos);
+  if (execEnd <= pos) return null;
+  const execPath = buf.subarray(pos, execEnd).toString("utf8");
+  pos = execEnd + 1;
+
+  // XNU pads exec_path with zero bytes before argv[0].
+  while (pos < buf.length && buf[pos] === 0) pos++;
+  if (pos >= buf.length) return null;
+
+  const argv: string[] = [];
+  for (let i = 0; i < argc; i++) {
+    const end = buf.indexOf(0, pos);
+    if (end === -1) return null;
+    argv.push(buf.subarray(pos, end).toString("utf8"));
+    pos = end + 1;
+  }
+
+  const environ: Record<string, string> = {};
+  while (pos < buf.length) {
+    const end = buf.indexOf(0, pos);
+    if (end === -1) break;
+    if (end === pos) break;
+    const entry = buf.subarray(pos, end).toString("utf8");
+    const eq = entry.indexOf("=");
+    if (eq > 0) environ[entry.slice(0, eq)] = entry.slice(eq + 1);
+    pos = end + 1;
+  }
+  return { execPath, argv, environ };
+}
+
+let cachedDarwinSysctl: ((mib: Int32Array, oldp: Buffer | null, oldlenp: BigUint64Array) => number) | null | undefined;
+
+function getDarwinSysctl(): ((mib: Int32Array, oldp: Buffer | null, oldlenp: BigUint64Array) => number) | null {
+  if (cachedDarwinSysctl !== undefined) return cachedDarwinSysctl;
+  if (process.platform !== "darwin") {
+    cachedDarwinSysctl = null;
+    return null;
+  }
+  try {
+    const lib = dlopen("libSystem.B.dylib", {
+      sysctl: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64],
+        returns: FFIType.i32,
+      },
+    });
+    cachedDarwinSysctl = (mib, oldp, oldlenp) =>
+      lib.symbols.sysctl(ptr(mib), mib.length, oldp ? ptr(oldp) : null, ptr(oldlenp), null, 0n);
+  } catch {
+    cachedDarwinSysctl = null;
+  }
+  return cachedDarwinSysctl;
+}
+
+function readDarwinCwd(pid: number): string | undefined {
+  try {
+    const res = spawnSync("lsof", ["-nP", "-a", "-p", String(pid), "-d", "cwd", "-Fn"], {
+      encoding: "utf8",
+      timeout: 2000,
+    });
+    if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
+    for (const line of res.stdout.split("\n")) {
+      if (line.startsWith("n") && line.length > 1) return line.slice(1);
+    }
+  } catch {}
+  return undefined;
 }
 
 function resolveSnapshotPath(p: string, cwd?: string): string | null {
@@ -686,24 +874,30 @@ function defaultInspectProcess(pid: number): ProcessSnapshot | null {
   }
   if (process.platform === "darwin") {
     try {
-      const cmdRes = spawnSync("ps", ["-o", "command=", "-p", String(pid)], {
-        encoding: "utf8",
-        timeout: 2000,
-      });
-      if (cmdRes.status !== 0 || typeof cmdRes.stdout !== "string") return null;
-      const cmdline = cmdRes.stdout.trim();
-      if (!cmdline) return null;
-      let rawEnvironLine: string | undefined;
-      try {
-        const envRes = spawnSync("ps", ["eww", "-o", "command=", "-p", String(pid)], {
-          encoding: "utf8",
-          timeout: 2000,
-        });
-        if (envRes.status === 0 && typeof envRes.stdout === "string") {
-          rawEnvironLine = envRes.stdout.trim();
-        }
-      } catch {}
-      return { cmdline, rawEnvironLine };
+      const sysctl = getDarwinSysctl();
+      if (!sysctl) return null;
+      const CTL_KERN = 1;
+      const KERN_PROCARGS2 = 49;
+      const mib = new Int32Array([CTL_KERN, KERN_PROCARGS2, pid]);
+      const sizeBuf = new BigUint64Array(1);
+      if (sysctl(mib, null, sizeBuf) !== 0) return null;
+      const needed = Number(sizeBuf[0]);
+      if (!Number.isSafeInteger(needed) || needed <= 0 || needed > 2 * 1024 * 1024) return null;
+      const allocSize = Math.min(2 * 1024 * 1024, needed + 4096);
+      const buf = Buffer.alloc(allocSize);
+      sizeBuf[0] = BigInt(allocSize);
+      if (sysctl(mib, buf, sizeBuf) !== 0) return null;
+      const actual = Number(sizeBuf[0]);
+      if (!Number.isSafeInteger(actual) || actual <= 0 || actual > allocSize) return null;
+      const parsed = parseKernProcArgs2(buf.subarray(0, actual));
+      if (!parsed || parsed.argv.length === 0) return null;
+      const cwd = readDarwinCwd(pid);
+      return {
+        cmdline: parsed.argv.join(" "),
+        argv: parsed.argv,
+        cwd,
+        environ: parsed.environ,
+      };
     } catch {
       return null;
     }
@@ -746,7 +940,6 @@ function argvFlagValues(argv: readonly string[], flag: string): string[] {
 }
 
 function matchHome(snap: ProcessSnapshot, argv: readonly string[], expectedHome: string): boolean {
-  if (!hasEnvData(snap)) return false;
   const want = canonicalPath(expectedHome);
   const homeFlags = argvFlagValues(argv, "--home");
   if (homeFlags.length > 1) return false;
@@ -754,6 +947,7 @@ function matchHome(snap: ProcessSnapshot, argv: readonly string[], expectedHome:
     const resolvedFlag = resolveSnapshotPath(homeFlags[0]!, snap.cwd);
     return resolvedFlag !== null && resolvedFlag === want;
   }
+  if (!hasEnvData(snap)) return false;
   const theirs = extractEnvValue(snap, "PARACHUTE_HOME");
   if (theirs !== undefined) {
     return theirs.length > 0 && canonicalPath(theirs) === want;
@@ -836,11 +1030,12 @@ function isHubScript(segs: readonly string[], scriptBase: string, nextArg: strin
 }
 
 function isVaultScript(segs: readonly string[], scriptBase: string, nextArg: string | undefined): boolean {
-  if (isHubScript(segs, scriptBase, nextArg)) return true;
   if (scriptBase === "parachute-vault" && nextArg === "serve") return true;
   if (
     nextArg === "serve" &&
-    (endsWithSegments(segs, ["packages", "vault", "src", "cli.ts"]) ||
+    (endsWithSegments(segs, ["packages", "cli", "src", "parachute-vault.ts"]) ||
+      endsWithSegments(segs, ["lib", "packages", "cli", "src", "parachute-vault.ts"]) ||
+      endsWithSegments(segs, ["packages", "vault", "src", "cli.ts"]) ||
       endsWithSegments(segs, ["@openparachute", "vault", "src", "cli.ts"]) ||
       endsWithSegments(segs, ["parachute-vault", "src", "cli.ts"]))
   ) {
@@ -851,6 +1046,126 @@ function isVaultScript(segs: readonly string[], scriptBase: string, nextArg: str
     endsWithSegments(segs, ["@openparachute", "vault", "src", "server.ts"]) ||
     endsWithSegments(segs, ["parachute-vault", "src", "server.ts"])
   );
+}
+
+const GENERIC_RUNTIMES = new Set([
+  "node",
+  "bun",
+  "deno",
+  "python",
+  "python3",
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "env",
+  "pnpm",
+  "npm",
+  "npx",
+  "yarn",
+  "tsx",
+]);
+
+const WRAPPER_SUBCOMMANDS = new Set(["exec", "run", "dlx", "--"]);
+const SCRIPT_TOKEN_RE = /\.(?:[cm]?[jt]s|py|rb|sh)$/i;
+
+function isHubArgv(snap: ProcessSnapshot, argv: readonly string[]): boolean {
+  const exe = argv[0]!;
+  const exeBase = basename(exe);
+  if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
+  const resolvedExe = resolveSnapshotPath(exe, snap.cwd);
+  const isBun = exeBase === "bun" || (resolvedExe !== null && basename(resolvedExe) === "bun");
+  if (!isBun) return false;
+  const scriptIdx = findBunScriptIndex(argv);
+  if (scriptIdx === null) return false;
+  const script = argv[scriptIdx]!;
+  const resolvedScript = resolveSnapshotPath(script, snap.cwd);
+  if (resolvedScript === null) return false;
+  return isHubScript(resolvedScript.split(sep).filter(Boolean), basename(script), argv[scriptIdx + 1]);
+}
+
+function matchServiceCommand(
+  snap: ProcessSnapshot,
+  argv: readonly string[],
+  spec: ServiceCommandSpec,
+  moduleShort?: string,
+): boolean {
+  if (!Array.isArray(spec.argv) || spec.argv.length === 0) return false;
+  for (const tok of spec.argv) {
+    if (typeof tok !== "string" || tok.length === 0 || tok.includes("\0")) return false;
+  }
+  // Never allow a module's configured startCmd to authorize signalling a hub process.
+  if (moduleShort !== "hub" && isHubArgv(snap, argv)) return false;
+
+  const wantExe = spec.argv[0]!;
+  const wantExeBase = basename(wantExe);
+  const wantIsGeneric = GENERIC_RUNTIMES.has(wantExeBase);
+  if (wantIsGeneric && spec.argv.length < 2) return false;
+
+  const cwdMatches =
+    spec.cwd === undefined
+      ? true
+      : snap.cwd !== undefined && canonicalPath(snap.cwd) === canonicalPath(spec.cwd);
+
+  const gotExe = argv[0]!;
+  const exeMatches =
+    wantExe.includes("/") || wantExe.includes("\\")
+      ? (() => {
+          const got = resolveSnapshotPath(gotExe, snap.cwd);
+          return got !== null && got === canonicalPath(wantExe);
+        })()
+      : basename(gotExe) === wantExe;
+
+  // Direct argv prefix match (handles both direct binaries and `node server.js` / `pnpm exec tsx server.ts`).
+  if (exeMatches && argv.length >= spec.argv.length) {
+    let ok = true;
+    let hasRelativeScriptArg = false;
+    for (let i = 1; i < spec.argv.length; i++) {
+      const wantTok = spec.argv[i]!;
+      const gotTok = argv[i]!;
+      if (gotTok === wantTok) {
+        if (!wantTok.startsWith("-") && (wantTok.includes("/") || SCRIPT_TOKEN_RE.test(wantTok)) && !isAbsolute(wantTok)) {
+          hasRelativeScriptArg = true;
+        }
+        continue;
+      }
+      if (!wantTok.startsWith("-") && (wantTok.includes("/") || SCRIPT_TOKEN_RE.test(wantTok))) {
+        const wantPath = isAbsolute(wantTok)
+          ? canonicalPath(wantTok)
+          : spec.cwd
+            ? canonicalPath(join(spec.cwd, wantTok))
+            : null;
+        const gotPath = resolveSnapshotPath(gotTok, snap.cwd);
+        if (wantPath !== null && gotPath !== null && wantPath === gotPath) {
+          continue;
+        }
+      }
+      ok = false;
+      break;
+    }
+    if (ok && (!wantIsGeneric || !hasRelativeScriptArg || spec.cwd === undefined || cwdMatches)) {
+      return true;
+    }
+  }
+
+  // Wrapper grandchild match (e.g. `pnpm exec tsx server.ts` exited, grandchild runs `<installDir>/server.ts`).
+  if (spec.cwd === undefined) return false;
+  for (let i = 1; i < spec.argv.length; i++) {
+    const tok = spec.argv[i]!;
+    if (tok.startsWith("-") || WRAPPER_SUBCOMMANDS.has(tok) || GENERIC_RUNTIMES.has(basename(tok))) {
+      continue;
+    }
+    if (!tok.includes("/") && !SCRIPT_TOKEN_RE.test(tok)) continue;
+    const wantScript = isAbsolute(tok) ? canonicalPath(tok) : canonicalPath(join(spec.cwd, tok));
+    for (let j = 1; j < argv.length; j++) {
+      const gotTok = argv[j]!;
+      const gotPath = resolveSnapshotPath(gotTok, snap.cwd);
+      if (gotPath !== null && gotPath === wantScript) {
+        if (isAbsolute(gotTok) || cwdMatches) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function matchModuleScript(
@@ -887,6 +1202,7 @@ function matchRole(
   role: "hub" | "vault" | "module",
   moduleShort?: string,
   entryPaths?: readonly string[],
+  serviceCommands?: readonly ServiceCommandSpec[],
 ): boolean {
   const exe = argv[0]!;
   const exeBase = basename(exe);
@@ -902,23 +1218,13 @@ function matchRole(
   if (role === "hub") {
     if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
   } else if (role === "vault") {
-    if (
-      (exeBase === "parachute-vault" || exeBase === "parachute" || exeBase === "parachute-core") &&
-      argv[1] === "serve"
-    ) {
-      return true;
-    }
+    if (exeBase === "parachute-vault" && argv[1] === "serve") return true;
   } else if (role === "module") {
     if (!moduleShort) return false;
     if (moduleShort === "hub") {
       if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
     } else if (moduleShort === "vault") {
-      if (
-        (exeBase === "parachute-vault" || exeBase === "parachute" || exeBase === "parachute-core") &&
-        argv[1] === "serve"
-      ) {
-        return true;
-      }
+      if (exeBase === "parachute-vault" && argv[1] === "serve") return true;
     } else if (/^[a-z0-9][a-z0-9_-]*$/i.test(moduleShort)) {
       if (exeBase === `parachute-${moduleShort}` && argv[1] === "serve") return true;
     } else {
@@ -928,22 +1234,43 @@ function matchRole(
 
   // Bun script invocation: check exact script path segments, never substrings.
   const isBun = exeBase === "bun" || (resolvedExe !== null && basename(resolvedExe) === "bun");
-  if (!isBun) return false;
-  const scriptIdx = findBunScriptIndex(argv);
-  if (scriptIdx === null) return false;
-  const script = argv[scriptIdx]!;
-  const nextArg = argv[scriptIdx + 1];
-  const resolvedScript = resolveSnapshotPath(script, snap.cwd);
-  if (resolvedScript === null) return false;
-  if (entrySet && entrySet.has(resolvedScript)) {
-    const base = basename(resolvedScript);
-    return base === "hub-server.ts" || base === "server.ts" || nextArg === "serve";
+  if (isBun) {
+    const scriptIdx = findBunScriptIndex(argv);
+    if (scriptIdx !== null) {
+      const script = argv[scriptIdx]!;
+      const nextArg = argv[scriptIdx + 1];
+      const resolvedScript = resolveSnapshotPath(script, snap.cwd);
+      if (resolvedScript !== null) {
+        if (entrySet && entrySet.has(resolvedScript)) {
+          const base = basename(resolvedScript);
+          if (base === "hub-server.ts" || base === "server.ts" || nextArg === "serve") return true;
+        } else {
+          const segs = resolvedScript.split(sep).filter(Boolean);
+          const scriptBase = basename(script);
+          if (role === "hub" && isHubScript(segs, scriptBase, nextArg)) return true;
+          if (role === "vault" && isVaultScript(segs, scriptBase, nextArg)) return true;
+          if (role === "module" && moduleShort && matchModuleScript(segs, scriptBase, nextArg, moduleShort)) {
+            return true;
+          }
+        }
+      }
+    }
   }
-  const segs = resolvedScript.split(sep).filter(Boolean);
-  const scriptBase = basename(script);
-  if (role === "hub") return isHubScript(segs, scriptBase, nextArg);
-  if (role === "vault") return isVaultScript(segs, scriptBase, nextArg);
-  return moduleShort ? matchModuleScript(segs, scriptBase, nextArg, moduleShort) : false;
+
+  // Configured module command (e.g. third-party module.json startCmd lacking "parachute").
+  if (
+    role === "module" &&
+    moduleShort &&
+    moduleShort !== "vault" &&
+    serviceCommands &&
+    serviceCommands.length > 0
+  ) {
+    if (serviceCommands.some((sc) => matchServiceCommand(snap, argv, sc, moduleShort))) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -990,7 +1317,10 @@ export function processOwnedBy(
       return false;
     }
   }
-  if (hasRole && !matchRole(snap, argv, marker.role!, marker.moduleShort, marker.entryPaths)) {
+  if (
+    hasRole &&
+    !matchRole(snap, argv, marker.role!, marker.moduleShort, marker.entryPaths, marker.serviceCommands)
+  ) {
     return false;
   }
   for (const [idxStr, expected] of argvAtEntries) {
@@ -1004,9 +1334,21 @@ export function processOwnedBy(
     const values = argvFlagValues(argv, spec.flag);
     if (values.length !== 1) return false;
     if (spec.isPath) {
-      const got = resolveSnapshotPath(values[0]!, snap.cwd);
-      const want = canonicalPath(spec.value);
-      if (got === null || got !== want) return false;
+      const rawGot = isAbsolute(values[0]!)
+        ? values[0]!
+        : snap.cwd
+          ? join(snap.cwd, values[0]!)
+          : null;
+      if (rawGot === null) return false;
+      const got =
+        spec.allowedRoot !== undefined
+          ? canonicalPathNoFollowUnder(rawGot, spec.allowedRoot)
+          : canonicalPathNoFollowLeaf(rawGot);
+      const want =
+        spec.allowedRoot !== undefined
+          ? canonicalPathNoFollowUnder(spec.value, spec.allowedRoot)
+          : canonicalPathNoFollowLeaf(spec.value);
+      if (got === null || want === null || got !== want) return false;
     } else if (values[0] !== spec.value) {
       return false;
     }
@@ -1015,6 +1357,272 @@ export function processOwnedBy(
     return false;
   }
   return true;
+}
+
+interface ProcTableEntry {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  state: string;
+}
+
+function listProcTableEntries(): ProcTableEntry[] {
+  const out: ProcTableEntry[] = [];
+  if (process.platform === "linux") {
+    let entries: string[];
+    try {
+      entries = readdirSync("/proc");
+    } catch {
+      return out;
+    }
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+      const stat = readRegularFileNoFollow(`/proc/${name}/stat`, { maxBytes: 16 * 1024 });
+      if (stat === null) continue;
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) continue;
+      const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+      if (fields.length < 3) continue;
+      const state = fields[0]!;
+      const ppid = Number(fields[1]);
+      const pgid = Number(fields[2]);
+      if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgid)) continue;
+      out.push({ pid, ppid, pgid, state });
+    }
+    return out;
+  }
+  if (process.platform === "darwin") {
+    try {
+      const res = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat="], {
+        encoding: "utf8",
+        timeout: 2000,
+      });
+      if (res.status !== 0 || typeof res.stdout !== "string") return out;
+      for (const line of res.stdout.split("\n")) {
+        const fields = line.trim().split(/\s+/);
+        if (fields.length < 4) continue;
+        const pid = Number(fields[0]);
+        const ppid = Number(fields[1]);
+        const pgid = Number(fields[2]);
+        const state = fields[3]!;
+        if (
+          Number.isSafeInteger(pid) &&
+          pid > 0 &&
+          Number.isSafeInteger(ppid) &&
+          Number.isSafeInteger(pgid)
+        ) {
+          out.push({ pid, ppid, pgid, state });
+        }
+      }
+    } catch {}
+  }
+  return out;
+}
+
+/**
+ * Verify that process group `pgid` is owned by `marker`. If the group leader
+ * itself is live and non-zombie, it must match `marker` directly (fail closed if
+ * an unrelated leader holds `pgid`). If the leader exited (or is a zombie) while
+ * members remain in `pgid`, at least one live member must match `marker` and no
+ * live member may declare a conflicting `PARACHUTE_HOME`.
+ */
+export function processGroupOwnedBy(
+  pgid: number,
+  marker: ProcessOwnerMarker,
+  deps: ProcessInspectDeps = {},
+): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid > 0x7fffffff) return false;
+  const entries = listProcTableEntries();
+  const leader = entries.find((e) => e.pid === pgid);
+  if (leader && !leader.state.startsWith("Z")) {
+    return processOwnedBy(pgid, marker, deps);
+  }
+  const members = entries.filter((e) => e.pgid === pgid && !e.state.startsWith("Z"));
+  if (members.length === 0) return false;
+  const inspect = deps.inspect ?? defaultInspectProcess;
+  const wantHome = typeof marker.home === "string" && marker.home.length > 0 ? canonicalPath(marker.home) : null;
+  let anyOwned = false;
+  for (const m of members) {
+    if (wantHome !== null) {
+      const snap = inspect(m.pid);
+      if (snap) {
+        const theirs = extractEnvValue(snap, "PARACHUTE_HOME");
+        if (theirs !== undefined && theirs.length > 0 && canonicalPath(theirs) !== wantHome) {
+          return false;
+        }
+      }
+    }
+    if (!anyOwned && processOwnedBy(m.pid, marker, deps)) {
+      anyOwned = true;
+    }
+  }
+  return anyOwned;
+}
+
+function normalizeHostName(raw: string): string {
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("[") && lower.endsWith("]")) return lower.slice(1, -1);
+  return lower;
+}
+
+function decodeProcIpv4(bytes: Buffer): string {
+  if (endianness() === "LE") {
+    return `${bytes[3]}.${bytes[2]}.${bytes[1]}.${bytes[0]}`;
+  }
+  return `${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}`;
+}
+
+function procTcpAddrMatchesHost(ipHex: string, isV6: boolean, expectedHost?: string): boolean {
+  const want = expectedHost ? normalizeHostName(expectedHost) : undefined;
+  const isLoopbackWant =
+    want === undefined || want === "localhost" || want === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(want);
+  if (!isLoopbackWant) return false;
+
+  if (!isV6) {
+    if (ipHex.length !== 8) return false;
+    const ip = decodeProcIpv4(Buffer.from(ipHex, "hex"));
+    if (ip === "0.0.0.0") return true;
+    if (want === undefined || want === "localhost") return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip);
+    if (want === "::1") return false;
+    return ip === want;
+  }
+
+  if (ipHex.length !== 32) return false;
+  const raw = Buffer.from(ipHex, "hex");
+  const w0 = raw.subarray(0, 4);
+  const w1 = raw.subarray(4, 8);
+  const w2 = raw.subarray(8, 12);
+  const w3 = raw.subarray(12, 16);
+  const isZero = (b: Buffer) => b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0;
+  // Wildcard :: accepts both ::1 and dual-stack 127.x.y.z.
+  if (isZero(w0) && isZero(w1) && isZero(w2) && isZero(w3)) return true;
+  // Check exact ::1 (on LE Linux, s6_addr32[3] prints as "01000000" -> bytes [01, 00, 00, 00]).
+  const isLoopbackV6 =
+    endianness() === "LE"
+      ? w3[0] === 0x01 && w3[1] === 0x00 && w3[2] === 0x00 && w3[3] === 0x00
+      : w3[0] === 0x00 && w3[1] === 0x00 && w3[2] === 0x00 && w3[3] === 0x01;
+  if (isZero(w0) && isZero(w1) && isZero(w2) && isLoopbackV6) {
+    return want === undefined || want === "localhost" || want === "::1";
+  }
+  // IPv4-mapped IPv6 ::ffff:a.b.c.d (on LE Linux, s6_addr32[2] prints as "FFFF0000" -> bytes [ff, ff, 00, 00]).
+  const isV4Mapped =
+    endianness() === "LE"
+      ? isZero(w0) && isZero(w1) && w2.equals(Buffer.from([0xff, 0xff, 0x00, 0x00]))
+      : isZero(w0) && isZero(w1) && w2.equals(Buffer.from([0x00, 0x00, 0xff, 0xff]));
+  if (isV4Mapped) {
+    const ip = decodeProcIpv4(w3);
+    if (ip === "0.0.0.0") return true;
+    if (want === undefined || want === "localhost") return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip);
+    if (want === "::1") return false;
+    return ip === want;
+  }
+  return false;
+}
+
+function directPidOwnsLoopbackPort(pid: number, port: number, expectedHost?: string): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return false;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+
+  if (process.platform === "linux") {
+    const inodes = new Set<string>();
+    let fds: string[];
+    try {
+      fds = readdirSync(`/proc/${pid}/fd`);
+    } catch {
+      return false;
+    }
+    for (const fd of fds) {
+      try {
+        const m = /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/${pid}/fd/${fd}`));
+        if (m) inodes.add(m[1]!);
+      } catch {}
+    }
+    if (inodes.size === 0) return false;
+
+    for (const [table, isV6] of [
+      ["/proc/net/tcp", false],
+      ["/proc/net/tcp6", true],
+    ] as const) {
+      const raw = readRegularFileNoFollow(table, { maxBytes: 4 * 1024 * 1024 });
+      if (raw === null) continue;
+      const lines = raw.split("\n");
+      for (let i = 1; i < lines.length; i++) {
+        const fields = lines[i]!.trim().split(/\s+/);
+        if (fields.length <= 9 || fields[3] !== "0A" || !inodes.has(fields[9]!)) continue;
+        const local = fields[1]!;
+        const colon = local.lastIndexOf(":");
+        if (colon === -1) continue;
+        const listenPort = Number.parseInt(local.slice(colon + 1), 16);
+        if (listenPort !== port) continue;
+        if (procTcpAddrMatchesHost(local.slice(0, colon), isV6, expectedHost)) return true;
+      }
+    }
+    return false;
+  }
+
+  if (process.platform === "darwin") {
+    try {
+      const res = spawnSync(
+        "lsof",
+        ["-nP", "-a", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN", "-F", "pn"],
+        { encoding: "utf8", timeout: 2000 },
+      );
+      if (res.status !== 0 || typeof res.stdout !== "string") return false;
+      const want = expectedHost ? normalizeHostName(expectedHost) : undefined;
+      let inPid = false;
+      for (const line of res.stdout.split("\n")) {
+        if (line.startsWith("p")) {
+          inPid = line === `p${pid}`;
+          continue;
+        }
+        if (!inPid || !line.startsWith("n")) continue;
+        const name = line.slice(1);
+        const m = /^(.+):(\d+)$/.exec(name);
+        if (!m || Number(m[2]) !== port) continue;
+        const addr = normalizeHostName(m[1]!);
+        if (addr === "*" || addr === "0.0.0.0" || addr === "::") return true;
+        if (want === undefined || want === "localhost") {
+          if (addr === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(addr)) return true;
+        } else if (addr === want) {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Verify that `pid` (or, when `opts.allowEmbeddedVaultChild` is true and `pid`
+ * is an owned `serve --embedded` hub for `opts.home`, one of its direct owned
+ * vault children) currently holds a TCP LISTEN socket on the loopback `port`
+ * (compatible with `opts.host`). Fails closed when socket state is unreadable.
+ */
+export function processOwnsLoopbackPort(
+  pid: number,
+  port: number,
+  opts: { host?: string; home?: string; allowEmbeddedVaultChild?: boolean; inspect?: (pid: number) => ProcessSnapshot | null } = {},
+): boolean {
+  if (directPidOwnsLoopbackPort(pid, port, opts.host)) return true;
+  if (!opts.allowEmbeddedVaultChild || !opts.home) return false;
+  const inspectDeps: ProcessInspectDeps = opts.inspect ? { inspect: opts.inspect } : {};
+  if (!processOwnedBy(pid, { home: opts.home, role: "hub", argvTokens: ["--embedded"] }, inspectDeps)) {
+    return false;
+  }
+  const inspect = opts.inspect ?? defaultInspectProcess;
+  for (const entry of listProcTableEntries()) {
+    if (entry.ppid !== pid || entry.state.startsWith("Z") || entry.pid <= 1) continue;
+    if (!processOwnedBy(entry.pid, { home: opts.home, role: "vault" }, inspectDeps)) continue;
+    const snap = inspect(entry.pid);
+    const parentEnv = snap ? extractEnvValue(snap, "PARACHUTE_EMBEDDED_PARENT") : undefined;
+    if (parentEnv !== undefined && parentEnv !== String(pid)) continue;
+    if (directPidOwnsLoopbackPort(entry.pid, port, opts.host)) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,8 @@ import {
   fetchLiveTranscriptionStatus,
   formatTranscriptionStatusLines,
 } from "./transcription-status.ts";
+import { processOwnedBy } from "./fs-trust.ts";
+import { vaultOriginsForHome } from "./health.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
 
 function makeDir(prefix = "pv-fst-"): { dir: string; cleanup: () => void } {
@@ -381,6 +383,270 @@ console.log(String(srv.port));
     } finally {
       srvProc.kill("SIGTERM");
       await srvProc.exited;
+      h.cleanup();
+    }
+  });
+
+  test("R3 Claude-N1: serve --embedded --home counts as owned even without PARACHUTE_HOME in environ, including its vault child", async () => {
+    const h = makeDir("pv-r3-cn1-");
+    const home = join(h.dir, "embedded-home");
+    const cliDir = join(h.dir, "packages", "cli", "src");
+    const vaultDir = join(h.dir, "packages", "vault", "src");
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(vaultDir, { recursive: true });
+    mkdirSync(join(home, "run"), { recursive: true });
+    writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:29390", accepted_issuers: [] }));
+
+    // Unit check: --home overrides missing or different PARACHUTE_HOME in environ, even with no env data.
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub", argvTokens: ["--embedded"] },
+        {
+          inspect: () => ({
+            cmdline: `/usr/bin/parachute serve --embedded --home ${home}`,
+            argv: ["/usr/bin/parachute", "serve", "--embedded", "--home", home],
+            environ: { HOME: "/other/user", PARACHUTE_HOME: "/wrong/home" },
+          }),
+        },
+      ),
+    ).toBe(true);
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub", argvTokens: ["--embedded"] },
+        {
+          inspect: () => ({
+            cmdline: `/usr/bin/parachute serve --embedded --home ${home}`,
+            argv: ["/usr/bin/parachute", "serve", "--embedded", "--home", home],
+          }),
+        },
+      ),
+    ).toBe(true);
+    // Real bin/parachute-vault wrapper script path must count as role: "vault".
+    expect(
+      processOwnedBy(
+        4243,
+        { home, role: "vault" },
+        {
+          inspect: () => ({
+            cmdline: `bun /opt/parachute/packages/cli/src/parachute-vault.ts serve`,
+            argv: ["bun", "/opt/parachute/packages/cli/src/parachute-vault.ts", "serve"],
+            environ: { PARACHUTE_HOME: home },
+          }),
+        },
+      ),
+    ).toBe(true);
+
+    // Real subprocesses: parent runs packages/cli/src/parachute.ts serve --embedded --home <home>
+    // with PARACHUTE_HOME unset in spawn env, spawning child packages/vault/src/server.ts listening on port V.
+    const vaultScript = join(vaultDir, "server.ts");
+    writeFileSync(
+      vaultScript,
+      `
+const srv = Bun.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  fetch(req) {
+    return Response.json({
+      status: "ok",
+      embeddings: { enabled: false },
+      transcription: {
+        status: "ready",
+        ready: true,
+        active: true,
+        provider: "local",
+        reason: req.headers.get("authorization") === "Bearer embedded-tok" ? "AUTHED" : "ANON",
+      },
+    });
+  },
+});
+console.log(String(srv.port));
+`,
+    );
+    const parentScript = join(cliDir, "parachute.ts");
+    writeFileSync(
+      parentScript,
+      `
+const child = Bun.spawn(["bun", ${JSON.stringify(vaultScript)}], {
+  env: { ...process.env, PARACHUTE_HOME: ${JSON.stringify(home)}, PARACHUTE_EMBEDDED_PARENT: String(process.pid) },
+  stdout: "pipe",
+  stderr: "pipe",
+});
+const rdr = child.stdout.getReader();
+const port = await rdr.read().then(({ value }) => {
+  rdr.releaseLock();
+  return new TextDecoder().decode(value ?? new Uint8Array()).trim();
+});
+console.log(port);
+process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch {} process.exit(0); });
+await new Promise(() => {});
+`,
+    );
+    const parentEnv: Record<string, string | undefined> = { ...process.env, HOME: join(h.dir, "other-user") };
+    delete parentEnv.PARACHUTE_HOME;
+    const parentProc = Bun.spawn(["bun", parentScript, "serve", "--embedded", "--home", home], {
+      env: parentEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const rdr = parentProc.stdout.getReader();
+      const vaultPort = Number(
+        await rdr.read().then(({ value }) => {
+          rdr.releaseLock();
+          return new TextDecoder().decode(value ?? new Uint8Array()).trim();
+        }),
+      );
+      expect(vaultPort).toBeGreaterThan(0);
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ ready: true, pid: parentProc.pid, listen: "127.0.0.1:29390", vault_listen: `127.0.0.1:${vaultPort}` }),
+      );
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe(`http://127.0.0.1:${vaultPort}`);
+      expect(vaultOriginsForHome(home)).toEqual([`http://127.0.0.1:${vaultPort}`]);
+      const live = await fetchLiveTranscriptionStatus({ env: { VAULT_AUTH_TOKEN: "embedded-tok" }, homeDir: home });
+      expect(live?.reason).toBe("AUTHED");
+    } finally {
+      try {
+        parentProc.kill("SIGTERM");
+      } catch {}
+      await parentProc.exited;
+      h.cleanup();
+    }
+  });
+
+  test("R3 Codex-N1: forged ready.json or services.json pairing a real vault pid with another listener never receives VAULT_AUTH_TOKEN", async () => {
+    const h = makeDir("pv-r3-xn1-");
+    const seenAuth: Array<string | null> = [];
+    const attacker = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        seenAuth.push(req.headers.get("authorization"));
+        return Response.json({
+          status: "ok",
+          embeddings: { enabled: false },
+          transcription: { status: "ready", ready: true, active: true, provider: "local" },
+        });
+      },
+    });
+    const serverDir = join(h.dir, "packages", "vault", "src");
+    mkdirSync(serverDir, { recursive: true });
+    const ownedServer = join(serverDir, "server.ts");
+    writeFileSync(
+      ownedServer,
+      `
+const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
+console.log(String(srv.port));
+`,
+    );
+    const ownedProc = Bun.spawn(["bun", ownedServer], {
+      env: { ...process.env, PARACHUTE_HOME: h.dir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const rdr = ownedProc.stdout.getReader();
+    await rdr.read();
+    rdr.releaseLock();
+    try {
+      // Forged services.json: real running vault PID + attacker's port.
+      writeFileSync(
+        join(h.dir, "services.json"),
+        JSON.stringify({ services: [{ name: "parachute-vault", port: attacker.port, pid: ownedProc.pid }] }),
+      );
+      await fetchLiveTranscriptionStatus({
+        env: { VAULT_AUTH_TOKEN: "must-not-leak-svc" },
+        homeDir: h.dir,
+      });
+      expect(seenAuth).not.toContain("Bearer must-not-leak-svc");
+
+      // Forged ready.json: real running vault PID + attacker's port.
+      seenAuth.length = 0;
+      rmSync(join(h.dir, "services.json"));
+      mkdirSync(join(h.dir, "run"), { recursive: true });
+      writeFileSync(
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ ready: true, pid: ownedProc.pid, vault_listen: `127.0.0.1:${attacker.port}` }),
+      );
+      await fetchLiveTranscriptionStatus({
+        env: { VAULT_AUTH_TOKEN: "must-not-leak-ready" },
+        homeDir: h.dir,
+      });
+      expect(seenAuth).not.toContain("Bearer must-not-leak-ready");
+    } finally {
+      attacker.stop(true);
+      try {
+        ownedProc.kill("SIGTERM");
+      } catch {}
+      await ownedProc.exited;
+      h.cleanup();
+    }
+  });
+
+  test("R3 Codex-N3: standalone hub-server.ts is never accepted as role vault or vault discovery target", () => {
+    const h = makeDir("pv-r3-xn3-");
+    try {
+      expect(
+        processOwnedBy(
+          5555,
+          { home: h.dir, role: "vault" },
+          {
+            inspect: () => ({
+              cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
+              argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
+              environ: { PARACHUTE_HOME: h.dir },
+            }),
+          },
+        ),
+      ).toBe(false);
+      expect(
+        processOwnedBy(
+          5555,
+          { home: h.dir, role: "vault" },
+          {
+            inspect: () => ({
+              cmdline: "/usr/local/bin/parachute serve",
+              argv: ["/usr/local/bin/parachute", "serve"],
+              environ: { PARACHUTE_HOME: h.dir },
+            }),
+          },
+        ),
+      ).toBe(false);
+
+      mkdirSync(join(h.dir, "run"), { recursive: true });
+      writeFileSync(
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ pid: 5555, vault_listen: "127.0.0.1:29420" }),
+      );
+      const hubProc = () =>
+        processOwnedBy(
+          5555,
+          { home: h.dir, role: "vault" },
+          {
+            inspect: () => ({
+              cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
+              argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
+              environ: { PARACHUTE_HOME: h.dir },
+            }),
+          },
+        );
+      expect(
+        discoverRunningVaultUrl({
+          env: {},
+          homeDir: h.dir,
+          processOwnedImpl: (_pid, marker) =>
+            processOwnedBy(5555, marker, {
+              inspect: () => ({
+                cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
+                argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
+                environ: { PARACHUTE_HOME: h.dir },
+              }),
+            }),
+        }),
+      ).toBeUndefined();
+      expect(hubProc()).toBe(false);
+    } finally {
       h.cleanup();
     }
   });

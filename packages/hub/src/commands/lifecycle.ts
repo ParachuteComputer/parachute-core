@@ -813,8 +813,16 @@ export async function logs(svc: string, opts: LogsOpts = {}): Promise<number> {
   const matched = hubLines
     .filter((l) => l.startsWith(prefix))
     .map((l) => sanitizeForTerminal(l.slice(prefix.length)));
+  const hubTruncated =
+    hubLogStat.size > MAX_HUB_FILTER_BYTES || hubLines.length >= MAX_HUB_FILTER_LINES;
+  const truncationNote = sanitizeForTerminal(
+    `note: searched only the last ${MAX_HUB_FILTER_BYTES / (1024 * 1024)} MB / ${MAX_HUB_FILTER_LINES.toLocaleString("en-US")} lines of ${hubLogPath}; older ${svc} lines may exist earlier in the file.`,
+  );
 
   if (matched.length === 0 && !follow) {
+    if (hubTruncated) {
+      log(truncationNote);
+    }
     if (legacyStat) {
       log(
         `note: no ${svc} lines in the hub log (${hubLogPath}); showing the per-service log at ${legacyPath}.`,
@@ -833,6 +841,9 @@ export async function logs(svc: string, opts: LogsOpts = {}): Promise<number> {
   }
 
   for (const line of matched.slice(-lines)) log(line);
+  if (hubTruncated && matched.length < lines) {
+    log(truncationNote);
+  }
 
   if (follow) {
     if (matched.length === 0) {

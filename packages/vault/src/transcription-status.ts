@@ -20,6 +20,7 @@ import { parsePort } from "./config.ts";
 import {
   fetchLocal,
   processOwnedBy,
+  processOwnsLoopbackPort,
   readRegularFileNoFollow,
   sanitizeForTerminal,
   type ProcessOwnerMarker,
@@ -47,6 +48,11 @@ export interface DiscoverVaultUrlOpts {
   existsImpl?: (path: string) => boolean;
   readFileImpl?: (path: string, encoding: "utf8") => string;
   processOwnedImpl?: (pid: number, marker: ProcessOwnerMarker) => boolean;
+  pidOwnsPortImpl?: (
+    pid: number,
+    port: number,
+    opts?: { host?: string; home?: string; allowEmbeddedVaultChild?: boolean },
+  ) => boolean;
 }
 
 function isLoopback(origin: string): boolean {
@@ -112,9 +118,26 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
     return readRegularFileNoFollow(p, { maxBytes: 256 * 1024 });
   };
   const processOwned = opts.processOwnedImpl ?? processOwnedBy;
+  const pidOwnsPort = opts.pidOwnsPortImpl ?? processOwnsLoopbackPort;
 
   const home = opts.homeDir ?? env.PARACHUTE_HOME ?? join(homedir(), ".parachute");
   const vaultMarker: ProcessOwnerMarker = { home, role: "vault" };
+  const embeddedHubMarker: ProcessOwnerMarker = { home, role: "hub", argvTokens: ["--embedded"] };
+
+  const verifyUrlPort = (
+    pid: number,
+    url: string,
+    allowEmbeddedVaultChild: boolean,
+  ): boolean => {
+    try {
+      const u = new URL(url);
+      const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+      return pidOwnsPort(pid, port, { host: u.hostname, home, allowEmbeddedVaultChild });
+    } catch {
+      return false;
+    }
+  };
 
   // 1. Embedded/unified serve publishes `run/ready.json` with `vault_listen`.
   const readyPath = join(home, "run", "ready.json");
@@ -125,16 +148,19 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
         vault_listen?: unknown;
         pid?: unknown;
       };
-      // A ready.json counts only with a live owned positive integer pid and a loopback http vault_listen with a port.
+      // A ready.json counts only with a live owned vault or `serve --embedded` pid and a loopback http vault_listen with a port.
       if (
         typeof ready.vault_listen === "string" &&
         typeof ready.pid === "number" &&
         Number.isSafeInteger(ready.pid) &&
         ready.pid > 1 &&
-        processOwned(ready.pid, vaultMarker)
+        (processOwned(ready.pid, vaultMarker) || processOwned(ready.pid, embeddedHubMarker))
       ) {
         const url = normalizeVaultListen(ready.vault_listen);
-        if (url) return { url, pidVerified: true };
+        if (url) {
+          const pidVerified = verifyUrlPort(ready.pid, url, true);
+          return { url, pidVerified };
+        }
       }
     } catch {
       // Malformed or racing ready.json — fall through to services.json.
@@ -157,7 +183,7 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
         ? manifest.services.find((s) => s && s.name === "parachute-vault")
         : undefined;
       if (entry) {
-        const pidVerified =
+        const pidOwned =
           typeof entry.pid === "number" &&
           Number.isSafeInteger(entry.pid) &&
           entry.pid > 1 &&
@@ -165,10 +191,15 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
         // Only a loopback origin: a row's origin can be anything, and its port is what this home's vault listens on.
         if (typeof entry.origin === "string" && entry.origin.trim()) {
           const url = normalizeHttpOrigin(entry.origin);
-          if (url && isLoopback(url)) return { url, pidVerified };
+          if (url && isLoopback(url)) {
+            const pidVerified = pidOwned && verifyUrlPort(entry.pid as number, url, false);
+            return { url, pidVerified };
+          }
         }
         if (typeof entry.port === "number" && Number.isInteger(entry.port) && entry.port > 0 && entry.port <= 65535) {
-          return { url: `http://127.0.0.1:${entry.port}`, pidVerified };
+          const url = `http://127.0.0.1:${entry.port}`;
+          const pidVerified = pidOwned && verifyUrlPort(entry.pid as number, url, false);
+          return { url, pidVerified };
         }
       }
     } catch {

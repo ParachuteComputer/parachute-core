@@ -24,12 +24,13 @@ import { logs } from "../commands/lifecycle.ts";
 import { cutoverToSupervised } from "../commands/migrate-cutover.ts";
 import {
   followFilesNoFollow,
+  parseKernProcArgs2,
   processOwnedBy,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
 import { stopHub, writeHubPort } from "../hub-control.ts";
 import { readOperatorTokenFile, readOperatorTokenJti } from "../operator-token.ts";
-import { ensureLogPath, pidPath, processState, readPid, writePid } from "../process-state.ts";
+import { clearPid, ensureLogPath, pidPath, processState, readPid, writePid } from "../process-state.ts";
 import { ensurePushLoopbackSecret, pushLoopbackKeyPath } from "../push-loopback.ts";
 import { writeManifest } from "../services-manifest.ts";
 import {
@@ -935,6 +936,666 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
         expect(chunk.length).toBeLessThanOrEqual(64 * 1024);
       }
       expect(emitted.join("").length).toBeGreaterThanOrEqual(192 * 1024);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("R3 Claude-N1 & Codex-N1: collectSameBoxVaultPorts accepts embedded serve --home vault child and rejects forged port", async () => {
+    const h = makeDir("pcli-r3-cn1-");
+    const home = join(h.dir, "embedded-home");
+    const cliDir = join(h.dir, "packages", "cli", "src");
+    const vaultDir = join(h.dir, "packages", "vault", "src");
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(vaultDir, { recursive: true });
+    mkdirSync(join(home, "run"), { recursive: true });
+    const otherSrv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
+    const vaultScript = join(vaultDir, "server.ts");
+    writeFileSync(
+      vaultScript,
+      `const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) }); console.log(String(srv.port));`,
+    );
+    const parentScript = join(cliDir, "parachute.ts");
+    writeFileSync(
+      parentScript,
+      `
+const child = Bun.spawn(["bun", ${JSON.stringify(vaultScript)}], {
+  env: { ...process.env, PARACHUTE_HOME: ${JSON.stringify(home)}, PARACHUTE_EMBEDDED_PARENT: String(process.pid) },
+  stdout: "pipe",
+  stderr: "pipe",
+});
+const rdr = child.stdout.getReader();
+const port = await rdr.read().then(({ value }) => { rdr.releaseLock(); return new TextDecoder().decode(value ?? new Uint8Array()).trim(); });
+console.log(port);
+process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch {} process.exit(0); });
+await new Promise(() => {});
+`,
+    );
+    const parentEnv: Record<string, string | undefined> = { ...process.env, HOME: join(h.dir, "other-user") };
+    delete parentEnv.PARACHUTE_HOME;
+    const parentProc = Bun.spawn(["bun", parentScript, "serve", "--embedded", "--home", home], {
+      env: parentEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const rdr = parentProc.stdout.getReader();
+      const vaultPort = Number(
+        await rdr.read().then(({ value }) => {
+          rdr.releaseLock();
+          return new TextDecoder().decode(value ?? new Uint8Array()).trim();
+        }),
+      );
+      expect(vaultPort).toBeGreaterThan(0);
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ pid: parentProc.pid, vault_listen: `127.0.0.1:${vaultPort}` }),
+      );
+      expect(collectSameBoxVaultPorts({ configDir: home })).toEqual([vaultPort]);
+
+      // Forged ready.json pairing the real embedded PID with an unrelated port MUST be dropped.
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ pid: parentProc.pid, vault_listen: `127.0.0.1:${otherSrv.port}` }),
+      );
+      expect(collectSameBoxVaultPorts({ configDir: home })).toEqual([]);
+    } finally {
+      otherSrv.stop(true);
+      try {
+        parentProc.kill("SIGTERM");
+      } catch {}
+      await parentProc.exited;
+      h.cleanup();
+    }
+  });
+
+  test("R3 Claude-N3: migrate-cutover stops modules lacking 'parachute' in argv via configured service command", async () => {
+    const h = makeDir("cutover-r3-mod-");
+    const home = join(h.dir, "cfg");
+    const installDir = join(h.dir, "thirdparty-mod");
+    const otherDir = join(h.dir, "other-dir");
+    mkdirSync(join(installDir, ".parachute"), { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(installDir, ".parachute", "module.json"),
+      JSON.stringify({
+        name: "acme-widget",
+        manifestName: "acme-widget",
+        port: 29455,
+        paths: ["/widget"],
+        health: "/health",
+        startCmd: ["bun", "server.js"],
+      }),
+    );
+    writeFileSync(join(installDir, "server.js"), "setTimeout(() => {}, 30000);\n");
+    writeFileSync(join(otherDir, "server.js"), "setTimeout(() => {}, 30000);\n");
+    const manifestPath = join(home, "services.json");
+    writeManifest(
+      {
+        services: [
+          {
+            name: "acme-widget",
+            port: 29455,
+            paths: ["/widget"],
+            health: "/health",
+            version: "1.0.0",
+            installDir,
+          },
+        ],
+      },
+      manifestPath,
+    );
+
+    const isAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const modProc = Bun.spawn(["bun", "server.js"], {
+      cwd: installDir,
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const wrongCwdProc = Bun.spawn(["bun", "server.js"], {
+      cwd: otherDir,
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const orphanProc = Bun.spawn(["bun", "server.js"], {
+      cwd: installDir,
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      // 1. Pidfile stop for the legitimate third-party module succeeds (no "parachute" in argv).
+      writePid("acme-widget", modProc.pid, home);
+      let healthy1 = false;
+      const res1 = await cutoverToSupervised({
+        configDir: home,
+        manifestPath,
+        port: 29395,
+        log: () => {},
+        pollMs: 20,
+        timeoutMs: 3000,
+        deps: {
+          alive: isAlive,
+          pidOnPort: () => undefined,
+          portListening: async (port) => (port === 29455 ? isAlive(modProc.pid) : false),
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => healthy1,
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => {
+            healthy1 = true;
+            return {
+              outcome: "started",
+              port: 29395,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            };
+          },
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(res1.outcome).toBe("migrated");
+      expect(isAlive(modProc.pid)).toBe(false);
+
+      // 2. Orphan port sweep stops the legitimate third-party module too.
+      let healthy2 = false;
+      const res2 = await cutoverToSupervised({
+        configDir: home,
+        manifestPath,
+        port: 29395,
+        log: () => {},
+        pollMs: 20,
+        timeoutMs: 3000,
+        deps: {
+          alive: isAlive,
+          pidOnPort: (port) => (port === 29455 ? orphanProc.pid : undefined),
+          ownerOfPid: (pid) => (pid === orphanProc.pid ? "bun server.js" : undefined),
+          portListening: async (port) => (port === 29455 ? isAlive(orphanProc.pid) : false),
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => healthy2,
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => {
+            healthy2 = true;
+            return {
+              outcome: "started",
+              port: 29395,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            };
+          },
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(res2.outcome).toBe("migrated");
+      expect(isAlive(orphanProc.pid)).toBe(false);
+
+      // 3. Same argv in a DIFFERENT cwd is refused!
+      writePid("acme-widget", wrongCwdProc.pid, home);
+      let healthy3 = false;
+      const res3 = await cutoverToSupervised({
+        configDir: home,
+        manifestPath,
+        port: 29395,
+        log: () => {},
+        pollMs: 10,
+        timeoutMs: 200,
+        deps: {
+          alive: isAlive,
+          pidOnPort: () => undefined,
+          portListening: async (port) => (port === 29455 ? isAlive(wrongCwdProc.pid) : false),
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => healthy3,
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => {
+            healthy3 = true;
+            return {
+              outcome: "started",
+              port: 29395,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            };
+          },
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(res3.outcome).toBe("port-stuck");
+      expect(isAlive(wrongCwdProc.pid)).toBe(true);
+    } finally {
+      for (const p of [modProc, wrongCwdProc, orphanProc]) {
+        try {
+          p.kill("SIGKILL");
+        } catch {}
+      }
+      h.cleanup();
+    }
+  });
+
+  test("R3 Claude-N2: migrate-cutover escalates to SIGKILL when wrapper exits on SIGTERM but grandchild survives", async () => {
+    const h = makeDir("cutover-r3-grp-");
+    const home = join(h.dir, "cfg");
+    const installDir = join(h.dir, "wrap-mod");
+    mkdirSync(join(installDir, ".parachute"), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const grandchildScript = join(installDir, "server.js");
+    writeFileSync(
+      grandchildScript,
+      `process.on("SIGTERM", () => {}); console.log(String(process.pid)); setTimeout(() => {}, 30000);\n`,
+    );
+    const wrapperScript = join(installDir, "wrap.sh");
+    writeFileSync(wrapperScript, `#!/bin/sh\nbun "$1" &\nchild=$!\ntrap 'exit 0' TERM\nwait $child\n`);
+    chmodSync(wrapperScript, 0o755);
+    writeFileSync(
+      join(installDir, ".parachute", "module.json"),
+      JSON.stringify({
+        name: "wrap-mod",
+        manifestName: "wrap-mod",
+        port: 29456,
+        paths: ["/wrap"],
+        health: "/health",
+        startCmd: ["sh", "wrap.sh", "server.js"],
+      }),
+    );
+    const manifestPath = join(home, "services.json");
+    writeManifest(
+      {
+        services: [
+          {
+            name: "wrap-mod",
+            port: 29456,
+            paths: ["/wrap"],
+            health: "/health",
+            version: "1.0.0",
+            installDir,
+          },
+        ],
+      },
+      manifestPath,
+    );
+
+    const { spawn } = await import("node:child_process");
+    const wrapper = spawn("sh", ["wrap.sh", "server.js"], {
+      cwd: installDir,
+      detached: true,
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const leaderPid = wrapper.pid!;
+    let grandchildPid = 0;
+    const pidAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      grandchildPid = await new Promise<number>((res, rej) => {
+        const timer = setTimeout(() => rej(new Error("timed out waiting for grandchild pid")), 5000);
+        wrapper.stdout!.once("data", (buf) => {
+          clearTimeout(timer);
+          res(Number(buf.toString("utf8").trim()));
+        });
+      });
+      expect(grandchildPid).toBeGreaterThan(1);
+      expect(pidAlive(grandchildPid)).toBe(true);
+      writePid("wrap-mod", leaderPid, home);
+
+      let healthy = false;
+      const res = await cutoverToSupervised({
+        configDir: home,
+        manifestPath,
+        port: 29396,
+        log: () => {},
+        pollMs: 25,
+        timeoutMs: 300,
+        deps: {
+          pidOnPort: () => undefined,
+          portListening: async (port) => (port === 29456 ? pidAlive(grandchildPid) : false),
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => healthy,
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => {
+            healthy = true;
+            return {
+              outcome: "started",
+              port: 29396,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            };
+          },
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(res.outcome).toBe("migrated");
+      // Give kernel a tick to reap after SIGKILL.
+      for (let i = 0; i < 20 && pidAlive(grandchildPid); i++) await Bun.sleep(25);
+      expect(pidAlive(grandchildPid)).toBe(false);
+    } finally {
+      try {
+        process.kill(-leaderPid, "SIGKILL");
+      } catch {}
+      if (grandchildPid > 1) {
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {}
+      }
+      h.cleanup();
+    }
+  });
+
+  test("R3 Codex-N2: parseKernProcArgs2 parses Darwin KERN_PROCARGS2 buffers with spaces, padding, and environ", () => {
+    const build = (argc: number, execPath: string, padNulls: number, argv: string[], env: string[]): Buffer => {
+      const head = Buffer.alloc(4);
+      head.writeInt32LE(argc, 0);
+      const parts = [
+        head,
+        Buffer.from(`${execPath}\0`, "utf8"),
+        Buffer.alloc(padNulls, 0),
+        ...argv.map((a) => Buffer.from(`${a}\0`, "utf8")),
+        ...env.map((e) => Buffer.from(`${e}\0`, "utf8")),
+        Buffer.from("\0"),
+      ];
+      return Buffer.concat(parts);
+    };
+    const parsed = parseKernProcArgs2(
+      build(
+        5,
+        "/Applications/My App/parachute",
+        7,
+        ["/Applications/My App/parachute", "serve", "--embedded", "--home", "/Users/Jane Doe/.parachute"],
+        ["HOME=/Users/Jane Doe", "PARACHUTE_HOME=/Users/Jane Doe/custom home"],
+      ),
+    );
+    expect(parsed).toEqual({
+      execPath: "/Applications/My App/parachute",
+      argv: ["/Applications/My App/parachute", "serve", "--embedded", "--home", "/Users/Jane Doe/.parachute"],
+      environ: {
+        HOME: "/Users/Jane Doe",
+        PARACHUTE_HOME: "/Users/Jane Doe/custom home",
+      },
+    });
+    // Truncated buffer / invalid argc fail closed.
+    expect(parseKernProcArgs2(Buffer.alloc(2))).toBeNull();
+    expect(parseKernProcArgs2(build(0, "/bin/x", 0, [], []))).toBeNull();
+    expect(parseKernProcArgs2(build(3, "/bin/x", 0, ["/bin/x"], []))).toBeNull();
+  });
+
+  test("R3 Codex-N3: standalone hub-server.ts is never accepted as vault module, even with forged vault installDir", async () => {
+    const h = makeDir("pcli-r3-xn3-");
+    const fakeInstall = join(h.dir, "fake-vault-pkg");
+    mkdirSync(join(fakeInstall, ".parachute"), { recursive: true });
+    writeFileSync(
+      join(fakeInstall, ".parachute", "module.json"),
+      JSON.stringify({
+        name: "vault",
+        manifestName: "parachute-vault",
+        port: 29457,
+        paths: ["/vault"],
+        health: "/health",
+        startCmd: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
+      }),
+    );
+    try {
+      expect(
+        processOwnedBy(
+          5555,
+          { home: h.dir, role: "module", moduleShort: "vault" },
+          {
+            inspect: () => ({
+              cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
+              argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
+              environ: { PARACHUTE_HOME: h.dir },
+            }),
+          },
+        ),
+      ).toBe(false);
+
+      const hubScriptDir = join(h.dir, "packages", "hub", "src");
+      mkdirSync(hubScriptDir, { recursive: true });
+      const hubScript = join(hubScriptDir, "hub-server.ts");
+      writeFileSync(hubScript, "setTimeout(() => {}, 30000);\n");
+      const hubProc = Bun.spawn(["bun", hubScript], {
+        env: { ...process.env, PARACHUTE_HOME: h.dir },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      try {
+        const manifestPath = join(h.dir, "services.json");
+        writeManifest(
+          {
+            services: [
+              {
+                name: "parachute-vault",
+                port: 29457,
+                paths: ["/vault"],
+                health: "/health",
+                version: "1.0.0",
+                installDir: fakeInstall,
+              },
+            ],
+          },
+          manifestPath,
+        );
+        writePid("vault", hubProc.pid, h.dir);
+        const isAlive = (p: number) => {
+          try {
+            process.kill(p, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        const res = await cutoverToSupervised({
+          configDir: h.dir,
+          manifestPath,
+          port: 29397,
+          log: () => {},
+          pollMs: 10,
+          timeoutMs: 100,
+          deps: {
+            alive: isAlive,
+            pidOnPort: () => undefined,
+            portListening: async (port) => (port === 29457 ? isAlive(hubProc.pid) : false),
+            stopHub: async () => false,
+            isHubUnitInstalled: () => false,
+            probeHealth: async () => false,
+            writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+            installAndStartHubUnit: async () => ({
+              outcome: "started",
+              port: 29397,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            }),
+            disableStaleModuleUnits: () => ({ actions: [] }),
+          },
+        });
+        expect(res.outcome).toBe("port-stuck");
+        expect(isAlive(hubProc.pid)).toBe(true);
+      } finally {
+        try {
+          hubProc.kill("SIGKILL");
+        } catch {}
+        await hubProc.exited;
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("R3 Codex-N4: expose-cloudflare refuses to match symlinked config.yml or tunnel dir", async () => {
+    const h = makeDir("pcli-r3-xn4-");
+    const other = makeDir("pcli-r3-xn4-other-");
+    try {
+      const tunnelName = "parachute-sym-example-com";
+      const otherCfg = join(other.dir, "config.yml");
+      writeFileSync(otherCfg, "tunnel: other\n");
+      const tunnelDir = join(h.dir, "cloudflared", tunnelName);
+      mkdirSync(tunnelDir, { recursive: true });
+      symlinkSync(otherCfg, join(tunnelDir, "config.yml"));
+
+      const otherCloudflared = {
+        cmdline: `/usr/bin/cloudflared tunnel --config ${otherCfg} run`,
+        argv: ["/usr/bin/cloudflared", "tunnel", "--config", otherCfg, "run"],
+      };
+      const statePath = join(h.dir, "cloudflared-state.json");
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: 45454,
+              tunnelUuid: "11111111-1111-1111-1111-111111111111",
+              tunnelName,
+              hostname: "sym.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: join(tunnelDir, "config.yml"),
+            },
+          },
+        },
+        statePath,
+      );
+      const killed: number[] = [];
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === 45454,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [45454],
+        removeService: () => ({ removed: false, messages: [] }),
+        processOwned: (pid, marker) => processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
+        log: () => {},
+      });
+      expect(killed).toEqual([]);
+
+      // Also symlinked tunnel directory itself.
+      rmSync(join(h.dir, "cloudflared"), { recursive: true, force: true });
+      mkdirSync(join(h.dir, "cloudflared"), { recursive: true });
+      symlinkSync(other.dir, join(h.dir, "cloudflared", tunnelName));
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: 45455,
+              tunnelUuid: "11111111-1111-1111-1111-111111111111",
+              tunnelName,
+              hostname: "sym.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: join(tunnelDir, "config.yml"),
+            },
+          },
+        },
+        statePath,
+      );
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === 45455,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [45455],
+        removeService: () => ({ removed: false, messages: [] }),
+        processOwned: (pid, marker) => processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
+        log: () => {},
+      });
+      expect(killed).toEqual([]);
+    } finally {
+      other.cleanup();
+      h.cleanup();
+    }
+  });
+
+  test("R3 Codex-N5: clearPid refuses symlinked hub/run directory and leaves external hub.pid untouched", () => {
+    const h = makeDir("pcli-r3-xn5-");
+    const outside = makeDir("pcli-r3-xn5-out-");
+    try {
+      const victim = join(outside.dir, "hub.pid");
+      writeFileSync(victim, "99999\n");
+      mkdirSync(join(h.dir, "hub"), { recursive: true });
+      symlinkSync(outside.dir, join(h.dir, "hub", "run"));
+      clearPid("hub", h.dir);
+      expect(existsSync(victim)).toBe(true);
+      expect(readFileSync(victim, "utf8")).toBe("99999\n");
+    } finally {
+      outside.cleanup();
+      h.cleanup();
+    }
+  });
+
+  test("R3 Claude-N4: parachute logs notes when hub log search hits the 4 MB tail limit", async () => {
+    const h = makeDir("pcli-r3-cn4-");
+    try {
+      const hubLog = ensureLogPath("hub", h.dir);
+      // Put a vault line before > 4 MB of another module's output.
+      const padding = "[other] " + "x".repeat(120) + "\n";
+      const repeats = Math.ceil((4.2 * 1024 * 1024) / padding.length);
+      writeFileSync(hubLog, "[vault] early line\n" + padding.repeat(repeats));
+      const lines: string[] = [];
+      const code = await logs("vault", {
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        log: (l) => lines.push(l),
+        alive: () => false,
+      });
+      expect(code).toBe(0);
+      const out = lines.join("\n");
+      expect(out).toMatch(/last 4 MB|50000 lines|50,000 lines/i);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("R3 Claude-N5: followFilesNoFollow keeps separate UTF-8 decoders per file", async () => {
+    const h = makeDir("pcli-r3-cn5-");
+    try {
+      const a = join(h.dir, "a.log");
+      const b = join(h.dir, "b.log");
+      writeFileSync(a, "");
+      writeFileSync(b, "");
+      const ac = new AbortController();
+      const emitted: string[] = [];
+      const done = followFilesNoFollow([a, b], {
+        allowedRoot: h.dir,
+        lines: 0,
+        pollMs: 15,
+        signal: ac.signal,
+        write: (line) => emitted.push(line),
+      });
+      await Bun.sleep(40);
+      // Write first byte of "€" (E2 82 AC) to file A, then a full line to file B, then rest of "€\n" to file A.
+      const euro = Buffer.from("€", "utf8");
+      const { appendFileSync } = await import("node:fs");
+      appendFileSync(a, euro.subarray(0, 1));
+      await Bun.sleep(40);
+      appendFileSync(b, "from-b\n");
+      await Bun.sleep(40);
+      appendFileSync(a, Buffer.concat([euro.subarray(1), Buffer.from("\n")]));
+      await Bun.sleep(60);
+      ac.abort();
+      expect(await done).toBe(0);
+      expect(emitted).toEqual(["from-b", "€"]);
     } finally {
       h.cleanup();
     }

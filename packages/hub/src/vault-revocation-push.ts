@@ -17,6 +17,7 @@ import {
   fetchLocal,
   isLoopbackUrl,
   processOwnedBy,
+  processOwnsLoopbackPort,
   readRegularFileNoFollow,
   type ProcessOwnerMarker,
 } from "./fs-trust.ts";
@@ -61,6 +62,11 @@ export function collectSameBoxVaultPorts(opts: {
   embeddedVaultPort?: number;
   excludePort?: number;
   ownerCheck?: (pid: number, marker: ProcessOwnerMarker) => boolean;
+  portOwnerCheck?: (
+    pid: number,
+    port: number,
+    opts?: { host?: string; home?: string; allowEmbeddedVaultChild?: boolean },
+  ) => boolean;
 }): number[] {
   const ports = new Set<number>();
   if (opts.manifestPath) {
@@ -88,19 +94,31 @@ export function collectSameBoxVaultPorts(opts: {
       try {
         const parsed = JSON.parse(raw) as { pid?: unknown; vault_listen?: unknown };
         const ownerCheck = opts.ownerCheck ?? processOwnedBy;
-        if (
+        const portOwnerCheck = opts.portOwnerCheck ?? processOwnsLoopbackPort;
+        const pidOwned =
           typeof parsed.pid === "number" &&
           Number.isSafeInteger(parsed.pid) &&
           parsed.pid > 1 &&
-          ownerCheck(parsed.pid, { home: opts.configDir, role: "vault" }) &&
-          typeof parsed.vault_listen === "string"
-        ) {
+          (ownerCheck(parsed.pid, { home: opts.configDir, role: "vault" }) ||
+            ownerCheck(parsed.pid, { home: opts.configDir, role: "hub", argvTokens: ["--embedded"] }));
+        if (pidOwned && typeof parsed.vault_listen === "string") {
           const trimmed = parsed.vault_listen.trim();
           const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
           if (isLoopbackUrl(candidate)) {
             const u = new URL(candidate);
             const p = u.port ? Number(u.port) : 0;
-            if (Number.isInteger(p) && p > 0 && p <= 65535) ports.add(p);
+            if (
+              Number.isInteger(p) &&
+              p > 0 &&
+              p <= 65535 &&
+              portOwnerCheck(parsed.pid as number, p, {
+                host: u.hostname,
+                home: opts.configDir,
+                allowEmbeddedVaultChild: true,
+              })
+            ) {
+              ports.add(p);
+            }
           }
         }
       } catch {
