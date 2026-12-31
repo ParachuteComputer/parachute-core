@@ -237,8 +237,9 @@ function relativeSegments(path: string, allowedRoot?: string): { root: string; s
     rawRoot = allowedRoot;
     rawRootParts = parts;
   } else {
-    // Match the default of two levels above `path` (<vault>/logs/vault.err)
-    // without calling path.resolve(), which collapses `..` before symlinks.
+    // Reject `.` and `..` segments when deriving the implicit root so
+    // `realpathSync.native` cannot follow a symlink through `..` in `path`.
+    if (!isValidSegments(pathParts)) return null;
     const defaultRootParts = pathParts.slice(0, Math.max(0, pathParts.length - 2));
     rawRoot = defaultRootParts.length === 0 ? sep : `${sep}${defaultRootParts.join(sep)}`;
     rawRootParts = defaultRootParts;
@@ -282,6 +283,7 @@ export interface TailFileOptions {
  * component below it with `O_NOFOLLOW | O_DIRECTORY`, opens the final component with
  * `O_NOFOLLOW | O_NONBLOCK`, requires `fstat` to report a regular file, and reads from
  * that descriptor. Symlinks above `allowedRoot` are permitted; symlinks below it are refused.
+ * When `allowedRoot` is omitted, paths containing `.` or `..` segments are refused.
  */
 export function tailFile(path: string, n: number, allowedRoot?: string, opts?: TailFileOptions): string | null {
   const openAt = getOpenAt();

@@ -784,4 +784,20 @@ describe("tailFile", () => {
     writeFileSync(join(vault, "logs", "vault.err"), "one\n");
     expect(tailFile(`${vault}/logs/../logs/vault.err`, 10, vault)).toBeNull();
   });
+
+  test("refuses .. and . segments when allowedRoot is omitted", () => {
+    const x = join(dir, "x");
+    const outside = join(dir, "outside");
+    mkdirSync(x, { recursive: true });
+    mkdirSync(join(outside, "logs"), { recursive: true });
+    writeFileSync(join(outside, "logs", "vault.err"), "SYNTHETIC-OUTSIDE-SECRET\n");
+    symlinkSync(join(outside, "logs"), join(x, "logs"));
+    // Literal strings so path.join() doesn't collapse `..` or `.` before tailFile sees them.
+    expect(tailFile(`${x}/logs/../logs/vault.err`, 10)).toBeNull();
+    const real = join(dir, "real");
+    mkdirSync(join(real, "logs"), { recursive: true });
+    writeFileSync(join(real, "logs", "vault.err"), "one\n");
+    expect(tailFile(`${real}/logs/../logs/vault.err`, 10)).toBeNull();
+    expect(tailFile(`${real}/./logs/vault.err`, 10)).toBeNull();
+  });
 });
