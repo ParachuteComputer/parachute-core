@@ -117,7 +117,7 @@ export async function waitForHealthy(
  * Every origin where a vault daemon belonging to `home` could answer (F-05); empty when this `PARACHUTE_HOME` has
  * no vault that could be running. The import guard probes each and refuses if any answers.
  *
- *   1. a live `<home>/run/ready.json` (`vault_listen`, while its `pid` is alive), at the address it names
+ *   1. a live `<home>/run/ready.json` (loopback http `vault_listen` with a port, path/query ignored, while its numeric `pid` is alive)
  *   2. non-embedded, as well: the `services.json` row (it may be stale) and each valid port in `ports` (where this
  *      home's settings say a standalone vault listens), else the default port
  *

@@ -62,7 +62,7 @@ describe("CLI commands honor PORT override via resolveVaultPort()", () => {
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch: () => Response.json({ status: "ok", vaults: ["default"] }),
+      fetch: () => Response.json({ status: "ok", vaults: ["default"], embeddings: { enabled: false, state: "off" } }),
     });
     const home = mkdtempSync(join(tmpdir(), "vault-status-port-"));
     try {
@@ -928,21 +928,23 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
   const PARACHUTE_BIN = resolve(import.meta.dir, "../../cli/bin/parachute");
   const PARACHUTE_VAULT_BIN = resolve(import.meta.dir, "../../cli/bin/parachute-vault");
 
+  const vaultHealthBody = { status: "ok", vaults: [], embeddings: { enabled: false, state: "off" } };
+
   test("live ready.json beats services.json, vault/.env, config.yaml, and shell PORT; dead pid falls through to services.json", async () => {
     const readyServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch: () => Response.json({ status: "ok", vaults: [] }),
+      fetch: () => Response.json(vaultHealthBody),
     });
     const rowServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch: () => Response.json({ status: "ok", vaults: [] }),
+      fetch: () => Response.json(vaultHealthBody),
     });
     const envServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch: () => Response.json({ status: "ok", vaults: [] }),
+      fetch: () => Response.json(vaultHealthBody),
     });
     const home = mkdtempSync(join(tmpdir(), "vault-status-order-"));
     const dead = Bun.spawn({ cmd: ["true"] });
@@ -1037,7 +1039,7 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
     const rowServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch: () => Response.json({ status: "ok", vaults: [] }),
+      fetch: () => Response.json(vaultHealthBody),
     });
     const home = mkdtempSync(join(tmpdir(), "vault-status-agree-"));
     const envOnlyPort = freePort();
@@ -1080,6 +1082,185 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       expect(vaultBinStatus.stdout).not.toContain(`:${envOnlyPort}`);
     } finally {
       rowServer.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("status ignores non-loopback or non-http vault_listen and strips path/query on loopback", async () => {
+    const seen: string[] = [];
+    const readyServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req) => {
+        const u = new URL(req.url);
+        seen.push(`${u.pathname}${u.search}`);
+        return Response.json(vaultHealthBody);
+      },
+    });
+    const rowServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json(vaultHealthBody),
+    });
+    const home = mkdtempSync(join(tmpdir(), "vault-status-listen-"));
+    try {
+      mkdirSync(join(home, "vault"), { recursive: true });
+      mkdirSync(join(home, "run"), { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), `port: ${freePort()}\n`);
+      writeFileSync(
+        join(home, "services.json"),
+        JSON.stringify({
+          services: [
+            {
+              name: "parachute-vault",
+              port: rowServer.port,
+              paths: ["/vault/default"],
+              health: "/vault/default/health",
+              version: "0.0.1",
+            },
+          ],
+        }),
+      );
+      const env = { HOME: home, PARACHUTE_HOME: home, PORT: undefined, PARACHUTE_HUB_PORT: String(freePort()) };
+
+      // Loopback http origin with path and query strips path/query and probes /health.
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ pid: process.pid, vault_listen: `http://127.0.0.1:${readyServer.port}/private?x=1` }),
+      );
+      const stripped = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
+      expect(stripped.exitCode).toBe(0);
+      expect(stripped.stdout).toContain(`healthy — http://127.0.0.1:${readyServer.port}`);
+      expect(seen).toEqual(["/health"]);
+
+      // Non-loopback or non-http vault_listen is ignored and falls through to services.json.
+      for (const badListen of [
+        "http://example.com/private?x=",
+        `https://127.0.0.1:${readyServer.port}`,
+        "http://127.0.0.1",
+      ]) {
+        writeFileSync(
+          join(home, "run", "ready.json"),
+          JSON.stringify({ pid: process.pid, vault_listen: badListen }),
+        );
+        const fallback = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
+        expect(fallback.exitCode).toBe(0);
+        expect(fallback.stdout).toContain(`healthy — http://127.0.0.1:${rowServer.port}`);
+        expect(fallback.stdout).not.toContain("example.com");
+      }
+      expect(seen).toEqual(["/health"]);
+    } finally {
+      readyServer.stop(true);
+      rowServer.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("status ignores ready.json with missing or non-numeric pid in standalone and embedded homes", async () => {
+    const staleServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json(vaultHealthBody),
+    });
+    const rowServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json(vaultHealthBody),
+    });
+    const home = mkdtempSync(join(tmpdir(), "vault-status-bad-pid-"));
+    try {
+      mkdirSync(join(home, "vault"), { recursive: true });
+      mkdirSync(join(home, "run"), { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), `port: ${freePort()}\n`);
+      writeFileSync(
+        join(home, "services.json"),
+        JSON.stringify({
+          services: [
+            {
+              name: "parachute-vault",
+              port: rowServer.port,
+              paths: ["/vault/default"],
+              health: "/vault/default/health",
+              version: "0.0.1",
+            },
+          ],
+        }),
+      );
+      const env = { HOME: home, PARACHUTE_HOME: home, PORT: undefined, PARACHUTE_HUB_PORT: String(freePort()) };
+
+      for (const badRecord of [
+        { vault_listen: `127.0.0.1:${staleServer.port}` },
+        { pid: String(process.pid), vault_listen: `127.0.0.1:${staleServer.port}` },
+        { pid: 0, vault_listen: `127.0.0.1:${staleServer.port}` },
+      ]) {
+        writeFileSync(join(home, "run", "ready.json"), JSON.stringify(badRecord));
+        const res = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toContain(`healthy — http://127.0.0.1:${rowServer.port}`);
+        expect(res.stdout).not.toContain(`:${staleServer.port}`);
+      }
+
+      // Embedded home isolation holds when ready.json has a missing or string pid.
+      writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: `http://127.0.0.1:${freePort()}`, accepted_issuers: [] }));
+      for (const badRecord of [
+        { vault_listen: `127.0.0.1:${staleServer.port}` },
+        { pid: String(process.pid), vault_listen: `127.0.0.1:${staleServer.port}` },
+      ]) {
+        writeFileSync(join(home, "run", "ready.json"), JSON.stringify(badRecord));
+        const res = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toContain("no running vault recorded in run/ready.json");
+        expect(res.stdout).not.toContain(`:${staleServer.port}`);
+        expect(res.stdout).not.toContain(`:${rowServer.port}`);
+      }
+    } finally {
+      staleServer.stop(true);
+      rowServer.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("status does not report healthy when /health returns 200 without vault health fields", async () => {
+    const htmlServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response("<html>not a vault</html>", { headers: { "content-type": "text/html" } }),
+    });
+    const genericJsonServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json({ status: "ok", vaults: [] }),
+    });
+    const home = mkdtempSync(join(tmpdir(), "vault-status-not-vault-"));
+    try {
+      mkdirSync(join(home, "vault"), { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), `port: ${freePort()}\n`);
+      const env = { HOME: home, PARACHUTE_HOME: home, PORT: undefined, PARACHUTE_HUB_PORT: String(freePort()) };
+
+      for (const port of [htmlServer.port, genericJsonServer.port]) {
+        writeFileSync(
+          join(home, "services.json"),
+          JSON.stringify({
+            services: [
+              {
+                name: "parachute-vault",
+                port,
+                paths: ["/vault/default"],
+                health: "/vault/default/health",
+                version: "0.0.1",
+              },
+            ],
+          }),
+        );
+        const res = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toContain(`not a vault`);
+        expect(res.stdout).toContain(`port ${port}`);
+        expect(res.stdout).not.toContain("healthy");
+      }
+    } finally {
+      htmlServer.stop(true);
+      genericJsonServer.stop(true);
       rmSync(home, { recursive: true, force: true });
     }
   });

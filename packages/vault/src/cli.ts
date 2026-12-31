@@ -2134,7 +2134,7 @@ async function cmdStatus() {
   // "daemon is running but wedged" case that bit us when start.sh pointed
   // at a moved repo — launchctl said it was loaded, the port was closed,
   // and the cause was sitting in vault.err.
-  if (loaded === true && health?.status !== "healthy") {
+  if (loaded === true && !(health?.status === "healthy" && health.vault)) {
     printErrLogTail(20);
   }
 }
@@ -2152,9 +2152,13 @@ function renderHealth(h: HealthResult | undefined, origin: string | undefined): 
   if (!origin || !h) {
     return "not listening — no running vault recorded in run/ready.json";
   }
-  const port = new URL(origin).port || origin;
+  const url = new URL(origin);
+  const port = url.port || (url.protocol === "http:" ? "80" : origin);
   switch (h.status) {
     case "healthy":
+      if (!h.vault) {
+        return `responding but not a vault — unexpected HTTP ${h.statusCode} /health body on port ${port}`;
+      }
       return `healthy — ${origin} (${h.latencyMs}ms)`;
     case "unhealthy":
       return `responding but unhealthy — HTTP ${h.statusCode} on port ${port}`;
