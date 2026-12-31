@@ -342,38 +342,42 @@ describe("waitForHealthy", () => {
 // ---------------------------------------------------------------------------
 
 describe("cmdRestart", () => {
+  async function runRestartAt(home: string, port: number, setup?: (home: string) => void) {
+    mkdirSync(join(home, "vault"), { recursive: true });
+    writeFileSync(join(home, "vault", "config.yaml"), `port: ${port}\n`);
+    setup?.(home);
+    // Stub only the OS daemon manager hooks inside a child process so restart's
+    // real polling and exit checks run without touching launchd/systemd.
+    const script = `
+      import { mock } from "bun:test";
+      mock.module(${JSON.stringify(SYSTEMD_PATH)}, () => ({
+        generateUnit: () => "",
+        installSystemdService: async () => ({ serverPath: "" }),
+        uninstallSystemdService: async () => {},
+        restartSystemdService: async () => {},
+        isSystemdAvailable: () => true,
+        isServiceActive: async () => true,
+      }));
+      mock.module(${JSON.stringify(LAUNCHD_PATH)}, () => ({
+        generatePlist: () => "",
+        installAgent: async () => ({ serverPath: "" }),
+        uninstallAgent: async () => {},
+        isAgentLoaded: async () => true,
+        restartAgent: async () => {},
+      }));
+      process.argv = ["bun", ${JSON.stringify(CLI_PATH)}, "restart"];
+      await import(${JSON.stringify(CLI_PATH)});
+    `;
+    return await runSubprocess({
+      cmd: ["bun", "-e", script],
+      env: { HOME: home, PARACHUTE_HOME: home, PORT: undefined },
+    });
+  }
+
   async function runRestart(port: number, setup?: (home: string) => void) {
     const home = mkdtempSync(join(tmpdir(), "vault-restart-health-"));
     try {
-      mkdirSync(join(home, "vault"), { recursive: true });
-      writeFileSync(join(home, "vault", "config.yaml"), `port: ${port}\n`);
-      setup?.(home);
-      // Stub only the OS daemon manager hooks inside a child process so restart's
-      // real polling and exit checks run without touching launchd/systemd.
-      const script = `
-        import { mock } from "bun:test";
-        mock.module(${JSON.stringify(SYSTEMD_PATH)}, () => ({
-          generateUnit: () => "",
-          installSystemdService: async () => ({ serverPath: "" }),
-          uninstallSystemdService: async () => {},
-          restartSystemdService: async () => {},
-          isSystemdAvailable: () => true,
-          isServiceActive: async () => true,
-        }));
-        mock.module(${JSON.stringify(LAUNCHD_PATH)}, () => ({
-          generatePlist: () => "",
-          installAgent: async () => ({ serverPath: "" }),
-          uninstallAgent: async () => {},
-          isAgentLoaded: async () => true,
-          restartAgent: async () => {},
-        }));
-        process.argv = ["bun", ${JSON.stringify(CLI_PATH)}, "restart"];
-        await import(${JSON.stringify(CLI_PATH)});
-      `;
-      return await runSubprocess({
-        cmd: ["bun", "-e", script],
-        env: { HOME: home, PARACHUTE_HOME: home, PORT: undefined },
-      });
+      return await runRestartAt(home, port, setup);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -458,6 +462,62 @@ describe("cmdRestart", () => {
       expect(res.stderr).not.toContain(secret);
       expect(res.stdout).toContain("refusing to read symlink");
     } finally {
+      server.stop(true);
+    }
+  }, 25_000);
+
+  test("refuses to follow a vault/logs symlink pointing outside vault home", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json({ status: "ok", vaults: [] }),
+    });
+    const outside = mkdtempSync(join(tmpdir(), "vault-restart-outside-"));
+    try {
+      const secret = "SYNTHETIC-OUTSIDE-SECRET-DO-NOT-PRINT";
+      writeFileSync(join(outside, "vault.err"), `${secret}\n`);
+      const res = await runRestart(server.port, (home) => {
+        symlinkSync(outside, join(home, "vault", "logs"));
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.stdout).not.toContain(secret);
+      expect(res.stderr).not.toContain(secret);
+      expect(res.stdout).toContain("refusing to read");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      server.stop(true);
+    }
+  }, 25_000);
+
+  test("sanitizes terminal escape and control characters from PARACHUTE_HOME in failure output", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json({ status: "ok", vaults: [] }),
+    });
+    const base = mkdtempSync(join(tmpdir(), "vault-restart-evil-home-"));
+    try {
+      const evilHome = join(base, "home\x1b[31m\x1b]0;fake-title\x07\x9b32m\u202e\nforged-line");
+      mkdirSync(evilHome, { recursive: true });
+      const res = await runRestartAt(evilHome, server.port);
+      expect(res.exitCode).toBe(1);
+      const marker = "Recent errors from ";
+      const idx = res.stdout.indexOf(marker);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      const tailSection = res.stdout.slice(idx);
+      expect(tailSection).toContain("(no log file at ");
+      expect(tailSection).not.toContain("0;fake-title");
+      expect(tailSection).not.toContain("[31m");
+      expect(tailSection).not.toContain("32m");
+      expect(tailSection.trim().split("\n")).toHaveLength(2);
+      for (const printedLine of tailSection.split("\n")) {
+        expect(printedLine).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+      }
+      for (const printedLine of res.stderr.split("\n")) {
+        expect(printedLine).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
       server.stop(true);
     }
   }, 25_000);
@@ -564,5 +624,27 @@ describe("tailFile", () => {
     writeFileSync(target, "SYNTHETIC-SECRET\n");
     symlinkSync(target, link);
     expect(tailFile(link, 10)).toBeNull();
+  });
+
+  test("refuses to follow a symlinked parent directory outside vault home", () => {
+    const home = join(dir, "home");
+    const vault = join(home, "vault");
+    // Prefix-colliding sibling catches naive startsWith(root) bugs.
+    const outside = join(home, "vault-other");
+    mkdirSync(vault, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "vault.err"), "SYNTHETIC-OUTSIDE-SECRET\n");
+    symlinkSync(outside, join(vault, "logs"));
+    expect(tailFile(join(vault, "logs", "vault.err"), 10)).toBeNull();
+    expect(tailFile(join(vault, "logs", "vault.err"), 10, vault)).toBeNull();
+  });
+
+  test("reads a regular log file inside allowedRoot", () => {
+    const vault = join(dir, "vault");
+    const logs = join(vault, "logs");
+    mkdirSync(logs, { recursive: true });
+    const errPath = join(logs, "vault.err");
+    writeFileSync(errPath, "first\nsecond\n");
+    expect(tailFile(errPath, 10, vault)).toBe("first\nsecond");
   });
 });

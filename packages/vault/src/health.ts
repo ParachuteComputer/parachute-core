@@ -12,8 +12,8 @@
  * start.sh was failing and the daemon was respawning in a crash loop.
  */
 
-import { readFileSync, existsSync, lstatSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
-import { join } from "path";
+import { readFileSync, existsSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
+import { dirname, join, resolve, sep } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
@@ -166,16 +166,28 @@ export async function probeVaultPorts(): Promise<Array<{ origin: string; port: s
   );
 }
 
+/** True when `candidate` is strictly inside `root` (both already resolved). */
+export function isPathWithinDir(candidate: string, root: string): boolean {
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return candidate.startsWith(prefix);
+}
+
 /**
- * Return the last `n` lines of a file. Safe on missing files (returns null
- * so callers can render "no log file" rather than propagating ENOENT).
+ * Return the last `n` lines of a regular file. Safe on missing files (returns null
+ * so callers can render "no log file" rather than propagating ENOENT). Refuses
+ * symlinks and paths whose resolved real path falls outside `allowedRoot`
+ * (defaults to two levels above `path`, matching `<vault>/logs/vault.err`).
  */
-export function tailFile(path: string, n: number): string | null {
+export function tailFile(path: string, n: number, allowedRoot?: string): string | null {
   let fd: number | undefined;
   try {
     if (lstatSync(path).isSymbolicLink()) return null;
+    const realPath = realpathSync(path);
+    const rootPath = allowedRoot ?? dirname(dirname(resolve(path)));
+    const realRoot = realpathSync(rootPath);
+    if (!isPathWithinDir(realPath, realRoot)) return null;
     const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-    fd = openSync(path, flags);
+    fd = openSync(realPath, flags);
     if (!fstatSync(fd).isFile()) return null;
     const content = readFileSync(fd, "utf8");
     if (!content) return "";

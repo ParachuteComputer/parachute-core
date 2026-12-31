@@ -20,7 +20,7 @@
 import { readLastExport } from "./export-stamp.ts";
 import { resolve, join, dirname } from "path";
 import { homedir } from "os";
-import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, realpathSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
 // JSON import — resolved at module load, works for both dev runs
 // (`bun src/cli.ts …`) and the published package (`bunx @openparachute/vault`)
 // because package.json ships at the root next to src/.
@@ -46,6 +46,7 @@ import {
   resolveHubPort,
   configRoot,
   CONFIG_DIR,
+  VAULT_HOME,
   ASSETS_DIR,
   ENV_PATH,
   LOG_PATH,
@@ -78,7 +79,7 @@ import {
 import { buildInitSummaryLines } from "./init-summary.ts";
 import { retireLaunchdBackupAgent } from "./backup-health.ts";
 import { installSystemdService, uninstallSystemdService, restartSystemdService, isSystemdAvailable, isServiceActive } from "./systemd.ts";
-import { checkHealth, probeVaultPorts, waitForHealthy, tailFile, vaultOriginsForHome } from "./health.ts";
+import { checkHealth, isPathWithinDir, probeVaultPorts, waitForHealthy, tailFile, vaultOriginsForHome } from "./health.ts";
 import type { HealthResult } from "./health.ts";
 import {
   WRAPPER_PATH,
@@ -2037,7 +2038,7 @@ async function cmdRestart() {
     health.status === "healthy"
       ? `responding but not a vault — unexpected HTTP ${health.statusCode} /health body on port ${port}`
       : `status: ${health.status}${health.error ? ` (${health.error})` : ""}`;
-  console.error(`Vault did not come up within 10s — ${detail}`);
+  console.error(sanitizeLogLine(`Vault did not come up within 10s — ${detail}`));
   printErrLogTail(20);
   process.exit(1);
 }
@@ -2186,29 +2187,42 @@ function sanitizeLogLine(line: string): string {
 }
 
 function printErrLogTail(n: number) {
-  console.log(`\n  Recent errors from ${ERR_PATH}:`);
+  console.log(`\n  ${sanitizeLogLine(`Recent errors from ${ERR_PATH}:`)}`);
   let st;
   try {
     st = lstatSync(ERR_PATH);
   } catch (err: any) {
     if (err?.code === "ENOENT") {
-      console.log(`    (no log file at ${ERR_PATH})`);
+      console.log(`    ${sanitizeLogLine(`(no log file at ${ERR_PATH})`)}`);
       return;
     }
-    console.log(`    (could not inspect log file at ${ERR_PATH})`);
+    console.log(`    ${sanitizeLogLine(`(could not inspect log file at ${ERR_PATH})`)}`);
     return;
   }
   if (st.isSymbolicLink()) {
-    console.log(`    (refusing to read symlink at ${ERR_PATH})`);
+    console.log(`    ${sanitizeLogLine(`(refusing to read symlink at ${ERR_PATH})`)}`);
     return;
   }
   if (!st.isFile()) {
-    console.log(`    (not a regular file at ${ERR_PATH})`);
+    console.log(`    ${sanitizeLogLine(`(not a regular file at ${ERR_PATH})`)}`);
     return;
   }
-  const tail = tailFile(ERR_PATH, n);
+  let realErrPath: string;
+  let realVaultHome: string;
+  try {
+    realErrPath = realpathSync(ERR_PATH);
+    realVaultHome = realpathSync(VAULT_HOME);
+  } catch {
+    console.log(`    ${sanitizeLogLine(`(could not inspect log file at ${ERR_PATH})`)}`);
+    return;
+  }
+  if (!isPathWithinDir(realErrPath, realVaultHome)) {
+    console.log(`    ${sanitizeLogLine(`(refusing to read log file outside vault home at ${ERR_PATH})`)}`);
+    return;
+  }
+  const tail = tailFile(ERR_PATH, n, VAULT_HOME);
   if (tail === null) {
-    console.log(`    (could not read log file at ${ERR_PATH})`);
+    console.log(`    ${sanitizeLogLine(`(could not read log file at ${ERR_PATH})`)}`);
     return;
   }
   if (tail === "") {
