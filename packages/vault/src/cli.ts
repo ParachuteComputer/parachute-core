@@ -44,6 +44,7 @@ import {
   resolveVaultPort,
   savedVaultPort,
   resolveHubPort,
+  configRoot,
   CONFIG_DIR,
   ASSETS_DIR,
   ENV_PATH,
@@ -77,7 +78,7 @@ import {
 import { buildInitSummaryLines } from "./init-summary.ts";
 import { retireLaunchdBackupAgent } from "./backup-health.ts";
 import { installSystemdService, uninstallSystemdService, restartSystemdService, isSystemdAvailable, isServiceActive } from "./systemd.ts";
-import { checkHealth, probeVaultPorts, waitForHealthy, tailFile } from "./health.ts";
+import { checkHealth, probeVaultPorts, waitForHealthy, tailFile, vaultOriginsForHome } from "./health.ts";
 import type { HealthResult } from "./health.ts";
 import {
   WRAPPER_PATH,
@@ -2081,13 +2082,13 @@ async function cmdStop() {
 
 async function cmdStatus() {
   loadEnvFile();
-  const port = resolveVaultPort();
+  const origin = vaultOriginsForHome(configRoot(), savedVaultPort())[0];
   const globalConfig = readGlobalConfig();
   const vaults = listVaults();
 
   // Three distinct states:
   //   loaded — launchd/systemd believes the agent is running
-  //   health — what the HTTP server at <port> actually responds with
+  //   health — what the HTTP server at <origin> actually responds with
   let loaded: boolean | "n/a";
   if (process.platform === "darwin") {
     loaded = await isAgentLoaded();
@@ -2096,11 +2097,11 @@ async function cmdStatus() {
   } else {
     loaded = "n/a"; // no daemon manager on this platform
   }
-  const health = await checkHealth(port);
+  const health = origin ? await checkHealth(origin) : undefined;
 
   console.log("Parachute Vault\n");
   console.log(`  Daemon:   ${renderLoaded(loaded)}`);
-  console.log(`  Server:   ${renderHealth(health, port)}`);
+  console.log(`  Server:   ${renderHealth(health, origin)}`);
   console.log(`  Config:   ${CONFIG_DIR}`);
 
   // Vaults
@@ -2133,7 +2134,7 @@ async function cmdStatus() {
   // "daemon is running but wedged" case that bit us when start.sh pointed
   // at a moved repo — launchctl said it was loaded, the port was closed,
   // and the cause was sitting in vault.err.
-  if (loaded === true && health.status !== "healthy") {
+  if (loaded === true && !(health?.status === "healthy" && health.vault)) {
     printErrLogTail(20);
   }
 }
@@ -2147,10 +2148,18 @@ function renderLoaded(loaded: boolean | "n/a"): string {
   return `loaded (${manager})`;
 }
 
-function renderHealth(h: HealthResult, port: number): string {
+function renderHealth(h: HealthResult | undefined, origin: string | undefined): string {
+  if (!origin || !h) {
+    return "not listening — no running vault recorded in run/ready.json";
+  }
+  const url = new URL(origin);
+  const port = url.port || (url.protocol === "http:" ? "80" : origin);
   switch (h.status) {
     case "healthy":
-      return `healthy — http://127.0.0.1:${port} (${h.latencyMs}ms)`;
+      if (!h.vault) {
+        return `responding but not a vault — unexpected HTTP ${h.statusCode} /health body on port ${port}`;
+      }
+      return `healthy — ${origin} (${h.latencyMs}ms)`;
     case "unhealthy":
       return `responding but unhealthy — HTTP ${h.statusCode} on port ${port}`;
     case "not-listening":

@@ -272,26 +272,65 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
 
-    // run/ready.json wins over services.json
+    // run/ready.json wins over services.json only with a live numeric PID
     mkdirSync(join(home, "run"), { recursive: true });
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
 
-    // A live ready.json is followed wherever it listens (the token goes only to loopback); a wildcard bind is
-    // reached on loopback.
-    writeFileSync(
-      join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "192.168.1.5:2940" }),
-    );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://192.168.1.5:2940");
-    writeFileSync(
-      join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "0.0.0.0:2940" }),
-    );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
+    // N2: missing, string, null, zero, negative, or non-integer pid is rejected and falls through to services.json.
+    for (const badRecord of [
+      { ready: true, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: String(process.pid), vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: null, vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: 0, vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: -1, vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: 1.5, vault_listen: "127.0.0.1:2940" },
+    ]) {
+      writeFileSync(join(home, "run", "ready.json"), JSON.stringify(badRecord));
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+    }
+
+    // N1: vault_listen must be a loopback http origin with a port; non-loopback, https, missing port, or userinfo are rejected.
+    for (const badListen of [
+      "http://example.com/private?x=",
+      "http://example.com:2940/private?x=",
+      "192.168.1.5:2940",
+      "https://127.0.0.1:2940",
+      "http://127.0.0.1",
+      "http://127.0.0.1/health",
+      "http://user:pass@127.0.0.1:2940",
+      "http://127.0.0.1:2940@example.com",
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:99999",
+    ]) {
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ ready: true, pid: process.pid, vault_listen: badListen }),
+      );
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+    }
+
+    // Wildcard binds map to loopback, and path/query/hash on a loopback http origin with a port are ignored.
+    for (const [listen, expected] of [
+      ["0.0.0.0:2940", "http://127.0.0.1:2940"],
+      ["http://0.0.0.0:2940/private?x=1", "http://127.0.0.1:2940"],
+      ["[::]:2940", "http://127.0.0.1:2940"],
+      ["http://[::]:2940/private?x=1", "http://127.0.0.1:2940"],
+      ["http://[::1]:2940/private?x=1", "http://[::1]:2940"],
+      ["http://127.0.0.1:2940/private?x=1#frag", "http://127.0.0.1:2940"],
+      ["127.0.0.1:2940/private?x=1", "http://127.0.0.1:2940"],
+      ["http://localhost:2940/private?x=1", "http://localhost:2940"],
+      ["http://127.0.0.1:80/private?x=1", "http://127.0.0.1:80"],
+    ] as const) {
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ ready: true, pid: process.pid, vault_listen: listen }),
+      );
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe(expected);
+    }
 
     // A ready.json whose pid is gone (unclean stop) is skipped for services.json.
     const deadPid = Bun.spawnSync(["true"]).pid;
@@ -305,9 +344,24 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
     );
 
-    // An embedded home is found only through a live ready.json: never its services.json row.
+    // An embedded home is found only through a live ready.json with a valid pid and loopback vault_listen.
     writeFileSync(join(home, "embedded.json"), "{}");
     rmSync(join(home, "run", "ready.json"));
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: String(process.pid), vault_listen: "127.0.0.1:2940" }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, vault_listen: "127.0.0.1:2940" }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "http://example.com/private?x=" }),
+    );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
     rmSync(join(home, "embedded.json"));
     writeFileSync(

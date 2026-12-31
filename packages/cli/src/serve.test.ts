@@ -2,6 +2,9 @@
 // vault child got must hold here, and nothing may stay behind after the vault stops. The vault itself is faked
 // (startVault); everything checked is VaultPart's own logic.
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { VaultPart } from "./serve.ts";
 import type { RunningVault, StartVaultOptions } from "@openparachute/vault/src/start-vault.ts";
 import type { HubValues } from "@openparachute/vault/src/hub-jwt.ts";
@@ -92,5 +95,75 @@ describe("VaultPart: the vault's .env in the hub's process", () => {
     expect(values.at(-1)!.revocationFetcher).toBe(revocationFetcher);
     expect(values.at(-1)!.jwksFetcher).toBe(jwksFetcher);
     await p.stop(1_000);
+  });
+});
+
+describe("loadVaultPortResolver: !row fallback matches selfRegister", () => {
+  const SERVE = resolve(import.meta.dir, "serve.ts");
+
+  async function resolvePortInChild(home: string, opts: { requested?: number; envPort?: string } = {}): Promise<number> {
+    const manifestPath = join(home, "services.json");
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home, PARACHUTE_HOME: home };
+    if (opts.envPort === undefined) delete env.PORT;
+    else env.PORT = opts.envPort;
+    const reqArg = opts.requested === undefined ? "undefined" : String(opts.requested);
+    const proc = Bun.spawn({
+      cmd: [
+        "bun",
+        "-e",
+        `import { loadVaultPortResolver } from ${JSON.stringify(SERVE)};
+         const resolve = await loadVaultPortResolver(${JSON.stringify(manifestPath)}, () => {});
+         console.log(resolve(${reqArg}));`,
+      ],
+      env: env as Record<string, string>,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (code !== 0) throw new Error(`child exited ${code}: ${err}`);
+    return Number(out.trim());
+  }
+
+  test("without a services.json row, uses vault/.env PORT before config.yaml, ignores shell PORT, and falls back to 1940", async () => {
+    const home = mkdtempSync(join(tmpdir(), "serve-port-fallback-"));
+    try {
+      mkdirSync(join(home, "vault"), { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), "port: 2999\n");
+      writeFileSync(join(home, "vault", ".env"), "PORT=2456\n");
+
+      // vault/.env PORT wins over config.yaml and shell PORT.
+      expect(await resolvePortInChild(home, { envPort: "3333" })).toBe(2456);
+      // Explicit requested port still wins.
+      expect(await resolvePortInChild(home, { requested: 4567, envPort: "3333" })).toBe(4567);
+
+      // Without vault/.env, config.yaml wins over shell PORT.
+      rmSync(join(home, "vault", ".env"));
+      expect(await resolvePortInChild(home, { envPort: "3333" })).toBe(2999);
+
+      // Malformed config.yaml port falls back to DEFAULT_PORT (1940).
+      writeFileSync(join(home, "vault", "config.yaml"), "port: 0\n");
+      expect(await resolvePortInChild(home, { envPort: "3333" })).toBe(1940);
+
+      // Malformed vault/.env PORT falls through to config.yaml.
+      writeFileSync(join(home, "vault", ".env"), "PORT=notaport\n");
+      writeFileSync(join(home, "vault", "config.yaml"), "port: 2998\n");
+      expect(await resolvePortInChild(home)).toBe(2998);
+
+      // With a services.json row, existing reconcilePortToCanonical behaviour is kept.
+      writeFileSync(join(home, "vault", ".env"), "PORT=2456\n");
+      writeFileSync(
+        join(home, "services.json"),
+        JSON.stringify({ services: [{ name: "parachute-vault", port: 2477, paths: ["/vault/default"], health: "/vault/default/health", version: "0.0.1" }] }),
+      );
+      expect(await resolvePortInChild(home)).toBe(1940);
+      const manifest = JSON.parse(readFileSync(join(home, "services.json"), "utf8")) as { services: Array<{ name: string; port: number }> };
+      expect(manifest.services.find((s) => s.name === "parachute-vault")?.port).toBe(1940);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

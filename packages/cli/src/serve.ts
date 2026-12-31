@@ -333,6 +333,25 @@ async function serveFlags(args: string[]): Promise<{ listen?: { host?: string; p
   return out;
 }
 
+/**
+ * Load the vault's port resolver for `serveInProcess`: what the hub asked for, else the services.json row's
+ * (snapped back to 1940 if it drifted, as the hub does for a child), else `savedVaultPort()` (`vault/.env` PORT,
+ * `config.yaml`'s, 1940).
+ */
+export async function loadVaultPortResolver(
+  manifestPath: string,
+  log: (line: string) => void = console.log,
+): Promise<(requested?: number) => number> {
+  const { readManifestLenient } = await import("@openparachute/hub/src/services-manifest.ts");
+  const { reconcilePortToCanonical } = await import("@openparachute/hub/src/commands/serve-boot.ts");
+  const { savedVaultPort } = await import("@openparachute/vault/src/config.ts");
+  return (requested) => {
+    if (requested) return requested;
+    const row = readManifestLenient(manifestPath).services.find((s) => s.name === "parachute-vault");
+    return row ? reconcilePortToCanonical(row, manifestPath, log).port : savedVaultPort();
+  };
+}
+
 /** `serve` with the vault in this process. Runs until stopped; never returns. */
 export async function serveInProcess(args: string[]): Promise<never> {
   if (args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
@@ -362,8 +381,8 @@ export async function serveInProcess(args: string[]): Promise<never> {
   };
 
   const { readManifestLenient } = await import("@openparachute/hub/src/services-manifest.ts");
-  const { reconcilePortToCanonical } = await import("@openparachute/hub/src/commands/serve-boot.ts");
-  const { readGlobalConfig, readEnvFile, DEFAULT_PORT } = await import("@openparachute/vault/src/config.ts");
+  const { readEnvFile } = await import("@openparachute/vault/src/config.ts");
+  const vaultPort = await loadVaultPortResolver(SERVICES_MANIFEST_PATH, console.log);
   const { startVault, firstBootCreate } = await import("@openparachute/vault/src/start-vault.ts");
   const { closeAllStores } = await import("@openparachute/vault/src/vault-store.ts");
   const { selfRegister } = await import("@openparachute/vault/src/self-register.ts");
@@ -382,12 +401,8 @@ export async function serveInProcess(args: string[]): Promise<never> {
     setHubValues,
     isOffline: () => isOffline(),
     // The port the hub proxies to: what it asked for, else the services.json row's (snapped back to 1940 if it
-    // drifted, as the hub does for a child), else config.yaml's, else 1940.
-    port: (requested) => {
-      if (requested) return requested;
-      const row = vaultRow();
-      return row ? reconcilePortToCanonical(row, SERVICES_MANIFEST_PATH, console.log).port : readGlobalConfig().port || DEFAULT_PORT;
-    },
+    // drifted, as the hub does for a child), else savedVaultPort() (vault/.env PORT, config.yaml's, 1940).
+    port: vaultPort,
     onStopFile: () => void coordinator.stop("the stop file"),
   });
   coordinator.add({ name: "vault", stop: (deadline) => vault.stop(deadline), close: () => closeAllStores(true) });

@@ -16,7 +16,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { processAlive } from "./config.ts";
+import { parsePort, processAlive } from "./config.ts";
 import type { TranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
 import { httpBaseUrl, type HttpHealthResult } from "./transcription/providers/http.ts";
@@ -62,12 +62,28 @@ function normalizeHttpOrigin(raw: string): string | undefined {
   return origin && URL.canParse(origin) ? origin : undefined;
 }
 
+function normalizeVaultListen(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  const match = /^(?:http:\/\/)?(\[[^\]]+\]|[A-Za-z0-9.-]+):(\d+)(?:[/?#]|$)/i.exec(trimmed);
+  if (!match) return undefined;
+  const port = parsePort(match[2]);
+  if (!port) return undefined;
+  const candidate = `http://${match[1]}:${port}`;
+  if (!URL.canParse(candidate)) return undefined;
+  const hostname = new URL(candidate).hostname;
+  if (hostname === "0.0.0.0" || hostname === "[::]") {
+    return `http://127.0.0.1:${port}`;
+  }
+  if (!isLoopback(candidate)) return undefined;
+  return `http://${hostname}:${port}`;
+}
+
 /**
  * Resolve the running vault's HTTP base URL for this `PARACHUTE_HOME`, or
  * `undefined` if no URL/ready file/service manifest entry exists.
  *
  * Precedence:
- *   1. `<home>/run/ready.json` (`vault_listen`, while its pid lives)
+ *   1. `<home>/run/ready.json` (loopback http `vault_listen` with a port, path/query ignored, while its numeric pid lives)
  *   2. `<home>/services.json` (`name === "parachute-vault"`), except in an embedded home
  */
 export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string | undefined {
@@ -85,10 +101,15 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
         vault_listen?: unknown;
         pid?: unknown;
       };
-      // A ready.json left by an unclean stop names a port another program may hold now.
-      if (typeof ready.vault_listen === "string" && !(typeof ready.pid === "number" && !processAlive(ready.pid))) {
-        // A wildcard bind is reached on loopback. Another address is followed too (the token isn't sent there).
-        const url = normalizeHttpOrigin(ready.vault_listen.replace(/^(?:0\.0\.0\.0|\[::\])(?=:)/, "127.0.0.1"));
+      // A ready.json counts only with a live positive integer pid and a loopback http vault_listen with a port.
+      if (
+        typeof ready.vault_listen === "string" &&
+        typeof ready.pid === "number" &&
+        Number.isInteger(ready.pid) &&
+        ready.pid > 0 &&
+        processAlive(ready.pid)
+      ) {
+        const url = normalizeVaultListen(ready.vault_listen);
         if (url) return url;
       }
     } catch {

@@ -27,6 +27,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `scoped_tags` is passed.
 
 ### Fixed
+- `parachute-vault status` (and `parachute vault status`) now checks, in order: a live `run/ready.json`, the `services.json` `parachute-vault` row, then `savedVaultPort()` (`vault/.env` `PORT`, `config.yaml`, 1940), matching what `parachute serve` and `parachute status` use (and skipping `services.json` and saved ports in an embedded home with no live `run/ready.json`). Shell `PORT` is ignored by `status`.
 - Every command and the daemon now resolve the vault's port one way: `PORT` (env, then `vault/.env`) → `config.yaml` → 1940. `restart`, and `init` after the first run, leave out the shell's `PORT`, which a managed daemon never sees. `status`, `stop`, `restart`, `config`, `import`, `history-import`, `init`, `create` and `mcp-*` used to ignore `PORT`, and the daemon registered the `config.yaml` port in `services.json` even when bound elsewhere.
 - `PORT` must be a whole number from 1 to 65535. Anything else falls through to the next place, `vault/.env` then `config.yaml`, everywhere; `doctor` and `url` used to report `NaN` or `0`, and `serve` read `1940foo` as `1940` (it now logs a warning naming the value and the port it uses).
 - CLI commands ignore an inherited `PORT` that is the hub's own, configured or recorded by a running hub (hub containers export it), unless `vault/.env` sets the same value.
