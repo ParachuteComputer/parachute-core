@@ -272,13 +272,14 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
 
-    // run/ready.json wins over services.json only with a live numeric PID
+    // run/ready.json wins over services.json only with a live owned numeric PID (stub ownership for process.pid in unit test).
+    const ownCurrentPid = (pid: number) => pid === process.pid;
     mkdirSync(join(home, "run"), { recursive: true });
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:2940");
 
     // N2: missing, string, null, zero, negative, or non-integer pid is rejected and falls through to services.json.
     for (const badRecord of [
@@ -290,7 +291,7 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       { ready: true, pid: 1.5, vault_listen: "127.0.0.1:2940" },
     ]) {
       writeFileSync(join(home, "run", "ready.json"), JSON.stringify(badRecord));
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:1945");
     }
 
     // N1: vault_listen must be a loopback http origin with a port; non-loopback, https, missing port, or userinfo are rejected.
@@ -310,7 +311,7 @@ describe("P1-8 — `transcription status` reflects running server's live state",
         join(home, "run", "ready.json"),
         JSON.stringify({ ready: true, pid: process.pid, vault_listen: badListen }),
       );
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:1945");
     }
 
     // Wildcard binds map to loopback, and path/query/hash on a loopback http origin with a port are ignored.
@@ -329,7 +330,7 @@ describe("P1-8 — `transcription status` reflects running server's live state",
         join(home, "run", "ready.json"),
         JSON.stringify({ ready: true, pid: process.pid, vault_listen: listen }),
       );
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe(expected);
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe(expected);
     }
 
     // A ready.json whose pid is gone (unclean stop) is skipped for services.json.
@@ -338,7 +339,7 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: deadPid, vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:1945");
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
@@ -347,22 +348,22 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     // An embedded home is found only through a live ready.json with a valid pid and loopback vault_listen.
     writeFileSync(join(home, "embedded.json"), "{}");
     rmSync(join(home, "run", "ready.json"));
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: String(process.pid), vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "http://example.com/private?x=" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
     rmSync(join(home, "embedded.json"));
     writeFileSync(
       join(home, "run", "ready.json"),
@@ -375,12 +376,13 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     const seen: Array<string | null> = [];
     const fetchImpl = (async (_url: string, init: RequestInit) => {
       seen.push(new Headers(init.headers).get("authorization"));
-      return Response.json({ transcription: { status: "ready", ready: true, active: true, provider: "local" } });
+      return Response.json({ status: "ok", transcription: { status: "ready", ready: true, active: true, provider: "local" } });
     }) as unknown as typeof fetch;
     const env = { VAULT_AUTH_TOKEN: "made-up-token" };
     await fetchLiveTranscriptionStatus({ env, vaultUrl: "http://127.0.0.1:2940", fetchImpl });
     await fetchLiveTranscriptionStatus({ env, vaultUrl: "http://192.168.1.5:2940", fetchImpl });
-    expect(seen).toEqual(["Bearer made-up-token", null]);
+    // Loopback probes anonymously first to confirm vault /health shape before sending VAULT_AUTH_TOKEN.
+    expect(seen).toEqual([null, "Bearer made-up-token", null]);
   });
 
   test("formatTranscriptionStatusLines surfaces live engine_broken even when local files look ready on disk", () => {
@@ -471,31 +473,47 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       `TRANSCRIPTION_ENGINE=local\nWHISPER_CPP_BIN_DIR=${binDir}\n`,
     );
 
-    // Latch engine_broken on the running in-process vault router.
-    setTranscriptionReadiness({
-      status: "engine_broken",
-      provider: "local",
-      reason: "parakeet-cli failed startup probe (exit 134): ggml assert failed — run `parachute setup transcription` to repair.",
-      fixCommand: "parachute setup transcription",
+    // Run a lightweight server script whose cmdline + PARACHUTE_HOME match this home
+    // (real ownership check via /proc/<pid> in the spawned CLI subprocess).
+    const mockServerScript = join(home, "parachute-vault-mock.ts");
+    writeFileSync(
+      mockServerScript,
+      `
+import { route } from ${JSON.stringify(resolve(import.meta.dir, "routing.ts"))};
+import { setTranscriptionReadiness } from ${JSON.stringify(resolve(import.meta.dir, "transcription-registry.ts"))};
+setTranscriptionReadiness({
+  status: "engine_broken",
+  provider: "local",
+  reason: "parakeet-cli failed startup probe (exit 134): ggml assert failed — run \`parachute setup transcription\` to repair.",
+  fixCommand: "parachute setup transcription",
+});
+const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => route(req, new URL(req.url).pathname) });
+console.log(String(srv.port));
+`,
+    );
+    const srvProc = Bun.spawn(["bun", mockServerScript], {
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdout: "pipe",
+      stderr: "pipe",
     });
-
-    const srv = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch(req) {
-        return route(req, new URL(req.url).pathname);
-      },
+    const srvPortText = await new Promise<string>((resolvePort) => {
+      const reader = srvProc.stdout.getReader();
+      reader.read().then(({ value }) => {
+        reader.releaseLock();
+        resolvePort(new TextDecoder().decode(value ?? new Uint8Array()).trim());
+      });
     });
+    const srvPort = Number(srvPortText);
 
     try {
-      // Publish run/ready.json pointing at our live server.
+      // Publish run/ready.json pointing at our live owned server process.
       writeFileSync(
         join(home, "run", "ready.json"),
         JSON.stringify({
           ready: true,
-          pid: process.pid,
+          pid: srvProc.pid,
           listen: "127.0.0.1:1939",
-          vault_listen: `127.0.0.1:${srv.port}`,
+          vault_listen: `127.0.0.1:${srvPort}`,
         }),
       );
 
@@ -532,10 +550,11 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       expect(out).toContain("BROKEN (local, engine_broken)");
       expect(out).toContain("`parachute logs` has the reason");
       expect(out).toContain("fix:  parachute setup transcription");
-      expect(out).toContain(`live server: http://127.0.0.1:${srv.port}`);
+      expect(out).toContain(`live server: http://127.0.0.1:${srvPort}`);
       expect(out).not.toContain("Transcription: ready");
     } finally {
-      srv.stop(true);
+      srvProc.kill("SIGTERM");
+      await srvProc.exited;
     }
 
     // Once the server is stopped, the CLI falls back cleanly to the local file check.
