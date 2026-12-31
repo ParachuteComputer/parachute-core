@@ -647,4 +647,75 @@ describe("tailFile", () => {
     writeFileSync(errPath, "first\nsecond\n");
     expect(tailFile(errPath, 10, vault)).toBe("first\nsecond");
   });
+
+  test("refuses when logs directory is swapped for a symlink between check and open", () => {
+    const vault = join(dir, "vault");
+    const logs = join(vault, "logs");
+    const outside = join(dir, "vault-other");
+    mkdirSync(logs, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const errPath = join(logs, "vault.err");
+    writeFileSync(errPath, "legit\n");
+    writeFileSync(join(outside, "vault.err"), "SYNTHETIC-OUTSIDE-SECRET\n");
+    const result = tailFile(errPath, 10, vault, {
+      beforeOpen: () => {
+        rmSync(logs, { recursive: true, force: true });
+        symlinkSync(outside, logs);
+      },
+    });
+    expect(result).toBeNull();
+  });
+
+  test("refuses when logs directory is swapped for an intra-vault symlink", () => {
+    const vault = join(dir, "vault");
+    const logs = join(vault, "logs");
+    const other = join(vault, "other");
+    mkdirSync(logs, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    const errPath = join(logs, "vault.err");
+    writeFileSync(errPath, "legit\n");
+    writeFileSync(join(other, "vault.err"), "SYNTHETIC-OTHER-DATA\n");
+    const result = tailFile(errPath, 10, vault, {
+      beforeOpen: () => {
+        rmSync(logs, { recursive: true, force: true });
+        symlinkSync(other, logs);
+      },
+    });
+    expect(result).toBeNull();
+  });
+
+  test("refuses when vault.err is swapped for a symlink between check and open", () => {
+    const vault = join(dir, "vault");
+    const logs = join(vault, "logs");
+    const target = join(dir, "secret.txt");
+    mkdirSync(logs, { recursive: true });
+    const errPath = join(logs, "vault.err");
+    writeFileSync(errPath, "legit\n");
+    writeFileSync(target, "SYNTHETIC-SECRET\n");
+    const result = tailFile(errPath, 10, vault, {
+      beforeOpen: () => {
+        rmSync(errPath, { force: true });
+        symlinkSync(target, errPath);
+      },
+    });
+    expect(result).toBeNull();
+  });
+
+  test("refuses a directory path", () => {
+    const vault = join(dir, "vault");
+    const logs = join(vault, "logs");
+    mkdirSync(logs, { recursive: true });
+    expect(tailFile(logs, 10, vault)).toBeNull();
+  });
+
+  test("reads a regular log file when allowedRoot goes through a symlink", () => {
+    const realBase = join(dir, "real");
+    const linkBase = join(dir, "link");
+    const logs = join(realBase, "vault", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, "vault.err"), "one\ntwo\n");
+    symlinkSync(realBase, linkBase);
+    expect(tailFile(join(linkBase, "vault", "logs", "vault.err"), 10, join(linkBase, "vault"))).toBe("one\ntwo");
+    expect(tailFile(join(realBase, "vault", "logs", "vault.err"), 10, join(linkBase, "vault"))).toBe("one\ntwo");
+  });
 });

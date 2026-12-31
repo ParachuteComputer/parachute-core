@@ -12,8 +12,9 @@
  * start.sh was failing and the daemon was respawning in a crash loop.
  */
 
-import { readFileSync, existsSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
-import { dirname, join, resolve, sep } from "path";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { readFileSync, existsSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
@@ -172,24 +173,102 @@ export function isPathWithinDir(candidate: string, root: string): boolean {
   return candidate.startsWith(prefix);
 }
 
+type OpenAtFn = (dirfd: number, name: string, flags: number) => number;
+let cachedOpenAt: OpenAtFn | null | undefined;
+
+function getOpenAt(): OpenAtFn | null {
+  if (cachedOpenAt !== undefined) return cachedOpenAt;
+  const libName =
+    process.platform === "darwin" ? "libSystem.B.dylib" :
+    process.platform === "linux" ? "libc.so.6" :
+    null;
+  if (!libName) {
+    cachedOpenAt = null;
+    return null;
+  }
+  try {
+    const lib = dlopen(libName, {
+      openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+    });
+    cachedOpenAt = (dirfd, name, flags) => {
+      const buf = Buffer.from(`${name}\0`, "utf8");
+      return lib.symbols.openat(dirfd, ptr(buf), flags);
+    };
+  } catch {
+    cachedOpenAt = null;
+  }
+  return cachedOpenAt;
+}
+
+function relativeSegments(path: string, allowedRoot?: string): { root: string; segments: string[] } | null {
+  const resolvedPath = resolve(path);
+  let root = resolve(allowedRoot ?? dirname(dirname(resolvedPath)));
+  let rel = relative(root, resolvedPath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    const realRoot = realpathSync(root);
+    rel = relative(realRoot, resolvedPath);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return null;
+    }
+    root = realRoot;
+  }
+  const segments = rel.split(sep);
+  if (segments.length === 0) return null;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.includes("\0")) return null;
+  }
+  return { root, segments };
+}
+
+export interface TailFileOptions {
+  /** Test seam: invoked after opening the root directory fd, before walking path components. */
+  beforeOpen?: () => void;
+}
+
 /**
  * Return the last `n` lines of a regular file. Safe on missing files (returns null
- * so callers can render "no log file" rather than propagating ENOENT). Refuses
- * symlinks and paths whose resolved real path falls outside `allowedRoot`
- * (defaults to two levels above `path`, matching `<vault>/logs/vault.err`).
+ * so callers can render "no log file" rather than propagating ENOENT). Opens
+ * `allowedRoot` (defaults to two levels above `path`, matching `<vault>/logs/vault.err`)
+ * as a directory descriptor, walks each directory component with `O_NOFOLLOW | O_DIRECTORY`,
+ * opens the final component with `O_NOFOLLOW | O_NONBLOCK`, requires `fstat` to report a
+ * regular file, and reads from that descriptor.
  */
-export function tailFile(path: string, n: number, allowedRoot?: string): string | null {
-  let fd: number | undefined;
+export function tailFile(path: string, n: number, allowedRoot?: string, opts?: TailFileOptions): string | null {
+  const openAt = getOpenAt();
+  const oNofollow = fsConstants.O_NOFOLLOW;
+  const oDirectory = fsConstants.O_DIRECTORY;
+  if (!openAt || typeof oNofollow !== "number" || oNofollow === 0 || typeof oDirectory !== "number" || oDirectory === 0) {
+    return null;
+  }
+  const oRdonly = fsConstants.O_RDONLY;
+  const oNonblock = fsConstants.O_NONBLOCK ?? 0;
+
+  let dirFd: number | undefined;
+  let fileFd: number | undefined;
   try {
-    if (lstatSync(path).isSymbolicLink()) return null;
-    const realPath = realpathSync(path);
-    const rootPath = allowedRoot ?? dirname(dirname(resolve(path)));
-    const realRoot = realpathSync(rootPath);
-    if (!isPathWithinDir(realPath, realRoot)) return null;
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-    fd = openSync(realPath, flags);
-    if (!fstatSync(fd).isFile()) return null;
-    const content = readFileSync(fd, "utf8");
+    const target = relativeSegments(path, allowedRoot);
+    if (!target) return null;
+    dirFd = openSync(target.root, oRdonly | oDirectory);
+    opts?.beforeOpen?.();
+    for (let i = 0; i < target.segments.length - 1; i++) {
+      const nextFd = openAt(dirFd, target.segments[i]!, oRdonly | oDirectory | oNofollow);
+      if (nextFd < 0) return null;
+      const prevFd = dirFd;
+      dirFd = nextFd;
+      try {
+        closeSync(prevFd);
+      } catch {}
+    }
+    const openedFd = openAt(dirFd, target.segments[target.segments.length - 1]!, oRdonly | oNofollow | oNonblock);
+    if (openedFd < 0) return null;
+    fileFd = openedFd;
+    const parentFd = dirFd;
+    dirFd = undefined;
+    try {
+      closeSync(parentFd);
+    } catch {}
+    if (!fstatSync(fileFd).isFile()) return null;
+    const content = readFileSync(fileFd, "utf8");
     if (!content) return "";
     const lines = content.split("\n");
     // Drop trailing empty line from a terminating \n so the tail isn't blank.
@@ -198,9 +277,14 @@ export function tailFile(path: string, n: number, allowedRoot?: string): string 
   } catch {
     return null;
   } finally {
-    if (fd !== undefined) {
+    if (fileFd !== undefined) {
       try {
-        closeSync(fd);
+        closeSync(fileFd);
+      } catch {}
+    }
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
       } catch {}
     }
   }
