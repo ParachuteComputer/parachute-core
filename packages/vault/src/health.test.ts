@@ -69,6 +69,71 @@ describe("checkHealth", () => {
     }
   });
 
+  test("cancels the response body when /health returns a streaming non-200 response", async () => {
+    for (const status of [202, 503]) {
+      let cancelled = false;
+      let streamTimer: ReturnType<typeof setInterval> | undefined;
+      let resolveCancelled!: () => void;
+      const cancelledPromise = new Promise<void>((resolve) => {
+        resolveCancelled = resolve;
+      });
+      const markCancelled = () => {
+        if (streamTimer) {
+          clearInterval(streamTimer);
+          streamTimer = undefined;
+        }
+        cancelled = true;
+        resolveCancelled();
+      };
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          req.signal.addEventListener("abort", markCancelled, { once: true });
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode("streaming\n"));
+              streamTimer = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode("streaming\n"));
+                } catch {
+                  if (streamTimer) {
+                    clearInterval(streamTimer);
+                    streamTimer = undefined;
+                  }
+                }
+              }, 25);
+            },
+            cancel: markCancelled,
+          });
+          return new Response(stream, { status });
+        },
+      });
+      try {
+        const start = Date.now();
+        const res = await checkHealth(server.port, 2000);
+        expect(res.status, `HTTP ${status}`).toBe("unhealthy");
+        expect(res.statusCode, `HTTP ${status}`).toBe(status);
+        expect(res.vault, `HTTP ${status}`).toBeUndefined();
+        expect(Date.now() - start, `HTTP ${status}`).toBeLessThan(1000);
+
+        let waitTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          cancelledPromise,
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, 500);
+          }),
+        ]);
+        if (waitTimer) clearTimeout(waitTimer);
+        expect(cancelled, `HTTP ${status} stream should be cancelled`).toBe(true);
+      } finally {
+        if (streamTimer) clearInterval(streamTimer);
+        server.stop(true);
+      }
+    }
+  });
+
   test("returns not-listening when no server is bound", async () => {
     // Bind, capture port, stop — then probe. The OS won't hand the port to
     // another process instantly, so this reliably produces ECONNREFUSED.

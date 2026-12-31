@@ -61,6 +61,9 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
       } catch {} // not JSON: not a vault
       return { status: "healthy", statusCode: resp.status, latencyMs, vault };
     }
+    try {
+      await resp.body?.cancel();
+    } catch {}
     return { status: "unhealthy", statusCode: resp.status, latencyMs };
   } catch (err: any) {
     const latencyMs = Date.now() - start;
