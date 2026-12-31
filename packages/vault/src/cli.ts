@@ -20,7 +20,7 @@
 import { readLastExport } from "./export-stamp.ts";
 import { resolve, join, dirname } from "path";
 import { homedir } from "os";
-import { accessSync, constants as fsConstants, existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
 // JSON import — resolved at module load, works for both dev runs
 // (`bun src/cli.ts …`) and the published package (`bunx @openparachute/vault`)
 // because package.json ships at the root next to src/.
@@ -2173,11 +2173,42 @@ function renderHealth(h: HealthResult | undefined, origin: string | undefined): 
   }
 }
 
+// Strip terminal escape sequences (DCS/OSC/SOS/PM/APC, CSI, and other ESC sequences)
+// before stripping remaining control, format, and line-separator characters.
+// Keep the regexes inside the function so top-level command dispatch cannot hit a TDZ.
+function sanitizeLogLine(line: string): string {
+  return line
+    .replace(
+      /(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)|\x1b[\x20-\x2f]*[\x30-\x7e]/g,
+      "",
+    )
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
+}
+
 function printErrLogTail(n: number) {
-  const tail = tailFile(ERR_PATH, n);
   console.log(`\n  Recent errors from ${ERR_PATH}:`);
+  let st;
+  try {
+    st = lstatSync(ERR_PATH);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      console.log(`    (no log file at ${ERR_PATH})`);
+      return;
+    }
+    console.log(`    (could not inspect log file at ${ERR_PATH})`);
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    console.log(`    (refusing to read symlink at ${ERR_PATH})`);
+    return;
+  }
+  if (!st.isFile()) {
+    console.log(`    (not a regular file at ${ERR_PATH})`);
+    return;
+  }
+  const tail = tailFile(ERR_PATH, n);
   if (tail === null) {
-    console.log(`    (no log file at ${ERR_PATH})`);
+    console.log(`    (could not read log file at ${ERR_PATH})`);
     return;
   }
   if (tail === "") {
@@ -2185,7 +2216,7 @@ function printErrLogTail(n: number) {
     return;
   }
   for (const line of tail.split("\n")) {
-    console.log(`    ${line}`);
+    console.log(`    ${sanitizeLogLine(line)}`);
   }
 }
 

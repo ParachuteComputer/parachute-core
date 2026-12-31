@@ -12,7 +12,7 @@
  * start.sh was failing and the daemon was respawning in a crash loop.
  */
 
-import { readFileSync, existsSync } from "fs";
+import { readFileSync, existsSync, lstatSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
 import { join } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
@@ -168,15 +168,25 @@ export async function probeVaultPorts(): Promise<Array<{ origin: string; port: s
  * so callers can render "no log file" rather than propagating ENOENT).
  */
 export function tailFile(path: string, n: number): string | null {
-  if (!existsSync(path)) return null;
+  let fd: number | undefined;
   try {
-    const content = readFileSync(path, "utf8");
+    if (lstatSync(path).isSymbolicLink()) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(path, flags);
+    if (!fstatSync(fd).isFile()) return null;
+    const content = readFileSync(fd, "utf8");
     if (!content) return "";
     const lines = content.split("\n");
     // Drop trailing empty line from a terminating \n so the tail isn't blank.
     if (lines[lines.length - 1] === "") lines.pop();
     return lines.slice(-n).join("\n");
-  } catch (err) {
+  } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
   }
 }

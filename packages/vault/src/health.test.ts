@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { writeFileSync, mkdtempSync, mkdirSync, rmSync } from "fs";
+import { writeFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from "fs";
 import { join, resolve } from "path";
 import { tmpdir } from "os";
 import { checkHealth, waitForHealthy, tailFile } from "./health.ts";
@@ -277,11 +277,12 @@ describe("waitForHealthy", () => {
 // ---------------------------------------------------------------------------
 
 describe("cmdRestart", () => {
-  async function runRestart(port: number) {
+  async function runRestart(port: number, setup?: (home: string) => void) {
     const home = mkdtempSync(join(tmpdir(), "vault-restart-health-"));
     try {
       mkdirSync(join(home, "vault"), { recursive: true });
       writeFileSync(join(home, "vault", "config.yaml"), `port: ${port}\n`);
+      setup?.(home);
       // Stub only the OS daemon manager hooks inside a child process so restart's
       // real polling and exit checks run without touching launchd/systemd.
       const script = `
@@ -371,6 +372,82 @@ describe("cmdRestart", () => {
       server.stop(true);
     }
   }, 15_000);
+
+  test("refuses to follow a vault.err symlink on failure", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json({ status: "ok", vaults: [] }),
+    });
+    try {
+      const secret = "SYNTHETIC-SECRET-DO-NOT-PRINT";
+      const res = await runRestart(server.port, (home) => {
+        const target = join(home, "secret.txt");
+        const logsDir = join(home, "vault", "logs");
+        writeFileSync(target, `${secret}\n`);
+        mkdirSync(logsDir, { recursive: true });
+        symlinkSync(target, join(logsDir, "vault.err"));
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.stdout).not.toContain(secret);
+      expect(res.stderr).not.toContain(secret);
+      expect(res.stdout).toContain("refusing to read symlink");
+    } finally {
+      server.stop(true);
+    }
+  }, 25_000);
+
+  test("strips terminal escape and control characters from vault.err output", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json({ status: "ok", vaults: [] }),
+    });
+    try {
+      const lines = [
+        "\x1b[31mred error\x1b[0m\x1b[2J",
+        "\x1b]52;c;ZXZpbA==\x07after-osc",
+        "\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\",
+        "\x9b32mgreen\x9b0m \x9d0;fake-title\x9cafter-c1",
+        "\x1bP1+q544e\x1b\\after-dcs",
+        "\x1bc\x1b(Bctrl\x00\x07\x08\r\x7f\u202e\u2028end",
+        "trunc\x1b[31",
+        "plain error message",
+      ];
+      const res = await runRestart(server.port, (home) => {
+        const logsDir = join(home, "vault", "logs");
+        mkdirSync(logsDir, { recursive: true });
+        writeFileSync(join(logsDir, "vault.err"), lines.join("\n") + "\n");
+      });
+      expect(res.exitCode).toBe(1);
+      const marker = "Recent errors from ";
+      const idx = res.stdout.indexOf(marker);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      const tailSection = res.stdout.slice(idx).split("\n").slice(1).join("\n");
+      expect(tailSection).toContain("red error");
+      expect(tailSection).toContain("after-osc");
+      expect(tailSection).toContain("link");
+      expect(tailSection).toContain("green after-c1");
+      expect(tailSection).toContain("after-dcs");
+      expect(tailSection).toContain("ctrlend");
+      expect(tailSection).toContain("    trunc\n");
+      expect(tailSection).toContain("plain error message");
+      expect(tailSection).not.toContain("ZXZpbA==");
+      expect(tailSection).not.toContain("https://example.invalid");
+      expect(tailSection).not.toContain("52;c;");
+      expect(tailSection).not.toContain("1+q544e");
+      expect(tailSection).not.toContain("0;fake-title");
+      expect(tailSection).not.toContain("[31m");
+      expect(tailSection).not.toContain("[2J");
+      expect(tailSection).not.toContain("32m");
+      expect(tailSection).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e\u2028]/);
+      for (const printedLine of tailSection.split("\n")) {
+        expect(printedLine).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+      }
+    } finally {
+      server.stop(true);
+    }
+  }, 25_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -414,5 +491,13 @@ describe("tailFile", () => {
     const p = join(dir, "no-trailing.log");
     writeFileSync(p, "a\nb\nc");
     expect(tailFile(p, 2)).toBe("b\nc");
+  });
+
+  test("refuses to follow a symlink", () => {
+    const target = join(dir, "secret.txt");
+    const link = join(dir, "vault.err");
+    writeFileSync(target, "SYNTHETIC-SECRET\n");
+    symlinkSync(target, link);
+    expect(tailFile(link, 10)).toBeNull();
   });
 });
