@@ -272,33 +272,38 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
 
-    // run/ready.json wins over services.json only with a live owned numeric PID (stub ownership for process.pid in unit test).
-    const ownCurrentPid = (pid: number) => pid === process.pid;
+    // run/ready.json wins over services.json only with matching (pid, startTime).
+    const readStart = (pid: number) => (pid === process.pid ? "st-self" : undefined);
     mkdirSync(join(home, "run"), { recursive: true });
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:2940");
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBe("http://127.0.0.1:2940");
 
-    // N2: missing, string, null, zero, negative, or non-integer pid is rejected and falls through to services.json.
+    // N2: missing, string, null, zero, negative, non-integer pid or missing startTime is rejected and falls through to services.json.
     for (const badRecord of [
       { ready: true, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" },
-      { ready: true, pid: String(process.pid), vault_listen: "127.0.0.1:2940" },
-      { ready: true, pid: null, vault_listen: "127.0.0.1:2940" },
-      { ready: true, pid: 0, vault_listen: "127.0.0.1:2940" },
-      { ready: true, pid: -1, vault_listen: "127.0.0.1:2940" },
-      { ready: true, pid: 1.5, vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: String(process.pid), startTime: "st-self", vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: null, startTime: "st-self", vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: 0, startTime: "st-self", vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: -1, startTime: "st-self", vault_listen: "127.0.0.1:2940" },
+      { ready: true, pid: 1.5, startTime: "st-self", vault_listen: "127.0.0.1:2940" },
     ]) {
       writeFileSync(join(home, "run", "ready.json"), JSON.stringify(badRecord));
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:1945");
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBe("http://127.0.0.1:1945");
     }
 
-    // N1: vault_listen must be a loopback http origin with a port; non-loopback, https, missing port, or userinfo are rejected.
+    // N1: vault_listen must be an exact loopback http origin with a port; wildcards, non-loopback, https, missing port, or userinfo are rejected.
     for (const badListen of [
       "http://example.com/private?x=",
       "http://example.com:2940/private?x=",
       "192.168.1.5:2940",
+      "0.0.0.0:2940",
+      "http://0.0.0.0:2940/private?x=1",
+      "[::]:2940",
+      "http://[::]:2940/private?x=1",
       "https://127.0.0.1:2940",
       "http://127.0.0.1",
       "http://127.0.0.1/health",
@@ -309,17 +314,13 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     ]) {
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ ready: true, pid: process.pid, vault_listen: badListen }),
+        JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", vault_listen: badListen }),
       );
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:1945");
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBe("http://127.0.0.1:1945");
     }
 
-    // Wildcard binds map to loopback, and path/query/hash on a loopback http origin with a port are ignored.
+    // Exact recorded loopback addresses keep their hostname verbatim (no wildcard inference); path/query/hash are ignored.
     for (const [listen, expected] of [
-      ["0.0.0.0:2940", "http://127.0.0.1:2940"],
-      ["http://0.0.0.0:2940/private?x=1", "http://127.0.0.1:2940"],
-      ["[::]:2940", "http://127.0.0.1:2940"],
-      ["http://[::]:2940/private?x=1", "http://127.0.0.1:2940"],
       ["http://[::1]:2940/private?x=1", "http://[::1]:2940"],
       ["http://127.0.0.1:2940/private?x=1#frag", "http://127.0.0.1:2940"],
       ["127.0.0.1:2940/private?x=1", "http://127.0.0.1:2940"],
@@ -328,56 +329,55 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     ] as const) {
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ ready: true, pid: process.pid, vault_listen: listen }),
+        JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", vault_listen: listen }),
       );
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe(expected);
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBe(expected);
     }
 
     // A ready.json whose pid is gone (unclean stop) is skipped for services.json.
     const deadPid = Bun.spawnSync(["true"]).pid;
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: deadPid, vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: deadPid, startTime: "st-dead", vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBe("http://127.0.0.1:1945");
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBe("http://127.0.0.1:1945");
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", vault_listen: "127.0.0.1:2940" }),
     );
 
-    // An embedded home is found only through a live ready.json with a valid pid and loopback vault_listen.
+    // An embedded home is found only through a live ready.json with matching (pid, startTime) and exact loopback vault_listen.
     writeFileSync(join(home, "embedded.json"), "{}");
     rmSync(join(home, "run", "ready.json"));
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: String(process.pid), vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: String(process.pid), startTime: "st-self", vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, startTime: "st-self", vault_listen: "127.0.0.1:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "http://example.com/private?x=" }),
+      JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", vault_listen: "http://example.com/private?x=" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, processOwnedImpl: ownCurrentPid })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home, readStartTimeImpl: readStart })).toBeUndefined();
     rmSync(join(home, "embedded.json"));
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", vault_listen: "127.0.0.1:2940" }),
     );
 
   });
 
-  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server with a live owned pid holding the port", async () => {
+  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server with matching (pid, startTime)", async () => {
     const home = mkdtempSync(join(tmpdir(), "pv-auth-"));
     homes.push(home);
     mkdirSync(join(home, "run"), { recursive: true });
-    const ownCurrentPid = (pid: number) => pid === process.pid;
-    const ownsPort2940 = (pid: number, port: number) => pid === process.pid && port === 2940;
+    const readStart = (pid: number) => (pid === process.pid ? "st-self" : undefined);
     const seen: Array<string | null> = [];
     const fetchImpl = (async (_url: string, init: RequestInit) => {
       seen.push(new Headers(init.headers).get("authorization"));
@@ -386,7 +386,7 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     const env = { VAULT_AUTH_TOKEN: "made-up-token" };
 
     // No ready.json / services.json pid: never sends bearer even on loopback.
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, readStartTimeImpl: readStart });
     expect(seen).toEqual([null]);
 
     // services.json without pid: never sends bearer.
@@ -395,37 +395,45 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       join(home, "services.json"),
       JSON.stringify({ services: [{ name: "parachute-vault", port: 2940 }] }),
     );
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, readStartTimeImpl: readStart });
     expect(seen).toEqual([null]);
 
-    // services.json with live owned pid that does NOT hold the port: never sends bearer.
+    // services.json with mismatched startTime: never sends bearer.
     seen.length = 0;
     writeFileSync(
       join(home, "services.json"),
-      JSON.stringify({ services: [{ name: "parachute-vault", port: 2940, pid: process.pid }] }),
+      JSON.stringify({ services: [{ name: "parachute-vault", port: 2940, pid: process.pid, startTime: "st-other" }] }),
     );
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: () => false });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, readStartTimeImpl: readStart });
     expect(seen).toEqual([null]);
 
-    // services.json with live owned pid holding the port: probes anonymously first, then sends bearer on loopback only.
+    // services.json with matching (pid, startTime): probes anonymously first, then sends bearer on loopback only.
     seen.length = 0;
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://192.168.1.5:2940", fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({ services: [{ name: "parachute-vault", port: 2940, pid: process.pid, startTime: "st-self" }] }),
+    );
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, readStartTimeImpl: readStart });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://192.168.1.5:2940", fetchImpl, readStartTimeImpl: readStart });
     expect(seen).toEqual([null, "Bearer made-up-token", null]);
 
-    // ready.json with live owned pid that does NOT hold the port: never sends bearer.
+    // ready.json with mismatched startTime: never discovered and never sends bearer.
     seen.length = 0;
     rmSync(join(home, "services.json"));
     writeFileSync(
       join(home, "run", "ready.json"),
-      JSON.stringify({ ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+      JSON.stringify({ ready: true, pid: process.pid, startTime: "st-other", listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
     );
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: () => false });
-    expect(seen).toEqual([null]);
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, readStartTimeImpl: readStart });
+    expect(seen).toEqual([]);
 
-    // ready.json with live owned pid holding the port: probes anonymously first, then sends bearer.
+    // ready.json with matching (pid, startTime): probes anonymously first, then sends bearer.
     seen.length = 0;
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, startTime: "st-self", listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+    );
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, readStartTimeImpl: readStart });
     expect(seen).toEqual([null, "Bearer made-up-token"]);
   });
 
@@ -552,12 +560,15 @@ console.log(String(srv.port));
     const srvPort = Number(srvPortText);
 
     try {
-      // Publish run/ready.json pointing at our live owned server process.
+      // Publish run/ready.json pointing at our live server process with matching (pid, startTime).
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(srvProc.pid);
       writeFileSync(
         join(home, "run", "ready.json"),
         JSON.stringify({
           ready: true,
           pid: srvProc.pid,
+          startTime,
           listen: "127.0.0.1:1939",
           vault_listen: `127.0.0.1:${srvPort}`,
         }),

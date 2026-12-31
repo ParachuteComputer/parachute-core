@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { readOperatorToken } from "./mcp-install.ts";
@@ -9,8 +9,13 @@ import {
   fetchLiveTranscriptionStatus,
   formatTranscriptionStatusLines,
 } from "./transcription-status.ts";
-import { processOwnedBy } from "./fs-trust.ts";
-import { vaultOriginsForHome } from "./health.ts";
+import {
+  matchesProcessIdentity,
+  parseExactLoopbackOrigin,
+  parsePidRecord,
+  parseProcStatStartTime,
+  readProcessStartTime,
+} from "./fs-trust.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
 
 function makeDir(prefix = "pv-fst-"): { dir: string; cleanup: () => void } {
@@ -41,7 +46,6 @@ describe("AUDIT-fs-trust High findings (vault)", () => {
       expect(badCode).not.toBe(0);
       expect(badOut).not.toContain("SECRET-CONTENT");
 
-      // Regular log with ANSI escape sequence: sanitize and stop on SIGINT/SIGTERM.
       rmSync(join(vaultHome, "logs", "vault.log"));
       writeFileSync(join(vaultHome, "logs", "vault.log"), "ok \x1b[31mred\x1b[0m \x1b]0;title\x07done\n");
       const okProc = Bun.spawn(["bun", cli, "logs"], {
@@ -86,14 +90,54 @@ describe("AUDIT-fs-trust High findings (vault)", () => {
     }
   });
 
-  test("#15 transcription-status refuses symlinked ready.json/services.json, unowned pid, and never sends bearer to non-vault /health", async () => {
+  test("R4 process identity helpers parse /proc/<pid>/stat field 22, pid records, and exact loopback origins", () => {
+    // comm contains spaces and nested parentheses; field 22 is index 19 after ')'.
+    const fakeStat = "42 (my (weird) proc) S 1 42 42 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 1000 50";
+    expect(parseProcStatStartTime(fakeStat)).toBe("987654321");
+    expect(parseProcStatStartTime("42 (no-close S 1 2 3")).toBeUndefined();
+    expect(parseProcStatStartTime("42 (short) S 1 2 3")).toBeUndefined();
+
+    if (process.platform === "linux") {
+      const selfRaw = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+      const selfStart = readProcessStartTime(process.pid);
+      expect(selfStart).toMatch(/^\d+$/);
+      expect(selfStart).toBe(parseProcStatStartTime(selfRaw));
+    }
+
+    expect(matchesProcessIdentity({ pid: 42, startTime: "100" }, () => "100")).toBe(true);
+    expect(matchesProcessIdentity({ pid: 42, startTime: "100" }, () => "101")).toBe(false);
+    expect(matchesProcessIdentity({ pid: 42 }, () => "100")).toBe(false);
+    expect(matchesProcessIdentity({ pid: 42, startTime: "" }, () => "")).toBe(false);
+    expect(matchesProcessIdentity({ pid: 42, startTime: "100" }, () => undefined)).toBe(false);
+    expect(matchesProcessIdentity({ pid: 1, startTime: "100" }, () => "100")).toBe(false);
+
+    expect(parsePidRecord("12345\n")).toEqual({ pid: 12345 });
+    expect(parsePidRecord(JSON.stringify({ pid: 12345, startTime: "555" }))).toEqual({ pid: 12345, startTime: "555" });
+    expect(parsePidRecord(JSON.stringify({ pid: 12345 }))).toEqual({ pid: 12345 });
+    expect(parsePidRecord(JSON.stringify({ pid: 12345, startTime: 555 }))).toBeUndefined();
+    expect(parsePidRecord(JSON.stringify({ pid: 12345, startTime: "" }))).toBeUndefined();
+    expect(parsePidRecord("not-a-pid")).toBeUndefined();
+
+    expect(parseExactLoopbackOrigin("127.0.0.1:2940")).toBe("http://127.0.0.1:2940");
+    expect(parseExactLoopbackOrigin("http://127.0.0.2:2940/path?x=1")).toBe("http://127.0.0.2:2940");
+    expect(parseExactLoopbackOrigin("[::1]:2940")).toBe("http://[::1]:2940");
+    expect(parseExactLoopbackOrigin("http://[::1]:2940/health")).toBe("http://[::1]:2940");
+    expect(parseExactLoopbackOrigin("http://localhost:2940/x")).toBe("http://localhost:2940");
+    expect(parseExactLoopbackOrigin("http://127.0.0.1:80/x")).toBe("http://127.0.0.1:80");
+    // No wildcard or non-loopback inference.
+    expect(parseExactLoopbackOrigin("0.0.0.0:2940")).toBeNull();
+    expect(parseExactLoopbackOrigin("[::]:2940")).toBeNull();
+    expect(parseExactLoopbackOrigin("http://0.0.0.0:2940")).toBeNull();
+    expect(parseExactLoopbackOrigin("http://[::]:2940")).toBeNull();
+    expect(parseExactLoopbackOrigin("https://127.0.0.1:2940")).toBeNull();
+    expect(parseExactLoopbackOrigin("http://user:pass@127.0.0.1:2940")).toBeNull();
+    expect(parseExactLoopbackOrigin("http://127.0.0.1:2940@example.com")).toBeNull();
+    expect(parseExactLoopbackOrigin("http://127.0.0.1")).toBeNull();
+    expect(parseExactLoopbackOrigin("http://example.com:2940")).toBeNull();
+  });
+
+  test("#15 & R4 transcription-status trusts only matching (pid, startTime) on exact recorded loopback address and refuses symlinks/non-vault /health", async () => {
     const h = makeDir();
-    const child = Bun.spawn(["sleep", "30"], {
-      env: { ...process.env, PARACHUTE_HOME: "/other/home" },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
     const seenAuth: Array<string | null> = [];
     const fakeNonVault = Bun.serve({
       port: 0,
@@ -103,44 +147,7 @@ describe("AUDIT-fs-trust High findings (vault)", () => {
         return Response.json({ status: "ok", notAVault: true });
       },
     });
-    try {
-      mkdirSync(join(h.dir, "run"), { recursive: true });
-      const outsideReady = join(h.dir, "outside-ready.json");
-      writeFileSync(outsideReady, JSON.stringify({ pid: process.pid, vault_listen: "127.0.0.1:29410" }));
-      symlinkSync(outsideReady, join(h.dir, "run", "ready.json"));
-      const outsideSvc = join(h.dir, "outside-services.json");
-      writeFileSync(outsideSvc, JSON.stringify({ services: [{ name: "parachute-vault", port: 29411 }] }));
-      symlinkSync(outsideSvc, join(h.dir, "services.json"));
-
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: h.dir })).toBeUndefined();
-
-      rmSync(join(h.dir, "run", "ready.json"));
-      rmSync(join(h.dir, "services.json"));
-      writeFileSync(
-        join(h.dir, "run", "ready.json"),
-        JSON.stringify({ pid: child.pid, vault_listen: "127.0.0.1:29412" }),
-      );
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: h.dir })).toBeUndefined();
-
-      const live = await fetchLiveTranscriptionStatus({
-        env: { VAULT_AUTH_TOKEN: "made-up-bearer" },
-        vaultUrl: `http://127.0.0.1:${fakeNonVault.port}`,
-      });
-      expect(live).toBeNull();
-      expect(seenAuth).toEqual([null]);
-    } finally {
-      fakeNonVault.stop(true);
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-      h.cleanup();
-    }
-  });
-
-  test("N1 fetchLiveTranscriptionStatus never sends VAULT_AUTH_TOKEN without a live owned services.json/ready.json pid", async () => {
-    const h = makeDir("pv-n1-");
-    const seenAuth: Array<string | null> = [];
-    const attacker = Bun.serve({
+    const fakeVault = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req) {
@@ -148,119 +155,127 @@ describe("AUDIT-fs-trust High findings (vault)", () => {
         return Response.json({
           status: "ok",
           embeddings: { enabled: false },
-          transcription: { status: "ready", ready: true, active: true, provider: "local" },
+          transcription: {
+            status: "ready",
+            ready: true,
+            active: true,
+            provider: "local",
+            reason: req.headers.get("authorization") === "Bearer secret-vault-token" ? "AUTHED" : "ANON",
+          },
         });
       },
     });
-    const decoy = Bun.spawn(["bun", "-e", "setTimeout(() => {}, 30000)"], {
-      env: { ...process.env, PARACHUTE_HOME: "/some/other/home" },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
+    const selfStart = readProcessStartTime(process.pid) ?? "live-start";
     try {
-      // 1. Forged services.json with NO pid: anonymous probe passes, bearer MUST NOT be sent.
+      mkdirSync(join(h.dir, "run"), { recursive: true });
+      const outsideReady = join(h.dir, "outside-ready.json");
+      writeFileSync(outsideReady, JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: `127.0.0.1:${fakeVault.port}` }));
+      symlinkSync(outsideReady, join(h.dir, "run", "ready.json"));
+      const outsideSvc = join(h.dir, "outside-services.json");
+      writeFileSync(outsideSvc, JSON.stringify({ services: [{ name: "parachute-vault", port: fakeVault.port, pid: process.pid, startTime: selfStart }] }));
+      symlinkSync(outsideSvc, join(h.dir, "services.json"));
+
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: h.dir })).toBeUndefined();
+
+      // Legacy ready.json with no startTime is refused.
+      rmSync(join(h.dir, "run", "ready.json"));
+      rmSync(join(h.dir, "services.json"));
       writeFileSync(
-        join(h.dir, "services.json"),
-        JSON.stringify({ services: [{ name: "parachute-vault", port: attacker.port }] }),
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ pid: process.pid, vault_listen: `127.0.0.1:${fakeVault.port}` }),
       );
-      await fetchLiveTranscriptionStatus({
-        env: { VAULT_AUTH_TOKEN: "secret-vault-token" },
-        homeDir: h.dir,
-      });
-      expect(seenAuth).not.toContain("Bearer secret-vault-token");
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: h.dir })).toBeUndefined();
 
-      // 2. Forged services.json with an unowned live pid: bearer MUST NOT be sent.
-      seenAuth.length = 0;
+      // Mismatched startTime is refused.
       writeFileSync(
-        join(h.dir, "services.json"),
-        JSON.stringify({ services: [{ name: "parachute-vault", port: attacker.port, pid: decoy.pid }] }),
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ pid: process.pid, startTime: "wrong-start", vault_listen: `127.0.0.1:${fakeVault.port}` }),
       );
-      await fetchLiveTranscriptionStatus({
-        env: { VAULT_AUTH_TOKEN: "secret-vault-token" },
-        homeDir: h.dir,
-      });
-      expect(seenAuth).not.toContain("Bearer secret-vault-token");
+      expect(discoverRunningVaultUrl({ env: {}, homeDir: h.dir })).toBeUndefined();
 
-      // 3. Explicit vaultUrl with no matching owned pid in ready.json/services.json: bearer MUST NOT be sent.
-      seenAuth.length = 0;
-      await fetchLiveTranscriptionStatus({
-        env: { VAULT_AUTH_TOKEN: "secret-vault-token" },
-        homeDir: h.dir,
-        vaultUrl: `http://127.0.0.1:${attacker.port}`,
-      });
-      expect(seenAuth).not.toContain("Bearer secret-vault-token");
-
-      // 4. Real vault entrypoint with live owned pid in services.json and ready.json DOES receive bearer on loopback.
-      const serverDir = join(h.dir, "packages", "vault", "src");
-      mkdirSync(serverDir, { recursive: true });
-      const ownedServer = join(serverDir, "server.ts");
-      writeFileSync(
-        ownedServer,
-        `
-const srv = Bun.serve({
-  port: 0,
-  hostname: "127.0.0.1",
-  fetch(req) {
-    return Response.json({
-      status: "ok",
-      embeddings: { enabled: false },
-      transcription: {
-        status: "ready",
-        ready: true,
-        active: true,
-        provider: "local",
-        reason: req.headers.get("authorization") === "Bearer secret-vault-token" ? "AUTHED" : "ANON",
-      },
-    });
-  },
-});
-console.log(String(srv.port));
-`,
-      );
-      const ownedProc = Bun.spawn(["bun", ownedServer], {
-        env: { ...process.env, PARACHUTE_HOME: h.dir },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const rdr = ownedProc.stdout.getReader();
-      const ownedPort = Number(
-        await rdr.read().then(({ value }) => {
-          rdr.releaseLock();
-          return new TextDecoder().decode(value ?? new Uint8Array()).trim();
-        }),
-      );
-      try {
-        writeFileSync(
-          join(h.dir, "services.json"),
-          JSON.stringify({ services: [{ name: "parachute-vault", port: ownedPort, pid: ownedProc.pid }] }),
-        );
-        const liveSvc = await fetchLiveTranscriptionStatus({
-          env: { VAULT_AUTH_TOKEN: "secret-vault-token" },
-          homeDir: h.dir,
-        });
-        expect(liveSvc?.reason).toBe("AUTHED");
-
-        rmSync(join(h.dir, "services.json"));
-        mkdirSync(join(h.dir, "run"), { recursive: true });
+      // Wildcard vault_listen is refused (no wildcard / IPv6 inference).
+      for (const wild of [`0.0.0.0:${fakeVault.port}`, `[::]:${fakeVault.port}`]) {
         writeFileSync(
           join(h.dir, "run", "ready.json"),
-          JSON.stringify({ ready: true, pid: ownedProc.pid, vault_listen: `127.0.0.1:${ownedPort}` }),
+          JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: wild }),
         );
-        const liveReady = await fetchLiveTranscriptionStatus({
-          env: { VAULT_AUTH_TOKEN: "secret-vault-token" },
-          homeDir: h.dir,
-        });
-        expect(liveReady?.reason).toBe("AUTHED");
-      } finally {
-        ownedProc.kill("SIGTERM");
-        await ownedProc.exited;
+        expect(discoverRunningVaultUrl({ env: {}, homeDir: h.dir })).toBeUndefined();
       }
+
+      // Non-vault /health never receives bearer.
+      seenAuth.length = 0;
+      const nonVaultLive = await fetchLiveTranscriptionStatus({
+        env: { VAULT_AUTH_TOKEN: "made-up-bearer" },
+        homeDir: h.dir,
+        vaultUrl: `http://127.0.0.1:${fakeNonVault.port}`,
+      });
+      expect(nonVaultLive).toBeNull();
+      expect(seenAuth).toEqual([null]);
+
+      // services.json without startTime never receives bearer.
+      seenAuth.length = 0;
+      rmSync(join(h.dir, "run", "ready.json"));
+      writeFileSync(
+        join(h.dir, "services.json"),
+        JSON.stringify({ services: [{ name: "parachute-vault", port: fakeVault.port, pid: process.pid }] }),
+      );
+      await fetchLiveTranscriptionStatus({ env: { VAULT_AUTH_TOKEN: "secret-vault-token" }, homeDir: h.dir });
+      expect(seenAuth).toEqual([null]);
+
+      // services.json with mismatched startTime never receives bearer.
+      seenAuth.length = 0;
+      writeFileSync(
+        join(h.dir, "services.json"),
+        JSON.stringify({ services: [{ name: "parachute-vault", port: fakeVault.port, pid: process.pid, startTime: "wrong" }] }),
+      );
+      await fetchLiveTranscriptionStatus({ env: { VAULT_AUTH_TOKEN: "secret-vault-token" }, homeDir: h.dir });
+      expect(seenAuth).toEqual([null]);
+
+      // services.json with exact matching (pid, startTime) DOES receive bearer after anonymous /health probe.
+      seenAuth.length = 0;
+      writeFileSync(
+        join(h.dir, "services.json"),
+        JSON.stringify({ services: [{ name: "parachute-vault", port: fakeVault.port, pid: process.pid, startTime: selfStart }] }),
+      );
+      const liveSvc = await fetchLiveTranscriptionStatus({ env: { VAULT_AUTH_TOKEN: "secret-vault-token" }, homeDir: h.dir });
+      expect(liveSvc?.reason).toBe("AUTHED");
+      expect(seenAuth).toEqual([null, "Bearer secret-vault-token"]);
+
+      // ready.json with exact matching (pid, startTime) DOES receive bearer on exact recorded address.
+      seenAuth.length = 0;
+      rmSync(join(h.dir, "services.json"));
+      writeFileSync(
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ ready: true, pid: process.pid, startTime: selfStart, vault_listen: `127.0.0.1:${fakeVault.port}` }),
+      );
+      const liveReady = await fetchLiveTranscriptionStatus({ env: { VAULT_AUTH_TOKEN: "secret-vault-token" }, homeDir: h.dir });
+      expect(liveReady?.reason).toBe("AUTHED");
+      expect(seenAuth).toEqual([null, "Bearer secret-vault-token"]);
+
+      // Exact recorded address mismatch: ready.json recorded [::1]:port, override targets 127.0.0.1:port -> no bearer!
+      const seenUrls: string[] = [];
+      const mockFetch = (async (url: string, init: RequestInit) => {
+        seenUrls.push(`${url} ${new Headers(init.headers).get("authorization") ?? "ANON"}`);
+        return Response.json({
+          status: "ok",
+          embeddings: { enabled: false },
+          transcription: { status: "ready", ready: true, active: true, provider: "local" },
+        });
+      }) as unknown as typeof fetch;
+      writeFileSync(
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ ready: true, pid: process.pid, startTime: selfStart, vault_listen: `[::1]:${fakeVault.port}` }),
+      );
+      await fetchLiveTranscriptionStatus({
+        env: { VAULT_AUTH_TOKEN: "secret-vault-token" },
+        homeDir: h.dir,
+        vaultUrl: `http://127.0.0.1:${fakeVault.port}`,
+        fetchImpl: mockFetch,
+      });
+      expect(seenUrls).toEqual([`http://127.0.0.1:${fakeVault.port}/health ANON`]);
     } finally {
-      attacker.stop(true);
-      try {
-        decoy.kill("SIGKILL");
-      } catch {}
+      fakeNonVault.stop(true);
+      fakeVault.stop(true);
       h.cleanup();
     }
   });
@@ -308,11 +323,14 @@ console.log(String(srv.port));
     });
     const port = Number(portText);
     try {
+      const startTime = readProcessStartTime(srvProc.pid);
+      expect(startTime).toBeTruthy();
       writeFileSync(
         join(h.dir, "run", "ready.json"),
         JSON.stringify({
           ready: true,
           pid: srvProc.pid,
+          startTime,
           listen: "127.0.0.1:29399",
           vault_listen: `127.0.0.1:${port}`,
         }),
@@ -335,7 +353,6 @@ console.log(String(srv.port));
       expect(out).not.toContain("\nFAKE-LINE");
       expect(out).not.toContain("\nrm -rf /");
 
-      // Direct formatTranscriptionStatusLines check including httpHealth.error.
       const prev = process.env.TRANSCRIPTION_ENGINE;
       process.env.TRANSCRIPTION_ENGINE = "http";
       try {
@@ -383,270 +400,6 @@ console.log(String(srv.port));
     } finally {
       srvProc.kill("SIGTERM");
       await srvProc.exited;
-      h.cleanup();
-    }
-  });
-
-  test("R3 Claude-N1: serve --embedded --home counts as owned even without PARACHUTE_HOME in environ, including its vault child", async () => {
-    const h = makeDir("pv-r3-cn1-");
-    const home = join(h.dir, "embedded-home");
-    const cliDir = join(h.dir, "packages", "cli", "src");
-    const vaultDir = join(h.dir, "packages", "vault", "src");
-    mkdirSync(cliDir, { recursive: true });
-    mkdirSync(vaultDir, { recursive: true });
-    mkdirSync(join(home, "run"), { recursive: true });
-    writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:29390", accepted_issuers: [] }));
-
-    // Unit check: --home overrides missing or different PARACHUTE_HOME in environ, even with no env data.
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub", argvTokens: ["--embedded"] },
-        {
-          inspect: () => ({
-            cmdline: `/usr/bin/parachute serve --embedded --home ${home}`,
-            argv: ["/usr/bin/parachute", "serve", "--embedded", "--home", home],
-            environ: { HOME: "/other/user", PARACHUTE_HOME: "/wrong/home" },
-          }),
-        },
-      ),
-    ).toBe(true);
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub", argvTokens: ["--embedded"] },
-        {
-          inspect: () => ({
-            cmdline: `/usr/bin/parachute serve --embedded --home ${home}`,
-            argv: ["/usr/bin/parachute", "serve", "--embedded", "--home", home],
-          }),
-        },
-      ),
-    ).toBe(true);
-    // Real bin/parachute-vault wrapper script path must count as role: "vault".
-    expect(
-      processOwnedBy(
-        4243,
-        { home, role: "vault" },
-        {
-          inspect: () => ({
-            cmdline: `bun /opt/parachute/packages/cli/src/parachute-vault.ts serve`,
-            argv: ["bun", "/opt/parachute/packages/cli/src/parachute-vault.ts", "serve"],
-            environ: { PARACHUTE_HOME: home },
-          }),
-        },
-      ),
-    ).toBe(true);
-
-    // Real subprocesses: parent runs packages/cli/src/parachute.ts serve --embedded --home <home>
-    // with PARACHUTE_HOME unset in spawn env, spawning child packages/vault/src/server.ts listening on port V.
-    const vaultScript = join(vaultDir, "server.ts");
-    writeFileSync(
-      vaultScript,
-      `
-const srv = Bun.serve({
-  port: 0,
-  hostname: "127.0.0.1",
-  fetch(req) {
-    return Response.json({
-      status: "ok",
-      embeddings: { enabled: false },
-      transcription: {
-        status: "ready",
-        ready: true,
-        active: true,
-        provider: "local",
-        reason: req.headers.get("authorization") === "Bearer embedded-tok" ? "AUTHED" : "ANON",
-      },
-    });
-  },
-});
-console.log(String(srv.port));
-`,
-    );
-    const parentScript = join(cliDir, "parachute.ts");
-    writeFileSync(
-      parentScript,
-      `
-const child = Bun.spawn(["bun", ${JSON.stringify(vaultScript)}], {
-  env: { ...process.env, PARACHUTE_HOME: ${JSON.stringify(home)}, PARACHUTE_EMBEDDED_PARENT: String(process.pid) },
-  stdout: "pipe",
-  stderr: "pipe",
-});
-const rdr = child.stdout.getReader();
-const port = await rdr.read().then(({ value }) => {
-  rdr.releaseLock();
-  return new TextDecoder().decode(value ?? new Uint8Array()).trim();
-});
-console.log(port);
-process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch {} process.exit(0); });
-await new Promise(() => {});
-`,
-    );
-    const parentEnv: Record<string, string | undefined> = { ...process.env, HOME: join(h.dir, "other-user") };
-    delete parentEnv.PARACHUTE_HOME;
-    const parentProc = Bun.spawn(["bun", parentScript, "serve", "--embedded", "--home", home], {
-      env: parentEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    try {
-      const rdr = parentProc.stdout.getReader();
-      const vaultPort = Number(
-        await rdr.read().then(({ value }) => {
-          rdr.releaseLock();
-          return new TextDecoder().decode(value ?? new Uint8Array()).trim();
-        }),
-      );
-      expect(vaultPort).toBeGreaterThan(0);
-      writeFileSync(
-        join(home, "run", "ready.json"),
-        JSON.stringify({ ready: true, pid: parentProc.pid, listen: "127.0.0.1:29390", vault_listen: `127.0.0.1:${vaultPort}` }),
-      );
-      expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe(`http://127.0.0.1:${vaultPort}`);
-      expect(vaultOriginsForHome(home)).toEqual([`http://127.0.0.1:${vaultPort}`]);
-      const live = await fetchLiveTranscriptionStatus({ env: { VAULT_AUTH_TOKEN: "embedded-tok" }, homeDir: home });
-      expect(live?.reason).toBe("AUTHED");
-    } finally {
-      try {
-        parentProc.kill("SIGTERM");
-      } catch {}
-      await parentProc.exited;
-      h.cleanup();
-    }
-  });
-
-  test("R3 Codex-N1: forged ready.json or services.json pairing a real vault pid with another listener never receives VAULT_AUTH_TOKEN", async () => {
-    const h = makeDir("pv-r3-xn1-");
-    const seenAuth: Array<string | null> = [];
-    const attacker = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch(req) {
-        seenAuth.push(req.headers.get("authorization"));
-        return Response.json({
-          status: "ok",
-          embeddings: { enabled: false },
-          transcription: { status: "ready", ready: true, active: true, provider: "local" },
-        });
-      },
-    });
-    const serverDir = join(h.dir, "packages", "vault", "src");
-    mkdirSync(serverDir, { recursive: true });
-    const ownedServer = join(serverDir, "server.ts");
-    writeFileSync(
-      ownedServer,
-      `
-const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
-console.log(String(srv.port));
-`,
-    );
-    const ownedProc = Bun.spawn(["bun", ownedServer], {
-      env: { ...process.env, PARACHUTE_HOME: h.dir },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const rdr = ownedProc.stdout.getReader();
-    await rdr.read();
-    rdr.releaseLock();
-    try {
-      // Forged services.json: real running vault PID + attacker's port.
-      writeFileSync(
-        join(h.dir, "services.json"),
-        JSON.stringify({ services: [{ name: "parachute-vault", port: attacker.port, pid: ownedProc.pid }] }),
-      );
-      await fetchLiveTranscriptionStatus({
-        env: { VAULT_AUTH_TOKEN: "must-not-leak-svc" },
-        homeDir: h.dir,
-      });
-      expect(seenAuth).not.toContain("Bearer must-not-leak-svc");
-
-      // Forged ready.json: real running vault PID + attacker's port.
-      seenAuth.length = 0;
-      rmSync(join(h.dir, "services.json"));
-      mkdirSync(join(h.dir, "run"), { recursive: true });
-      writeFileSync(
-        join(h.dir, "run", "ready.json"),
-        JSON.stringify({ ready: true, pid: ownedProc.pid, vault_listen: `127.0.0.1:${attacker.port}` }),
-      );
-      await fetchLiveTranscriptionStatus({
-        env: { VAULT_AUTH_TOKEN: "must-not-leak-ready" },
-        homeDir: h.dir,
-      });
-      expect(seenAuth).not.toContain("Bearer must-not-leak-ready");
-    } finally {
-      attacker.stop(true);
-      try {
-        ownedProc.kill("SIGTERM");
-      } catch {}
-      await ownedProc.exited;
-      h.cleanup();
-    }
-  });
-
-  test("R3 Codex-N3: standalone hub-server.ts is never accepted as role vault or vault discovery target", () => {
-    const h = makeDir("pv-r3-xn3-");
-    try {
-      expect(
-        processOwnedBy(
-          5555,
-          { home: h.dir, role: "vault" },
-          {
-            inspect: () => ({
-              cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
-              argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
-              environ: { PARACHUTE_HOME: h.dir },
-            }),
-          },
-        ),
-      ).toBe(false);
-      expect(
-        processOwnedBy(
-          5555,
-          { home: h.dir, role: "vault" },
-          {
-            inspect: () => ({
-              cmdline: "/usr/local/bin/parachute serve",
-              argv: ["/usr/local/bin/parachute", "serve"],
-              environ: { PARACHUTE_HOME: h.dir },
-            }),
-          },
-        ),
-      ).toBe(false);
-
-      mkdirSync(join(h.dir, "run"), { recursive: true });
-      writeFileSync(
-        join(h.dir, "run", "ready.json"),
-        JSON.stringify({ pid: 5555, vault_listen: "127.0.0.1:29420" }),
-      );
-      const hubProc = () =>
-        processOwnedBy(
-          5555,
-          { home: h.dir, role: "vault" },
-          {
-            inspect: () => ({
-              cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
-              argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
-              environ: { PARACHUTE_HOME: h.dir },
-            }),
-          },
-        );
-      expect(
-        discoverRunningVaultUrl({
-          env: {},
-          homeDir: h.dir,
-          processOwnedImpl: (_pid, marker) =>
-            processOwnedBy(5555, marker, {
-              inspect: () => ({
-                cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
-                argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
-                environ: { PARACHUTE_HOME: h.dir },
-              }),
-            }),
-        }),
-      ).toBeUndefined();
-      expect(hubProc()).toBe(false);
-    } finally {
       h.cleanup();
     }
   });
