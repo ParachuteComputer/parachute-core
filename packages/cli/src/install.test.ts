@@ -1,7 +1,7 @@
 // Which `parachute` the shell would run first (install.ts otherParachuteFirst): the install's notice about an older
 // Parachute must name the program a person's shell actually runs.
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { otherParachuteFirst } from "./install.ts";
@@ -56,7 +56,8 @@ test("an empty PATH entry is the current folder", () => {
   const cwd = process.cwd();
   process.chdir(here);
   try {
-    expect(otherParachuteFirst(ours, `:${join(s.root, "ours")}`)?.at).toBe(join(here, "parachute"));
+    // process.cwd() resolves symlinks (e.g. when tmpdir() is behind one).
+    expect(otherParachuteFirst(ours, `:${join(s.root, "ours")}`)?.at).toBe(join(realpathSync(here), "parachute"));
   } finally {
     process.chdir(cwd);
   }
