@@ -46,6 +46,29 @@ describe("checkHealth", () => {
     }
   });
 
+  test("returns unhealthy when /health returns a non-200 2xx status", async () => {
+    const cases = [
+      { status: 201, respond: () => Response.json({ status: "ok", embeddings: { enabled: false } }, { status: 201 }) },
+      { status: 202, respond: () => Response.json({ status: "ok", embeddings: { enabled: false } }, { status: 202 }) },
+      { status: 204, respond: () => new Response(null, { status: 204 }) },
+    ];
+    for (const c of cases) {
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => c.respond(),
+      });
+      try {
+        const res = await checkHealth(server.port);
+        expect(res.status, `HTTP ${c.status}`).toBe("unhealthy");
+        expect(res.statusCode, `HTTP ${c.status}`).toBe(c.status);
+        expect(res.vault, `HTTP ${c.status}`).toBeUndefined();
+      } finally {
+        server.stop(true);
+      }
+    }
+  });
+
   test("returns not-listening when no server is bound", async () => {
     // Bind, capture port, stop — then probe. The OS won't hand the port to
     // another process instantly, so this reliably produces ECONNREFUSED.
@@ -147,6 +170,27 @@ describe("waitForHealthy", () => {
       expect(res.status).toBe("healthy");
       expect(res.vault).toBe(true);
       expect(probes).toBeGreaterThanOrEqual(3);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("ignores a vault-shaped HTTP 202 response and keeps polling until budget expires", async () => {
+    let probes = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        probes += 1;
+        return Response.json({ status: "ok", embeddings: { enabled: false } }, { status: 202 });
+      },
+    });
+    try {
+      const res = await waitForHealthy(server.port, { totalMs: 300, intervalMs: 50, perProbeTimeoutMs: 150 });
+      expect(res.status).toBe("unhealthy");
+      expect(res.statusCode).toBe(202);
+      expect(res.vault).toBeUndefined();
+      expect(probes).toBeGreaterThan(1);
     } finally {
       server.stop(true);
     }
@@ -286,6 +330,27 @@ describe("cmdRestart", () => {
       expect(res.stderr).toContain("responding but not a vault");
       expect(res.stderr).toContain(`port ${server.port}`);
       expect(res.stderr).not.toContain("status: healthy");
+      expect(probes).toBeGreaterThan(1);
+    } finally {
+      server.stop(true);
+    }
+  }, 25_000);
+
+  test("fails when a vault-shaped /health answers HTTP 202", async () => {
+    let probes = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        probes += 1;
+        return Response.json({ status: "ok", embeddings: { enabled: false } }, { status: 202 });
+      },
+    });
+    try {
+      const res = await runRestart(server.port);
+      expect(res.exitCode).toBe(1);
+      expect(res.stdout).not.toContain("Vault is healthy");
+      expect(res.stderr).toContain("status: unhealthy");
       expect(probes).toBeGreaterThan(1);
     } finally {
       server.stop(true);

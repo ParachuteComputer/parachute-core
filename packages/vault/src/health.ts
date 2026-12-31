@@ -53,7 +53,7 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
       redirect: "manual", // a vault never redirects, and another server must not send us elsewhere
     });
     const latencyMs = Date.now() - start;
-    if (resp.ok) {
+    if (resp.status === 200) {
       const text = await resp.text();
       let vault = false;
       try {
