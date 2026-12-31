@@ -1,8 +1,14 @@
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
-import { writeFileSync, mkdtempSync, rmSync } from "fs";
-import { join } from "path";
+import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { writeFileSync, mkdtempSync, mkdirSync, rmSync } from "fs";
+import { join, resolve } from "path";
 import { tmpdir } from "os";
 import { checkHealth, waitForHealthy, tailFile } from "./health.ts";
+import { runSubprocess } from "./test-support/spawn.ts";
+
+const VAULT_HEALTH_BODY = { status: "ok", embeddings: { enabled: false, state: "off" } };
+const CLI_PATH = resolve(import.meta.dir, "cli.ts");
+const SYSTEMD_PATH = resolve(import.meta.dir, "systemd.ts");
+const LAUNCHD_PATH = resolve(import.meta.dir, "launchd.ts");
 
 // ---------------------------------------------------------------------------
 // checkHealth — uses a real Bun.serve on a free port so we exercise the
@@ -71,11 +77,76 @@ describe("checkHealth", () => {
 // ---------------------------------------------------------------------------
 
 describe("waitForHealthy", () => {
-  test("resolves on first-try healthy response", async () => {
-    const server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+  test("resolves on first-try healthy vault response", async () => {
+    const server = Bun.serve({ port: 0, fetch: () => Response.json(VAULT_HEALTH_BODY) });
     try {
       const res = await waitForHealthy(server.port, { totalMs: 500, intervalMs: 50 });
       expect(res.status).toBe("healthy");
+      expect(res.vault).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("accepts vault /health shaped with transcription.status", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => Response.json({ status: "ok", transcription: { status: "unavailable" } }),
+    });
+    try {
+      const res = await waitForHealthy(server.port, { totalMs: 500, intervalMs: 50 });
+      expect(res.status).toBe("healthy");
+      expect(res.vault).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("ignores non-vault 200 responses and keeps polling until budget expires", async () => {
+    const cases: Array<{ label: string; respond: () => Response }> = [
+      { label: "plain text", respond: () => new Response("ok") },
+      { label: "html", respond: () => new Response("<html>not a vault</html>", { headers: { "content-type": "text/html" } }) },
+      { label: "generic json", respond: () => Response.json({ status: "ok", vaults: [] }) },
+    ];
+    for (const c of cases) {
+      let probes = 0;
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => {
+          probes += 1;
+          return c.respond();
+        },
+      });
+      try {
+        const res = await waitForHealthy(server.port, { totalMs: 300, intervalMs: 50, perProbeTimeoutMs: 150 });
+        expect(res.status, c.label).toBe("healthy");
+        expect(res.statusCode, c.label).toBe(200);
+        expect(res.vault, c.label).toBe(false);
+        expect(probes, c.label).toBeGreaterThan(1);
+      } finally {
+        server.stop(true);
+      }
+    }
+  });
+
+  test("keeps polling past a non-vault 200 until a vault answers", async () => {
+    let probes = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        probes += 1;
+        return probes < 3
+          ? Response.json({ status: "ok", vaults: [] })
+          : Response.json(VAULT_HEALTH_BODY);
+      },
+    });
+    try {
+      const res = await waitForHealthy(server.port, { totalMs: 1500, intervalMs: 50, perProbeTimeoutMs: 200 });
+      expect(res.status).toBe("healthy");
+      expect(res.vault).toBe(true);
+      expect(probes).toBeGreaterThanOrEqual(3);
     } finally {
       server.stop(true);
     }
@@ -101,7 +172,7 @@ describe("waitForHealthy", () => {
     // then bring a server up on the SAME port partway through the budget.
     // That's the scenario cmdRestart depends on: launchctl has bounced the
     // daemon, early probes hit a closed port, a later probe succeeds.
-    const first = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const first = Bun.serve({ port: 0, fetch: () => Response.json(VAULT_HEALTH_BODY) });
     const port = first.port;
     first.stop(true);
 
@@ -111,7 +182,7 @@ describe("waitForHealthy", () => {
         // Small retry loop — OSes sometimes need a beat to release the port.
         for (let i = 0; i < 10; i++) {
           try {
-            second = Bun.serve({ port, fetch: () => new Response("ok") });
+            second = Bun.serve({ port, fetch: () => Response.json(VAULT_HEALTH_BODY) });
             break;
           } catch {
             Bun.sleepSync(20);
@@ -130,6 +201,7 @@ describe("waitForHealthy", () => {
       await serverPromise;
       const res = await pollPromise;
       expect(res.status).toBe("healthy");
+      expect(res.vault).toBe(true);
     } finally {
       (second as any)?.stop?.(true);
     }
@@ -154,6 +226,86 @@ describe("waitForHealthy", () => {
     expect(res.status).not.toBe("healthy");
     expect(elapsed).toBeLessThan(1500);
   });
+});
+
+// ---------------------------------------------------------------------------
+// cmdRestart — refuses a non-vault HTTP 200 on the vault port
+// ---------------------------------------------------------------------------
+
+describe("cmdRestart", () => {
+  async function runRestart(port: number) {
+    const home = mkdtempSync(join(tmpdir(), "vault-restart-health-"));
+    try {
+      mkdirSync(join(home, "vault"), { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), `port: ${port}\n`);
+      // Stub only the OS daemon manager hooks inside a child process so restart's
+      // real polling and exit checks run without touching launchd/systemd.
+      const script = `
+        import { mock } from "bun:test";
+        mock.module(${JSON.stringify(SYSTEMD_PATH)}, () => ({
+          generateUnit: () => "",
+          installSystemdService: async () => ({ serverPath: "" }),
+          uninstallSystemdService: async () => {},
+          restartSystemdService: async () => {},
+          isSystemdAvailable: () => true,
+          isServiceActive: async () => true,
+        }));
+        mock.module(${JSON.stringify(LAUNCHD_PATH)}, () => ({
+          generatePlist: () => "",
+          installAgent: async () => ({ serverPath: "" }),
+          uninstallAgent: async () => {},
+          isAgentLoaded: async () => true,
+          restartAgent: async () => {},
+        }));
+        process.argv = ["bun", ${JSON.stringify(CLI_PATH)}, "restart"];
+        await import(${JSON.stringify(CLI_PATH)});
+      `;
+      return await runSubprocess({
+        cmd: ["bun", "-e", script],
+        env: { HOME: home, PARACHUTE_HOME: home, PORT: undefined },
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test("fails when an unrelated server answers 200 on /health", async () => {
+    let probes = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        probes += 1;
+        return Response.json({ status: "ok", vaults: [] });
+      },
+    });
+    try {
+      const res = await runRestart(server.port);
+      expect(res.exitCode).toBe(1);
+      expect(res.stdout).not.toContain("Vault is healthy");
+      expect(res.stderr).toContain("responding but not a vault");
+      expect(res.stderr).toContain(`port ${server.port}`);
+      expect(res.stderr).not.toContain("status: healthy");
+      expect(probes).toBeGreaterThan(1);
+    } finally {
+      server.stop(true);
+    }
+  }, 25_000);
+
+  test("succeeds when a vault-shaped /health answers 200", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json(VAULT_HEALTH_BODY),
+    });
+    try {
+      const res = await runRestart(server.port);
+      expect(res.exitCode, `stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout).toContain(`Vault is healthy at http://127.0.0.1:${server.port}`);
+    } finally {
+      server.stop(true);
+    }
+  }, 15_000);
 });
 
 // ---------------------------------------------------------------------------

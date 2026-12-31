@@ -2028,12 +2028,16 @@ async function cmdRestart() {
   if (interval) clearInterval(interval);
   process.stdout.write("\n");
 
-  if (health.status === "healthy") {
+  if (health.status === "healthy" && health.vault) {
     console.log(`Vault is healthy at http://127.0.0.1:${port} (${health.latencyMs}ms)`);
     return;
   }
 
-  console.error(`Vault did not come up within 10s — status: ${health.status}${health.error ? ` (${health.error})` : ""}`);
+  const detail =
+    health.status === "healthy"
+      ? `responding but not a vault — unexpected HTTP ${health.statusCode} /health body on port ${port}`
+      : `status: ${health.status}${health.error ? ` (${health.error})` : ""}`;
+  console.error(`Vault did not come up within 10s — ${detail}`);
   printErrLogTail(20);
   process.exit(1);
 }

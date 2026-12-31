@@ -83,7 +83,7 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
 }
 
 /**
- * Poll /health until it returns healthy or the overall budget expires.
+ * Poll /health until it returns a vault's healthy response or the overall budget expires.
  * Used by `vault restart` to turn a fire-and-forget launchctl bounce into a
  * blocking operation with a clear success/failure signal.
  */
@@ -105,7 +105,7 @@ export async function waitForHealthy(
     const probeBudget = Math.min(perProbeTimeoutMs, remainingBeforeProbe);
     if (probeBudget <= 0) break;
     last = await checkHealth(port, probeBudget);
-    if (last.status === "healthy") return last;
+    if (last.status === "healthy" && last.vault) return last;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await new Promise((r) => setTimeout(r, Math.min(intervalMs, remaining)));
