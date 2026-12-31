@@ -14,7 +14,7 @@
 
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { readFileSync, existsSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
+import { isAbsolute, join, sep } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
@@ -200,24 +200,73 @@ function getOpenAt(): OpenAtFn | null {
   return cachedOpenAt;
 }
 
-function relativeSegments(path: string, allowedRoot?: string): { root: string; segments: string[] } | null {
-  const resolvedPath = resolve(path);
-  let root = resolve(allowedRoot ?? dirname(dirname(resolvedPath)));
-  let rel = relative(root, resolvedPath);
-  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    const realRoot = realpathSync(root);
-    rel = relative(realRoot, resolvedPath);
-    if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-      return null;
-    }
-    root = realRoot;
+function splitRawAbsolute(p: string): string[] | null {
+  if (!p || p.includes("\0")) return null;
+  const abs = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  return abs.split(sep).filter(Boolean);
+}
+
+function suffixAfterPrefix(parts: string[], prefixParts: string[]): string[] | null {
+  if (parts.length <= prefixParts.length) return null;
+  for (let i = 0; i < prefixParts.length; i++) {
+    if (parts[i] !== prefixParts[i]) return null;
   }
-  const segments = rel.split(sep);
-  if (segments.length === 0) return null;
+  return parts.slice(prefixParts.length);
+}
+
+function isValidSegments(segments: string[] | null): segments is string[] {
+  if (!segments || segments.length === 0) return false;
   for (const seg of segments) {
-    if (!seg || seg === "." || seg === ".." || seg.includes("\0")) return null;
+    if (!seg || seg === "." || seg === ".." || seg.includes("\0")) return false;
   }
-  return { root, segments };
+  return true;
+}
+
+function relativeSegments(path: string, allowedRoot?: string): { root: string; segments: string[] } | null {
+  if (!path || path.includes("\0") || path.endsWith(sep)) return null;
+  if (allowedRoot !== undefined && (!allowedRoot || allowedRoot.includes("\0"))) return null;
+
+  const pathParts = splitRawAbsolute(path);
+  if (!pathParts || pathParts.length === 0) return null;
+
+  let rawRoot: string;
+  let rawRootParts: string[];
+  if (allowedRoot !== undefined) {
+    const parts = splitRawAbsolute(allowedRoot);
+    if (!parts) return null;
+    rawRoot = allowedRoot;
+    rawRootParts = parts;
+  } else {
+    // Match the default of two levels above `path` (<vault>/logs/vault.err)
+    // without calling path.resolve(), which collapses `..` before symlinks.
+    const defaultRootParts = pathParts.slice(0, Math.max(0, pathParts.length - 2));
+    rawRoot = defaultRootParts.length === 0 ? sep : `${sep}${defaultRootParts.join(sep)}`;
+    rawRootParts = defaultRootParts;
+  }
+
+  // Use native realpath(3) so symlinks are resolved before `..` (path.resolve
+  // and JS realpathSync collapse `..` lexically and can change the root).
+  const realRoot = realpathSync.native(rawRoot);
+  const realRootParts = splitRawAbsolute(realRoot);
+  if (!realRootParts) return null;
+
+  let segments = suffixAfterPrefix(pathParts, rawRootParts) ?? suffixAfterPrefix(pathParts, realRootParts);
+  if (!segments && allowedRoot !== undefined) {
+    // When both `allowedRoot` and `path` sit under symlinked directories above
+    // the root (e.g., `/home/uni` -> `/home/agi` plus `link/vault`), match the
+    // shortest ancestor prefix of `path` that resolves to `realRoot`.
+    for (let len = 1; len < pathParts.length; len++) {
+      const seg = pathParts[len - 1]!;
+      if (seg === "." || seg === "..") return null;
+      const prefix = `${sep}${pathParts.slice(0, len).join(sep)}`;
+      if (realpathSync.native(prefix) === realRoot) {
+        segments = pathParts.slice(len);
+        break;
+      }
+    }
+  }
+  if (!isValidSegments(segments)) return null;
+  return { root: realRoot, segments };
 }
 
 export interface TailFileOptions {
@@ -227,11 +276,12 @@ export interface TailFileOptions {
 
 /**
  * Return the last `n` lines of a regular file. Safe on missing files (returns null
- * so callers can render "no log file" rather than propagating ENOENT). Opens
+ * so callers can render "no log file" rather than propagating ENOENT). Resolves
  * `allowedRoot` (defaults to two levels above `path`, matching `<vault>/logs/vault.err`)
- * as a directory descriptor, walks each directory component with `O_NOFOLLOW | O_DIRECTORY`,
- * opens the final component with `O_NOFOLLOW | O_NONBLOCK`, requires `fstat` to report a
- * regular file, and reads from that descriptor.
+ * once with native `realpath`, opens it as a directory descriptor, walks each directory
+ * component below it with `O_NOFOLLOW | O_DIRECTORY`, opens the final component with
+ * `O_NOFOLLOW | O_NONBLOCK`, requires `fstat` to report a regular file, and reads from
+ * that descriptor. Symlinks above `allowedRoot` are permitted; symlinks below it are refused.
  */
 export function tailFile(path: string, n: number, allowedRoot?: string, opts?: TailFileOptions): string | null {
   const openAt = getOpenAt();
@@ -248,7 +298,7 @@ export function tailFile(path: string, n: number, allowedRoot?: string, opts?: T
   try {
     const target = relativeSegments(path, allowedRoot);
     if (!target) return null;
-    dirFd = openSync(target.root, oRdonly | oDirectory);
+    dirFd = openSync(target.root, oRdonly | oDirectory | oNofollow);
     opts?.beforeOpen?.();
     for (let i = 0; i < target.segments.length - 1; i++) {
       const nextFd = openAt(dirFd, target.segments[i]!, oRdonly | oDirectory | oNofollow);

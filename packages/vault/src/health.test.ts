@@ -718,4 +718,70 @@ describe("tailFile", () => {
     expect(tailFile(join(linkBase, "vault", "logs", "vault.err"), 10, join(linkBase, "vault"))).toBe("one\ntwo");
     expect(tailFile(join(realBase, "vault", "logs", "vault.err"), 10, join(linkBase, "vault"))).toBe("one\ntwo");
   });
+
+  test("reads a regular log file when TMPDIR-like outer directory is also a symlink", () => {
+    const actualOuter = join(dir, "actual-home");
+    const linkedOuter = join(dir, "linked-home");
+    const realBase = join(actualOuter, "real");
+    const linkBase = join(linkedOuter, "link");
+    const logs = join(realBase, "vault", "logs");
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, "vault.err"), "one\ntwo\n");
+    symlinkSync(actualOuter, linkedOuter);
+    symlinkSync(join(linkedOuter, "real"), linkBase);
+    const linkedRoot = join(linkBase, "vault");
+    // Mirrors /home/uni -> /home/agi when both path and allowedRoot sit under the symlinked outer dir.
+    expect(tailFile(join(linkBase, "vault", "logs", "vault.err"), 10, linkedRoot)).toBe("one\ntwo");
+    expect(tailFile(join(linkedOuter, "real", "vault", "logs", "vault.err"), 10, linkedRoot)).toBe("one\ntwo");
+    expect(tailFile(join(realBase, "vault", "logs", "vault.err"), 10, linkedRoot)).toBe("one\ntwo");
+  });
+
+  test("refuses symlinked logs dir even when allowedRoot goes through a symlink", () => {
+    const realBase = join(dir, "real");
+    const linkBase = join(dir, "link");
+    const vault = join(realBase, "vault");
+    const outside = join(dir, "outside");
+    mkdirSync(vault, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "vault.err"), "SYNTHETIC-OUTSIDE-SECRET\n");
+    symlinkSync(realBase, linkBase);
+    symlinkSync(outside, join(vault, "logs"));
+    expect(tailFile(join(linkBase, "vault", "logs", "vault.err"), 10, join(linkBase, "vault"))).toBeNull();
+  });
+
+  test("refuses self-loop symlink below root when both path and allowedRoot go through symlinks", () => {
+    const realVault = join(dir, "real-vault");
+    const link1 = join(dir, "link1");
+    const link2 = join(dir, "link2");
+    mkdirSync(join(realVault, "logs"), { recursive: true });
+    writeFileSync(join(realVault, "logs", "vault.err"), "legit\n");
+    symlinkSync(realVault, link1);
+    symlinkSync(realVault, link2);
+    symlinkSync(realVault, join(realVault, "self"));
+    expect(tailFile(join(link2, "self", "logs", "vault.err"), 10, link1)).toBeNull();
+  });
+
+  test("preserves filesystem resolution semantics when allowedRoot contains link/..", () => {
+    const base = join(dir, "base");
+    const outside = join(dir, "outside");
+    mkdirSync(join(base, "logs"), { recursive: true });
+    mkdirSync(join(outside, "child"), { recursive: true });
+    mkdirSync(join(outside, "logs"), { recursive: true });
+    writeFileSync(join(base, "logs", "vault.err"), "WRONG-BASE\n");
+    writeFileSync(join(outside, "logs", "vault.err"), "RIGHT-OUTSIDE\n");
+    symlinkSync(join(outside, "child"), join(base, "link"));
+    // Literal string so path.join() doesn't collapse `link/..` before tailFile sees it.
+    const allowedRoot = `${base}/link/..`;
+    expect(tailFile(join(base, "logs", "vault.err"), 10, allowedRoot)).toBeNull();
+    expect(tailFile(`${base}/link/../logs/vault.err`, 10, allowedRoot)).toBe("RIGHT-OUTSIDE");
+    expect(tailFile(join(outside, "logs", "vault.err"), 10, allowedRoot)).toBe("RIGHT-OUTSIDE");
+    expect(tailFile(`${base}/link/../logs/../logs/vault.err`, 10, allowedRoot)).toBeNull();
+  });
+
+  test("refuses .. traversal below allowedRoot", () => {
+    const vault = join(dir, "vault");
+    mkdirSync(join(vault, "logs"), { recursive: true });
+    writeFileSync(join(vault, "logs", "vault.err"), "one\n");
+    expect(tailFile(`${vault}/logs/../logs/vault.err`, 10, vault)).toBeNull();
+  });
 });
