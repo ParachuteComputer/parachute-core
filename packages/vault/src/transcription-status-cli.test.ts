@@ -372,11 +372,12 @@ describe("P1-8 — `transcription status` reflects running server's live state",
 
   });
 
-  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server with a live owned pid", async () => {
+  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server with a live owned pid holding the port", async () => {
     const home = mkdtempSync(join(tmpdir(), "pv-auth-"));
     homes.push(home);
     mkdirSync(join(home, "run"), { recursive: true });
     const ownCurrentPid = (pid: number) => pid === process.pid;
+    const ownsPort2940 = (pid: number, port: number) => pid === process.pid && port === 2940;
     const seen: Array<string | null> = [];
     const fetchImpl = (async (_url: string, init: RequestInit) => {
       seen.push(new Headers(init.headers).get("authorization"));
@@ -385,7 +386,7 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     const env = { VAULT_AUTH_TOKEN: "made-up-token" };
 
     // No ready.json / services.json pid: never sends bearer even on loopback.
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
     expect(seen).toEqual([null]);
 
     // services.json without pid: never sends bearer.
@@ -394,27 +395,37 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       join(home, "services.json"),
       JSON.stringify({ services: [{ name: "parachute-vault", port: 2940 }] }),
     );
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
     expect(seen).toEqual([null]);
 
-    // services.json with live owned pid: probes anonymously first, then sends bearer on loopback only.
+    // services.json with live owned pid that does NOT hold the port: never sends bearer.
     seen.length = 0;
     writeFileSync(
       join(home, "services.json"),
       JSON.stringify({ services: [{ name: "parachute-vault", port: 2940, pid: process.pid }] }),
     );
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid });
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://192.168.1.5:2940", fetchImpl, processOwnedImpl: ownCurrentPid });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: () => false });
+    expect(seen).toEqual([null]);
+
+    // services.json with live owned pid holding the port: probes anonymously first, then sends bearer on loopback only.
+    seen.length = 0;
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://192.168.1.5:2940", fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
     expect(seen).toEqual([null, "Bearer made-up-token", null]);
 
-    // ready.json with live owned pid: probes anonymously first, then sends bearer.
+    // ready.json with live owned pid that does NOT hold the port: never sends bearer.
     seen.length = 0;
     rmSync(join(home, "services.json"));
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
     );
-    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: () => false });
+    expect(seen).toEqual([null]);
+
+    // ready.json with live owned pid holding the port: probes anonymously first, then sends bearer.
+    seen.length = 0;
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid, pidOwnsPortImpl: ownsPort2940 });
     expect(seen).toEqual([null, "Bearer made-up-token"]);
   });
 
