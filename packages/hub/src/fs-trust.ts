@@ -22,16 +22,14 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
-  readdirSync,
-  readlinkSync,
   readSync,
   realpathSync,
   rmSync,
   writeSync,
   type Stats,
 } from "node:fs";
-import { constants as osConstants, endianness, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { constants as osConstants, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Terminal sanitizing (reused from packages/vault/src/cli.ts sanitizeLogLine)
@@ -611,1018 +609,229 @@ export function unlinkNoFollow(path: string, opts: { allowedRoot: string }): boo
 }
 
 // ---------------------------------------------------------------------------
-// PID reading & ownership verification
+// Process identity: (pid, startTime) + PID record reading
 // ---------------------------------------------------------------------------
+
+export interface ProcessIdentity {
+  pid: number;
+  startTime?: string;
+}
+
+export type ReadStartTimeFn = (pid: number) => string | undefined;
+
+/**
+ * Parse field 22 (`starttime`, clock ticks since boot) from Linux
+ * `/proc/<pid>/stat`. Handles process names (`comm`) containing spaces and
+ * parentheses by splitting after the final `)`.
+ */
+export function parseProcStatStartTime(statText: string): string | undefined {
+  const closeParen = statText.lastIndexOf(")");
+  if (closeParen === -1) return undefined;
+  const fields = statText.slice(closeParen + 1).trim().split(/\s+/);
+  // After `<pid> (<comm>)`, fields[0] is field 3 (state), so fields[19] is field 22 (starttime).
+  if (fields.length <= 19) return undefined;
+  const startTime = fields[19]!;
+  return /^\d+$/.test(startTime) ? startTime : undefined;
+}
+
+/**
+ * Read the live start time token for `pid`:
+ *   - Linux: `/proc/<pid>/stat` field 22 (`starttime`)
+ *   - macOS: `ps -o lstart= -p <pid>`
+ * Returns `undefined` when unavailable or invalid.
+ */
+export function readProcessStartTime(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
+  if (process.platform === "linux") {
+    const raw = readRegularFileNoFollow(`/proc/${pid}/stat`, { maxBytes: 16 * 1024 });
+    return raw !== null ? parseProcStatStartTime(raw) : undefined;
+  }
+  if (process.platform === "darwin") {
+    try {
+      const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 2000,
+      });
+      if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
+      const line = res.stdout.trim();
+      return line.length > 0 && !/[\0\r\n]/.test(line) ? line : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Best-effort sanitized command string for human refusal messages naming a PID.
+ */
+export function readProcessCommand(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
+  if (process.platform === "linux") {
+    const raw = readRegularFileNoFollow(`/proc/${pid}/cmdline`, { maxBytes: 16 * 1024 });
+    if (raw !== null) {
+      const text = raw.split("\0").filter(Boolean).join(" ").trim();
+      if (text.length > 0) return sanitizeLogLine(text).slice(0, 240);
+    }
+    const comm = readRegularFileNoFollow(`/proc/${pid}/comm`, { maxBytes: 256 });
+    if (comm !== null) {
+      const text = comm.trim();
+      if (text.length > 0) return sanitizeLogLine(text).slice(0, 240);
+    }
+    return undefined;
+  }
+  if (process.platform === "darwin") {
+    try {
+      const res = spawnSync("ps", ["-o", "command=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 2000,
+      });
+      if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
+      const line = res.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .find((s) => s.length > 0);
+      return line ? sanitizeLogLine(line).slice(0, 240) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Exact `(pid, startTime)` match before signalling or trusting a recorded address.
+ * Fails closed when `pid <= 1`, `startTime` is missing, or live `startTime` is unreadable.
+ */
+export function matchesProcessIdentity(
+  recorded: ProcessIdentity,
+  readStartTime: ReadStartTimeFn = readProcessStartTime,
+): boolean {
+  if (!Number.isSafeInteger(recorded.pid) || recorded.pid <= 1 || recorded.pid > 0x7fffffff) {
+    return false;
+  }
+  if (typeof recorded.startTime !== "string" || recorded.startTime.length === 0) {
+    return false;
+  }
+  const live = readStartTime(recorded.pid);
+  return typeof live === "string" && live.length > 0 && live === recorded.startTime;
+}
+
+export function formatRefuseNoStartTime(
+  pid: number,
+  command: string | undefined,
+  rerunHint?: string,
+): string {
+  const cmd = command && command.length > 0 ? sanitizeLogLine(command) : "command unavailable";
+  const hint = rerunHint ? `or re-run ${rerunHint}` : `or re-run with --force-pid ${pid}`;
+  return `Refusing to signal PID ${pid} (${cmd}): no start time is recorded. Stop it yourself, ${hint}.`;
+}
+
+export function formatRefuseStartTimeMismatch(pid: number, command: string | undefined): string {
+  const cmd = command && command.length > 0 ? sanitizeLogLine(command) : "command unavailable";
+  return `Refusing to signal PID ${pid} (${cmd}): recorded start time does not match the running process.`;
+}
+
+export function parseForcePid(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 1 && n <= 0x7fffffff ? n : undefined;
+}
+
+/**
+ * Parse a pidfile containing either JSON `{"pid": n, "startTime": "..."}` or a
+ * legacy plain integer `n`. Legacy files return `{ pid }` with no `startTime`.
+ */
+export function parsePidRecord(raw: string): ProcessIdentity | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 && n <= 0x7fffffff ? { pid: n } : undefined;
+  }
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const pid = parsed.pid;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+      return undefined;
+    }
+    const startTime = parsed.startTime;
+    if (startTime === undefined) return { pid };
+    if (typeof startTime !== "string" || startTime.length === 0 || /[\0\r\n]/.test(startTime)) {
+      return undefined;
+    }
+    return { pid, startTime };
+  } catch {
+    return undefined;
+  }
+}
+
+export function readPidRecordWithStatNoFollow(
+  path: string,
+  opts: { allowedRoot?: string } = {},
+): (ProcessIdentity & { mtime: Date }) | undefined {
+  const res = readRegularFileNoFollowResult(path, {
+    maxBytes: 512,
+    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
+  });
+  if (!res.ok) return undefined;
+  const rec = parsePidRecord(res.content);
+  if (!rec) return undefined;
+  return { ...rec, mtime: res.stat.mtime };
+}
+
+export function readPidRecordNoFollow(
+  path: string,
+  opts: { allowedRoot?: string } = {},
+): ProcessIdentity | undefined {
+  const rec = readPidRecordWithStatNoFollow(path, opts);
+  if (!rec) return undefined;
+  return rec.startTime !== undefined ? { pid: rec.pid, startTime: rec.startTime } : { pid: rec.pid };
+}
 
 export function readPidWithStatNoFollow(
   path: string,
   opts: { allowedRoot?: string } = {},
 ): { pid: number; mtime: Date } | undefined {
-  const res = readRegularFileNoFollowResult(path, {
-    maxBytes: 64,
-    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
-  });
-  if (!res.ok) return undefined;
-  const raw = res.content.trim();
-  if (!/^\d+$/.test(raw)) return undefined;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n <= 0 || n > 0x7fffffff) return undefined;
-  return { pid: n, mtime: res.stat.mtime };
+  const rec = readPidRecordWithStatNoFollow(path, opts);
+  return rec ? { pid: rec.pid, mtime: rec.mtime } : undefined;
 }
 
 /**
- * Read a positive integer PID from a regular non-symlink file opened with
- * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. Returns `undefined` for missing files,
- * symlinks, FIFOs/directories, oversized files, or non-integer contents.
+ * Read a positive integer PID from a regular non-symlink pidfile opened with
+ * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (accepts JSON `{pid, startTime}` and
+ * legacy plain integer files).
  */
 export function readPidNoFollow(
   path: string,
   opts: { allowedRoot?: string } = {},
 ): number | undefined {
-  return readPidWithStatNoFollow(path, opts)?.pid;
-}
-
-export interface ProcessSnapshot {
-  /** Process command line joined with spaces. */
-  cmdline: string;
-  /** Individual argv tokens when available (from `/proc/<pid>/cmdline`). */
-  argv?: string[];
-  /** Process working directory when available (from `/proc/<pid>/cwd`). */
-  cwd?: string;
-  /** Environment variables map (from `/proc/<pid>/environ` or macOS `ps eww`). */
-  environ?: Record<string, string>;
-  /** Raw macOS `ps eww` output line when structured environ could not be parsed unambiguously. */
-  rawEnvironLine?: string;
-}
-
-export interface ProcessArgvFlagSpec {
-  flag: string;
-  value: string;
-  isPath?: boolean;
-  /** When `isPath` is true, walk segments below `allowedRoot` with `lstat` and refuse symlinks. */
-  allowedRoot?: string;
-}
-
-export interface ServiceCommandSpec {
-  /** Configured command argv (e.g. `["node", "server.js"]` from `module.json`). */
-  argv: readonly string[];
-  /** Configured working directory (e.g. `entry.installDir`). */
-  cwd?: string;
-}
-
-export interface ProcessOwnerMarker {
-  /** Required Parachute home match (canonicalized; `--home` argv flag overrides env when present). */
-  home?: string;
-  /**
-   * Executable matcher on `argv[0]`:
-   * - absolute/relative path (contains `/` or `\`): exact canonical path equality
-   * - bare name: exact `basename(argv[0])` equality (never substring)
-   */
-  executable?: string;
-  /** Exact argv elements required at specific indices (e.g. `{ 1: "tunnel" }`). */
-  argvAt?: Readonly<Record<number, string>>;
-  /** Exact argv elements that must appear as complete tokens (never substrings). */
-  argvTokens?: readonly string[];
-  /** Exact flag+value pairs (`[flag, value]` or `[flag=value]`) that must appear unambiguously once. */
-  argvFlags?: readonly ProcessArgvFlagSpec[];
-  /** Exact Parachute service role matcher (`"hub"`, `"vault"`, or `"module"`). */
-  role?: "hub" | "vault" | "module";
-  /** Module short name when `role === "module"` (e.g. `"vault"`, `"scribe"`). */
-  moduleShort?: string;
-  /** Optional explicit executable/entrypoint paths allowed for `role` (from our config). */
-  entryPaths?: readonly string[];
-  /** Optional configured service commands allowed for `role === "module"` (from our config / module.json). */
-  serviceCommands?: readonly ServiceCommandSpec[];
-}
-
-export interface ProcessInspectDeps {
-  inspect?: (pid: number) => ProcessSnapshot | null;
-}
-
-function canonicalPath(p: string): string {
-  try {
-    return realpathSync.native(p);
-  } catch {
-    return resolve(p);
-  }
+  return readPidRecordWithStatNoFollow(path, opts)?.pid;
 }
 
 /**
- * Resolve a path under `allowedRoot` without following any symlink below
- * `realpath(allowedRoot)`. Existing segments are checked via `lstatSync`;
- * symlinks, non-directory intermediates, and non-regular leaves return `null`.
- * Missing suffixes (e.g. already-deleted config during teardown) return the
- * normalized path under `realpath(allowedRoot)`.
+ * Parse an exact concrete loopback HTTP origin (with explicit port) from a
+ * recorded `listen` / `vault_listen` value, ignoring any path/query/fragment.
+ * Wildcards (`0.0.0.0`, `[::]`), non-loopback hosts, `https:`, and userinfo
+ * return `null` — no wildcard or cross-family address inference.
  */
-function canonicalPathNoFollowUnder(path: string, allowedRoot: string): string | null {
+export function parseExactLoopbackOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  const match = /^(?:http:\/\/)?(\[[^\]]+\]|[A-Za-z0-9.-]+):(\d+)(?:[/?#]|$)/i.exec(trimmed);
+  if (!match) return null;
+  if (!/^\d{1,5}$/.test(match[2]!)) return null;
+  const port = Number(match[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const candidate = `http://${match[1]}:${port}`;
+  if (!isLoopbackUrl(candidate)) return null;
   try {
-    const target = relativeSegments(path, allowedRoot);
-    if (!target) return null;
-    let cur = target.root;
-    for (let i = 0; i < target.segments.length; i++) {
-      cur = join(cur, target.segments[i]!);
-      try {
-        const st = lstatSync(cur);
-        if (st.isSymbolicLink()) return null;
-        if (i < target.segments.length - 1) {
-          if (!st.isDirectory()) return null;
-        } else if (!st.isFile()) {
-          return null;
-        }
-      } catch (err) {
-        if (errnoCode(err) === "ENOENT") break;
-        return null;
-      }
-    }
-    return join(target.root, ...target.segments);
+    const u = new URL(candidate);
+    return `http://${u.hostname}:${port}`;
   } catch {
     return null;
   }
-}
-
-function canonicalPathNoFollowLeaf(path: string): string | null {
-  if (!path || path.includes("\0") || path.endsWith(sep)) return null;
-  const abs = isAbsolute(path) ? path : resolve(path);
-  const base = basename(abs);
-  if (!base || base === "." || base === "..") return null;
-  try {
-    const st = lstatSync(abs);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-  } catch (err) {
-    if (errnoCode(err) !== "ENOENT") return null;
-  }
-  return join(canonicalPath(dirname(abs)), base);
-}
-
-export interface ParsedKernProcArgs2 {
-  execPath: string;
-  argv: string[];
-  environ: Record<string, string>;
-}
-
-/**
- * Parse a macOS `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` buffer into its
- * executable path, exact structured `argv`, and `environ` map. Fails closed
- * (returns `null`) on truncated buffers or invalid `argc`.
- */
-export function parseKernProcArgs2(buf: Buffer): ParsedKernProcArgs2 | null {
-  if (buf.length < 4) return null;
-  const argc = endianness() === "BE" ? buf.readInt32BE(0) : buf.readInt32LE(0);
-  if (argc <= 0 || argc > 100_000) return null;
-
-  let pos = 4;
-  const execEnd = buf.indexOf(0, pos);
-  if (execEnd <= pos) return null;
-  const execPath = buf.subarray(pos, execEnd).toString("utf8");
-  pos = execEnd + 1;
-
-  // XNU pads exec_path with zero bytes before argv[0].
-  while (pos < buf.length && buf[pos] === 0) pos++;
-  if (pos >= buf.length) return null;
-
-  const argv: string[] = [];
-  for (let i = 0; i < argc; i++) {
-    const end = buf.indexOf(0, pos);
-    if (end === -1) return null;
-    argv.push(buf.subarray(pos, end).toString("utf8"));
-    pos = end + 1;
-  }
-
-  const environ: Record<string, string> = {};
-  while (pos < buf.length) {
-    const end = buf.indexOf(0, pos);
-    if (end === -1) break;
-    if (end === pos) break;
-    const entry = buf.subarray(pos, end).toString("utf8");
-    const eq = entry.indexOf("=");
-    if (eq > 0) environ[entry.slice(0, eq)] = entry.slice(eq + 1);
-    pos = end + 1;
-  }
-  return { execPath, argv, environ };
-}
-
-let cachedDarwinSysctl: ((mib: Int32Array, oldp: Buffer | null, oldlenp: BigUint64Array) => number) | null | undefined;
-
-function getDarwinSysctl(): ((mib: Int32Array, oldp: Buffer | null, oldlenp: BigUint64Array) => number) | null {
-  if (cachedDarwinSysctl !== undefined) return cachedDarwinSysctl;
-  if (process.platform !== "darwin") {
-    cachedDarwinSysctl = null;
-    return null;
-  }
-  try {
-    const lib = dlopen("libSystem.B.dylib", {
-      sysctl: {
-        args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64],
-        returns: FFIType.i32,
-      },
-    });
-    cachedDarwinSysctl = (mib, oldp, oldlenp) =>
-      lib.symbols.sysctl(ptr(mib), mib.length, oldp ? ptr(oldp) : null, ptr(oldlenp), null, 0n);
-  } catch {
-    cachedDarwinSysctl = null;
-  }
-  return cachedDarwinSysctl;
-}
-
-function readDarwinCwd(pid: number): string | undefined {
-  try {
-    const res = spawnSync("lsof", ["-nP", "-a", "-p", String(pid), "-d", "cwd", "-Fn"], {
-      encoding: "utf8",
-      timeout: 2000,
-    });
-    if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
-    for (const line of res.stdout.split("\n")) {
-      if (line.startsWith("n") && line.length > 1) return line.slice(1);
-    }
-  } catch {}
-  return undefined;
-}
-
-function resolveSnapshotPath(p: string, cwd?: string): string | null {
-  if (!p || p.includes("\0")) return null;
-  if (isAbsolute(p)) return canonicalPath(p);
-  if (!cwd) return null;
-  return canonicalPath(join(cwd, p));
-}
-
-function parseEnvironEntries(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const entry of raw.split("\0")) {
-    const eq = entry.indexOf("=");
-    if (eq > 0) out[entry.slice(0, eq)] = entry.slice(eq + 1);
-  }
-  return out;
-}
-
-function defaultInspectProcess(pid: number): ProcessSnapshot | null {
-  if (process.platform === "linux") {
-    try {
-      const cmdRaw = readRegularFileNoFollow(`/proc/${pid}/cmdline`, { maxBytes: 128 * 1024 });
-      if (cmdRaw === null) return null;
-      const argv = cmdRaw.split("\0").filter((s) => s.length > 0);
-      if (argv.length === 0) return null;
-      let cwd: string | undefined;
-      try {
-        cwd = readlinkSync(`/proc/${pid}/cwd`);
-      } catch {}
-      const envRaw = readRegularFileNoFollow(`/proc/${pid}/environ`, { maxBytes: 256 * 1024 });
-      const environ = envRaw !== null ? parseEnvironEntries(envRaw) : undefined;
-      return { cmdline: argv.join(" "), argv, cwd, environ };
-    } catch {
-      return null;
-    }
-  }
-  if (process.platform === "darwin") {
-    try {
-      const sysctl = getDarwinSysctl();
-      if (!sysctl) return null;
-      const CTL_KERN = 1;
-      const KERN_PROCARGS2 = 49;
-      const mib = new Int32Array([CTL_KERN, KERN_PROCARGS2, pid]);
-      const sizeBuf = new BigUint64Array(1);
-      if (sysctl(mib, null, sizeBuf) !== 0) return null;
-      const needed = Number(sizeBuf[0]);
-      if (!Number.isSafeInteger(needed) || needed <= 0 || needed > 2 * 1024 * 1024) return null;
-      const allocSize = Math.min(2 * 1024 * 1024, needed + 4096);
-      const buf = Buffer.alloc(allocSize);
-      sizeBuf[0] = BigInt(allocSize);
-      if (sysctl(mib, buf, sizeBuf) !== 0) return null;
-      const actual = Number(sizeBuf[0]);
-      if (!Number.isSafeInteger(actual) || actual <= 0 || actual > allocSize) return null;
-      const parsed = parseKernProcArgs2(buf.subarray(0, actual));
-      if (!parsed || parsed.argv.length === 0) return null;
-      const cwd = readDarwinCwd(pid);
-      return {
-        cmdline: parsed.argv.join(" "),
-        argv: parsed.argv,
-        cwd,
-        environ: parsed.environ,
-      };
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function extractEnvValue(snap: ProcessSnapshot, key: string): string | undefined {
-  if (snap.environ !== undefined) return snap.environ[key];
-  if (snap.rawEnvironLine !== undefined) {
-    // On macOS `ps eww` appends ` KEY=VALUE` tokens after argv; find a space-delimited token.
-    const prefix = ` ${key}=`;
-    const idx = snap.rawEnvironLine.lastIndexOf(prefix);
-    if (idx === -1) return undefined;
-    const after = snap.rawEnvironLine.slice(idx + prefix.length);
-    // Stop at the next ` VAR=` token (uppercase env key) or end of line.
-    const next = /\s+[A-Z_][A-Z0-9_]*=/.exec(after);
-    return next ? after.slice(0, next.index) : after;
-  }
-  return undefined;
-}
-
-function hasEnvData(snap: ProcessSnapshot): boolean {
-  return snap.environ !== undefined || snap.rawEnvironLine !== undefined;
-}
-
-function argvFlagValues(argv: readonly string[], flag: string): string[] {
-  const out: string[] = [];
-  const prefix = `${flag}=`;
-  for (let i = 1; i < argv.length; i++) {
-    const tok = argv[i]!;
-    if (tok === flag) {
-      if (i + 1 < argv.length) out.push(argv[i + 1]!);
-      i++;
-    } else if (tok.startsWith(prefix)) {
-      out.push(tok.slice(prefix.length));
-    }
-  }
-  return out;
-}
-
-function matchHome(snap: ProcessSnapshot, argv: readonly string[], expectedHome: string): boolean {
-  const want = canonicalPath(expectedHome);
-  const homeFlags = argvFlagValues(argv, "--home");
-  if (homeFlags.length > 1) return false;
-  if (homeFlags.length === 1) {
-    const resolvedFlag = resolveSnapshotPath(homeFlags[0]!, snap.cwd);
-    return resolvedFlag !== null && resolvedFlag === want;
-  }
-  if (!hasEnvData(snap)) return false;
-  const theirs = extractEnvValue(snap, "PARACHUTE_HOME");
-  if (theirs !== undefined) {
-    return theirs.length > 0 && canonicalPath(theirs) === want;
-  }
-  // When PARACHUTE_HOME is unset, accept only if the process's HOME/.parachute
-  // matches the expected home (the default layout).
-  const theirHome = extractEnvValue(snap, "HOME");
-  if (theirHome && canonicalPath(join(theirHome, ".parachute")) === want) {
-    return true;
-  }
-  return false;
-}
-
-function endsWithSegments(segs: readonly string[], suffix: readonly string[]): boolean {
-  if (segs.length < suffix.length) return false;
-  const offset = segs.length - suffix.length;
-  for (let i = 0; i < suffix.length; i++) {
-    if (segs[offset + i] !== suffix[i]) return false;
-  }
-  return true;
-}
-
-const BUN_VALUE_FLAGS = new Set(["--config", "--env-file", "--cwd", "--preload", "-r", "--main-fields", "--conditions"]);
-const BUN_BOOL_FLAGS = new Set(["--no-env-file", "--watch", "--hot", "--smol", "--bun", "--no-deprecation", "--no-install"]);
-
-function findBunScriptIndex(argv: readonly string[]): number | null {
-  let i = 1;
-  while (i < argv.length) {
-    const tok = argv[i]!;
-    if (tok === "--") {
-      return i + 1 < argv.length ? i + 1 : null;
-    }
-    if (tok === "-e" || tok === "--eval" || tok === "-p" || tok === "--print") {
-      return null;
-    }
-    if (BUN_BOOL_FLAGS.has(tok)) {
-      i++;
-      continue;
-    }
-    if (BUN_VALUE_FLAGS.has(tok)) {
-      i += 2;
-      continue;
-    }
-    if (
-      tok.startsWith("--config=") ||
-      tok.startsWith("--env-file=") ||
-      tok.startsWith("--cwd=") ||
-      tok.startsWith("--preload=")
-    ) {
-      i++;
-      continue;
-    }
-    if (tok.startsWith("-")) return null;
-    return i;
-  }
-  return null;
-}
-
-function isHubScript(segs: readonly string[], scriptBase: string, nextArg: string | undefined): boolean {
-  if ((scriptBase === "parachute" || scriptBase === "parachute-core") && nextArg === "serve") {
-    return true;
-  }
-  if (
-    nextArg === "serve" &&
-    (endsWithSegments(segs, ["packages", "cli", "src", "parachute.ts"]) ||
-      endsWithSegments(segs, ["packages", "cli", "src", "parachute-core.ts"]) ||
-      endsWithSegments(segs, ["lib", "packages", "cli", "src", "parachute.ts"]) ||
-      endsWithSegments(segs, ["lib", "packages", "cli", "src", "parachute-core.ts"]) ||
-      endsWithSegments(segs, ["packages", "hub", "src", "cli.ts"]) ||
-      endsWithSegments(segs, ["@openparachute", "hub", "src", "cli.ts"]) ||
-      endsWithSegments(segs, ["parachute-hub", "src", "cli.ts"]))
-  ) {
-    return true;
-  }
-  return (
-    endsWithSegments(segs, ["packages", "hub", "src", "hub-server.ts"]) ||
-    endsWithSegments(segs, ["@openparachute", "hub", "src", "hub-server.ts"]) ||
-    endsWithSegments(segs, ["parachute-hub", "src", "hub-server.ts"])
-  );
-}
-
-function isVaultScript(segs: readonly string[], scriptBase: string, nextArg: string | undefined): boolean {
-  if (scriptBase === "parachute-vault" && nextArg === "serve") return true;
-  if (
-    nextArg === "serve" &&
-    (endsWithSegments(segs, ["packages", "cli", "src", "parachute-vault.ts"]) ||
-      endsWithSegments(segs, ["lib", "packages", "cli", "src", "parachute-vault.ts"]) ||
-      endsWithSegments(segs, ["packages", "vault", "src", "cli.ts"]) ||
-      endsWithSegments(segs, ["@openparachute", "vault", "src", "cli.ts"]) ||
-      endsWithSegments(segs, ["parachute-vault", "src", "cli.ts"]))
-  ) {
-    return true;
-  }
-  return (
-    endsWithSegments(segs, ["packages", "vault", "src", "server.ts"]) ||
-    endsWithSegments(segs, ["@openparachute", "vault", "src", "server.ts"]) ||
-    endsWithSegments(segs, ["parachute-vault", "src", "server.ts"])
-  );
-}
-
-const GENERIC_RUNTIMES = new Set([
-  "node",
-  "bun",
-  "deno",
-  "python",
-  "python3",
-  "sh",
-  "bash",
-  "zsh",
-  "dash",
-  "env",
-  "pnpm",
-  "npm",
-  "npx",
-  "yarn",
-  "tsx",
-]);
-
-const WRAPPER_SUBCOMMANDS = new Set(["exec", "run", "dlx", "--"]);
-const SCRIPT_TOKEN_RE = /\.(?:[cm]?[jt]s|py|rb|sh)$/i;
-
-function isHubArgv(snap: ProcessSnapshot, argv: readonly string[]): boolean {
-  const exe = argv[0]!;
-  const exeBase = basename(exe);
-  if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
-  const resolvedExe = resolveSnapshotPath(exe, snap.cwd);
-  const isBun = exeBase === "bun" || (resolvedExe !== null && basename(resolvedExe) === "bun");
-  if (!isBun) return false;
-  const scriptIdx = findBunScriptIndex(argv);
-  if (scriptIdx === null) return false;
-  const script = argv[scriptIdx]!;
-  const resolvedScript = resolveSnapshotPath(script, snap.cwd);
-  if (resolvedScript === null) return false;
-  return isHubScript(resolvedScript.split(sep).filter(Boolean), basename(script), argv[scriptIdx + 1]);
-}
-
-function matchServiceCommand(
-  snap: ProcessSnapshot,
-  argv: readonly string[],
-  spec: ServiceCommandSpec,
-  moduleShort?: string,
-): boolean {
-  if (!Array.isArray(spec.argv) || spec.argv.length === 0) return false;
-  for (const tok of spec.argv) {
-    if (typeof tok !== "string" || tok.length === 0 || tok.includes("\0")) return false;
-  }
-  // Never allow a module's configured startCmd to authorize signalling a hub process.
-  if (moduleShort !== "hub" && isHubArgv(snap, argv)) return false;
-
-  const wantExe = spec.argv[0]!;
-  const wantExeBase = basename(wantExe);
-  const wantIsGeneric = GENERIC_RUNTIMES.has(wantExeBase);
-  if (wantIsGeneric && spec.argv.length < 2) return false;
-
-  const cwdMatches =
-    spec.cwd === undefined
-      ? true
-      : snap.cwd !== undefined && canonicalPath(snap.cwd) === canonicalPath(spec.cwd);
-
-  const gotExe = argv[0]!;
-  const exeMatches =
-    wantExe.includes("/") || wantExe.includes("\\")
-      ? (() => {
-          const got = resolveSnapshotPath(gotExe, snap.cwd);
-          return got !== null && got === canonicalPath(wantExe);
-        })()
-      : basename(gotExe) === wantExe;
-
-  // Direct argv prefix match (handles both direct binaries and `node server.js` / `pnpm exec tsx server.ts`).
-  if (exeMatches && argv.length >= spec.argv.length) {
-    let ok = true;
-    let hasRelativeScriptArg = false;
-    for (let i = 1; i < spec.argv.length; i++) {
-      const wantTok = spec.argv[i]!;
-      const gotTok = argv[i]!;
-      if (gotTok === wantTok) {
-        if (!wantTok.startsWith("-") && (wantTok.includes("/") || SCRIPT_TOKEN_RE.test(wantTok)) && !isAbsolute(wantTok)) {
-          hasRelativeScriptArg = true;
-        }
-        continue;
-      }
-      if (!wantTok.startsWith("-") && (wantTok.includes("/") || SCRIPT_TOKEN_RE.test(wantTok))) {
-        const wantPath = isAbsolute(wantTok)
-          ? canonicalPath(wantTok)
-          : spec.cwd
-            ? canonicalPath(join(spec.cwd, wantTok))
-            : null;
-        const gotPath = resolveSnapshotPath(gotTok, snap.cwd);
-        if (wantPath !== null && gotPath !== null && wantPath === gotPath) {
-          continue;
-        }
-      }
-      ok = false;
-      break;
-    }
-    if (ok && (!wantIsGeneric || !hasRelativeScriptArg || spec.cwd === undefined || cwdMatches)) {
-      return true;
-    }
-  }
-
-  // Wrapper grandchild match (e.g. `pnpm exec tsx server.ts` exited, grandchild runs `<installDir>/server.ts`).
-  if (spec.cwd === undefined) return false;
-  for (let i = 1; i < spec.argv.length; i++) {
-    const tok = spec.argv[i]!;
-    if (tok.startsWith("-") || WRAPPER_SUBCOMMANDS.has(tok) || GENERIC_RUNTIMES.has(basename(tok))) {
-      continue;
-    }
-    if (!tok.includes("/") && !SCRIPT_TOKEN_RE.test(tok)) continue;
-    const wantScript = isAbsolute(tok) ? canonicalPath(tok) : canonicalPath(join(spec.cwd, tok));
-    for (let j = 1; j < argv.length; j++) {
-      const gotTok = argv[j]!;
-      const gotPath = resolveSnapshotPath(gotTok, snap.cwd);
-      if (gotPath !== null && gotPath === wantScript) {
-        if (isAbsolute(gotTok) || cwdMatches) return true;
-      }
-    }
-  }
-  return false;
-}
-
-function matchModuleScript(
-  segs: readonly string[],
-  scriptBase: string,
-  nextArg: string | undefined,
-  moduleShort: string,
-): boolean {
-  if (moduleShort === "hub") return isHubScript(segs, scriptBase, nextArg);
-  if (moduleShort === "vault") return isVaultScript(segs, scriptBase, nextArg);
-  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(moduleShort)) return false;
-  const pkgName = `parachute-${moduleShort}`;
-  if (scriptBase === pkgName && nextArg === "serve") return true;
-  if (
-    nextArg === "serve" &&
-    (endsWithSegments(segs, ["packages", moduleShort, "src", "cli.ts"]) ||
-      endsWithSegments(segs, ["@openparachute", moduleShort, "src", "cli.ts"]) ||
-      endsWithSegments(segs, ["@openparachute", pkgName, "src", "cli.ts"]) ||
-      endsWithSegments(segs, [pkgName, "src", "cli.ts"]))
-  ) {
-    return true;
-  }
-  return (
-    endsWithSegments(segs, ["packages", moduleShort, "src", "server.ts"]) ||
-    endsWithSegments(segs, ["@openparachute", moduleShort, "src", "server.ts"]) ||
-    endsWithSegments(segs, ["@openparachute", pkgName, "src", "server.ts"]) ||
-    endsWithSegments(segs, [pkgName, "src", "server.ts"])
-  );
-}
-
-function matchRole(
-  snap: ProcessSnapshot,
-  argv: readonly string[],
-  role: "hub" | "vault" | "module",
-  moduleShort?: string,
-  entryPaths?: readonly string[],
-  serviceCommands?: readonly ServiceCommandSpec[],
-): boolean {
-  const exe = argv[0]!;
-  const exeBase = basename(exe);
-  const resolvedExe = resolveSnapshotPath(exe, snap.cwd);
-  const entrySet = entryPaths && entryPaths.length > 0 ? new Set(entryPaths.map(canonicalPath)) : null;
-
-  if (entrySet && resolvedExe && entrySet.has(resolvedExe)) {
-    const base = basename(resolvedExe);
-    if (base === "hub-server.ts" || base === "server.ts" || argv[1] === "serve") return true;
-  }
-
-  // Direct executable invocation (no bun wrapper).
-  if (role === "hub") {
-    if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
-  } else if (role === "vault") {
-    if (exeBase === "parachute-vault" && argv[1] === "serve") return true;
-  } else if (role === "module") {
-    if (!moduleShort) return false;
-    if (moduleShort === "hub") {
-      if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
-    } else if (moduleShort === "vault") {
-      if (exeBase === "parachute-vault" && argv[1] === "serve") return true;
-    } else if (/^[a-z0-9][a-z0-9_-]*$/i.test(moduleShort)) {
-      if (exeBase === `parachute-${moduleShort}` && argv[1] === "serve") return true;
-    } else {
-      return false;
-    }
-  }
-
-  // Bun script invocation: check exact script path segments, never substrings.
-  const isBun = exeBase === "bun" || (resolvedExe !== null && basename(resolvedExe) === "bun");
-  if (isBun) {
-    const scriptIdx = findBunScriptIndex(argv);
-    if (scriptIdx !== null) {
-      const script = argv[scriptIdx]!;
-      const nextArg = argv[scriptIdx + 1];
-      const resolvedScript = resolveSnapshotPath(script, snap.cwd);
-      if (resolvedScript !== null) {
-        if (entrySet && entrySet.has(resolvedScript)) {
-          const base = basename(resolvedScript);
-          if (base === "hub-server.ts" || base === "server.ts" || nextArg === "serve") return true;
-        } else {
-          const segs = resolvedScript.split(sep).filter(Boolean);
-          const scriptBase = basename(script);
-          if (role === "hub" && isHubScript(segs, scriptBase, nextArg)) return true;
-          if (role === "vault" && isVaultScript(segs, scriptBase, nextArg)) return true;
-          if (role === "module" && moduleShort && matchModuleScript(segs, scriptBase, nextArg, moduleShort)) {
-            return true;
-          }
-        }
-      }
-    }
-  }
-
-  // Configured module command (e.g. third-party module.json startCmd lacking "parachute").
-  if (
-    role === "module" &&
-    moduleShort &&
-    moduleShort !== "vault" &&
-    serviceCommands &&
-    serviceCommands.length > 0
-  ) {
-    if (serviceCommands.some((sc) => matchServiceCommand(snap, argv, sc, moduleShort))) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * Verify that `pid` is a real user process (> 1) owned by this Parachute home
- * or service before sending any signal or trusting a recorded port/URL.
- * Matches exact argv elements and environment/home values (never substrings).
- * Fails closed whenever structured argv/metadata cannot be read or the marker is empty.
- */
-export function processOwnedBy(
-  pid: number,
-  marker: ProcessOwnerMarker,
-  deps: ProcessInspectDeps = {},
-): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return false;
-  const hasHome = typeof marker.home === "string" && marker.home.length > 0;
-  const hasExec = typeof marker.executable === "string" && marker.executable.length > 0;
-  const hasRole = marker.role === "hub" || marker.role === "vault" || marker.role === "module";
-  const argvAtEntries = marker.argvAt ? Object.entries(marker.argvAt) : [];
-  const argvTokens = marker.argvTokens ?? [];
-  const argvFlags = marker.argvFlags ?? [];
-  if (
-    !hasHome &&
-    !hasExec &&
-    !hasRole &&
-    argvAtEntries.length === 0 &&
-    argvTokens.length === 0 &&
-    argvFlags.length === 0
-  ) {
-    return false;
-  }
-
-  const snap = (deps.inspect ?? defaultInspectProcess)(pid);
-  // Require structured argv tokens so spaces inside filenames/args cannot spoof element boundaries.
-  if (!snap || !Array.isArray(snap.argv) || snap.argv.length === 0) return false;
-  const argv = snap.argv;
-
-  if (hasExec) {
-    const exe = marker.executable!;
-    if (exe.includes("/") || exe.includes("\\")) {
-      const got = resolveSnapshotPath(argv[0]!, snap.cwd);
-      const want = canonicalPath(exe);
-      if (got === null || got !== want) return false;
-    } else if (basename(argv[0]!) !== exe) {
-      return false;
-    }
-  }
-  if (
-    hasRole &&
-    !matchRole(snap, argv, marker.role!, marker.moduleShort, marker.entryPaths, marker.serviceCommands)
-  ) {
-    return false;
-  }
-  for (const [idxStr, expected] of argvAtEntries) {
-    const idx = Number(idxStr);
-    if (!Number.isInteger(idx) || idx < 0 || argv[idx] !== expected) return false;
-  }
-  for (const token of argvTokens) {
-    if (!argv.includes(token)) return false;
-  }
-  for (const spec of argvFlags) {
-    const values = argvFlagValues(argv, spec.flag);
-    if (values.length !== 1) return false;
-    if (spec.isPath) {
-      const rawGot = isAbsolute(values[0]!)
-        ? values[0]!
-        : snap.cwd
-          ? join(snap.cwd, values[0]!)
-          : null;
-      if (rawGot === null) return false;
-      const got =
-        spec.allowedRoot !== undefined
-          ? canonicalPathNoFollowUnder(rawGot, spec.allowedRoot)
-          : canonicalPathNoFollowLeaf(rawGot);
-      const want =
-        spec.allowedRoot !== undefined
-          ? canonicalPathNoFollowUnder(spec.value, spec.allowedRoot)
-          : canonicalPathNoFollowLeaf(spec.value);
-      if (got === null || want === null || got !== want) return false;
-    } else if (values[0] !== spec.value) {
-      return false;
-    }
-  }
-  if (hasHome && !matchHome(snap, argv, marker.home!)) {
-    return false;
-  }
-  return true;
-}
-
-interface ProcTableEntry {
-  pid: number;
-  ppid: number;
-  pgid: number;
-  state: string;
-}
-
-function listProcTableEntries(): ProcTableEntry[] {
-  const out: ProcTableEntry[] = [];
-  if (process.platform === "linux") {
-    let entries: string[];
-    try {
-      entries = readdirSync("/proc");
-    } catch {
-      return out;
-    }
-    for (const name of entries) {
-      if (!/^\d+$/.test(name)) continue;
-      const pid = Number(name);
-      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-      const stat = readRegularFileNoFollow(`/proc/${name}/stat`, { maxBytes: 16 * 1024 });
-      if (stat === null) continue;
-      const closeParen = stat.lastIndexOf(")");
-      if (closeParen === -1) continue;
-      const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
-      if (fields.length < 3) continue;
-      const state = fields[0]!;
-      const ppid = Number(fields[1]);
-      const pgid = Number(fields[2]);
-      if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgid)) continue;
-      out.push({ pid, ppid, pgid, state });
-    }
-    return out;
-  }
-  if (process.platform === "darwin") {
-    try {
-      const res = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat="], {
-        encoding: "utf8",
-        timeout: 2000,
-      });
-      if (res.status !== 0 || typeof res.stdout !== "string") return out;
-      for (const line of res.stdout.split("\n")) {
-        const fields = line.trim().split(/\s+/);
-        if (fields.length < 4) continue;
-        const pid = Number(fields[0]);
-        const ppid = Number(fields[1]);
-        const pgid = Number(fields[2]);
-        const state = fields[3]!;
-        if (
-          Number.isSafeInteger(pid) &&
-          pid > 0 &&
-          Number.isSafeInteger(ppid) &&
-          Number.isSafeInteger(pgid)
-        ) {
-          out.push({ pid, ppid, pgid, state });
-        }
-      }
-    } catch {}
-  }
-  return out;
-}
-
-/**
- * Verify that process group `pgid` is owned by `marker`. If the group leader
- * itself is live and non-zombie, it must match `marker` directly (fail closed if
- * an unrelated leader holds `pgid`). If the leader exited (or is a zombie) while
- * members remain in `pgid`, at least one live member must match `marker` and no
- * live member may declare a conflicting `PARACHUTE_HOME`.
- */
-export function processGroupOwnedBy(
-  pgid: number,
-  marker: ProcessOwnerMarker,
-  deps: ProcessInspectDeps = {},
-): boolean {
-  if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid > 0x7fffffff) return false;
-  const entries = listProcTableEntries();
-  const leader = entries.find((e) => e.pid === pgid);
-  if (leader && !leader.state.startsWith("Z")) {
-    return processOwnedBy(pgid, marker, deps);
-  }
-  const members = entries.filter((e) => e.pgid === pgid && !e.state.startsWith("Z"));
-  if (members.length === 0) return false;
-  const inspect = deps.inspect ?? defaultInspectProcess;
-  const wantHome = typeof marker.home === "string" && marker.home.length > 0 ? canonicalPath(marker.home) : null;
-  let anyOwned = false;
-  for (const m of members) {
-    if (wantHome !== null) {
-      const snap = inspect(m.pid);
-      if (snap) {
-        const theirs = extractEnvValue(snap, "PARACHUTE_HOME");
-        if (theirs !== undefined && theirs.length > 0 && canonicalPath(theirs) !== wantHome) {
-          return false;
-        }
-      }
-    }
-    if (!anyOwned && processOwnedBy(m.pid, marker, deps)) {
-      anyOwned = true;
-    }
-  }
-  return anyOwned;
-}
-
-function normalizeHostName(raw: string): string {
-  const lower = raw.toLowerCase();
-  if (lower.startsWith("[") && lower.endsWith("]")) return lower.slice(1, -1);
-  return lower;
-}
-
-function decodeProcIpv4(bytes: Buffer): string {
-  if (endianness() === "LE") {
-    return `${bytes[3]}.${bytes[2]}.${bytes[1]}.${bytes[0]}`;
-  }
-  return `${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}`;
-}
-
-function procTcpAddrMatchesHost(ipHex: string, isV6: boolean, expectedHost?: string): boolean {
-  const want = expectedHost ? normalizeHostName(expectedHost) : undefined;
-  const isLoopbackWant =
-    want === undefined || want === "localhost" || want === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(want);
-  if (!isLoopbackWant) return false;
-
-  if (!isV6) {
-    if (ipHex.length !== 8) return false;
-    const ip = decodeProcIpv4(Buffer.from(ipHex, "hex"));
-    if (ip === "0.0.0.0") return true;
-    if (want === undefined || want === "localhost") return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip);
-    if (want === "::1") return false;
-    return ip === want;
-  }
-
-  if (ipHex.length !== 32) return false;
-  const raw = Buffer.from(ipHex, "hex");
-  const w0 = raw.subarray(0, 4);
-  const w1 = raw.subarray(4, 8);
-  const w2 = raw.subarray(8, 12);
-  const w3 = raw.subarray(12, 16);
-  const isZero = (b: Buffer) => b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0;
-  // Wildcard :: accepts both ::1 and dual-stack 127.x.y.z.
-  if (isZero(w0) && isZero(w1) && isZero(w2) && isZero(w3)) return true;
-  // Check exact ::1 (on LE Linux, s6_addr32[3] prints as "01000000" -> bytes [01, 00, 00, 00]).
-  const isLoopbackV6 =
-    endianness() === "LE"
-      ? w3[0] === 0x01 && w3[1] === 0x00 && w3[2] === 0x00 && w3[3] === 0x00
-      : w3[0] === 0x00 && w3[1] === 0x00 && w3[2] === 0x00 && w3[3] === 0x01;
-  if (isZero(w0) && isZero(w1) && isZero(w2) && isLoopbackV6) {
-    return want === undefined || want === "localhost" || want === "::1";
-  }
-  // IPv4-mapped IPv6 ::ffff:a.b.c.d (on LE Linux, s6_addr32[2] prints as "FFFF0000" -> bytes [ff, ff, 00, 00]).
-  const isV4Mapped =
-    endianness() === "LE"
-      ? isZero(w0) && isZero(w1) && w2.equals(Buffer.from([0xff, 0xff, 0x00, 0x00]))
-      : isZero(w0) && isZero(w1) && w2.equals(Buffer.from([0x00, 0x00, 0xff, 0xff]));
-  if (isV4Mapped) {
-    const ip = decodeProcIpv4(w3);
-    if (ip === "0.0.0.0") return true;
-    if (want === undefined || want === "localhost") return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip);
-    if (want === "::1") return false;
-    return ip === want;
-  }
-  return false;
-}
-
-function directPidOwnsLoopbackPort(pid: number, port: number, expectedHost?: string): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return false;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-
-  if (process.platform === "linux") {
-    const inodes = new Set<string>();
-    let fds: string[];
-    try {
-      fds = readdirSync(`/proc/${pid}/fd`);
-    } catch {
-      return false;
-    }
-    for (const fd of fds) {
-      try {
-        const m = /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/${pid}/fd/${fd}`));
-        if (m) inodes.add(m[1]!);
-      } catch {}
-    }
-    if (inodes.size === 0) return false;
-
-    for (const [table, isV6] of [
-      ["/proc/net/tcp", false],
-      ["/proc/net/tcp6", true],
-    ] as const) {
-      const raw = readRegularFileNoFollow(table, { maxBytes: 4 * 1024 * 1024 });
-      if (raw === null) continue;
-      const lines = raw.split("\n");
-      for (let i = 1; i < lines.length; i++) {
-        const fields = lines[i]!.trim().split(/\s+/);
-        if (fields.length <= 9 || fields[3] !== "0A" || !inodes.has(fields[9]!)) continue;
-        const local = fields[1]!;
-        const colon = local.lastIndexOf(":");
-        if (colon === -1) continue;
-        const listenPort = Number.parseInt(local.slice(colon + 1), 16);
-        if (listenPort !== port) continue;
-        if (procTcpAddrMatchesHost(local.slice(0, colon), isV6, expectedHost)) return true;
-      }
-    }
-    return false;
-  }
-
-  if (process.platform === "darwin") {
-    try {
-      const res = spawnSync(
-        "lsof",
-        ["-nP", "-a", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN", "-F", "pn"],
-        { encoding: "utf8", timeout: 2000 },
-      );
-      if (res.status !== 0 || typeof res.stdout !== "string") return false;
-      const want = expectedHost ? normalizeHostName(expectedHost) : undefined;
-      let inPid = false;
-      for (const line of res.stdout.split("\n")) {
-        if (line.startsWith("p")) {
-          inPid = line === `p${pid}`;
-          continue;
-        }
-        if (!inPid || !line.startsWith("n")) continue;
-        const name = line.slice(1);
-        const m = /^(.+):(\d+)$/.exec(name);
-        if (!m || Number(m[2]) !== port) continue;
-        const addr = normalizeHostName(m[1]!);
-        if (addr === "*" || addr === "0.0.0.0" || addr === "::") return true;
-        if (want === undefined || want === "localhost") {
-          if (addr === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(addr)) return true;
-        } else if (addr === want) {
-          return true;
-        }
-      }
-    } catch {}
-    return false;
-  }
-
-  return false;
-}
-
-/**
- * Verify that `pid` (or, when `opts.allowEmbeddedVaultChild` is true and `pid`
- * is an owned `serve --embedded` hub for `opts.home`, one of its direct owned
- * vault children) currently holds a TCP LISTEN socket on the loopback `port`
- * (compatible with `opts.host`). Fails closed when socket state is unreadable.
- */
-export function processOwnsLoopbackPort(
-  pid: number,
-  port: number,
-  opts: { host?: string; home?: string; allowEmbeddedVaultChild?: boolean; inspect?: (pid: number) => ProcessSnapshot | null } = {},
-): boolean {
-  if (directPidOwnsLoopbackPort(pid, port, opts.host)) return true;
-  if (!opts.allowEmbeddedVaultChild || !opts.home) return false;
-  const inspectDeps: ProcessInspectDeps = opts.inspect ? { inspect: opts.inspect } : {};
-  if (!processOwnedBy(pid, { home: opts.home, role: "hub", argvTokens: ["--embedded"] }, inspectDeps)) {
-    return false;
-  }
-  const inspect = opts.inspect ?? defaultInspectProcess;
-  for (const entry of listProcTableEntries()) {
-    if (entry.ppid !== pid || entry.state.startsWith("Z") || entry.pid <= 1) continue;
-    if (!processOwnedBy(entry.pid, { home: opts.home, role: "vault" }, inspectDeps)) continue;
-    const snap = inspect(entry.pid);
-    const parentEnv = snap ? extractEnvValue(snap, "PARACHUTE_EMBEDDED_PARENT") : undefined;
-    if (parentEnv !== undefined && parentEnv !== String(pid)) continue;
-    if (directPidOwnsLoopbackPort(entry.pid, port, opts.host)) return true;
-  }
-  return false;
 }
 
 // ---------------------------------------------------------------------------

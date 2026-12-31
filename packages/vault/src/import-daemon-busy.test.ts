@@ -126,9 +126,11 @@ describe("import daemon-busy guard (vault#323)", () => {
       stderr: "ignore",
     });
     try {
-      // A standalone home with a live owned ready.json probes it and its own ports (the pid may have been reused)
+      // A standalone home with a live ready.json (matching pid + startTime) probes it and its own ports (the pid may have been reused)
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(stubProc.pid);
       mkdirSync(join(home, "run"), { recursive: true });
-      writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ vault_listen: "127.0.0.1:2041", pid: stubProc.pid }));
+      writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ vault_listen: "127.0.0.1:2041", pid: stubProc.pid, startTime }));
       writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 2042 }] }));
       expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041", "http://127.0.0.1:2042", "http://127.0.0.1:2043"]);
       // ...an embedded one only its ready.json
@@ -181,10 +183,12 @@ describe("import daemon-busy guard (vault#323)", () => {
     try {
       writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
       mkdirSync(join(home, "run"), { recursive: true });
-      // Live owned pid + server.port -> refuses import
+      // Live matching (pid, startTime) + server.port -> refuses import
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(stubProc.pid);
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ vault_listen: `127.0.0.1:${server.port}`, pid: stubProc.pid }),
+        JSON.stringify({ vault_listen: `127.0.0.1:${server.port}`, pid: stubProc.pid, startTime }),
       );
       const liveRes = await runCli(
         ["import", srcDir, "--vault", "default", "--yes"],

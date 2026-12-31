@@ -26,6 +26,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import core from "../../../package.json" with { type: "json" };
+import { readProcessStartTime } from "@openparachute/hub/src/fs-trust.ts";
 import { acquireHold } from "./managed.ts";
 
 const HUB_DEFAULT_PORT = 1939;
@@ -382,12 +383,14 @@ export async function serveEmbedded(args: string[]): Promise<number> {
       return await stop(code, code === EXIT.portInUse ? `vault port ${vault.port} is in use` : `the vault failed to start (exit ${vaultExit ?? "none"})`);
     }
 
+    const selfStartTime = readProcessStartTime(process.pid);
     writeAtomic(
       readyFile,
       `${JSON.stringify(
         {
           ready: true,
           pid: process.pid,
+          ...(selfStartTime ? { startTime: selfStartTime } : {}),
           listen: listenText(hub),
           vault_listen: listenText(vault),
           issuer,

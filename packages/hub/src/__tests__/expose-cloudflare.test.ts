@@ -622,6 +622,7 @@ describe("exposeCloudflareUp", () => {
       seedCreds(env, "cccccccc-0000-0000-0000-000000000003");
       const priorRecord: CloudflaredTunnelRecord = {
         pid: 99999,
+        startTime: "st-99999",
         tunnelUuid: "old-tunnel-uuid",
         tunnelName: "parachute",
         hostname: "vault.example.com",
@@ -648,7 +649,7 @@ describe("exposeCloudflareUp", () => {
         runner,
         spawner,
         alive: (pid) => pid === 99999,
-        processOwned: () => true,
+        readStartTime: (pid) => (pid === 99999 ? "st-99999" : undefined),
         kill: (pid, sig) => killed.push({ pid, sig }),
         log: () => {},
         manifestPath: env.manifestPath,
@@ -687,6 +688,7 @@ describe("exposeCloudflareUp", () => {
       seedCreds(env, uuid); // healthy local creds → plain reuse, no recreate (#593)
       const priorRecord: CloudflaredTunnelRecord = {
         pid: 99999,
+        startTime: "st-99999",
         tunnelUuid: uuid,
         tunnelName: "parachute",
         hostname: "vault.example.com",
@@ -707,9 +709,9 @@ describe("exposeCloudflareUp", () => {
         runner,
         spawner,
         alive: () => true, // all candidate pids report alive
-        processOwned: () => true,
+        readStartTime: (pid) => (pid === 99999 ? "st-99999" : undefined),
         kill: (pid) => killed.push(pid),
-        // pgrep surfaces two orphans the state record didn't track.
+        // pgrep surfaces two unrecorded orphans; without --force-pid they are refused, not killed.
         connectorPids: () => [88888, 77777],
         resolveHost: async () => ["104.16.0.1"], // Cloudflare — no DNS warning
         log: () => {},
@@ -727,9 +729,8 @@ describe("exposeCloudflareUp", () => {
       });
 
       expect(code).toBe(0);
-      // Every prior connector (state pid + both pgrep orphans) is stopped
-      // before the new one spawns.
-      expect(killed.sort()).toEqual([77777, 88888, 99999]);
+      // Only the state-tracked pid with matching startTime is stopped; unrecorded pgrep orphans are refused.
+      expect(killed).toEqual([99999]);
       // Exactly one fresh connector spawned, and it's the one recorded.
       expect(seen).toHaveLength(1);
       expect(findTunnelRecord(readCloudflaredState(env.statePath), "parachute")?.pid).toBe(42010);
@@ -1012,6 +1013,7 @@ describe("exposeCloudflareUp", () => {
         // A box that was exposed under the old shared "parachute" tunnel.
         const legacy: CloudflaredTunnelRecord = {
           pid: 70001,
+          startTime: "st-70001",
           tunnelUuid: "legacy-uuid",
           tunnelName: "parachute",
           hostname: "our.parachute.computer",
@@ -1040,7 +1042,7 @@ describe("exposeCloudflareUp", () => {
           spawner,
           // The legacy connector (70001) is alive; the new spawn is 70100.
           alive: (pid) => pid === 70001,
-          processOwned: () => true,
+          readStartTime: (pid) => (pid === 70001 ? "st-70001" : undefined),
           kill: (pid) => killed.push(pid),
           connectorPids: () => [],
           resolveHost: async () => ["104.16.0.1"],
@@ -1704,7 +1706,8 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
-        processOwned: () => true,
+        forcePid: 55555,
+        readStartTime: () => undefined,
         kill: (pid) => killed.push(pid),
         log: (l) => logs.push(l),
       });
@@ -1869,6 +1872,7 @@ describe("exposeCloudflareOff", () => {
           tunnels: {
             parachute: {
               pid: 55555,
+              startTime: "st-55555",
               tunnelUuid: uuid,
               tunnelName: "parachute",
               hostname: "vault.example.com",
@@ -1884,16 +1888,15 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
-        processOwned: () => true,
+        readStartTime: (pid) => (pid === 55555 ? "st-55555" : undefined),
         kill: (pid) => killed.push(pid),
-        // pgrep finds the tracked pid (skipped — already signalled) plus an
-        // untracked orphan 66666 serving the same tunnel.
+        // pgrep finds the tracked pid (already signalled) plus an unrecorded orphan 66666 (refused without --force-pid).
         connectorPids: () => [55555, 66666],
         log: () => {},
       });
       expect(code).toBe(0);
-      // Tracked pid stopped once, orphan also stopped — no double-kill of 55555.
-      expect(killed.sort()).toEqual([55555, 66666]);
+      // Tracked pid with matching startTime is stopped; unrecorded pgrep orphan 66666 is refused.
+      expect(killed).toEqual([55555]);
       expect(existsSync(env.statePath)).toBe(false);
     } finally {
       env.cleanup();
@@ -1905,6 +1908,7 @@ describe("exposeCloudflareOff", () => {
     try {
       const recordA: CloudflaredTunnelRecord = {
         pid: 60001,
+        startTime: "st-60001",
         tunnelUuid: "aaaa-uuid",
         tunnelName: "alpha",
         hostname: "alpha.example.com",
@@ -1913,6 +1917,7 @@ describe("exposeCloudflareOff", () => {
       };
       const recordB: CloudflaredTunnelRecord = {
         pid: 60002,
+        startTime: "st-60002",
         tunnelUuid: "bbbb-uuid",
         tunnelName: "beta",
         hostname: "beta.example.com",
@@ -1929,7 +1934,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
-        processOwned: () => true,
+        readStartTime: (pid) => (pid === 60001 ? "st-60001" : pid === 60002 ? "st-60002" : undefined),
         kill: (pid) => killed.push(pid),
         log: () => {},
         tunnelName: "alpha",
@@ -2002,6 +2007,7 @@ describe("exposeCloudflareOff", () => {
       try {
         const record: CloudflaredTunnelRecord = {
           pid: 80001,
+          startTime: "st-80001",
           tunnelUuid: "derived-uuid",
           tunnelName: "parachute-our-parachute-computer",
           hostname: "our.parachute.computer",
@@ -2018,7 +2024,7 @@ describe("exposeCloudflareOff", () => {
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
           alive: () => true,
-          processOwned: () => true,
+          readStartTime: (pid) => (pid === 80001 ? "st-80001" : undefined),
           kill: (pid) => killed.push(pid),
           log: () => {},
           // No tunnelName — resolved from state.
@@ -2036,6 +2042,7 @@ describe("exposeCloudflareOff", () => {
       try {
         const recordA: CloudflaredTunnelRecord = {
           pid: 81001,
+          startTime: "st-81001",
           tunnelUuid: "aaaa-uuid",
           tunnelName: "parachute-alpha-example-com",
           hostname: "alpha.example.com",
@@ -2044,6 +2051,7 @@ describe("exposeCloudflareOff", () => {
         };
         const recordB: CloudflaredTunnelRecord = {
           pid: 81002,
+          startTime: "st-81002",
           tunnelUuid: "bbbb-uuid",
           tunnelName: "parachute-beta-example-com",
           hostname: "beta.example.com",
@@ -2061,7 +2069,7 @@ describe("exposeCloudflareOff", () => {
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
           alive: () => true,
-          processOwned: () => true,
+          readStartTime: (pid) => (pid === 81001 ? "st-81001" : pid === 81002 ? "st-81002" : undefined),
           kill: (pid) => killed.push(pid),
           log: (l) => logs.push(l),
           // No tunnelName — bare `off` means "stop all public Cloudflare exposure".
@@ -2312,6 +2320,7 @@ describe("reboot-persistent connector service wiring", () => {
       // Seed a service-managed tunnel record.
       const record: CloudflaredTunnelRecord = {
         pid: 95000,
+        startTime: "st-95000",
         tunnelUuid: "bbbbbbbb-0000-0000-0000-000000000001",
         tunnelName: DERIVED,
         hostname: "vault.example.com",
@@ -2333,7 +2342,7 @@ describe("reboot-persistent connector service wiring", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
-        processOwned: () => true,
+        readStartTime: (pid) => (pid === 95000 ? "st-95000" : undefined),
         kill: (pid) => killed.push(pid),
         connectorPids: () => [],
         removeService,

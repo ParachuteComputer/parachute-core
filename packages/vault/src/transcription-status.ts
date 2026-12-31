@@ -16,14 +16,14 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parsePort } from "./config.ts";
 import {
   fetchLocal,
-  processOwnedBy,
-  processOwnsLoopbackPort,
+  matchesProcessIdentity,
+  parseExactLoopbackOrigin,
+  readProcessStartTime,
   readRegularFileNoFollow,
   sanitizeForTerminal,
-  type ProcessOwnerMarker,
+  type ReadStartTimeFn,
 } from "./fs-trust.ts";
 import type { TranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
@@ -47,12 +47,7 @@ export interface DiscoverVaultUrlOpts {
   homeDir?: string;
   existsImpl?: (path: string) => boolean;
   readFileImpl?: (path: string, encoding: "utf8") => string;
-  processOwnedImpl?: (pid: number, marker: ProcessOwnerMarker) => boolean;
-  pidOwnsPortImpl?: (
-    pid: number,
-    port: number,
-    opts?: { host?: string; home?: string; allowEmbeddedVaultChild?: boolean },
-  ) => boolean;
+  readStartTimeImpl?: ReadStartTimeFn;
 }
 
 function isLoopback(origin: string): boolean {
@@ -77,19 +72,7 @@ function normalizeHttpOrigin(raw: string): string | undefined {
 }
 
 function normalizeVaultListen(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  const match = /^(?:http:\/\/)?(\[[^\]]+\]|[A-Za-z0-9.-]+):(\d+)(?:[/?#]|$)/i.exec(trimmed);
-  if (!match) return undefined;
-  const port = parsePort(match[2]);
-  if (!port) return undefined;
-  const candidate = `http://${match[1]}:${port}`;
-  if (!URL.canParse(candidate)) return undefined;
-  const hostname = new URL(candidate).hostname;
-  if (hostname === "0.0.0.0" || hostname === "[::]") {
-    return `http://127.0.0.1:${port}`;
-  }
-  if (!isLoopback(candidate)) return undefined;
-  return `http://${hostname}:${port}`;
+  return parseExactLoopbackOrigin(raw) ?? undefined;
 }
 
 /**
@@ -97,12 +80,13 @@ function normalizeVaultListen(raw: string): string | undefined {
  * `undefined` if no URL/ready file/service manifest entry exists.
  *
  * Precedence:
- *   1. `<home>/run/ready.json` (loopback http `vault_listen` with a port, path/query ignored, while its numeric pid lives)
+ *   1. `<home>/run/ready.json` (exact recorded loopback http `vault_listen` with
+ *      a port, no wildcard inference, while `(pid, startTime)` matches live)
  *   2. `<home>/services.json` (`name === "parachute-vault"`), except in an embedded home
  */
 interface DiscoveredVaultTarget {
   url: string;
-  /** True only when `ready.json` or `services.json` carried a live pid owned by this home. */
+  /** True only when `ready.json` or `services.json` matched `(pid, startTime)` on a live process. */
   pidVerified: boolean;
 }
 
@@ -117,29 +101,11 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
     if (opts.existsImpl && !exists(p)) return null;
     return readRegularFileNoFollow(p, { maxBytes: 256 * 1024 });
   };
-  const processOwned = opts.processOwnedImpl ?? processOwnedBy;
-  const pidOwnsPort = opts.pidOwnsPortImpl ?? processOwnsLoopbackPort;
+  const readStartTime = opts.readStartTimeImpl ?? readProcessStartTime;
 
   const home = opts.homeDir ?? env.PARACHUTE_HOME ?? join(homedir(), ".parachute");
-  const vaultMarker: ProcessOwnerMarker = { home, role: "vault" };
-  const embeddedHubMarker: ProcessOwnerMarker = { home, role: "hub", argvTokens: ["--embedded"] };
 
-  const verifyUrlPort = (
-    pid: number,
-    url: string,
-    allowEmbeddedVaultChild: boolean,
-  ): boolean => {
-    try {
-      const u = new URL(url);
-      const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-      return pidOwnsPort(pid, port, { host: u.hostname, home, allowEmbeddedVaultChild });
-    } catch {
-      return false;
-    }
-  };
-
-  // 1. Embedded/unified serve publishes `run/ready.json` with `vault_listen`.
+  // 1. Embedded/unified serve publishes `run/ready.json` with exact `vault_listen` and `{pid, startTime}`.
   const readyPath = join(home, "run", "ready.json");
   const readyRaw = readSafe(readyPath);
   if (readyRaw !== null) {
@@ -147,19 +113,17 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
       const ready = JSON.parse(readyRaw) as {
         vault_listen?: unknown;
         pid?: unknown;
+        startTime?: unknown;
       };
-      // A ready.json counts only with a live owned vault or `serve --embedded` pid and a loopback http vault_listen with a port.
       if (
         typeof ready.vault_listen === "string" &&
         typeof ready.pid === "number" &&
-        Number.isSafeInteger(ready.pid) &&
-        ready.pid > 1 &&
-        (processOwned(ready.pid, vaultMarker) || processOwned(ready.pid, embeddedHubMarker))
+        typeof ready.startTime === "string" &&
+        matchesProcessIdentity({ pid: ready.pid, startTime: ready.startTime }, readStartTime)
       ) {
         const url = normalizeVaultListen(ready.vault_listen);
         if (url) {
-          const pidVerified = verifyUrlPort(ready.pid, url, true);
-          return { url, pidVerified };
+          return { url, pidVerified: true };
         }
       }
     } catch {
@@ -177,28 +141,25 @@ function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): Discovered
   if (servicesRaw !== null) {
     try {
       const manifest = JSON.parse(servicesRaw) as {
-        services?: Array<{ name?: unknown; origin?: unknown; port?: unknown; pid?: unknown }>;
+        services?: Array<{ name?: unknown; origin?: unknown; port?: unknown; pid?: unknown; startTime?: unknown }>;
       };
       const entry = Array.isArray(manifest.services)
         ? manifest.services.find((s) => s && s.name === "parachute-vault")
         : undefined;
       if (entry) {
-        const pidOwned =
+        const pidVerified =
           typeof entry.pid === "number" &&
-          Number.isSafeInteger(entry.pid) &&
-          entry.pid > 1 &&
-          processOwned(entry.pid, vaultMarker);
+          typeof entry.startTime === "string" &&
+          matchesProcessIdentity({ pid: entry.pid, startTime: entry.startTime }, readStartTime);
         // Only a loopback origin: a row's origin can be anything, and its port is what this home's vault listens on.
         if (typeof entry.origin === "string" && entry.origin.trim()) {
           const url = normalizeHttpOrigin(entry.origin);
           if (url && isLoopback(url)) {
-            const pidVerified = pidOwned && verifyUrlPort(entry.pid as number, url, false);
             return { url, pidVerified };
           }
         }
         if (typeof entry.port === "number" && Number.isInteger(entry.port) && entry.port > 0 && entry.port <= 65535) {
           const url = `http://127.0.0.1:${entry.port}`;
-          const pidVerified = pidOwned && verifyUrlPort(entry.pid as number, url, false);
           return { url, pidVerified };
         }
       }

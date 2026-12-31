@@ -53,15 +53,15 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import {
-  type ProcessOwnerMarker,
-  type ServiceCommandSpec,
-  processGroupOwnedBy,
-  processOwnedBy,
-  readRegularFileNoFollowResult,
+  type ReadStartTimeFn,
+  formatRefuseNoStartTime,
+  formatRefuseStartTimeMismatch,
+  matchesProcessIdentity,
+  readProcessCommand,
+  readProcessStartTime,
 } from "../fs-trust.ts";
 import {
   HUB_DEFAULT_PORT,
@@ -91,10 +91,10 @@ import {
   installManagedUnit,
   removeManagedUnit,
 } from "../managed-unit.ts";
-import { type OwnerProbeFn, orphanAttributable } from "../orphan-attribution.ts";
+import { type OwnerProbeFn } from "../orphan-attribution.ts";
 import { type PortListeningFn, defaultPortListening } from "../port-probe.ts";
-import { type AliveFn, clearPid, readPid } from "../process-state.ts";
-import { getSpec, shortNameForManifest } from "../service-spec.ts";
+import { type AliveFn, clearPid, readPidRecord } from "../process-state.ts";
+import { shortNameForManifest } from "../service-spec.ts";
 import { type ServiceEntry, readManifestLenient } from "../services-manifest.ts";
 import { enrichedUnitPath } from "../spawn-path.ts";
 import {
@@ -167,10 +167,10 @@ export interface CutoverDeps {
    * declared port. Injectable so tests drive attribution without shelling to `ps`.
    */
   ownerOfPid: OwnerProbeFn;
-  /** Ownership verification before signalling any pid/process group (defaults to `processOwnedBy`). */
-  processOwned: (pid: number, marker: ProcessOwnerMarker) => boolean;
-  /** Group-aware ownership check (defaults to `processGroupOwnedBy`, handling exited wrapper leaders). */
-  processGroupOwned: (pgid: number, marker: ProcessOwnerMarker) => boolean;
+  /** Live start-time reader for exact `(pid, startTime)` checks before any signal. */
+  readStartTime: ReadStartTimeFn;
+  /** Best-effort command reader for refusal messages (fallback when `ownerOfPid` returns undefined). */
+  readCommand: (pid: number) => string | undefined;
   /** TCP connect-probe for the verify-ports-free + verify-hub-ready steps. */
   portListening: PortListeningFn;
   /** Stop the detached hub (SIGTERM→SIGKILL + 1939 orphan adoption). */
@@ -354,8 +354,8 @@ export const defaultCutoverDeps: CutoverDeps = {
   kill: groupAwareKill,
   pidOnPort: defaultPidOnPort,
   ownerOfPid: defaultOwnerOfPid,
-  processOwned: processOwnedBy,
-  processGroupOwned: processGroupOwnedBy,
+  readStartTime: readProcessStartTime,
+  readCommand: readProcessCommand,
   portListening: defaultPortListening,
   stopHub,
   installAndStartHubUnit,
@@ -380,6 +380,8 @@ export interface CutoverOpts {
   timeoutMs?: number;
   /** Poll interval in ms (default 250). */
   pollMs?: number;
+  /** Explicit `--force-pid <n>` authorization for a legacy pidfile or port orphan lacking startTime. */
+  forcePid?: number;
 }
 
 export type CutoverOutcome =
@@ -405,34 +407,13 @@ export interface CutoverResult {
   messages: string[];
 }
 
-/** A module's short name, declared port, and configured service commands (for ownership matching). */
+/** A module's short name and declared port. */
 interface ModuleTarget {
   short: string;
   port: number;
-  serviceCommands: ServiceCommandSpec[];
 }
 
-function readModuleStartCmdSafe(installDir: string): readonly string[] | undefined {
-  const manifestPath = join(installDir, ".parachute", "module.json");
-  const res = readRegularFileNoFollowResult(manifestPath, {
-    allowedRoot: installDir,
-    maxBytes: 256 * 1024,
-  });
-  if (!res.ok) return undefined;
-  try {
-    const parsed = JSON.parse(res.content) as { startCmd?: unknown };
-    if (
-      Array.isArray(parsed.startCmd) &&
-      parsed.startCmd.length > 0 &&
-      parsed.startCmd.every((tok) => typeof tok === "string" && tok.length > 0 && !tok.includes("\0"))
-    ) {
-      return parsed.startCmd as string[];
-    }
-  } catch {}
-  return undefined;
-}
-
-/** Read each services.json module's short name, declared port, and configured start commands (lenient). */
+/** Read each services.json module's short name and declared port (lenient). */
 function moduleTargets(manifestPath: string): ModuleTarget[] {
   let services: ServiceEntry[];
   try {
@@ -440,35 +421,17 @@ function moduleTargets(manifestPath: string): ModuleTarget[] {
   } catch {
     return [];
   }
-  const out: ModuleTarget[] = [];
-  for (const entry of services) {
-    const short = shortNameForManifest(entry.name) ?? entry.name;
-    const serviceCommands: ServiceCommandSpec[] = [];
-    // Built-in hub and vault roles use strict exact script matchers; never widen them from module.json.
-    if (short !== HUB_SVC && short !== "vault") {
-      if (entry.installDir) {
-        const startCmd = readModuleStartCmdSafe(entry.installDir);
-        if (startCmd) {
-          serviceCommands.push({ argv: startCmd, cwd: entry.installDir });
-        }
-      }
-      const specCmd = getSpec(short)?.startCmd?.(entry);
-      if (specCmd && specCmd.length > 0) {
-        serviceCommands.push({
-          argv: specCmd,
-          ...(entry.installDir ? { cwd: entry.installDir } : {}),
-        });
-      }
-    }
-    out.push({ short, port: entry.port, serviceCommands });
-  }
-  return out;
+  return services.map((entry) => ({
+    short: shortNameForManifest(entry.name) ?? entry.name,
+    port: entry.port,
+  }));
 }
 
 /**
  * Stop a single detached module by its pidfile (mirrors lifecycle.ts's detached
- * stop arm). SIGTERM → bounded wait → SIGKILL → clear pidfile. A missing/stale
- * pidfile is a no-op. Returns true when the module is now stopped.
+ * stop arm). Requires an exact `(pid, startTime)` match before SIGTERM and
+ * again before SIGKILL. A legacy pidfile with no recorded startTime is never
+ * signalled unless `forcePid === pid`.
  */
 async function stopDetachedModule(
   target: ModuleTarget,
@@ -476,48 +439,57 @@ async function stopDetachedModule(
   deps: CutoverDeps,
   killWaitMs: number,
   pollMs: number,
+  forcePid: number | undefined,
   log: (line: string) => void,
 ): Promise<void> {
-  const pid = readPid(target.short, configDir);
-  if (pid === undefined) return;
-  if (!deps.alive(pid)) {
+  const rec = readPidRecord(target.short, configDir);
+  if (rec === undefined) return;
+  if (!deps.alive(rec.pid)) {
     clearPid(target.short, configDir);
     return;
   }
-  const marker: ProcessOwnerMarker = {
-    home: configDir,
-    role: "module",
-    moduleShort: target.short,
-    ...(target.serviceCommands.length > 0 ? { serviceCommands: target.serviceCommands } : {}),
-  };
-  if (!deps.processGroupOwned(pid, marker)) {
-    log(
-      `  ⚠ refusing to signal PID ${pid} from ${target.short}.pid: process is not owned by this Parachute home (${configDir}).`,
-    );
+  const describe = () => deps.ownerOfPid(rec.pid) ?? deps.readCommand(rec.pid);
+  const rerunHint = `with \`parachute migrate --to-supervised --force-pid ${rec.pid}\``;
+  let authorizedBy: "identity" | "force";
+  if (rec.startTime !== undefined) {
+    if (!matchesProcessIdentity(rec, deps.readStartTime)) {
+      log(`  ⚠ ${formatRefuseStartTimeMismatch(rec.pid, describe())}`);
+      return;
+    }
+    authorizedBy = "identity";
+  } else if (Number.isSafeInteger(forcePid) && forcePid === rec.pid && rec.pid > 1) {
+    authorizedBy = "force";
+  } else {
+    log(`  ⚠ ${formatRefuseNoStartTime(rec.pid, describe(), rerunHint)}`);
     return;
   }
+
+  const initialStartTime = authorizedBy === "force" ? deps.readStartTime(rec.pid) : rec.startTime;
   try {
-    deps.kill(pid, "SIGTERM");
+    deps.kill(rec.pid, "SIGTERM");
   } catch {
     // Gone between alive() and kill(); treat as stopped.
     clearPid(target.short, configDir);
     return;
   }
   const deadline = Date.now() + killWaitMs;
-  while (Date.now() < deadline && deps.alive(pid)) {
+  while (Date.now() < deadline && deps.alive(rec.pid)) {
     if (pollMs > 0) await deps.sleep(pollMs);
     else break;
   }
-  if (deps.alive(pid)) {
-    if (!deps.processGroupOwned(pid, marker)) {
-      log(
-        `  ⚠ PID ${pid} is no longer owned by this Parachute home (${configDir}); skipping SIGKILL.`,
-      );
+  if (deps.alive(rec.pid)) {
+    if (authorizedBy === "identity") {
+      if (!matchesProcessIdentity(rec, deps.readStartTime)) {
+        log(`  ⚠ ${formatRefuseStartTimeMismatch(rec.pid, describe())} Skipping SIGKILL.`);
+        return;
+      }
+    } else if (initialStartTime !== undefined && deps.readStartTime(rec.pid) !== initialStartTime) {
+      log(`  ⚠ ${formatRefuseStartTimeMismatch(rec.pid, describe())} Skipping SIGKILL.`);
       return;
     }
     log(`  ${target.short} didn't exit; sending SIGKILL.`);
     try {
-      deps.kill(pid, "SIGKILL");
+      deps.kill(rec.pid, "SIGKILL");
     } catch {
       // Racing a just-exited process.
     }
@@ -526,89 +498,44 @@ async function stopDetachedModule(
   log(`  ✓ stopped ${target.short}`);
 }
 
-// `orphanAttributable` — the safety-critical "is this orphan plausibly this
-// module?" heuristic — now lives in the shared `src/orphan-attribution.ts`
-// (imported above), so the supervisor's crash-restart adopt-kill uses the same
-// implementation. See that file for the full attribution contract.
-
 /**
- * §7.2 orphan sweep: lsof a port, and if a live process is bound to it, adopt +
- * kill it only when ownership is verified for both the hub port and module
- * ports. A stale-pidfile-but-alive module won't be found by `readPid` → without
- * this it stays bound → the supervised re-spawn hits EADDRINUSE.
- *
- * `attribute` is required on every port (including the hub port): an orphan is
- * refused unless `orphanAttributable` passes (or a configured module
- * `serviceCommands` entry is provided) AND `deps.processOwned` confirms the
- * process belongs to this Parachute home and role/command. A recorded PID alone
- * is never trusted. Unattributable squatters are left running with a warning,
- * and the subsequent verify-ports-free step turns the still-held port into a
- * `port-stuck` outcome the operator resolves.
- *
- * Returns true when the orphan was adopted + signalled (or there was no orphan),
- * false when an UNATTRIBUTABLE process was found + deliberately left running.
+ * §7.2 orphan sweep: `lsof` a port, and if a live process is bound to it,
+ * refuse to signal it because no start time is recorded for a process we did
+ * not start — unless the operator explicitly passed `--force-pid <orphan>`.
+ * Unrecorded squatters are left running with a plain message naming the pid
+ * and command, and verify-ports-free turns the still-held port into `port-stuck`.
  */
 function sweepOrphanOnPort(
   port: number,
   label: string,
   deps: CutoverDeps,
+  forcePid: number | undefined,
   log: (line: string) => void,
-  attribute: {
-    short: string;
-    startCmdHint: string | undefined;
-    home: string;
-    serviceCommands?: readonly ServiceCommandSpec[];
-  },
 ): boolean {
   const orphan = deps.pidOnPort(port);
   if (orphan === undefined) return true;
   if (!deps.alive(orphan)) return true;
 
-  // Never trust a recorded pid match alone: verify command line attribution
-  // (never blind-killing the hub port or a reused PID).
-  const { attributable, cmdline } = orphanAttributable({
-    orphan,
-    recordedPid: undefined,
-    short: attribute.short,
-    startCmdHint: attribute.startCmdHint,
-    ownerOfPid: deps.ownerOfPid,
-  });
-  const hasServiceCommands =
-    attribute.short !== HUB_SVC &&
-    attribute.short !== "vault" &&
-    Boolean(attribute.serviceCommands && attribute.serviceCommands.length > 0);
-  const ownerMarker: ProcessOwnerMarker =
-    attribute.short === HUB_SVC
-      ? { home: attribute.home, role: "hub" }
-      : {
-          home: attribute.home,
-          role: "module",
-          moduleShort: attribute.short,
-          ...(hasServiceCommands ? { serviceCommands: attribute.serviceCommands } : {}),
-        };
-  const owned = (attributable || hasServiceCommands) && deps.processOwned(orphan, ownerMarker);
-  if (!owned) {
-    const desc = cmdline ? `${cmdline}` : "command line unavailable";
+  if (!Number.isSafeInteger(forcePid) || forcePid !== orphan || orphan <= 1) {
+    const cmd = deps.ownerOfPid(orphan) ?? deps.readCommand(orphan);
     log(
-      `  ⚠ port ${port} for ${label} is held by an unrelated process (PID ${orphan}, ${desc}); refusing to kill it.`,
+      `  ⚠ port ${port} for ${label}: ${formatRefuseNoStartTime(orphan, cmd, `with \`parachute migrate --to-supervised --force-pid ${orphan}\``)}`,
     );
-    log(
-      "    The cutover only adopts processes it can attribute to this Parachute home. Stop that process yourself,",
-    );
-    log("    then re-run `parachute migrate --to-supervised`.");
     return false;
   }
 
-  log(`  orphan on ${label} port ${port} (PID ${orphan}) — stopping it.`);
+  const initialStartTime = deps.readStartTime(orphan);
+  log(`  orphan on ${label} port ${port} (PID ${orphan}) — stopping it (--force-pid).`);
   try {
     deps.kill(orphan, "SIGTERM");
   } catch {
     // Already gone.
     return true;
   }
-  // Best-effort SIGKILL follow-up if still alive (no long wait — the
-  // verify-ports-free step below polls + escalates the failure if it persists).
-  if (deps.alive(orphan) && deps.processOwned(orphan, ownerMarker)) {
+  if (
+    deps.alive(orphan) &&
+    (initialStartTime === undefined || deps.readStartTime(orphan) === initialStartTime)
+  ) {
     try {
       deps.kill(orphan, "SIGKILL");
     } catch {
@@ -673,11 +600,6 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const pollMs = opts.pollMs ?? 250;
   const deps: CutoverDeps = { ...defaultCutoverDeps, ...(opts.deps ?? {}) };
-  // If a caller overrides `processOwned` without overriding `processGroupOwned`,
-  // keep both checks on the injected seam instead of falling through to /proc.
-  if (opts.deps?.processOwned !== undefined && opts.deps?.processGroupOwned === undefined) {
-    deps.processGroupOwned = opts.deps.processOwned;
-  }
 
   const targets = moduleTargets(manifestPath);
 
@@ -743,10 +665,14 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
   // modules, but we stop the hub then each module so children of the detached
   // hub, if any, are released before their ports are swept). ---
   log("Stopping the detached hub + modules…");
-  const stopped = await deps.stopHub({ configDir, log: (l) => log(`  ${l}`) });
+  const stopped = await deps.stopHub({
+    configDir,
+    ...(opts.forcePid !== undefined ? { forcePid: opts.forcePid } : {}),
+    log: (l) => log(`  ${l}`),
+  });
   if (stopped) log("  ✓ stopped the detached hub");
   for (const target of targets) {
-    await stopDetachedModule(target, configDir, deps, timeoutMs, pollMs, log);
+    await stopDetachedModule(target, configDir, deps, timeoutMs, pollMs, opts.forcePid, log);
   }
 
   // --- Step 3b (#522): DISABLE stale per-module autostart UNITS. ---
@@ -766,25 +692,12 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
   deps.disableStaleModuleUnits({ deps: deps.hubUnitDeps, log: (l) => log(l) });
 
   // --- Step 4: §7.2 ORPHAN SWEEP — per services.json port + the hub port. ---
-  // Every port (hub and module) requires ownership verification: recorded PIDs
-  // are never trusted alone, and an orphan is signalled only when it matches
-  // this Parachute home and exact role/service command (via `orphanAttributable`
-  // or configured `serviceCommands`, plus `deps.processOwned`). Any unowned
-  // squatter is left running with a warning, and verify-ports-free turns the
-  // still-held port into `port-stuck`.
+  // Processes found only via `lsof` have no recorded startTime, so they are
+  // never signalled unless the operator explicitly passed `--force-pid <pid>`.
   log("Sweeping orphaned processes still bound to declared ports…");
-  sweepOrphanOnPort(port, "hub", deps, log, {
-    short: HUB_SVC,
-    startCmdHint: undefined,
-    home: configDir,
-  });
+  sweepOrphanOnPort(port, "hub", deps, opts.forcePid, log);
   for (const target of targets) {
-    sweepOrphanOnPort(target.port, target.short, deps, log, {
-      short: target.short,
-      startCmdHint: undefined,
-      home: configDir,
-      serviceCommands: target.serviceCommands,
-    });
+    sweepOrphanOnPort(target.port, target.short, deps, opts.forcePid, log);
   }
 
   // --- Step 5: VERIFY the hub port + each module port is free. ---

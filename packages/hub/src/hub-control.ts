@@ -4,9 +4,17 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import { isEmbeddedHome } from "./embedded-home.ts";
-import { type ProcessOwnerMarker, processOwnedBy } from "./fs-trust.ts";
+import {
+  type ProcessIdentity,
+  type ReadStartTimeFn,
+  formatRefuseNoStartTime,
+  formatRefuseStartTimeMismatch,
+  matchesProcessIdentity,
+  readProcessCommand,
+  readProcessStartTime,
+} from "./fs-trust.ts";
 import { readHubInstanceFile } from "./hub-instance.ts";
-import { type AliveFn, clearPid, defaultAlive, readPid, runDir } from "./process-state.ts";
+import { type AliveFn, clearPid, defaultAlive, readPidRecord, runDir } from "./process-state.ts";
 
 /**
  * Hub identity + port helpers + `stopHub` (the detached-stop path the migrate
@@ -271,10 +279,20 @@ export interface StopHubOpts {
    */
   canonicalPort?: number;
   /**
-   * Ownership check run before any signal (defaults to `processOwnedBy` reading
-   * `/proc/<pid>/cmdline` and `environ`, or `ps` on macOS).
+   * Live start-time reader for exact `(pid, startTime)` verification before any
+   * signal (defaults to `readProcessStartTime`).
    */
-  ownerCheck?: (pid: number, marker: ProcessOwnerMarker) => boolean;
+  readStartTime?: ReadStartTimeFn;
+  /**
+   * Best-effort command reader for refusal messages (defaults to `readProcessCommand`).
+   */
+  readCommand?: (pid: number) => string | undefined;
+  /**
+   * Explicit operator authorization to signal this exact PID when no start time
+   * was recorded (legacy pidfile or `lsof` orphan). Never overrides a recorded
+   * start-time mismatch.
+   */
+  forcePid?: number;
   log?: (line: string) => void;
 }
 
@@ -288,50 +306,62 @@ export async function stopHub(opts: StopHubOpts = {}): Promise<boolean> {
   const pollIntervalMs = opts.pollIntervalMs ?? 100;
   const pidOnPort = opts.pidOnPort ?? defaultPidOnPort;
   const canonicalPort = opts.canonicalPort ?? HUB_DEFAULT_PORT;
-  const ownerCheck = opts.ownerCheck ?? processOwnedBy;
+  const readStartTime = opts.readStartTime ?? readProcessStartTime;
+  const readCommand = opts.readCommand ?? readProcessCommand;
   const log = opts.log ?? (() => {});
-  const hubMarker: ProcessOwnerMarker = { home: configDir, role: "hub" };
 
-  // Resolve target PID: prefer the recorded pidfile (always-correct when
-  // present + live + owned by this hub home), but fall back to probing the
-  // canonical hub port for orphan processes owned by this hub home.
-  let pid = readPid(HUB_SVC, configDir);
+  // Resolve target PID: prefer the recorded pidfile, requiring an exact
+  // `(pid, startTime)` match. Legacy pidfiles without a start time and `lsof`
+  // port orphans are never signalled unless the operator passes matching `forcePid`.
+  const rec = readPidRecord(HUB_SVC, configDir);
+  let target: ProcessIdentity | undefined;
+  let authorizedBy: "identity" | "force" | undefined;
   let killedOrphan = false;
 
-  if (pid !== undefined && !alive(pid)) {
+  if (rec !== undefined && !alive(rec.pid)) {
     // Stale pidfile — clear it. Fall through to the port-probe below in
     // case the *port* is still held by an orphan (different PID than the
     // stale one we just cleared).
     clearPid(HUB_SVC, configDir);
-    pid = undefined;
-  } else if (pid !== undefined && !ownerCheck(pid, hubMarker)) {
-    log(
-      `Refusing to signal PID ${pid} from ${HUB_SVC}.pid: process is not owned by this Parachute hub home (${configDir}).`,
-    );
-    pid = undefined;
+  } else if (rec !== undefined) {
+    if (rec.startTime !== undefined) {
+      if (!matchesProcessIdentity(rec, readStartTime)) {
+        log(formatRefuseStartTimeMismatch(rec.pid, readCommand(rec.pid)));
+      } else {
+        target = rec;
+        authorizedBy = "identity";
+      }
+    } else if (Number.isSafeInteger(opts.forcePid) && opts.forcePid === rec.pid && rec.pid > 1) {
+      target = { pid: rec.pid };
+      authorizedBy = "force";
+    } else {
+      log(formatRefuseNoStartTime(rec.pid, readCommand(rec.pid)));
+    }
   }
 
-  if (pid === undefined) {
+  if (target === undefined) {
     const orphanPid = pidOnPort(canonicalPort);
     if (orphanPid !== undefined && alive(orphanPid)) {
-      if (!ownerCheck(orphanPid, hubMarker)) {
-        log(
-          `Refusing to signal PID ${orphanPid} holding port ${canonicalPort}: process is not owned by this Parachute hub home (${configDir}).`,
-        );
+      if (!Number.isSafeInteger(opts.forcePid) || opts.forcePid !== orphanPid || orphanPid <= 1) {
+        log(formatRefuseNoStartTime(orphanPid, readCommand(orphanPid)));
         return false;
       }
       log(
-        `Detected orphan hub process holding port ${canonicalPort} (PID ${orphanPid}); stopping it.`,
+        `Detected orphan hub process holding port ${canonicalPort} (PID ${orphanPid}); stopping it (--force-pid).`,
       );
-      pid = orphanPid;
+      target = { pid: orphanPid };
+      authorizedBy = "force";
       killedOrphan = true;
     }
   }
 
-  if (pid === undefined) {
+  if (target === undefined) {
     clearHubPort(configDir);
     return false;
   }
+
+  const pid = target.pid;
+  const initialStartTime = authorizedBy === "force" ? readStartTime(pid) : target.startTime;
 
   try {
     kill(pid, "SIGTERM");
@@ -347,8 +377,13 @@ export async function stopHub(opts: StopHubOpts = {}): Promise<boolean> {
     await sleep(pollIntervalMs);
   }
   if (alive(pid)) {
-    if (!ownerCheck(pid, hubMarker)) {
-      log(`PID ${pid} is no longer owned by this Parachute hub home; skipping SIGKILL.`);
+    if (authorizedBy === "identity") {
+      if (!matchesProcessIdentity(target, readStartTime)) {
+        log(`${formatRefuseStartTimeMismatch(pid, readCommand(pid))} Skipping SIGKILL.`);
+        return false;
+      }
+    } else if (initialStartTime !== undefined && readStartTime(pid) !== initialStartTime) {
+      log(`${formatRefuseStartTimeMismatch(pid, readCommand(pid))} Skipping SIGKILL.`);
       return false;
     }
     log(`hub didn't exit after ${killWaitMs}ms; sending SIGKILL.`);

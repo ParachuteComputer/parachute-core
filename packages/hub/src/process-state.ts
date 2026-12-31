@@ -2,8 +2,11 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import {
+  type ProcessIdentity,
   readPidNoFollow,
-  readPidWithStatNoFollow,
+  readPidRecordNoFollow,
+  readPidRecordWithStatNoFollow,
+  readProcessStartTime,
   unlinkNoFollow,
   writeFileAtomicNoFollow,
 } from "./fs-trust.ts";
@@ -46,16 +49,28 @@ export function logPath(svc: string, configDir: string = CONFIG_DIR): string {
   return join(logsDir(svc, configDir), `${svc}.log`);
 }
 
+export function readPidRecord(svc: string, configDir: string = CONFIG_DIR): ProcessIdentity | undefined {
+  return readPidRecordNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
+}
+
 export function readPid(svc: string, configDir: string = CONFIG_DIR): number | undefined {
   return readPidNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
 }
 
-export function writePid(svc: string, pid: number, configDir: string = CONFIG_DIR): void {
+export function writePid(
+  svc: string,
+  pid: number,
+  configDir: string = CONFIG_DIR,
+  startTime?: string,
+): void {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
     throw new Error(`invalid pid: ${String(pid)}`);
   }
+  const st = startTime !== undefined ? startTime : readProcessStartTime(pid);
+  const record: ProcessIdentity =
+    typeof st === "string" && st.length > 0 ? { pid, startTime: st } : { pid };
   const p = pidPath(svc, configDir);
-  writeFileAtomicNoFollow(p, `${pid}\n`, 0o600, { allowedRoot: configDir });
+  writeFileAtomicNoFollow(p, `${JSON.stringify(record)}\n`, 0o600, { allowedRoot: configDir });
 }
 
 export function clearPid(svc: string, configDir: string = CONFIG_DIR): void {
@@ -108,7 +123,7 @@ export function processState(
   configDir: string = CONFIG_DIR,
   alive: AliveFn = defaultAlive,
 ): ProcessState {
-  const rec = readPidWithStatNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
+  const rec = readPidRecordWithStatNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
   if (!rec) return { status: "unknown" };
   if (!alive(rec.pid)) return { status: "stopped", pid: rec.pid };
   return { status: "running", pid: rec.pid, startedAt: rec.mtime };

@@ -57,7 +57,7 @@ describe("stopHub", () => {
   test("SIGTERMs running hub, clears pid + port", async () => {
     const h = makeHarness();
     try {
-      writePid("hub", 4242, h.configDir);
+      writePid("hub", 4242, h.configDir, "st-4242");
       writeHubPort(1939, h.configDir);
       let aliveNow = true;
       const signals: NodeJS.Signals[] = [];
@@ -68,7 +68,7 @@ describe("stopHub", () => {
           aliveNow = false;
         },
         alive: () => aliveNow,
-        ownerCheck: () => true,
+        readStartTime: (pid) => (pid === 4242 ? "st-4242" : undefined),
         sleep: async () => {},
         now: () => 0,
         pidOnPort: () => undefined,
@@ -85,7 +85,7 @@ describe("stopHub", () => {
   test("escalates to SIGKILL when SIGTERM doesn't land", async () => {
     const h = makeHarness();
     try {
-      writePid("hub", 4242, h.configDir);
+      writePid("hub", 4242, h.configDir, "st-4242");
       writeHubPort(1939, h.configDir);
       let t = 0;
       const signals: NodeJS.Signals[] = [];
@@ -95,7 +95,7 @@ describe("stopHub", () => {
           signals.push(sig as NodeJS.Signals);
         },
         alive: () => true,
-        ownerCheck: () => true,
+        readStartTime: (pid) => (pid === 4242 ? "st-4242" : undefined),
         sleep: async () => {
           t += 1000;
         },
@@ -161,10 +161,10 @@ describe("stopHub", () => {
   // hub` says 'wasn't running' and the next `parachute start hub` fails
   // with EADDRINUSE." Three variations exercised below.
 
-  test("hub#287: stale hub.port + orphan bound to canonical port → adopts + kills", async () => {
+  test("hub#287: stale hub.port + orphan bound to canonical port → adopts + kills only with matching --force-pid", async () => {
     // Pidfile names a dead process; lsof reveals a *different* PID is the
-    // actual orphan holder. stopHub clears the stale pidfile, adopts the
-    // orphan, and SIGTERMs it.
+    // actual orphan holder. Without a recorded startTime, stopHub clears the
+    // stale pidfile and refuses to signal the orphan until --force-pid matches.
     const h = makeHarness();
     try {
       writePid("hub", 77, h.configDir);
@@ -180,7 +180,8 @@ describe("stopHub", () => {
         },
         // Stale recorded pid (77) is dead; orphan PID (4242) is alive.
         alive: (pid) => (pid === 77 ? false : orphanAlive),
-        ownerCheck: () => true,
+        forcePid: 4242,
+        readStartTime: () => undefined,
         sleep: async () => {},
         now: () => 0,
         pidOnPort: () => 4242,
@@ -198,9 +199,7 @@ describe("stopHub", () => {
     }
   });
 
-  test("hub#287: missing hub.port + orphan bound to canonical port → adopts + kills", async () => {
-    // No pidfile, no port file — but lsof finds a bun proc on 1939.
-    // stopHub adopts and kills it (this is the exact repro Aaron filed).
+  test("hub#287: missing hub.port + orphan bound to canonical port → adopts + kills only with matching --force-pid", async () => {
     const h = makeHarness();
     try {
       const killedPids: number[] = [];
@@ -213,7 +212,8 @@ describe("stopHub", () => {
           orphanAlive = false;
         },
         alive: () => orphanAlive,
-        ownerCheck: () => true,
+        forcePid: 9999,
+        readStartTime: () => undefined,
         sleep: async () => {},
         now: () => 0,
         pidOnPort: () => 9999,

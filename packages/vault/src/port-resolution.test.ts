@@ -980,10 +980,12 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       );
       const env = { HOME: home, PARACHUTE_HOME: home, PORT: String(freePort()), PARACHUTE_HUB_PORT: String(freePort()) };
 
-      // Live owned ready.json (including wildcard bind normalized to loopback) wins over services.json and vault/.env.
+      // Live ready.json with matching (pid, startTime) on exact loopback wins over services.json and vault/.env.
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(stubProc.pid);
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ pid: stubProc.pid, vault_listen: `0.0.0.0:${readyServer.port}` }),
+        JSON.stringify({ pid: stubProc.pid, startTime, vault_listen: `127.0.0.1:${readyServer.port}` }),
       );
       const liveRes = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
       expect(liveRes.exitCode).toBe(0);
@@ -1146,9 +1148,11 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       const env = { HOME: home, PARACHUTE_HOME: home, PORT: undefined, PARACHUTE_HUB_PORT: String(freePort()) };
 
       // Loopback http origin with path and query strips path/query and probes /health.
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(stubProc.pid);
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ pid: stubProc.pid, vault_listen: `http://127.0.0.1:${readyServer.port}/private?x=1` }),
+        JSON.stringify({ pid: stubProc.pid, startTime, vault_listen: `http://127.0.0.1:${readyServer.port}/private?x=1` }),
       );
       const stripped = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
       expect(stripped.exitCode).toBe(0);

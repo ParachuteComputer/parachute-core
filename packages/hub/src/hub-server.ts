@@ -425,7 +425,7 @@ import {
   withRevocationScope,
 } from "./jwt-sign.ts";
 import {
-  collectSameBoxVaultPorts,
+  collectSameBoxVaultOrigins,
   notifyLocalVaultsOfRevocation,
   signRevocationPushToken,
 } from "./vault-revocation-push.ts";
@@ -2559,17 +2559,17 @@ export function hubFetch(
       if (deps?.onTokensRevoked) {
         await deps.onTokensRevoked(jtis);
       }
-      const ports = collectSameBoxVaultPorts({
+      const origins = collectSameBoxVaultOrigins({
         manifestPath,
         embeddedVaultPort: embedded?.vaultPort,
         excludePort: deps?.onTokensRevoked ? deps.inProcessVaultPort?.() : undefined,
       });
-      if (ports.length === 0) return;
+      if (origins.length === 0) return;
       // The issuer the CLI's own mints carry (operator tokens), which the vaults on this box accept.
       const pushIssuer = configuredIssuer ?? resolveHubIssuer(undefined, CONFIG_DIR);
       await notifyLocalVaultsOfRevocation({
         jtis,
-        ports,
+        origins,
         getBearer: () => signRevocationPushToken(db, pushIssuer),
       });
     });

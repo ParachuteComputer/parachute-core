@@ -34,6 +34,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSy
 import crypto from "node:crypto";
 import { currentStarterDescription } from "../core/src/seed-packs.ts";
 import { parseEnvFile } from "./env-file.ts";
+import { readPidNoFollow } from "./fs-trust.ts";
 
 import {
   // vault#400: only the PARSE side is used here now — to detect a legacy
@@ -2207,7 +2208,8 @@ function isHubPort(port: number): boolean {
     port === recorded("run/ready.json", (t) => ofLive(JSON.parse(t), /:(\d+)$/.exec(JSON.parse(t).listen)?.[1])) ||
     port === recorded("hub/run/hub.port", (t) => {
       // The hub writes its pid first, so a port without one is a leftover.
-      return ofLive({ pid: Number(readFileSync(join(configDirPath(), "hub/run/hub.pid"), "utf-8")) }, t);
+      const pid = readPidNoFollow(join(configDirPath(), "hub/run/hub.pid"));
+      return pid !== undefined ? ofLive({ pid }, t) : undefined;
     }) ||
     port === recorded("hub-instance.json", (t) => ofLive(JSON.parse(t), JSON.parse(t).port))
   );

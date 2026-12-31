@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -152,4 +152,63 @@ describe("AUDIT-fs-trust High findings (cli)", () => {
       h.cleanup();
     }
   });
+
+  test("R4 serve --embedded records startTime in run/ready.json", async () => {
+    const h = makeDir("pcli-emb-r4-");
+    const home = join(h.dir, "home");
+    try {
+      const code = await bootstrap(["--embedded", "--home", home, "--json"]);
+      expect(code).toBe(0);
+      // Allocate two ephemeral loopback ports and release them immediately.
+      const s1 = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const s2 = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const hubPort = s1.port;
+      const vaultPort = s2.port;
+      s1.stop(true);
+      s2.stop(true);
+
+      const cli = join(import.meta.dir, "parachute.ts");
+      const proc = Bun.spawn(
+        [
+          "bun",
+          cli,
+          "serve",
+          "--embedded",
+          "--home",
+          home,
+          "--listen",
+          `127.0.0.1:${hubPort}`,
+          "--vault-listen",
+          `127.0.0.1:${vaultPort}`,
+        ],
+        {
+          env: { ...process.env, PARACHUTE_HOME: home },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        const readyPath = join(home, "run", "ready.json");
+        const deadline = Date.now() + 25_000;
+        while (!existsSync(readyPath) && proc.exitCode === null && Date.now() < deadline) {
+          await Bun.sleep(100);
+        }
+        expect(existsSync(readyPath)).toBe(true);
+        const ready = JSON.parse(readFileSync(readyPath, "utf8")) as { pid?: unknown; startTime?: unknown };
+        expect(ready.pid).toBe(proc.pid);
+        expect(typeof ready.startTime).toBe("string");
+        expect((ready.startTime as string).length).toBeGreaterThan(0);
+        if (process.platform === "linux") {
+          const stat = readFileSync(`/proc/${proc.pid}/stat`, "utf8");
+          const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+          expect(ready.startTime).toBe(fields[19]);
+        }
+      } finally {
+        proc.kill("SIGTERM");
+        await proc.exited;
+      }
+    } finally {
+      h.cleanup();
+    }
+  }, 30_000);
 });

@@ -18,6 +18,8 @@ export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json")
  */
 export interface CloudflaredTunnelRecord {
   pid: number;
+  /** OS process start time token (`/proc/<pid>/stat` field 22 on Linux, `ps -o lstart=` on macOS). */
+  startTime?: string;
   tunnelUuid: string;
   tunnelName: string;
   hostname: string;
@@ -92,6 +94,12 @@ function validateRecord(raw: unknown, path: string): CloudflaredTunnelRecord {
   // Optional — present from 0.6.2 onward. A non-boolean (or absent) value
   // reads as unmanaged so legacy state files keep validating.
   if (r.serviceManaged === true) record.serviceManaged = true;
+  if (r.startTime !== undefined) {
+    if (typeof r.startTime !== "string" || r.startTime.length === 0 || /[\0\r\n]/.test(r.startTime)) {
+      throw new CloudflaredStateError(`${path}: startTime must be a non-empty string`);
+    }
+    record.startTime = r.startTime;
+  }
   return record;
 }
 

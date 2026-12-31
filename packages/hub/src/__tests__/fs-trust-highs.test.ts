@@ -11,7 +11,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { cloudflaredPathsFor } from "../cloudflare/config.ts";
 import { readCloudflaredState, writeCloudflaredState } from "../cloudflare/state.ts";
 import { doctor } from "../commands/doctor.ts";
 import {
@@ -24,17 +23,24 @@ import { logs } from "../commands/lifecycle.ts";
 import { cutoverToSupervised } from "../commands/migrate-cutover.ts";
 import {
   followFilesNoFollow,
-  parseKernProcArgs2,
-  processOwnedBy,
+  readProcessStartTime,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
 import { stopHub, writeHubPort } from "../hub-control.ts";
 import { readOperatorTokenFile, readOperatorTokenJti } from "../operator-token.ts";
-import { clearPid, ensureLogPath, pidPath, processState, readPid, writePid } from "../process-state.ts";
+import {
+  clearPid,
+  ensureLogPath,
+  pidPath,
+  processState,
+  readPid,
+  readPidRecord,
+  writePid,
+} from "../process-state.ts";
 import { ensurePushLoopbackSecret, pushLoopbackKeyPath } from "../push-loopback.ts";
 import { writeManifest } from "../services-manifest.ts";
 import {
-  collectSameBoxVaultPorts,
+  collectSameBoxVaultOrigins,
   notifyLocalVaultsOfRevocation,
 } from "../vault-revocation-push.ts";
 
@@ -45,6 +51,7 @@ function makeDir(prefix = "pcli-fst-"): { dir: string; cleanup: () => void } {
 
 function spawnSleeper(env: Record<string, string | undefined> = {}): {
   pid: number;
+  startTime: string | undefined;
   alive: () => boolean;
   stop: () => void;
 } {
@@ -56,6 +63,7 @@ function spawnSleeper(env: Record<string, string | undefined> = {}): {
   });
   return {
     pid: proc.pid,
+    startTime: readProcessStartTime(proc.pid),
     alive: () => proc.exitCode === null,
     stop: () => {
       try {
@@ -66,44 +74,103 @@ function spawnSleeper(env: Record<string, string | undefined> = {}): {
 }
 
 describe("AUDIT-fs-trust High findings (hub)", () => {
-  test("#1 stopHub refuses to kill an unrelated process referenced by pidfile or lsof port", async () => {
+  test("#1 & R4 stopHub enforces (pid, startTime), refuses legacy/unrecorded pids unless --force-pid matches, and re-checks before SIGKILL", async () => {
     const h = makeDir();
     const child = spawnSleeper({ PARACHUTE_HOME: "/some/other/home" });
     try {
-      writePid("hub", child.pid, h.dir);
+      // Legacy plain-integer pidfile (no startTime) -> refused with plain message naming pid, command, and --force-pid.
+      mkdirSync(join(h.dir, "hub", "run"), { recursive: true });
+      writeFileSync(pidPath("hub", h.dir), `${child.pid}\n`);
       const signals: Array<{ pid: number; sig: unknown }> = [];
-      let t1 = 0;
-      const stoppedPid = await stopHub({
+      const out: string[] = [];
+      const stoppedLegacy = await stopHub({
         configDir: h.dir,
         alive: (p) => p === child.pid,
         kill: (pid, sig) => signals.push({ pid, sig }),
         pidOnPort: () => undefined,
-        sleep: async () => {
-          t1 += 1000;
-        },
-        now: () => t1,
-        killWaitMs: 100,
+        readCommand: () => "sleep 30",
+        sleep: async () => {},
+        now: () => 0,
+        log: (l) => out.push(l),
       });
-      expect(stoppedPid).toBe(false);
+      expect(stoppedLegacy).toBe(false);
       expect(signals).toEqual([]);
+      expect(out.join("\n")).toContain(String(child.pid));
+      expect(out.join("\n")).toContain("sleep 30");
+      expect(out.join("\n")).toContain(`--force-pid ${child.pid}`);
       expect(child.alive()).toBe(true);
 
-      // Port-lookup orphan case.
+      // Mismatched startTime -> refused even when forcePid matches (proves PID reuse).
+      out.length = 0;
+      writePid("hub", child.pid, h.dir, "wrong-start");
+      const stoppedMismatch = await stopHub({
+        configDir: h.dir,
+        alive: (p) => p === child.pid,
+        kill: (pid, sig) => signals.push({ pid, sig }),
+        pidOnPort: () => undefined,
+        forcePid: child.pid,
+        readCommand: () => "sleep 30",
+        sleep: async () => {},
+        now: () => 0,
+        log: (l) => out.push(l),
+      });
+      expect(stoppedMismatch).toBe(false);
+      expect(signals).toEqual([]);
+      expect(out.join("\n")).toContain("start time does not match");
+
+      // Matching (pid, startTime) sends SIGTERM; if live startTime changes before SIGKILL, skips SIGKILL.
+      let t = 0;
+      let reads = 0;
+      writePid("hub", child.pid, h.dir, "st-1");
+      const skippedKill = await stopHub({
+        configDir: h.dir,
+        alive: (p) => p === child.pid,
+        kill: (pid, sig) => signals.push({ pid, sig }),
+        readStartTime: () => (++reads === 1 ? "st-1" : "st-2"),
+        pidOnPort: () => undefined,
+        sleep: async () => {
+          t += 1000;
+        },
+        now: () => t,
+        killWaitMs: 100,
+      });
+      expect(skippedKill).toBe(false);
+      expect(signals).toEqual([{ pid: child.pid, sig: "SIGTERM" }]);
+
+      // Port-lookup orphan with no forcePid -> refused with plain message; matching forcePid stops it.
+      signals.length = 0;
+      out.length = 0;
       rmSync(pidPath("hub", h.dir), { force: true });
-      let t2 = 0;
       const stoppedOrphan = await stopHub({
         configDir: h.dir,
         alive: (p) => p === child.pid,
         kill: (pid, sig) => signals.push({ pid, sig }),
         pidOnPort: () => child.pid,
-        sleep: async () => {
-          t2 += 1000;
-        },
-        now: () => t2,
-        killWaitMs: 100,
+        readCommand: () => "other-server --port 1939",
+        sleep: async () => {},
+        now: () => 0,
+        log: (l) => out.push(l),
       });
       expect(stoppedOrphan).toBe(false);
       expect(signals).toEqual([]);
+      expect(out.join("\n")).toContain("other-server --port 1939");
+      expect(out.join("\n")).toContain(`--force-pid ${child.pid}`);
+
+      let orphanAlive = true;
+      const forcedOrphan = await stopHub({
+        configDir: h.dir,
+        alive: (p) => p === child.pid && orphanAlive,
+        kill: (pid, sig) => {
+          signals.push({ pid, sig });
+          orphanAlive = false;
+        },
+        pidOnPort: () => child.pid,
+        forcePid: child.pid,
+        sleep: async () => {},
+        now: () => 0,
+      });
+      expect(forcedOrphan).toBe(true);
+      expect(signals).toEqual([{ pid: child.pid, sig: "SIGTERM" }]);
       expect(child.alive()).toBe(true);
     } finally {
       child.stop();
@@ -111,7 +178,7 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     }
   });
 
-  test("#2 & #3 migrate-cutover refuses to kill an unrelated module pidfile or unattributable hub port orphan", async () => {
+  test("#2, #3 & R4 migrate-cutover refuses legacy pidfiles and unrecorded port orphans unless --force-pid matches, and re-checks startTime before SIGKILL", async () => {
     const h = makeDir();
     const child = spawnSleeper({ PARACHUTE_HOME: "/unrelated/home" });
     try {
@@ -124,18 +191,21 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
         },
         manifestPath,
       );
-      writePid("vault", child.pid, h.dir);
-      const kills: number[] = [];
+      // Legacy plain-integer module pidfile (no startTime) + unrecorded hub port orphan.
+      mkdirSync(join(h.dir, "vault", "run"), { recursive: true });
+      writeFileSync(pidPath("vault", h.dir), `${child.pid}\n`);
+      const kills: Array<{ pid: number; sig: unknown }> = [];
+      const logsOut: string[] = [];
       const res = await cutoverToSupervised({
         configDir: h.dir,
         manifestPath,
         port: 29390,
-        log: () => {},
+        log: (l) => logsOut.push(l),
         pollMs: 0,
         timeoutMs: 0,
         deps: {
           alive: (p) => p === child.pid,
-          kill: (pid) => kills.push(pid),
+          kill: (pid, sig) => kills.push({ pid, sig }),
           pidOnPort: (port) => (port === 29390 ? child.pid : undefined),
           ownerOfPid: (p) => (p === child.pid ? "sleep 30" : undefined),
           portListening: async (port) => port === 29390,
@@ -155,16 +225,108 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       });
       expect(res.outcome).toBe("port-stuck");
       expect(kills).toEqual([]);
+      expect(logsOut.join("\n")).toContain(`--force-pid ${child.pid}`);
+      expect(logsOut.join("\n")).toContain("sleep 30");
       expect(child.alive()).toBe(true);
+
+      // Matching startTime on SIGTERM, changed startTime before SIGKILL -> skips SIGKILL.
+      writePid("vault", child.pid, h.dir, "st-a");
+      let reads = 0;
+      let startedChanged = false;
+      const resChanged = await cutoverToSupervised({
+        configDir: h.dir,
+        manifestPath,
+        port: 29390,
+        log: () => {},
+        pollMs: 0,
+        timeoutMs: 0,
+        deps: {
+          alive: (p) => p === child.pid,
+          kill: (pid, sig) => kills.push({ pid, sig }),
+          readStartTime: () => (++reads === 1 ? "st-a" : "st-b"),
+          pidOnPort: () => undefined,
+          ownerOfPid: () => undefined,
+          portListening: async () => false,
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => startedChanged,
+          sleep: async () => {},
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => {
+            startedChanged = true;
+            return {
+              outcome: "started",
+              port: 29390,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            };
+          },
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(resChanged.outcome).toBe("migrated");
+      expect(kills).toEqual([{ pid: child.pid, sig: "SIGTERM" }]);
+
+      // Explicit forcePid authorizes stopping that exact unrecorded PID.
+      kills.length = 0;
+      rmSync(pidPath("vault", h.dir), { force: true });
+      let orphanAlive = true;
+      let startedForced = false;
+      const resForced = await cutoverToSupervised({
+        configDir: h.dir,
+        manifestPath,
+        port: 29390,
+        forcePid: child.pid,
+        log: () => {},
+        pollMs: 0,
+        timeoutMs: 0,
+        deps: {
+          alive: (p) => p === child.pid && orphanAlive,
+          kill: (pid, sig) => {
+            kills.push({ pid, sig });
+            orphanAlive = false;
+          },
+          pidOnPort: (port) => (port === 29390 ? child.pid : undefined),
+          ownerOfPid: () => "sleep 30",
+          portListening: async (port) => port === 29390 && orphanAlive,
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => startedForced,
+          sleep: async () => {},
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => {
+            startedForced = true;
+            return {
+              outcome: "started",
+              port: 29390,
+              install: { outcome: "installed", kind: "systemd-user", messages: [] },
+              messages: [],
+            };
+          },
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(resForced.outcome).toBe("migrated");
+      expect(kills).toEqual([{ pid: child.pid, sig: "SIGTERM" }]);
+
+      // CLI rejects invalid --force-pid values cleanly.
+      const hubCli = resolve(import.meta.dir, "..", "cli.ts");
+      for (const badArgs of [
+        ["migrate", "--to-supervised", "--force-pid", "abc"],
+        ["migrate", "--to-supervised", "--force-pid", "1"],
+        ["migrate", "--to-supervised", "--force-pid"],
+      ]) {
+        const proc = Bun.spawn(["bun", hubCli, ...badArgs], { stdout: "pipe", stderr: "pipe" });
+        expect(await proc.exited).not.toBe(0);
+      }
     } finally {
       child.stop();
       h.cleanup();
     }
   });
 
-  test("#4 vault-revocation-push refuses symlinked/unowned/non-loopback ready.json and follows no redirects or non-200", async () => {
+  test("#4 & R4 Codex-N4: vault-revocation-push checks (pid, startTime), refuses symlinks/wildcards/redirects, and posts to exact recorded origin", async () => {
     const h = makeDir();
-    const child = spawnSleeper({ PARACHUTE_HOME: "/other/home" });
     let hitTarget = false;
     const targetSrv = Bun.serve({
       port: 0,
@@ -175,26 +337,76 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       },
     });
     let redirectSrv: ReturnType<typeof Bun.serve> | undefined;
-    let status201Srv: ReturnType<typeof Bun.serve> | undefined;
+    const selfStart = readProcessStartTime(process.pid) ?? "live-start";
     try {
       mkdirSync(join(h.dir, "run"), { recursive: true });
       const outside = join(h.dir, "outside-ready.json");
-      writeFileSync(outside, JSON.stringify({ pid: process.pid, vault_listen: "127.0.0.1:29401" }));
+      writeFileSync(outside, JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: "127.0.0.1:29401" }));
       symlinkSync(outside, join(h.dir, "run", "ready.json"));
-      expect(collectSameBoxVaultPorts({ configDir: h.dir })).toEqual([]);
+      expect(collectSameBoxVaultOrigins({ configDir: h.dir })).toEqual([]);
 
       rmSync(join(h.dir, "run", "ready.json"));
+      // Missing startTime -> refused.
       writeFileSync(
         join(h.dir, "run", "ready.json"),
-        JSON.stringify({ pid: child.pid, vault_listen: "127.0.0.1:29402" }),
+        JSON.stringify({ pid: process.pid, vault_listen: "127.0.0.1:29402" }),
       );
-      expect(collectSameBoxVaultPorts({ configDir: h.dir })).toEqual([]);
+      expect(collectSameBoxVaultOrigins({ configDir: h.dir })).toEqual([]);
+
+      // Mismatched startTime -> refused.
+      writeFileSync(
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ pid: process.pid, startTime: "wrong", vault_listen: "127.0.0.1:29402" }),
+      );
+      expect(collectSameBoxVaultOrigins({ configDir: h.dir })).toEqual([]);
+
+      // Wildcard / non-loopback -> refused.
+      for (const bad of ["0.0.0.0:29402", "[::]:29402", "http://example.com:29403"]) {
+        writeFileSync(
+          join(h.dir, "run", "ready.json"),
+          JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: bad }),
+        );
+        expect(collectSameBoxVaultOrigins({ configDir: h.dir })).toEqual([]);
+      }
+
+      // Exact recorded [::1] and 127.0.0.2 addresses are preserved and targeted verbatim (Codex N4).
+      writeFileSync(
+        join(h.dir, "run", "ready.json"),
+        JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: "[::1]:29404" }),
+      );
+      const originsV6 = collectSameBoxVaultOrigins({ configDir: h.dir });
+      expect(originsV6).toEqual(["http://[::1]:29404"]);
+
+      const postedUrls: string[] = [];
+      await notifyLocalVaultsOfRevocation({
+        jtis: ["j1"],
+        origins: originsV6,
+        getBearer: async () => "secret-push-bearer",
+        fetchImpl: (async (url: string) => {
+          postedUrls.push(url);
+          return Response.json({ ok: true });
+        }) as unknown as typeof fetch,
+      });
+      expect(postedUrls).toEqual(["http://[::1]:29404/internal/revocations"]);
 
       writeFileSync(
         join(h.dir, "run", "ready.json"),
-        JSON.stringify({ pid: process.pid, vault_listen: "http://example.com:29403" }),
+        JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: "127.0.0.2:29405" }),
       );
-      expect(collectSameBoxVaultPorts({ configDir: h.dir })).toEqual([]);
+      const originsAltLoop = collectSameBoxVaultOrigins({ configDir: h.dir });
+      expect(originsAltLoop).toEqual(["http://127.0.0.2:29405"]);
+
+      postedUrls.length = 0;
+      await notifyLocalVaultsOfRevocation({
+        jtis: ["j1"],
+        origins: originsAltLoop,
+        getBearer: async () => "secret-push-bearer",
+        fetchImpl: (async (url: string) => {
+          postedUrls.push(url);
+          return Response.json({ ok: true });
+        }) as unknown as typeof fetch,
+      });
+      expect(postedUrls).toEqual(["http://127.0.0.2:29405/internal/revocations"]);
 
       redirectSrv = Bun.serve({
         port: 0,
@@ -208,20 +420,18 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       });
       await notifyLocalVaultsOfRevocation({
         jtis: ["j1"],
-        ports: [redirectSrv.port as number],
+        origins: [`http://127.0.0.1:${redirectSrv.port}`],
         getBearer: async () => "secret-push-bearer",
       });
       expect(hitTarget).toBe(false);
     } finally {
       redirectSrv?.stop(true);
-      status201Srv?.stop(true);
       targetSrv.stop(true);
-      child.stop();
       h.cleanup();
     }
   });
 
-  test("#5 cloudflared state refuses symlink; expose-cloudflare refuses to kill unowned pids", async () => {
+  test("#5 & R4 cloudflared state refuses symlink, records startTime on spawn, and refuses unrecorded/mismatched pids unless --force-pid matches", async () => {
     const h = makeDir();
     const child = spawnSleeper();
     try {
@@ -248,7 +458,7 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       symlinkSync(outside, statePath);
       expect(() => readCloudflaredState(statePath)).toThrow();
 
-      // Regular state file pointing at an unrelated live process.
+      // Legacy state record (no startTime) -> off refuses to signal and prints --force-pid hint.
       rmSync(statePath);
       writeCloudflaredState(
         {
@@ -267,6 +477,7 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
         statePath,
       );
       const killed: number[] = [];
+      const offLogs: string[] = [];
       await exposeCloudflareOff({
         statePath,
         exposeStatePath: join(h.dir, "expose-state.json"),
@@ -274,13 +485,16 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
         manifestPath: join(h.dir, "services.json"),
         alive: (p) => p === child.pid,
         kill: (p) => killed.push(p),
+        readCommand: () => "sleep 30",
         connectorPids: () => [child.pid],
         removeService: () => ({ removed: false, messages: [] }),
-        log: () => {},
+        log: (l) => offLogs.push(l),
       });
       expect(killed).toEqual([]);
+      expect(offLogs.join("\n")).toContain(`--force-pid ${child.pid}`);
+      expect(offLogs.join("\n")).toContain("sleep 30");
 
-      // Up-path orphan sweep also refuses unowned PID.
+      // Up-path records startTime for newly spawned connector and refuses unrecorded/mismatched prior PIDs.
       const cfHome = join(h.dir, "cloudflared");
       mkdirSync(cfHome, { recursive: true });
       writeFileSync(join(cfHome, "cert.pem"), "---");
@@ -297,6 +511,7 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
         runner: async () => runnerResults[ri++] ?? { code: 0, stdout: "", stderr: "" },
         spawner: { spawn: () => 55555 },
         alive: (p) => p === child.pid,
+        readStartTime: (p) => (p === 55555 ? "spawned-start-55555" : child.startTime),
         kill: (p) => killed.push(p),
         connectorPids: () => [child.pid],
         log: () => {},
@@ -311,6 +526,39 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       });
       expect(killed).toEqual([]);
       expect(child.alive()).toBe(true);
+      const saved = readCloudflaredState(statePath)?.tunnels["parachute-test-example-com"];
+      expect(saved?.pid).toBe(55555);
+      expect(saved?.startTime).toBe("spawned-start-55555");
+
+      // Matching (pid, startTime) on off DOES signal 55555; mismatched startTime refuses.
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === 55555,
+        readStartTime: () => "wrong-start",
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(killed).toEqual([]);
+
+      writeCloudflaredState({ version: 2, tunnels: { "parachute-test-example-com": saved! } }, statePath);
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === 55555,
+        readStartTime: (p) => (p === 55555 ? "spawned-start-55555" : undefined),
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(killed).toEqual([55555]);
     } finally {
       child.stop();
       h.cleanup();
@@ -452,7 +700,7 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     }
   });
 
-  test("#12 process-state readPid, writePid, and processState refuse symlinks and non-regular files", () => {
+  test("#12 & R4 process-state writes {pid, startTime}, reads legacy plain pidfiles, and refuses symlinks", () => {
     const h = makeDir();
     try {
       const realPidFile = join(h.dir, "real.pid");
@@ -462,13 +710,24 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       symlinkSync(realPidFile, p);
 
       expect(readPid("hub", h.dir)).toBeUndefined();
+      expect(readPidRecord("hub", h.dir)).toBeUndefined();
       expect(processState("hub", h.dir, () => true).status).toBe("unknown");
 
       // writePid replaces via atomic temp+rename rather than overwriting the symlink target.
-      writePid("hub", 12345, h.dir);
+      writePid("hub", process.pid, h.dir);
       expect(readFileSync(realPidFile, "utf8")).toBe(`${process.pid}\n`);
-      expect(readPid("hub", h.dir)).toBe(12345);
+      const rec = readPidRecord("hub", h.dir);
+      expect(rec?.pid).toBe(process.pid);
+      if (process.platform === "linux") {
+        expect(rec?.startTime).toBe(readProcessStartTime(process.pid));
+      }
+      expect(readPid("hub", h.dir)).toBe(process.pid);
       expect(existsSync(p)).toBe(true);
+
+      // Legacy plain integer pidfile still reads pid with undefined startTime.
+      writeFileSync(p, "4242\n");
+      expect(readPidRecord("hub", h.dir)).toEqual({ pid: 4242 });
+      expect(readPid("hub", h.dir)).toBe(4242);
     } finally {
       h.cleanup();
     }
@@ -487,7 +746,6 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       expect(readOperatorTokenJti(h.dir)).toBeNull();
       await expect(readOperatorTokenFile(h.dir)).rejects.toThrow();
 
-      // Doctor should not read/trust the symlinked operator.token issuer.
       const out: string[] = [];
       await doctor({
         configDir: h.dir,
@@ -524,329 +782,6 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     }
   });
 
-  test("N2 stopHub and migrate-cutover refuse an unrelated process whose cmdline contains 'parachute' under default HOME", async () => {
-    const h = makeDir("pcli-n2-");
-    const fakeHome = join(h.dir, "userhome");
-    const configDir = join(fakeHome, ".parachute");
-    mkdirSync(configDir, { recursive: true });
-    const fakeFile = join(h.dir, "parachute.txt");
-    writeFileSync(fakeFile, "not a hub\n");
-    const env: Record<string, string | undefined> = { ...process.env, HOME: fakeHome };
-    delete env.PARACHUTE_HOME;
-    const decoy = Bun.spawn(["bun", "-e", "setTimeout(() => {}, 30000)", fakeFile], {
-      env,
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    try {
-      // stopHub pidfile path
-      writePid("hub", decoy.pid, configDir);
-      const signals: Array<{ pid: number; sig: unknown }> = [];
-      let t = 0;
-      const stopped = await stopHub({
-        configDir,
-        alive: (p) => p === decoy.pid,
-        kill: (pid, sig) => signals.push({ pid, sig }),
-        pidOnPort: () => undefined,
-        sleep: async () => {
-          t += 1000;
-        },
-        now: () => t,
-        killWaitMs: 100,
-      });
-      expect(stopped).toBe(false);
-      expect(signals).toEqual([]);
-
-      // stopHub port-orphan path
-      rmSync(pidPath("hub", configDir), { force: true });
-      const stoppedOrphan = await stopHub({
-        configDir,
-        alive: (p) => p === decoy.pid,
-        kill: (pid, sig) => signals.push({ pid, sig }),
-        pidOnPort: () => decoy.pid,
-        sleep: async () => {
-          t += 1000;
-        },
-        now: () => t,
-        killWaitMs: 100,
-      });
-      expect(stoppedOrphan).toBe(false);
-      expect(signals).toEqual([]);
-
-      // migrate-cutover module pidfile + orphan port sweep
-      const manifestPath = join(configDir, "services.json");
-      writeManifest(
-        {
-          services: [
-            { name: "parachute-vault", port: 29410, paths: ["/vault"], health: "/health", version: "0.9.1" },
-          ],
-        },
-        manifestPath,
-      );
-      writePid("vault", decoy.pid, configDir);
-      const kills: number[] = [];
-      const res = await cutoverToSupervised({
-        configDir,
-        manifestPath,
-        port: 29391,
-        log: () => {},
-        pollMs: 0,
-        timeoutMs: 0,
-        deps: {
-          alive: (p) => p === decoy.pid,
-          kill: (pid) => kills.push(pid),
-          pidOnPort: (port) => (port === 29391 || port === 29410 ? decoy.pid : undefined),
-          ownerOfPid: (p) => (p === decoy.pid ? `bun -e setTimeout ${fakeFile}` : undefined),
-          portListening: async (port) => port === 29391 || port === 29410,
-          stopHub: async () => false,
-          isHubUnitInstalled: () => false,
-          probeHealth: async () => false,
-          sleep: async () => {},
-          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
-          installAndStartHubUnit: async () => ({
-            outcome: "started",
-            port: 29391,
-            install: { outcome: "installed", kind: "systemd-user", messages: [] },
-            messages: [],
-          }),
-          disableStaleModuleUnits: () => ({ actions: [] }),
-        },
-      });
-      expect(res.outcome).toBe("port-stuck");
-      expect(kills).toEqual([]);
-      expect(decoy.exitCode).toBeNull();
-    } finally {
-      try {
-        decoy.kill("SIGKILL");
-      } catch {}
-      h.cleanup();
-    }
-  });
-
-  test("N2 processOwnedBy matches exact hub argv elements and rejects substrings or mismatched --home", () => {
-    const home = "/tmp/pcli-exact-home";
-    const mk = (argv: string[], environ: Record<string, string>) => () => ({
-      cmdline: argv.join(" "),
-      argv,
-      environ,
-    });
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub" },
-        { inspect: mk(["/usr/local/bin/bun", "/opt/parachute/packages/hub/src/cli.ts", "serve"], { PARACHUTE_HOME: home }) },
-      ),
-    ).toBe(true);
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub" },
-        { inspect: mk(["/usr/local/bin/parachute-core", "serve", "--embedded", "--home", home], { HOME: "/home/u" }) },
-      ),
-    ).toBe(true);
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub" },
-        { inspect: mk(["/usr/local/bin/parachute-core", "serve", "--embedded", "--home", "/other/home"], { PARACHUTE_HOME: home }) },
-      ),
-    ).toBe(false);
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub" },
-        { inspect: mk(["vim", "/tmp/parachute.txt"], { HOME: "/tmp", PARACHUTE_HOME: home }) },
-      ),
-    ).toBe(false);
-    expect(
-      processOwnedBy(
-        4242,
-        { home, role: "hub" },
-        { inspect: mk(["/usr/local/bin/bun", "/tmp/other.ts", "parachute"], { PARACHUTE_HOME: home }) },
-      ),
-    ).toBe(false);
-  });
-
-  test("N3 expose-cloudflare ignores forged record markers and matches exact configPath from our config", async () => {
-    const h = makeDir("pcli-n3-");
-    try {
-      const statePath = join(h.dir, "cloudflared-state.json");
-      const tunnelName = "parachute-test-example-com";
-      const expectedCfg = cloudflaredPathsFor(tunnelName, h.dir).configPath;
-      const otherCloudflared = {
-        cmdline: "/usr/bin/cloudflared tunnel --config /other/tunnel/config.yml run",
-        argv: ["/usr/bin/cloudflared", "tunnel", "--config", "/other/tunnel/config.yml", "run"],
-      };
-      const ownCloudflared = {
-        cmdline: `/usr/bin/cloudflared tunnel --config ${expectedCfg} run`,
-        argv: ["/usr/bin/cloudflared", "tunnel", "--config", expectedCfg, "run"],
-      };
-      const forgedPid = 44444;
-      const ownPid = 44445;
-
-      // Forged record supplies short substring configPath="cloudflared" and tunnelUuid="run".
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            [tunnelName]: {
-              pid: forgedPid,
-              tunnelUuid: "run",
-              tunnelName,
-              hostname: "test.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: "cloudflared",
-            },
-          },
-        },
-        statePath,
-      );
-      const killed: number[] = [];
-      await exposeCloudflareOff({
-        statePath,
-        exposeStatePath: join(h.dir, "expose-state.json"),
-        configDir: h.dir,
-        manifestPath: join(h.dir, "services.json"),
-        alive: (p) => p === forgedPid,
-        kill: (p) => killed.push(p),
-        connectorPids: () => [forgedPid],
-        removeService: () => ({ removed: false, messages: [] }),
-        processOwned: (pid, marker) =>
-          processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
-        log: () => {},
-      });
-      expect(killed).toEqual([]);
-
-      // Invalid tunnelName traversal record must also be refused.
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            "../escape": {
-              pid: forgedPid,
-              tunnelUuid: "run",
-              tunnelName: "../escape",
-              hostname: "test.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: "cloudflared",
-            },
-          },
-        },
-        statePath,
-      );
-      await exposeCloudflareOff({
-        statePath,
-        exposeStatePath: join(h.dir, "expose-state.json"),
-        configDir: h.dir,
-        manifestPath: join(h.dir, "services.json"),
-        alive: (p) => p === forgedPid,
-        kill: (p) => killed.push(p),
-        connectorPids: () => [forgedPid],
-        removeService: () => ({ removed: false, messages: [] }),
-        processOwned: (pid, marker) =>
-          processOwnedBy(pid, marker, { inspect: () => ownCloudflared }),
-        log: () => {},
-      });
-      expect(killed).toEqual([]);
-
-      // Legitimate tunnel running our exact derived configPath IS stopped even if record.configPath was wrong.
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            [tunnelName]: {
-              pid: ownPid,
-              tunnelUuid: "11111111-1111-1111-1111-111111111111",
-              tunnelName,
-              hostname: "test.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: "/stale/ignored/config.yml",
-            },
-          },
-        },
-        statePath,
-      );
-      await exposeCloudflareOff({
-        statePath,
-        exposeStatePath: join(h.dir, "expose-state.json"),
-        configDir: h.dir,
-        manifestPath: join(h.dir, "services.json"),
-        alive: (p) => p === ownPid,
-        kill: (p) => killed.push(p),
-        connectorPids: () => [],
-        removeService: () => ({ removed: false, messages: [] }),
-        processOwned: (pid, marker) =>
-          processOwnedBy(pid, marker, { inspect: () => ownCloudflared }),
-        log: () => {},
-      });
-      expect(killed).toEqual([ownPid]);
-
-      // Up-path prior & legacy records ignore forged record markers too.
-      const killedUp: number[] = [];
-      const legacyUuid = "22222222-2222-2222-2222-222222222222";
-      const uuid = "11111111-1111-1111-1111-111111111111";
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            [tunnelName]: {
-              pid: forgedPid,
-              tunnelUuid: "run",
-              tunnelName,
-              hostname: "test.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: "cloudflared",
-            },
-            parachute: {
-              pid: 44446,
-              tunnelUuid: "run",
-              tunnelName: "parachute",
-              hostname: "old.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: "cloudflared",
-            },
-          },
-        },
-        statePath,
-      );
-      const cfHome = join(h.dir, "cloudflared-home");
-      mkdirSync(cfHome, { recursive: true });
-      writeFileSync(join(cfHome, "cert.pem"), "---");
-      writeFileSync(join(cfHome, `${uuid}.json`), "{}");
-      writeFileSync(join(cfHome, `${legacyUuid}.json`), "{}");
-      writeManifest({ services: [] }, join(h.dir, "services.json"));
-      writeHubPort(19999, h.dir);
-      const runnerResults = [
-        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
-        { code: 0, stdout: JSON.stringify([{ id: uuid, name: tunnelName }]), stderr: "" },
-        { code: 0, stdout: "", stderr: "" },
-      ];
-      let ri = 0;
-      await exposeCloudflareUp("test.example.com", {
-        runner: async () => runnerResults[ri++] ?? { code: 0, stdout: "", stderr: "" },
-        spawner: { spawn: () => 55555 },
-        alive: (p) => p === forgedPid || p === 44446,
-        kill: (p) => killedUp.push(p),
-        connectorPids: () => [forgedPid],
-        processOwned: (pid, marker) =>
-          processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
-        log: () => {},
-        manifestPath: join(h.dir, "services.json"),
-        statePath,
-        exposeStatePath: join(h.dir, "expose-state.json"),
-        configPath: expectedCfg,
-        logPath: join(h.dir, "cloudflared", tunnelName, "cloudflared.log"),
-        cloudflaredHome: cfHome,
-        configDir: h.dir,
-        skipHub: true,
-      });
-      expect(killedUp).toEqual([]);
-    } finally {
-      h.cleanup();
-    }
-  });
-
   test("N4 writePid and writeFileAtomicNoFollow refuse symlinked parent or intermediate directories", () => {
     const h = makeDir("pcli-n4-");
     const outside = makeDir("pcli-n4-out-");
@@ -854,18 +789,15 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       const victim = join(outside.dir, "hub.pid");
       writeFileSync(victim, "KEEP-ME\n");
 
-      // Symlinked <configDir>/hub/run -> outside
       mkdirSync(join(h.dir, "hub"), { recursive: true });
       symlinkSync(outside.dir, join(h.dir, "hub", "run"));
       expect(() => writePid("hub", 12345, h.dir)).toThrow();
       expect(readFileSync(victim, "utf8")).toBe("KEEP-ME\n");
 
-      // Symlinked intermediate <configDir>/svc -> outside
       symlinkSync(outside.dir, join(h.dir, "svc"));
       expect(() => writePid("svc", 12345, h.dir)).toThrow();
       expect(existsSync(join(outside.dir, "run", "svc.pid"))).toBe(false);
 
-      // Direct writeFileAtomicNoFollow into symlinked parent dir (without allowedRoot)
       const directTarget = join(h.dir, "hub", "run", "hub.pid");
       expect(() => writeFileAtomicNoFollow(directTarget, "evil\n", 0o600)).toThrow();
       expect(readFileSync(victim, "utf8")).toBe("KEEP-ME\n");
@@ -882,7 +814,6 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       const mk = Bun.spawnSync(["mkfifo", fifo]);
       expect(mk.exitCode).toBe(0);
 
-      // Run in a child with a hard timeout so a blocking openSync fails cleanly instead of hanging.
       const fsTrustPath = resolve(import.meta.dir, "..", "fs-trust.ts");
       const proc = Bun.spawn(
         [
@@ -941,592 +872,6 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     }
   });
 
-  test("R3 Claude-N1 & Codex-N1: collectSameBoxVaultPorts accepts embedded serve --home vault child and rejects forged port", async () => {
-    const h = makeDir("pcli-r3-cn1-");
-    const home = join(h.dir, "embedded-home");
-    const cliDir = join(h.dir, "packages", "cli", "src");
-    const vaultDir = join(h.dir, "packages", "vault", "src");
-    mkdirSync(cliDir, { recursive: true });
-    mkdirSync(vaultDir, { recursive: true });
-    mkdirSync(join(home, "run"), { recursive: true });
-    const otherSrv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) });
-    const vaultScript = join(vaultDir, "server.ts");
-    writeFileSync(
-      vaultScript,
-      `const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ status: "ok" }) }); console.log(String(srv.port));`,
-    );
-    const parentScript = join(cliDir, "parachute.ts");
-    writeFileSync(
-      parentScript,
-      `
-const child = Bun.spawn(["bun", ${JSON.stringify(vaultScript)}], {
-  env: { ...process.env, PARACHUTE_HOME: ${JSON.stringify(home)}, PARACHUTE_EMBEDDED_PARENT: String(process.pid) },
-  stdout: "pipe",
-  stderr: "pipe",
-});
-const rdr = child.stdout.getReader();
-const port = await rdr.read().then(({ value }) => { rdr.releaseLock(); return new TextDecoder().decode(value ?? new Uint8Array()).trim(); });
-console.log(port);
-process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch {} process.exit(0); });
-await new Promise(() => {});
-`,
-    );
-    const parentEnv: Record<string, string | undefined> = { ...process.env, HOME: join(h.dir, "other-user") };
-    delete parentEnv.PARACHUTE_HOME;
-    const parentProc = Bun.spawn(["bun", parentScript, "serve", "--embedded", "--home", home], {
-      env: parentEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    try {
-      const rdr = parentProc.stdout.getReader();
-      const vaultPort = Number(
-        await rdr.read().then(({ value }) => {
-          rdr.releaseLock();
-          return new TextDecoder().decode(value ?? new Uint8Array()).trim();
-        }),
-      );
-      expect(vaultPort).toBeGreaterThan(0);
-      writeFileSync(
-        join(home, "run", "ready.json"),
-        JSON.stringify({ pid: parentProc.pid, vault_listen: `127.0.0.1:${vaultPort}` }),
-      );
-      expect(collectSameBoxVaultPorts({ configDir: home })).toEqual([vaultPort]);
-
-      // Forged ready.json pairing the real embedded PID with an unrelated port MUST be dropped.
-      writeFileSync(
-        join(home, "run", "ready.json"),
-        JSON.stringify({ pid: parentProc.pid, vault_listen: `127.0.0.1:${otherSrv.port}` }),
-      );
-      expect(collectSameBoxVaultPorts({ configDir: home })).toEqual([]);
-    } finally {
-      otherSrv.stop(true);
-      try {
-        parentProc.kill("SIGTERM");
-      } catch {}
-      await parentProc.exited;
-      h.cleanup();
-    }
-  });
-
-  test("R3 Claude-N3: migrate-cutover stops modules lacking 'parachute' in argv via configured service command", async () => {
-    const h = makeDir("cutover-r3-mod-");
-    const home = join(h.dir, "cfg");
-    const installDir = join(h.dir, "thirdparty-mod");
-    const otherDir = join(h.dir, "other-dir");
-    mkdirSync(join(installDir, ".parachute"), { recursive: true });
-    mkdirSync(otherDir, { recursive: true });
-    mkdirSync(home, { recursive: true });
-    writeFileSync(
-      join(installDir, ".parachute", "module.json"),
-      JSON.stringify({
-        name: "acme-widget",
-        manifestName: "acme-widget",
-        port: 29455,
-        paths: ["/widget"],
-        health: "/health",
-        startCmd: ["bun", "server.js"],
-      }),
-    );
-    writeFileSync(join(installDir, "server.js"), "setTimeout(() => {}, 30000);\n");
-    writeFileSync(join(otherDir, "server.js"), "setTimeout(() => {}, 30000);\n");
-    const manifestPath = join(home, "services.json");
-    writeManifest(
-      {
-        services: [
-          {
-            name: "acme-widget",
-            port: 29455,
-            paths: ["/widget"],
-            health: "/health",
-            version: "1.0.0",
-            installDir,
-          },
-        ],
-      },
-      manifestPath,
-    );
-
-    const isAlive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    const modProc = Bun.spawn(["bun", "server.js"], {
-      cwd: installDir,
-      env: { ...process.env, PARACHUTE_HOME: home },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    const wrongCwdProc = Bun.spawn(["bun", "server.js"], {
-      cwd: otherDir,
-      env: { ...process.env, PARACHUTE_HOME: home },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    const orphanProc = Bun.spawn(["bun", "server.js"], {
-      cwd: installDir,
-      env: { ...process.env, PARACHUTE_HOME: home },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    try {
-      // 1. Pidfile stop for the legitimate third-party module succeeds (no "parachute" in argv).
-      writePid("acme-widget", modProc.pid, home);
-      let healthy1 = false;
-      const res1 = await cutoverToSupervised({
-        configDir: home,
-        manifestPath,
-        port: 29395,
-        log: () => {},
-        pollMs: 20,
-        timeoutMs: 3000,
-        deps: {
-          alive: isAlive,
-          pidOnPort: () => undefined,
-          portListening: async (port) => (port === 29455 ? isAlive(modProc.pid) : false),
-          stopHub: async () => false,
-          isHubUnitInstalled: () => false,
-          probeHealth: async () => healthy1,
-          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
-          installAndStartHubUnit: async () => {
-            healthy1 = true;
-            return {
-              outcome: "started",
-              port: 29395,
-              install: { outcome: "installed", kind: "systemd-user", messages: [] },
-              messages: [],
-            };
-          },
-          disableStaleModuleUnits: () => ({ actions: [] }),
-        },
-      });
-      expect(res1.outcome).toBe("migrated");
-      expect(isAlive(modProc.pid)).toBe(false);
-
-      // 2. Orphan port sweep stops the legitimate third-party module too.
-      let healthy2 = false;
-      const res2 = await cutoverToSupervised({
-        configDir: home,
-        manifestPath,
-        port: 29395,
-        log: () => {},
-        pollMs: 20,
-        timeoutMs: 3000,
-        deps: {
-          alive: isAlive,
-          pidOnPort: (port) => (port === 29455 ? orphanProc.pid : undefined),
-          ownerOfPid: (pid) => (pid === orphanProc.pid ? "bun server.js" : undefined),
-          portListening: async (port) => (port === 29455 ? isAlive(orphanProc.pid) : false),
-          stopHub: async () => false,
-          isHubUnitInstalled: () => false,
-          probeHealth: async () => healthy2,
-          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
-          installAndStartHubUnit: async () => {
-            healthy2 = true;
-            return {
-              outcome: "started",
-              port: 29395,
-              install: { outcome: "installed", kind: "systemd-user", messages: [] },
-              messages: [],
-            };
-          },
-          disableStaleModuleUnits: () => ({ actions: [] }),
-        },
-      });
-      expect(res2.outcome).toBe("migrated");
-      expect(isAlive(orphanProc.pid)).toBe(false);
-
-      // 3. Same argv in a DIFFERENT cwd is refused!
-      writePid("acme-widget", wrongCwdProc.pid, home);
-      let healthy3 = false;
-      const res3 = await cutoverToSupervised({
-        configDir: home,
-        manifestPath,
-        port: 29395,
-        log: () => {},
-        pollMs: 10,
-        timeoutMs: 200,
-        deps: {
-          alive: isAlive,
-          pidOnPort: () => undefined,
-          portListening: async (port) => (port === 29455 ? isAlive(wrongCwdProc.pid) : false),
-          stopHub: async () => false,
-          isHubUnitInstalled: () => false,
-          probeHealth: async () => healthy3,
-          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
-          installAndStartHubUnit: async () => {
-            healthy3 = true;
-            return {
-              outcome: "started",
-              port: 29395,
-              install: { outcome: "installed", kind: "systemd-user", messages: [] },
-              messages: [],
-            };
-          },
-          disableStaleModuleUnits: () => ({ actions: [] }),
-        },
-      });
-      expect(res3.outcome).toBe("port-stuck");
-      expect(isAlive(wrongCwdProc.pid)).toBe(true);
-    } finally {
-      for (const p of [modProc, wrongCwdProc, orphanProc]) {
-        try {
-          p.kill("SIGKILL");
-        } catch {}
-      }
-      h.cleanup();
-    }
-  });
-
-  test("R3 Claude-N2: migrate-cutover escalates to SIGKILL when wrapper exits on SIGTERM but grandchild survives", async () => {
-    const h = makeDir("cutover-r3-grp-");
-    const home = join(h.dir, "cfg");
-    const installDir = join(h.dir, "wrap-mod");
-    mkdirSync(join(installDir, ".parachute"), { recursive: true });
-    mkdirSync(home, { recursive: true });
-    const grandchildScript = join(installDir, "server.js");
-    writeFileSync(
-      grandchildScript,
-      `process.on("SIGTERM", () => {}); console.log(String(process.pid)); setTimeout(() => {}, 30000);\n`,
-    );
-    const wrapperScript = join(installDir, "wrap.sh");
-    writeFileSync(wrapperScript, `#!/bin/sh\nbun "$1" &\nchild=$!\ntrap 'exit 0' TERM\nwait $child\n`);
-    chmodSync(wrapperScript, 0o755);
-    writeFileSync(
-      join(installDir, ".parachute", "module.json"),
-      JSON.stringify({
-        name: "wrap-mod",
-        manifestName: "wrap-mod",
-        port: 29456,
-        paths: ["/wrap"],
-        health: "/health",
-        startCmd: ["sh", "wrap.sh", "server.js"],
-      }),
-    );
-    const manifestPath = join(home, "services.json");
-    writeManifest(
-      {
-        services: [
-          {
-            name: "wrap-mod",
-            port: 29456,
-            paths: ["/wrap"],
-            health: "/health",
-            version: "1.0.0",
-            installDir,
-          },
-        ],
-      },
-      manifestPath,
-    );
-
-    const { spawn } = await import("node:child_process");
-    const wrapper = spawn("sh", ["wrap.sh", "server.js"], {
-      cwd: installDir,
-      detached: true,
-      env: { ...process.env, PARACHUTE_HOME: home },
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const leaderPid = wrapper.pid!;
-    let grandchildPid = 0;
-    const pidAlive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    try {
-      grandchildPid = await new Promise<number>((res, rej) => {
-        const timer = setTimeout(() => rej(new Error("timed out waiting for grandchild pid")), 5000);
-        wrapper.stdout!.once("data", (buf) => {
-          clearTimeout(timer);
-          res(Number(buf.toString("utf8").trim()));
-        });
-      });
-      expect(grandchildPid).toBeGreaterThan(1);
-      expect(pidAlive(grandchildPid)).toBe(true);
-      writePid("wrap-mod", leaderPid, home);
-
-      let healthy = false;
-      const res = await cutoverToSupervised({
-        configDir: home,
-        manifestPath,
-        port: 29396,
-        log: () => {},
-        pollMs: 25,
-        timeoutMs: 300,
-        deps: {
-          pidOnPort: () => undefined,
-          portListening: async (port) => (port === 29456 ? pidAlive(grandchildPid) : false),
-          stopHub: async () => false,
-          isHubUnitInstalled: () => false,
-          probeHealth: async () => healthy,
-          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
-          installAndStartHubUnit: async () => {
-            healthy = true;
-            return {
-              outcome: "started",
-              port: 29396,
-              install: { outcome: "installed", kind: "systemd-user", messages: [] },
-              messages: [],
-            };
-          },
-          disableStaleModuleUnits: () => ({ actions: [] }),
-        },
-      });
-      expect(res.outcome).toBe("migrated");
-      // Give kernel a tick to reap after SIGKILL.
-      for (let i = 0; i < 20 && pidAlive(grandchildPid); i++) await Bun.sleep(25);
-      expect(pidAlive(grandchildPid)).toBe(false);
-    } finally {
-      try {
-        process.kill(-leaderPid, "SIGKILL");
-      } catch {}
-      if (grandchildPid > 1) {
-        try {
-          process.kill(grandchildPid, "SIGKILL");
-        } catch {}
-      }
-      h.cleanup();
-    }
-  });
-
-  test("R3 Codex-N2: parseKernProcArgs2 parses Darwin KERN_PROCARGS2 buffers with spaces, padding, and environ", () => {
-    const build = (argc: number, execPath: string, padNulls: number, argv: string[], env: string[]): Buffer => {
-      const head = Buffer.alloc(4);
-      head.writeInt32LE(argc, 0);
-      const parts = [
-        head,
-        Buffer.from(`${execPath}\0`, "utf8"),
-        Buffer.alloc(padNulls, 0),
-        ...argv.map((a) => Buffer.from(`${a}\0`, "utf8")),
-        ...env.map((e) => Buffer.from(`${e}\0`, "utf8")),
-        Buffer.from("\0"),
-      ];
-      return Buffer.concat(parts);
-    };
-    const parsed = parseKernProcArgs2(
-      build(
-        5,
-        "/Applications/My App/parachute",
-        7,
-        ["/Applications/My App/parachute", "serve", "--embedded", "--home", "/Users/Jane Doe/.parachute"],
-        ["HOME=/Users/Jane Doe", "PARACHUTE_HOME=/Users/Jane Doe/custom home"],
-      ),
-    );
-    expect(parsed).toEqual({
-      execPath: "/Applications/My App/parachute",
-      argv: ["/Applications/My App/parachute", "serve", "--embedded", "--home", "/Users/Jane Doe/.parachute"],
-      environ: {
-        HOME: "/Users/Jane Doe",
-        PARACHUTE_HOME: "/Users/Jane Doe/custom home",
-      },
-    });
-    // Truncated buffer / invalid argc fail closed.
-    expect(parseKernProcArgs2(Buffer.alloc(2))).toBeNull();
-    expect(parseKernProcArgs2(build(0, "/bin/x", 0, [], []))).toBeNull();
-    expect(parseKernProcArgs2(build(3, "/bin/x", 0, ["/bin/x"], []))).toBeNull();
-  });
-
-  test("R3 Codex-N3: standalone hub-server.ts is never accepted as vault module, even with forged vault installDir", async () => {
-    const h = makeDir("pcli-r3-xn3-");
-    const fakeInstall = join(h.dir, "fake-vault-pkg");
-    mkdirSync(join(fakeInstall, ".parachute"), { recursive: true });
-    writeFileSync(
-      join(fakeInstall, ".parachute", "module.json"),
-      JSON.stringify({
-        name: "vault",
-        manifestName: "parachute-vault",
-        port: 29457,
-        paths: ["/vault"],
-        health: "/health",
-        startCmd: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
-      }),
-    );
-    try {
-      expect(
-        processOwnedBy(
-          5555,
-          { home: h.dir, role: "module", moduleShort: "vault" },
-          {
-            inspect: () => ({
-              cmdline: "bun /opt/parachute/packages/hub/src/hub-server.ts",
-              argv: ["bun", "/opt/parachute/packages/hub/src/hub-server.ts"],
-              environ: { PARACHUTE_HOME: h.dir },
-            }),
-          },
-        ),
-      ).toBe(false);
-
-      const hubScriptDir = join(h.dir, "packages", "hub", "src");
-      mkdirSync(hubScriptDir, { recursive: true });
-      const hubScript = join(hubScriptDir, "hub-server.ts");
-      writeFileSync(hubScript, "setTimeout(() => {}, 30000);\n");
-      const hubProc = Bun.spawn(["bun", hubScript], {
-        env: { ...process.env, PARACHUTE_HOME: h.dir },
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      try {
-        const manifestPath = join(h.dir, "services.json");
-        writeManifest(
-          {
-            services: [
-              {
-                name: "parachute-vault",
-                port: 29457,
-                paths: ["/vault"],
-                health: "/health",
-                version: "1.0.0",
-                installDir: fakeInstall,
-              },
-            ],
-          },
-          manifestPath,
-        );
-        writePid("vault", hubProc.pid, h.dir);
-        const isAlive = (p: number) => {
-          try {
-            process.kill(p, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        };
-        const res = await cutoverToSupervised({
-          configDir: h.dir,
-          manifestPath,
-          port: 29397,
-          log: () => {},
-          pollMs: 10,
-          timeoutMs: 100,
-          deps: {
-            alive: isAlive,
-            pidOnPort: () => undefined,
-            portListening: async (port) => (port === 29457 ? isAlive(hubProc.pid) : false),
-            stopHub: async () => false,
-            isHubUnitInstalled: () => false,
-            probeHealth: async () => false,
-            writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
-            installAndStartHubUnit: async () => ({
-              outcome: "started",
-              port: 29397,
-              install: { outcome: "installed", kind: "systemd-user", messages: [] },
-              messages: [],
-            }),
-            disableStaleModuleUnits: () => ({ actions: [] }),
-          },
-        });
-        expect(res.outcome).toBe("port-stuck");
-        expect(isAlive(hubProc.pid)).toBe(true);
-      } finally {
-        try {
-          hubProc.kill("SIGKILL");
-        } catch {}
-        await hubProc.exited;
-      }
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  test("R3 Codex-N4: expose-cloudflare refuses to match symlinked config.yml or tunnel dir", async () => {
-    const h = makeDir("pcli-r3-xn4-");
-    const other = makeDir("pcli-r3-xn4-other-");
-    try {
-      const tunnelName = "parachute-sym-example-com";
-      const otherCfg = join(other.dir, "config.yml");
-      writeFileSync(otherCfg, "tunnel: other\n");
-      const tunnelDir = join(h.dir, "cloudflared", tunnelName);
-      mkdirSync(tunnelDir, { recursive: true });
-      symlinkSync(otherCfg, join(tunnelDir, "config.yml"));
-
-      const otherCloudflared = {
-        cmdline: `/usr/bin/cloudflared tunnel --config ${otherCfg} run`,
-        argv: ["/usr/bin/cloudflared", "tunnel", "--config", otherCfg, "run"],
-      };
-      const statePath = join(h.dir, "cloudflared-state.json");
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            [tunnelName]: {
-              pid: 45454,
-              tunnelUuid: "11111111-1111-1111-1111-111111111111",
-              tunnelName,
-              hostname: "sym.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: join(tunnelDir, "config.yml"),
-            },
-          },
-        },
-        statePath,
-      );
-      const killed: number[] = [];
-      await exposeCloudflareOff({
-        statePath,
-        exposeStatePath: join(h.dir, "expose-state.json"),
-        configDir: h.dir,
-        manifestPath: join(h.dir, "services.json"),
-        alive: (p) => p === 45454,
-        kill: (p) => killed.push(p),
-        connectorPids: () => [45454],
-        removeService: () => ({ removed: false, messages: [] }),
-        processOwned: (pid, marker) => processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
-        log: () => {},
-      });
-      expect(killed).toEqual([]);
-
-      // Also symlinked tunnel directory itself.
-      rmSync(join(h.dir, "cloudflared"), { recursive: true, force: true });
-      mkdirSync(join(h.dir, "cloudflared"), { recursive: true });
-      symlinkSync(other.dir, join(h.dir, "cloudflared", tunnelName));
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            [tunnelName]: {
-              pid: 45455,
-              tunnelUuid: "11111111-1111-1111-1111-111111111111",
-              tunnelName,
-              hostname: "sym.example.com",
-              startedAt: "2026-01-01T00:00:00.000Z",
-              configPath: join(tunnelDir, "config.yml"),
-            },
-          },
-        },
-        statePath,
-      );
-      await exposeCloudflareOff({
-        statePath,
-        exposeStatePath: join(h.dir, "expose-state.json"),
-        configDir: h.dir,
-        manifestPath: join(h.dir, "services.json"),
-        alive: (p) => p === 45455,
-        kill: (p) => killed.push(p),
-        connectorPids: () => [45455],
-        removeService: () => ({ removed: false, messages: [] }),
-        processOwned: (pid, marker) => processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
-        log: () => {},
-      });
-      expect(killed).toEqual([]);
-    } finally {
-      other.cleanup();
-      h.cleanup();
-    }
-  });
-
   test("R3 Codex-N5: clearPid refuses symlinked hub/run directory and leaves external hub.pid untouched", () => {
     const h = makeDir("pcli-r3-xn5-");
     const outside = makeDir("pcli-r3-xn5-out-");
@@ -1548,7 +893,6 @@ await new Promise(() => {});
     const h = makeDir("pcli-r3-cn4-");
     try {
       const hubLog = ensureLogPath("hub", h.dir);
-      // Put a vault line before > 4 MB of another module's output.
       const padding = "[other] " + "x".repeat(120) + "\n";
       const repeats = Math.ceil((4.2 * 1024 * 1024) / padding.length);
       writeFileSync(hubLog, "[vault] early line\n" + padding.repeat(repeats));
@@ -1584,7 +928,6 @@ await new Promise(() => {});
         write: (line) => emitted.push(line),
       });
       await Bun.sleep(40);
-      // Write first byte of "€" (E2 82 AC) to file A, then a full line to file B, then rest of "€\n" to file A.
       const euro = Buffer.from("€", "utf8");
       const { appendFileSync } = await import("node:fs");
       appendFileSync(a, euro.subarray(0, 1));

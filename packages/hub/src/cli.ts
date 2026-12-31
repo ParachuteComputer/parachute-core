@@ -21,6 +21,7 @@ import type { install } from "./commands/install.ts";
 import type { setup } from "./commands/setup.ts";
 import type { upgrade } from "./commands/upgrade.ts";
 import { ExposeStateError } from "./expose-state.ts";
+import { parseForcePid } from "./fs-trust.ts";
 import {
   doctorHelp,
   exposeHelp,
@@ -174,6 +175,7 @@ function extractExposeProviderFlags(args: string[]): {
   skipProviderCheck: boolean;
   domain?: string;
   tunnelName?: string;
+  forcePid?: number;
   rest: string[];
   error?: string;
 } {
@@ -183,6 +185,7 @@ function extractExposeProviderFlags(args: string[]): {
   let skipProviderCheck = false;
   let domain: string | undefined;
   let tunnelName: string | undefined;
+  let forcePid: number | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--cloudflare") {
@@ -253,6 +256,30 @@ function extractExposeProviderFlags(args: string[]): {
       }
       continue;
     }
+    if (a === "--force-pid" || a?.startsWith("--force-pid=")) {
+      const raw = a === "--force-pid" ? args[++i] : a.slice("--force-pid=".length);
+      const parsed = raw !== undefined ? parseForcePid(raw) : undefined;
+      if (parsed === undefined) {
+        return {
+          cloudflare,
+          tailnet,
+          skipProviderCheck,
+          rest,
+          error: "--force-pid requires an integer PID > 1",
+        };
+      }
+      if (forcePid !== undefined) {
+        return {
+          cloudflare,
+          tailnet,
+          skipProviderCheck,
+          rest,
+          error: "--force-pid given twice",
+        };
+      }
+      forcePid = parsed;
+      continue;
+    }
     if (a !== undefined) rest.push(a);
   }
   const out: {
@@ -261,6 +288,7 @@ function extractExposeProviderFlags(args: string[]): {
     skipProviderCheck: boolean;
     domain?: string;
     tunnelName?: string;
+    forcePid?: number;
     rest: string[];
   } = {
     cloudflare,
@@ -270,6 +298,7 @@ function extractExposeProviderFlags(args: string[]): {
   };
   if (domain !== undefined) out.domain = domain;
   if (tunnelName !== undefined) out.tunnelName = tunnelName;
+  if (forcePid !== undefined) out.forcePid = forcePid;
   return out;
 }
 
@@ -681,6 +710,7 @@ async function main(argv: string[]): Promise<number> {
         const cfOpts = {
           supervisor: {},
           ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
+          ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
         };
         if (action === "off") {
           return await exposeCloudflareOff(cfOpts);
@@ -961,15 +991,33 @@ async function main(argv: string[]): Promise<number> {
       // below stays the bare `migrate` default — the cutover is destructive-
       // adjacent and must be asked for, not implicit).
       if (rest.includes("--to-supervised")) {
-        const cutoverUnknown = rest.find((a) => a !== "--to-supervised");
-        if (cutoverUnknown !== undefined) {
-          console.error(`parachute migrate: unknown argument "${cutoverUnknown}"`);
-          console.error("usage: parachute migrate --to-supervised");
+        let forcePid: number | undefined;
+        for (let i = 0; i < rest.length; i++) {
+          const a = rest[i]!;
+          if (a === "--to-supervised") continue;
+          if (a === "--force-pid" || a.startsWith("--force-pid=")) {
+            const raw = a === "--force-pid" ? rest[++i] : a.slice("--force-pid=".length);
+            const parsed = raw !== undefined ? parseForcePid(raw) : undefined;
+            if (parsed === undefined) {
+              console.error("parachute migrate: --force-pid requires an integer PID > 1");
+              console.error("usage: parachute migrate --to-supervised [--force-pid <pid>]");
+              return 1;
+            }
+            if (forcePid !== undefined) {
+              console.error("parachute migrate: --force-pid given twice");
+              console.error("usage: parachute migrate --to-supervised [--force-pid <pid>]");
+              return 1;
+            }
+            forcePid = parsed;
+            continue;
+          }
+          console.error(`parachute migrate: unknown argument "${a}"`);
+          console.error("usage: parachute migrate --to-supervised [--force-pid <pid>]");
           return 1;
         }
         const mod = await loadCommand("migrate", () => import("./commands/migrate-cutover.ts"));
         if (!mod) return 1;
-        const result = await mod.cutoverToSupervised();
+        const result = await mod.cutoverToSupervised(forcePid !== undefined ? { forcePid } : {});
         for (const line of result.messages) console.log(line);
         // "already-migrated" / "migrated" are success; every other outcome is a
         // recoverable failure that should exit non-zero so scripts can retry.
