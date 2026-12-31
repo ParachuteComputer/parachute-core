@@ -55,8 +55,10 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
+import { type ProcessOwnerMarker, processOwnedBy } from "../fs-trust.ts";
 import {
   HUB_DEFAULT_PORT,
+  HUB_SVC,
   type KillFn,
   type PidOnPortFn,
   type StopHubOpts,
@@ -158,6 +160,8 @@ export interface CutoverDeps {
    * declared port. Injectable so tests drive attribution without shelling to `ps`.
    */
   ownerOfPid: OwnerProbeFn;
+  /** Ownership verification before signalling any pid/process group (defaults to `processOwnedBy`). */
+  processOwned: (pid: number, marker: ProcessOwnerMarker) => boolean;
   /** TCP connect-probe for the verify-ports-free + verify-hub-ready steps. */
   portListening: PortListeningFn;
   /** Stop the detached hub (SIGTERM→SIGKILL + 1939 orphan adoption). */
@@ -341,6 +345,7 @@ export const defaultCutoverDeps: CutoverDeps = {
   kill: groupAwareKill,
   pidOnPort: defaultPidOnPort,
   ownerOfPid: defaultOwnerOfPid,
+  processOwned: processOwnedBy,
   portListening: defaultPortListening,
   stopHub,
   installAndStartHubUnit,
@@ -431,6 +436,13 @@ async function stopDetachedModule(
     clearPid(target.short, configDir);
     return;
   }
+  const marker: ProcessOwnerMarker = { home: configDir, cmdlineAny: ["parachute"] };
+  if (!deps.processOwned(pid, marker)) {
+    log(
+      `  ⚠ refusing to signal PID ${pid} from ${target.short}.pid: process is not owned by this Parachute home (${configDir}).`,
+    );
+    return;
+  }
   try {
     deps.kill(pid, "SIGTERM");
   } catch {
@@ -444,6 +456,12 @@ async function stopDetachedModule(
     else break;
   }
   if (deps.alive(pid)) {
+    if (!deps.processOwned(pid, marker)) {
+      log(
+        `  ⚠ PID ${pid} is no longer owned by this Parachute home (${configDir}); skipping SIGKILL.`,
+      );
+      return;
+    }
     log(`  ${target.short} didn't exit; sending SIGKILL.`);
     try {
       deps.kill(pid, "SIGKILL");
@@ -483,31 +501,34 @@ function sweepOrphanOnPort(
   label: string,
   deps: CutoverDeps,
   log: (line: string) => void,
-  attribute?: { recordedPid: number | undefined; short: string; startCmdHint: string | undefined },
+  attribute: { short: string; startCmdHint: string | undefined; home: string },
 ): boolean {
   const orphan = deps.pidOnPort(port);
   if (orphan === undefined) return true;
   if (!deps.alive(orphan)) return true;
 
-  if (attribute !== undefined) {
-    const { attributable, cmdline } = orphanAttributable({
-      orphan,
-      recordedPid: attribute.recordedPid,
-      short: attribute.short,
-      startCmdHint: attribute.startCmdHint,
-      ownerOfPid: deps.ownerOfPid,
-    });
-    if (!attributable) {
-      const desc = cmdline ? `${cmdline}` : "command line unavailable";
-      log(
-        `  ⚠ port ${port} for ${label} is held by an unrelated process (PID ${orphan}, ${desc}); refusing to kill it.`,
-      );
-      log(
-        "    The cutover only adopts processes it can attribute to this module. Stop that process yourself,",
-      );
-      log("    then re-run `parachute migrate --to-supervised`.");
-      return false;
-    }
+  // Never trust a recorded pid match alone: verify command line attribution
+  // (never blind-killing the hub port or a reused PID).
+  const { attributable, cmdline } = orphanAttributable({
+    orphan,
+    recordedPid: undefined,
+    short: attribute.short,
+    startCmdHint: attribute.startCmdHint,
+    ownerOfPid: deps.ownerOfPid,
+  });
+  const owned =
+    attributable &&
+    deps.processOwned(orphan, { home: attribute.home, cmdlineAny: ["parachute"] });
+  if (!owned) {
+    const desc = cmdline ? `${cmdline}` : "command line unavailable";
+    log(
+      `  ⚠ port ${port} for ${label} is held by an unrelated process (PID ${orphan}, ${desc}); refusing to kill it.`,
+    );
+    log(
+      "    The cutover only adopts processes it can attribute to this Parachute home. Stop that process yourself,",
+    );
+    log("    then re-run `parachute migrate --to-supervised`.");
+    return false;
   }
 
   log(`  orphan on ${label} port ${port} (PID ${orphan}) — stopping it.`);
@@ -519,7 +540,10 @@ function sweepOrphanOnPort(
   }
   // Best-effort SIGKILL follow-up if still alive (no long wait — the
   // verify-ports-free step below polls + escalates the failure if it persists).
-  if (deps.alive(orphan)) {
+  if (
+    deps.alive(orphan) &&
+    deps.processOwned(orphan, { home: attribute.home, cmdlineAny: ["parachute"] })
+  ) {
     try {
       deps.kill(orphan, "SIGKILL");
     } catch {
@@ -680,12 +704,16 @@ export async function cutoverToSupervised(opts: CutoverOpts = {}): Promise<Cutov
   // is left running with a warning, and the verify-ports-free step turns the
   // still-held port into `port-stuck`.
   log("Sweeping orphaned processes still bound to declared ports…");
-  sweepOrphanOnPort(port, "hub", deps, log);
+  sweepOrphanOnPort(port, "hub", deps, log, {
+    short: HUB_SVC,
+    startCmdHint: undefined,
+    home: configDir,
+  });
   for (const target of targets) {
     sweepOrphanOnPort(target.port, target.short, deps, log, {
-      recordedPid: readPid(target.short, configDir),
       short: target.short,
       startCmdHint: undefined,
+      home: configDir,
     });
   }
 

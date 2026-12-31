@@ -13,10 +13,16 @@
  * check.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parsePort, processAlive } from "./config.ts";
+import { parsePort } from "./config.ts";
+import {
+  fetchLocal,
+  processOwnedBy,
+  readRegularFileNoFollow,
+  type ProcessOwnerMarker,
+} from "./fs-trust.ts";
 import type { TranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
 import { httpBaseUrl, type HttpHealthResult } from "./transcription/providers/http.ts";
@@ -39,6 +45,7 @@ export interface DiscoverVaultUrlOpts {
   homeDir?: string;
   existsImpl?: (path: string) => boolean;
   readFileImpl?: (path: string, encoding: "utf8") => string;
+  processOwnedImpl?: (pid: number, marker: ProcessOwnerMarker) => boolean;
 }
 
 function isLoopback(origin: string): boolean {
@@ -89,25 +96,34 @@ function normalizeVaultListen(raw: string): string | undefined {
 export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string | undefined {
   const env = opts.env ?? process.env;
   const exists = opts.existsImpl ?? existsSync;
-  const readFile = opts.readFileImpl ?? ((p: string, enc: "utf8") => readFileSync(p, enc));
+  const readSafe = (p: string): string | null => {
+    if (opts.readFileImpl) {
+      if (!exists(p)) return null;
+      return opts.readFileImpl(p, "utf8");
+    }
+    if (opts.existsImpl && !exists(p)) return null;
+    return readRegularFileNoFollow(p, { maxBytes: 256 * 1024 });
+  };
+  const processOwned = opts.processOwnedImpl ?? processOwnedBy;
 
   const home = opts.homeDir ?? env.PARACHUTE_HOME ?? join(homedir(), ".parachute");
 
   // 1. Embedded/unified serve publishes `run/ready.json` with `vault_listen`.
   const readyPath = join(home, "run", "ready.json");
-  if (exists(readyPath)) {
+  const readyRaw = readSafe(readyPath);
+  if (readyRaw !== null) {
     try {
-      const ready = JSON.parse(readFile(readyPath, "utf8")) as {
+      const ready = JSON.parse(readyRaw) as {
         vault_listen?: unknown;
         pid?: unknown;
       };
-      // A ready.json counts only with a live positive integer pid and a loopback http vault_listen with a port.
+      // A ready.json counts only with a live owned positive integer pid and a loopback http vault_listen with a port.
       if (
         typeof ready.vault_listen === "string" &&
         typeof ready.pid === "number" &&
-        Number.isInteger(ready.pid) &&
-        ready.pid > 0 &&
-        processAlive(ready.pid)
+        Number.isSafeInteger(ready.pid) &&
+        ready.pid > 1 &&
+        processOwned(ready.pid, { home, cmdlineAny: ["parachute"] })
       ) {
         const url = normalizeVaultListen(ready.vault_listen);
         if (url) return url;
@@ -123,9 +139,10 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
 
   // 2. Standalone vault self-registers in `services.json`.
   const servicesPath = join(home, "services.json");
-  if (exists(servicesPath)) {
+  const servicesRaw = readSafe(servicesPath);
+  if (servicesRaw !== null) {
     try {
-      const manifest = JSON.parse(readFile(servicesPath, "utf8")) as {
+      const manifest = JSON.parse(servicesRaw) as {
         services?: Array<{ name?: unknown; origin?: unknown; port?: unknown }>;
       };
       const entry = Array.isArray(manifest.services)
@@ -164,6 +181,49 @@ const VALID_STATUSES = new Set(["ready", "starting", "engine_broken", "unavailab
  * readiness. Returns `null` when no server is discovered, the server is not
  * running/reachable, or `/health` does not include a `transcription` section.
  */
+function isVaultHealthBody(body: unknown): body is {
+  status: string;
+  embeddings?: { enabled?: unknown };
+  transcription?: {
+    status?: unknown;
+    ready?: unknown;
+    active?: unknown;
+    provider?: unknown;
+    error_code?: unknown;
+    reason?: unknown;
+    fix_command?: unknown;
+    restart_required?: unknown;
+  };
+} {
+  if (!body || typeof body !== "object") return false;
+  const b = body as Record<string, unknown>;
+  const tx = b.transcription as Record<string, unknown> | undefined;
+  const emb = b.embeddings as Record<string, unknown> | undefined;
+  const vaultShaped =
+    b.status === "ok" &&
+    (typeof emb?.enabled === "boolean" ||
+      (typeof tx?.status === "string" && VALID_STATUSES.has(tx.status)));
+  return vaultShaped;
+}
+
+function toLiveHealth(vaultUrl: string, body: unknown): LiveTranscriptionHealth | null {
+  const tx = (body as { transcription?: Record<string, unknown> } | null)?.transcription;
+  if (!tx || typeof tx !== "object" || typeof tx.status !== "string" || !VALID_STATUSES.has(tx.status)) {
+    return null;
+  }
+  return {
+    url: vaultUrl,
+    status: tx.status as LiveTranscriptionHealth["status"],
+    ready: tx.ready === true,
+    active: tx.active === true,
+    provider: typeof tx.provider === "string" ? tx.provider : "local",
+    error_code: typeof tx.error_code === "string" ? tx.error_code : null,
+    reason: typeof tx.reason === "string" ? tx.reason : null,
+    fix_command: typeof tx.fix_command === "string" ? tx.fix_command : null,
+    ...(typeof tx.restart_required === "boolean" ? { restart_required: tx.restart_required } : {}),
+  };
+}
+
 export async function fetchLiveTranscriptionStatus(
   opts: FetchLiveTranscriptionOpts = {},
 ): Promise<LiveTranscriptionHealth | null> {
@@ -177,46 +237,47 @@ export async function fetchLiveTranscriptionStatus(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const headers: Record<string, string> = {};
-    // The token never leaves this machine: off loopback the server gives its anonymous view.
-    const authToken = env.VAULT_AUTH_TOKEN?.trim();
-    if (authToken && isLoopback(vaultUrl)) headers["Authorization"] = `Bearer ${authToken}`;
+    // 1. Always probe anonymously first (loopback: fetchLocal enforces loopback + manual redirect + 200 + vault shape).
+    const anonResult = isLoopback(vaultUrl)
+      ? await fetchLocal(`${vaultUrl}/health`, {
+          fetchImpl,
+          signal: controller.signal,
+          validate: isVaultHealthBody,
+        })
+      : null;
 
+    if (anonResult !== null) {
+      if (!anonResult.ok) return null;
+      const authToken = env.VAULT_AUTH_TOKEN?.trim();
+      if (authToken) {
+        // Only send the bearer after confirming the loopback listener returned a vault-shaped /health body.
+        const authed = await fetchLocal(`${vaultUrl}/health`, {
+          fetchImpl,
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: controller.signal,
+          validate: isVaultHealthBody,
+        });
+        if (authed.ok) {
+          const parsed = toLiveHealth(vaultUrl, authed.body);
+          if (parsed) return parsed;
+        }
+      }
+      return toLiveHealth(vaultUrl, anonResult.body);
+    }
+
+    // Off-loopback explicit vaultUrl: never send VAULT_AUTH_TOKEN; keep manual redirect + strict 200.
     const resp = await fetchImpl(`${vaultUrl}/health`, {
       method: "GET",
-      headers,
-      // Never follow a redirect: the token is meant for this loopback server alone.
       redirect: "manual",
       signal: controller.signal,
     });
-    if (!resp.ok) return null;
-    const body = (await resp.json()) as {
-      transcription?: {
-        status?: unknown;
-        ready?: unknown;
-        active?: unknown;
-        provider?: unknown;
-        error_code?: unknown;
-        reason?: unknown;
-        fix_command?: unknown;
-        restart_required?: unknown;
-      };
-    };
-    const tx = body?.transcription;
-    if (!tx || typeof tx !== "object" || typeof tx.status !== "string" || !VALID_STATUSES.has(tx.status)) {
+    if (resp.status !== 200) {
+      await resp.body?.cancel().catch(() => {});
       return null;
     }
-    return {
-      url: vaultUrl,
-      status: tx.status as LiveTranscriptionHealth["status"],
-      ready: tx.ready === true,
-      active: tx.active === true,
-      provider: typeof tx.provider === "string" ? tx.provider : "local",
-      error_code: typeof tx.error_code === "string" ? tx.error_code : null,
-      reason: typeof tx.reason === "string" ? tx.reason : null,
-      fix_command: typeof tx.fix_command === "string" ? tx.fix_command : null,
-      ...(typeof tx.restart_required === "boolean" ? { restart_required: tx.restart_required } : {}),
-    };
+    const body = await resp.json();
+    if (!isVaultHealthBody(body)) return null;
+    return toLiveHealth(vaultUrl, body);
   } catch {
     return null;
   } finally {

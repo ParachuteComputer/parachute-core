@@ -2,17 +2,17 @@
 
 - **Base commit:** `fad9dfa9` (`origin/next`, `uni/audit-fs-trust`)
 - **Scope:** non-test source in `packages/cli`, `packages/hub`, and `packages/vault/src`
-- **Status:** read-only audit — no code modified; no commits made (left uncommitted per runner instructions); ports `1939` and `1940` were never contacted
+- **Status:** 15 High findings fixed in working tree (uncommitted; commit hash pending — runner forbade committing). Medium (22) and Low (11) remain open. Ports `1939` and `1940` were never contacted directly by new tests.
 - **Shallow-history caveat:** this clone contains only two commits (`3374297e`, PR #367; `fad9dfa9`, PR #368). Commits for PRs #364–#366 are not in local git history, so items already hardened in the tree without an explicit commit link are noted as hardened at `fad9dfa9` without attributing them to a specific PR number.
 
 ## Summary
 
 | Severity | Count |
 | --- | ---: |
-| High | 15 |
+| High | 0 open (15 fixed in working tree, pending commit) |
 | Medium | 22 |
 | Low | 11 |
-| **Total open** | **48** |
+| **Total open** | **33** |
 
 By class (findings spanning multiple classes are counted under each applicable class):
 - Symlink / non-regular file trust (`readFileSync`, `openSync`, `Bun.file`, predictable temp files): 27
@@ -40,50 +40,50 @@ By class (findings spanning multiple classes are counted under each applicable c
 
 ### High
 
-1. **`packages/hub/src/hub-control.ts:293,305,306,321,336`** — *high* (PID/port kill without ownership check): `stopHub` reads `hub/run/hub.pid` (via symlink-following `readPid`), falls back to `lsof` on port `1939`, and sends `SIGTERM`/`SIGKILL` with no process ownership check, so a reused PID or unrelated listener on 1939 gets killed.
-   - **Fix:** Verify the target process's command line (or start-time/instance identity) belongs to this hub home before sending `SIGTERM` or escalating to `SIGKILL`, and refuse to kill unattributable PIDs.
+1. **`packages/hub/src/hub-control.ts:293,305,306,321,336`** — *high* — **FIXED (uncommitted, pending commit)** (PID/port kill without ownership check): `stopHub` reads `hub/run/hub.pid` (via symlink-following `readPid`), falls back to `lsof` on port `1939`, and sends `SIGTERM`/`SIGKILL` with no process ownership check, so a reused PID or unrelated listener on 1939 gets killed.
+   - **Fix:** Uses `readPidNoFollow` (via `process-state.ts`) and verifies ownership via shared `processOwnedBy(pid, { home: configDir, cmdlineAny: ["parachute"] })` before `SIGTERM` and before `SIGKILL` on both pidfile PIDs and `pidOnPort` orphans. Refuses unowned PIDs. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#1).
 
-2. **`packages/hub/src/commands/migrate-cutover.ts:428,435,449`** — *high* (PID/port kill without ownership check): `stopLegacyService` reads a PID via symlink-following `readPid` (`process-state.ts:46`) and sends `SIGTERM`/`SIGKILL` to the entire process group (`-pid`, lines 306 and 309) with no ownership check.
-   - **Fix:** Open the pidfile with `O_NOFOLLOW` and confirm the process belongs to that Parachute service before signalling the PID or process group.
+2. **`packages/hub/src/commands/migrate-cutover.ts:428,435,449`** — *high* — **FIXED (uncommitted, pending commit)** (PID/port kill without ownership check): `stopDetachedModule` (called `stopLegacyService` in initial audit) reads a PID via symlink-following `readPid` (`process-state.ts:46`) and sends `SIGTERM`/`SIGKILL` to the entire process group (`-pid`, lines 306 and 309) with no ownership check.
+   - **Fix:** Uses `readPidNoFollow` (via `process-state.ts`) and requires shared `processOwnedBy(pid, { home: configDir, cmdlineAny: ["parachute"] })` before `SIGTERM` and before `SIGKILL` on the process group/PID. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#2 & #3).
 
-3. **`packages/hub/src/commands/migrate-cutover.ts:488,515,524`** — *high* (PID/port kill without ownership check): when `sweepOrphanOnPort` is called with `attribute: undefined` (for the hub port), it kills the entire process group (`-pid`) of whatever `lsof` finds on the port without checking ownership.
-   - **Fix:** Require hub ownership attribution (matching executable/home markers via `orphanAttributable`) before signalling any listener on the hub port.
+3. **`packages/hub/src/commands/migrate-cutover.ts:488,515,524`** — *high* — **FIXED (uncommitted, pending commit)** (PID/port kill without ownership check): when `sweepOrphanOnPort` is called with `attribute: undefined` (for the hub port), it kills the entire process group (`-pid`) of whatever `lsof` finds on the port without checking ownership.
+   - **Fix:** Made `attribute` required in `sweepOrphanOnPort`, passed hub attribution for the hub port, removed the `recordedPid` bypass in `sweepOrphanOnPort` (always requires `orphanAttributable` cmdline match plus `processOwnedBy` home check), and re-checks ownership before `SIGKILL`. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#2 & #3).
 
-4. **`packages/hub/src/vault-revocation-push.ts:81,127`** — *high* (symlink read + missing PID check + redirect with bearer): reads `run/ready.json` via `readFileSync` without checking symlinks or `pid` liveness/ownership, then POSTs a signed revocation-push `Bearer` token to `http://127.0.0.1:<port>/internal/revocations` without `redirect: "manual"`.
-   - **Fix:** Read `run/ready.json` with `O_NOFOLLOW` + regular-file check, require a live owned `pid` (and loopback-only `vault_listen`), and pass `redirect: "manual"` on the fetch.
+4. **`packages/hub/src/vault-revocation-push.ts:81,127`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read + missing PID check + redirect with bearer): reads `run/ready.json` via `readFileSync` without checking symlinks or `pid` liveness/ownership, then POSTs a signed revocation-push `Bearer` token to `http://127.0.0.1:<port>/internal/revocations` without `redirect: "manual"`.
+   - **Fix:** Reads `run/ready.json` via `readRegularFileNoFollow`, requires a safe integer `pid > 1` passing `processOwnedBy` for `configDir` and a loopback `vault_listen`, and sends the POST via shared `fetchLocal` (loopback only, `redirect: "manual"`, HTTP `200`, JSON `{ ok: true }` shape). Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#4).
 
-5. **`packages/hub/src/commands/expose-cloudflare.ts:880,889,921,1194`** — *high* (symlink read + PID kill without ownership check): reads PIDs from `cloudflared-state.json` (via symlink-following `readFileSync` at `cloudflare/state.ts:144`) and sends `SIGTERM` after only `kill(pid, 0)`, risking killing an unrelated process on PID reuse or forged state.
-   - **Fix:** Open `cloudflared-state.json` with `O_NOFOLLOW` and verify the target PID's command line is `cloudflared` matching this tunnel's UUID or config path before sending `SIGTERM`.
+5. **`packages/hub/src/commands/expose-cloudflare.ts:880,889,921,1194`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read + PID kill without ownership check): reads PIDs from `cloudflared-state.json` (via symlink-following `readFileSync` at `cloudflare/state.ts:144`) and sends `SIGTERM` after only `kill(pid, 0)`, risking killing an unrelated process on PID reuse or forged state.
+   - **Fix:** Reads `cloudflared-state.json` via `readRegularFileNoFollowResult` (throws `CloudflaredStateError` on symlink/non-regular file), and verifies `processOwnedBy(pid, { executable: "cloudflared", cmdlineAny: [...] })` before every `SIGTERM` (state prior pid, orphan sweep, legacy shared tunnel pid, teardown record pid, and teardown orphan pid at line 1209). Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#5).
 
-6. **`packages/cli/src/takeover.ts:1477,1483,1484,1492,1494`** — *high* (shared-`/tmp` symlink + unsanitized terminal output): writes child stdout/stderr to the predictable path `join(tmpdir(), "parachute-takeover-check-<pid>.log")`, reads it back via symlink-following `readFileSync`, and appends the raw tail into `problems` without control-character sanitizing.
-   - **Fix:** Create the check-run log inside a `mkdtempSync` directory (0700) opened with `O_NOFOLLOW | O_CREAT | O_EXCL`, read it from that descriptor, and sanitize lines before displaying them.
+6. **`packages/cli/src/takeover.ts:1477,1483,1484,1492,1494`** — *high* — **FIXED (uncommitted, pending commit)** (shared-`/tmp` symlink + unsanitized terminal output): writes child stdout/stderr to the predictable path `join(tmpdir(), "parachute-takeover-check-<pid>.log")`, reads it back via symlink-following `readFileSync`, and appends the raw tail into `problems` without control-character sanitizing.
+   - **Fix:** Uses shared `createTempLog("parachute-takeover-check-")` (`0700` `mkdtempSync` directory, `O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW` mode `0600`), reads the tail directly from that open fd via `tempLog.readTail(6)`, sanitizes every line with `sanitizeForTerminal`, and cleans up the fd and directory in `finally`. Test: `packages/cli/src/fs-trust-highs.test.ts` (#6).
 
-7. **`packages/hub/src/commands/lifecycle.ts:644,747,754,755,809,837`** — *high* (symlink read + unsanitized terminal output): `logs` spawns `tail` on and reads `Bun.file(...).text()` from module and hub log files (following symlinks, buffering the full file) and outputs raw lines with no control-character sanitizing.
-   - **Fix:** Open log files with `O_NOFOLLOW | O_NONBLOCK` after rejecting symlinks under the home, read only the bounded tail from that fd, and pass every printed line through a shared terminal sanitizer.
+7. **`packages/hub/src/commands/lifecycle.ts:644,747,754,755,809,837`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read + unsanitized terminal output): `logs` spawns `tail` on and reads `Bun.file(...).text()` from module and hub log files (following symlinks, buffering the full file) and outputs raw lines with no control-character sanitizing.
+   - **Fix:** Checks/opens logs under `configDir` via `statRegularNoFollow` and `readTailLinesNoFollow` (bounded tail, `openat` + `O_NOFOLLOW`), replaces raw `tail -f` production follow paths with `followFilesNoFollow`/`followFileStreamNoFollow` reading from the verified fd, and passes every printed line (plain, filtered backlog, and streamed) through `sanitizeForTerminal`. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#7).
 
-8. **`packages/vault/src/cli.ts:2003`** — *high* (symlink read + unsanitized terminal output): `cmdLogs` spawns `tail -f LOG_PATH ERR_PATH`, following symlinks on both files and streaming raw untrusted bytes directly to the terminal with no control-character sanitizing.
-   - **Fix:** Open `LOG_PATH` and `ERR_PATH` safely via descriptor (refusing symlinks/non-regular files under `VAULT_HOME`) and stream lines through `sanitizeLogLine` instead of handing raw paths to `tail`.
+8. **`packages/vault/src/cli.ts:2003`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read + unsanitized terminal output): `cmdLogs` spawns `tail -f LOG_PATH ERR_PATH`, following symlinks on both files and streaming raw untrusted bytes directly to the terminal with no control-character sanitizing.
+   - **Fix:** Replaced `tail -f` with shared `followFilesNoFollow([LOG_PATH, ERR_PATH], { allowedRoot: VAULT_HOME, ... })` (refusing symlinks/non-regular files under `VAULT_HOME`, reading from open fds, sanitizing every line via shared `sanitizeLogLine` from `packages/vault/src/fs-trust.ts`). Test: `packages/vault/src/fs-trust-highs.test.ts` (#8).
 
-9. **`packages/cli/src/upgrade.ts:555,556,581,582,606,607,620,625`** — *high* (fetch redirects + symlink read + unsanitized terminal output): `distTags`, `download`, and `installBundle` omit `redirect: "manual"` and accept any 2xx (`res.ok`); line 620 reads `package.json` from the unpacked bundle via `readFileSync` (following symlinks); line 625 prints unpacked installer stdout/stderr without control-character sanitizing.
-   - **Fix:** Use `redirect: "manual"` (or explicitly allowlist trusted HTTPS redirect targets), require HTTP `200`, open `package.json` with `O_NOFOLLOW` + regular-file check, and sanitize installer output lines before printing.
+9. **`packages/cli/src/upgrade.ts:555,556,581,582,606,607,620,625`** — *high* — **FIXED (uncommitted, pending commit)** (fetch redirects + symlink read + unsanitized terminal output): `distTags`, `download`, and `installBundle` omit `redirect: "manual"` and accept any 2xx (`res.ok`); line 620 reads `package.json` from the unpacked bundle via `readFileSync` (following symlinks); line 625 prints unpacked installer stdout/stderr without control-character sanitizing.
+   - **Fix:** `distTags` uses `redirect: "manual"` and requires HTTP `200`; `SHA256SUMS` and bundle downloads use `fetchReleaseAsset` (`redirect: "manual"`, following only same-origin or HTTPS allowlisted GitHub release hosts, requiring HTTP `200`); `package.json` is read via `readRegularFileNoFollow(..., { allowedRoot: dir })`; installer stdout/stderr and tar error lines pass through `sanitizeForTerminal`. Test: `packages/cli/src/fs-trust-highs.test.ts` (#9).
 
-10. **`packages/hub/src/commands/init.ts:665,668`** — *high* (fetch redirect + non-200 on secret retrieval): `defaultFetchBootstrapToken` fetches `/admin/setup` without `redirect: "manual"` and accepts any `res.ok` (200–299) before extracting and printing `body.bootstrapToken`.
-    - **Fix:** Pass `redirect: "manual"`, require `res.status === 200`, and verify the response `content-type` is JSON before trusting `bootstrapToken`.
+10. **`packages/hub/src/commands/init.ts:665,668`** — *high* — **FIXED (uncommitted, pending commit)** (fetch redirect + non-200 on secret retrieval): `defaultFetchBootstrapToken` fetches `/admin/setup` without `redirect: "manual"` and accepts any `res.ok` (200–299) before extracting and printing `body.bootstrapToken`.
+    - **Fix:** Uses shared `fetchLocal` (loopback only, `redirect: "manual"`, HTTP `200`, JSON `content-type`, plain object shape check) and rejects control characters in `bootstrapToken`. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#10).
 
-11. **`packages/hub/src/commands/expose-cloudflare.ts:120`** — *high* (symlink write): `defaultCloudflaredSpawner` opens the connector log with `openSync(logFile, "a")` without `O_NOFOLLOW`, allowing a planted symlink to redirect appended `cloudflared` output to an arbitrary file.
-    - **Fix:** Open `logFile` with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW` (mode `0o600`) and verify `fstatSync(fd).isFile()`.
+11. **`packages/hub/src/commands/expose-cloudflare.ts:120`** — *high* — **FIXED (uncommitted, pending commit)** (symlink write): `defaultCloudflaredSpawner` opens the connector log with `openSync(logFile, "a")` without `O_NOFOLLOW`, allowing a planted symlink to redirect appended `cloudflared` output to an arbitrary file.
+    - **Fix:** Uses shared `openAppendRegularNoFollow(logFile, 0o600)` (`O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW` + `fstatSync(fd).isFile()`), closing the parent descriptor in `finally`. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#11).
 
-12. **`packages/hub/src/process-state.ts:46,54,112`** — *high* (symlink read/write on pidfiles): `readPid`, `writePid`, and `processState` read, overwrite, and `statSync` `<svc>/run/<svc>.pid` while following symlinks, letting a planted symlink spoof returned PIDs or overwrite another file.
-    - **Fix:** Use `O_NOFOLLOW | O_NONBLOCK` + `fstatSync(fd).isFile()` for reads and temp-file + `O_CREAT | O_EXCL | O_NOFOLLOW` + rename for writes.
+12. **`packages/hub/src/process-state.ts:46,54,112`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read/write on pidfiles): `readPid`, `writePid`, and `processState` read, overwrite, and `statSync` `<svc>/run/<svc>.pid` while following symlinks, letting a planted symlink spoof returned PIDs or overwrite another file.
+    - **Fix:** `readPid` uses `readPidNoFollow`; `writePid` validates positive safe integer PID and uses `writeFileAtomicNoFollow` (random temp file, `O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0600`, rename); `processState` uses `readPidWithStatNoFollow` to read PID and `mtime` from the same descriptor. Test: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#12).
 
-13. **`packages/hub/src/operator-token.ts:157,285`, `packages/hub/src/commands/doctor.ts:1054`, `packages/vault/src/mcp-install.ts:213`, `packages/cli/src/bootstrap.ts:221`** — *high* (symlink read on credential): every reader of `<home>/operator.token` uses `readFileSync` or `fs.readFile` without `O_NOFOLLOW` or a regular-file check.
-    - **Fix:** Route all `operator.token` reads through one helper that opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and requires `fstatSync(fd).isFile()`.
+13. **`packages/hub/src/operator-token.ts:157,285`, `packages/hub/src/commands/doctor.ts:1054`, `packages/vault/src/mcp-install.ts:213`, `packages/cli/src/bootstrap.ts:221`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read on credential): every reader of `<home>/operator.token` uses `readFileSync` or `fs.readFile` without `O_NOFOLLOW` or a regular-file check.
+    - **Fix:** Routed all five readers through shared `readOperatorTokenFileNoFollow` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `fstatSync(fd).isFile()`, returns `mode` from `fstat`). Tests: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#13), `packages/vault/src/fs-trust-highs.test.ts` (#13), `packages/cli/src/fs-trust-highs.test.ts` (#13).
 
-14. **`packages/hub/src/push-loopback.ts:26`, `packages/vault/src/push-outbox.ts:48`** — *high* (symlink read on loopback secret): both read `<home>/push-loopback.key` via `readFileSync` without `O_NOFOLLOW` or a regular-file check.
-    - **Fix:** Open `push-loopback.key` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and verify `fstatSync(fd).isFile()` before reading.
+14. **`packages/hub/src/push-loopback.ts:26`, `packages/vault/src/push-outbox.ts:48`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read on loopback secret): both read `<home>/push-loopback.key` via `readFileSync` without `O_NOFOLLOW` or a regular-file check.
+    - **Fix:** Both read via shared `readRegularFileNoFollowResult` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `fstatSync(fd).isFile()`), falling through to key creation only on `ENOENT`. Tests: `packages/hub/src/__tests__/fs-trust-highs.test.ts` (#14), `packages/vault/src/fs-trust-highs.test.ts` (#14).
 
-15. **`packages/vault/src/transcription-status.ts:92,100,110,128,183`** — *high* (symlink read + PID reuse steers bearer token): `discoverRunningVaultUrl` reads `run/ready.json` and `services.json` via `readFileSync` (following symlinks) and trusts `ready.pid` with bare `processAlive(ready.pid)` (no ownership check), allowing a symlink or reused PID to direct `Authorization: Bearer $VAULT_AUTH_TOKEN` (line 183) to another loopback listener.
-    - **Fix:** Open `ready.json` and `services.json` with `O_NOFOLLOW` + regular-file check, verify `ready.pid` belongs to this home's Parachute server, and confirm the target `/health` body is vault-shaped before trusting it.
+15. **`packages/vault/src/transcription-status.ts:92,100,110,128,183`** — *high* — **FIXED (uncommitted, pending commit)** (symlink read + PID reuse steers bearer token): `discoverRunningVaultUrl` reads `run/ready.json` and `services.json` via `readFileSync` (following symlinks) and trusts `ready.pid` with bare `processAlive(ready.pid)` (no ownership check), allowing a symlink or reused PID to direct `Authorization: Bearer $VAULT_AUTH_TOKEN` (line 183) to another loopback listener.
+    - **Fix:** Reads `run/ready.json` and `services.json` via `readRegularFileNoFollow`, verifies `ready.pid` with `processOwnedBy(ready.pid, { home, cmdlineAny: ["parachute"] })`, and in `fetchLiveTranscriptionStatus` probes loopback `/health` anonymously first via `fetchLocal` (loopback only, `redirect: "manual"`, HTTP `200`, vault-shaped JSON) before sending `Authorization: Bearer $VAULT_AUTH_TOKEN`. Tests: `packages/vault/src/fs-trust-highs.test.ts` (#15) and updated `packages/vault/src/transcription-status-cli.test.ts`.
 
 ### Medium
 

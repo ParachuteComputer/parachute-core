@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
+import { readPidNoFollow, readPidWithStatNoFollow, writeFileAtomicNoFollow } from "./fs-trust.ts";
 
 /**
  * Per-service state lives under `<configDir>/<svc>/...`. `svc` is the
@@ -41,17 +42,15 @@ export function logPath(svc: string, configDir: string = CONFIG_DIR): string {
 }
 
 export function readPid(svc: string, configDir: string = CONFIG_DIR): number | undefined {
-  const p = pidPath(svc, configDir);
-  if (!existsSync(p)) return undefined;
-  const raw = readFileSync(p, "utf8").trim();
-  const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : undefined;
+  return readPidNoFollow(pidPath(svc, configDir));
 }
 
 export function writePid(svc: string, pid: number, configDir: string = CONFIG_DIR): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+    throw new Error(`invalid pid: ${String(pid)}`);
+  }
   const p = pidPath(svc, configDir);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, `${pid}\n`);
+  writeFileAtomicNoFollow(p, `${pid}\n`, 0o600);
 }
 
 export function clearPid(svc: string, configDir: string = CONFIG_DIR): void {
@@ -105,12 +104,10 @@ export function processState(
   configDir: string = CONFIG_DIR,
   alive: AliveFn = defaultAlive,
 ): ProcessState {
-  const pid = readPid(svc, configDir);
-  if (pid === undefined) return { status: "unknown" };
-  if (!alive(pid)) return { status: "stopped", pid };
-  const p = pidPath(svc, configDir);
-  const startedAt = existsSync(p) ? statSync(p).mtime : undefined;
-  return { status: "running", pid, startedAt };
+  const rec = readPidWithStatNoFollow(pidPath(svc, configDir));
+  if (!rec) return { status: "unknown" };
+  if (!alive(rec.pid)) return { status: "stopped", pid: rec.pid };
+  return { status: "running", pid: rec.pid, startedAt: rec.mtime };
 }
 
 /** Human-friendly uptime like "2h 13m" / "4d 6h" / "45s". */

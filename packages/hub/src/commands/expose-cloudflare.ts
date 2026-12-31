@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { openAppendRegularNoFollow, type ProcessOwnerMarker, processOwnedBy } from "../fs-trust.ts";
 import {
   DEFAULT_TUNNEL_NAME,
   cloudflaredPathsFor,
@@ -117,15 +118,21 @@ export interface CloudflaredSpawner {
 export const defaultCloudflaredSpawner: CloudflaredSpawner = {
   spawn(cmd, logFile) {
     mkdirSync(dirname(logFile), { recursive: true });
-    const fd = openSync(logFile, "a");
+    const fd = openAppendRegularNoFollow(logFile, 0o600);
     // Inherit env so cloudflared sees HOME (where it reads ~/.cloudflared/),
     // PATH, etc. Bun.spawn defaults to empty env — see api-modules-ops.ts.
-    const proc = Bun.spawn([...cmd], {
-      stdio: ["ignore", fd, fd],
-      env: process.env,
-    });
-    proc.unref();
-    return proc.pid;
+    try {
+      const proc = Bun.spawn([...cmd], {
+        stdio: ["ignore", fd, fd],
+        env: process.env,
+      });
+      proc.unref();
+      return proc.pid;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
   },
 };
 
@@ -448,6 +455,11 @@ export interface ExposeCloudflareOpts {
    * want to assert.
    */
   supervisor?: ExposeSupervisorOpts;
+  /**
+   * Process-ownership check run before signalling any cloudflared PID
+   * (defaults to `processOwnedBy`).
+   */
+  processOwned?: (pid: number, marker: ProcessOwnerMarker) => boolean;
 }
 
 interface Resolved {
@@ -455,6 +467,7 @@ interface Resolved {
   spawner: CloudflaredSpawner;
   alive: AliveFn;
   kill: KillFn;
+  processOwned: (pid: number, marker: ProcessOwnerMarker) => boolean;
   connectorPids: ConnectorPidsFn;
   installService: (args: {
     tunnelName: string;
@@ -509,6 +522,7 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
     spawner: opts.spawner ?? defaultCloudflaredSpawner,
     alive: opts.alive ?? defaultAlive,
     kill: opts.kill ?? defaultKill,
+    processOwned: opts.processOwned ?? processOwnedBy,
     // Defaulting policy mirrors lifecycle's startReadyMs (hub#487): the real
     // implementations shell out (`pgrep`) / hit the network (DNS). When a test
     // injects a fake `spawner` but no explicit seam, fall back to inert stubs
@@ -879,12 +893,22 @@ export async function exposeCloudflareUp(
   //     mid-rewrite, or started by hand for this tunnel).
   const stateBefore = readCloudflaredState(r.statePath);
   const prior = findTunnelRecord(stateBefore, r.tunnelName);
-  const toKill = new Set<number>();
-  if (prior && r.alive(prior.pid)) toKill.add(prior.pid);
-  for (const pid of r.connectorPids(tunnel.id, r.configPath)) {
-    if (r.alive(pid)) toKill.add(pid);
+  const toKill = new Map<number, string[]>();
+  if (prior && r.alive(prior.pid)) {
+    toKill.set(prior.pid, [tunnel.id, r.configPath, prior.tunnelUuid, prior.configPath]);
   }
-  for (const deadPid of toKill) {
+  for (const pid of r.connectorPids(tunnel.id, r.configPath)) {
+    if (r.alive(pid) && !toKill.has(pid)) {
+      toKill.set(pid, [tunnel.id, r.configPath]);
+    }
+  }
+  for (const [deadPid, markers] of toKill) {
+    if (!r.processOwned(deadPid, { executable: "cloudflared", cmdlineAny: markers })) {
+      r.log(
+        `Refusing to signal PID ${deadPid}: process is not a cloudflared connector for this tunnel.`,
+      );
+      continue;
+    }
     try {
       r.kill(deadPid, "SIGTERM");
       r.log(`Stopped prior cloudflared connector (pid ${deadPid}).`);
@@ -917,14 +941,25 @@ export async function exposeCloudflareUp(
       const legacyRemoval = r.removeService({ tunnelName: DEFAULT_TUNNEL_NAME });
       for (const line of legacyRemoval.messages) r.log(line);
       if (r.alive(legacy.pid)) {
-        try {
-          r.kill(legacy.pid, "SIGTERM");
-        } catch {
-          // Already gone between read and kill — fine; we drop the record below.
+        if (
+          r.processOwned(legacy.pid, {
+            executable: "cloudflared",
+            cmdlineAny: [legacy.tunnelUuid, legacy.configPath],
+          })
+        ) {
+          try {
+            r.kill(legacy.pid, "SIGTERM");
+          } catch {
+            // Already gone between read and kill — fine; we drop the record below.
+          }
+          r.log(
+            `Stopped legacy shared-tunnel connector (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`,
+          );
+        } else {
+          r.log(
+            `Refusing to signal legacy PID ${legacy.pid}: process is not a cloudflared connector for tunnel "${DEFAULT_TUNNEL_NAME}".`,
+          );
         }
-        r.log(
-          `Stopped legacy shared-tunnel connector (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`,
-        );
       }
       // Drop the legacy shared-tunnel record whether or not its connector was
       // still alive. A dead record would otherwise linger across re-exposes
@@ -1190,12 +1225,23 @@ function teardownOne(
   const removal = r.removeService({ tunnelName: record.tunnelName });
   for (const line of removal.messages) r.log(line);
   if (r.alive(record.pid)) {
-    try {
-      r.kill(record.pid, "SIGTERM");
-      r.log(`✓ Stopped cloudflared (pid ${record.pid}, tunnel "${record.tunnelName}").`);
-    } catch (err) {
-      r.log(`✗ Failed to stop cloudflared: ${err instanceof Error ? err.message : String(err)}`);
-      return { state, code: 1 };
+    if (
+      !r.processOwned(record.pid, {
+        executable: "cloudflared",
+        cmdlineAny: [record.tunnelUuid, record.configPath],
+      })
+    ) {
+      r.log(
+        `Refusing to signal PID ${record.pid}: process is not a cloudflared connector for tunnel "${record.tunnelName}".`,
+      );
+    } else {
+      try {
+        r.kill(record.pid, "SIGTERM");
+        r.log(`✓ Stopped cloudflared (pid ${record.pid}, tunnel "${record.tunnelName}").`);
+      } catch (err) {
+        r.log(`✗ Failed to stop cloudflared: ${err instanceof Error ? err.message : String(err)}`);
+        return { state, code: 1 };
+      }
     }
   } else {
     r.log(`cloudflared (pid ${record.pid}) wasn't running; clearing stale state.`);
@@ -1205,6 +1251,17 @@ function teardownOne(
   // by UUID/config-path; skip the record pid we already signalled above.
   for (const orphanPid of r.connectorPids(record.tunnelUuid, record.configPath)) {
     if (orphanPid === record.pid || !r.alive(orphanPid)) continue;
+    if (
+      !r.processOwned(orphanPid, {
+        executable: "cloudflared",
+        cmdlineAny: [record.tunnelUuid, record.configPath],
+      })
+    ) {
+      r.log(
+        `Refusing to signal orphan PID ${orphanPid}: process is not a cloudflared connector for tunnel "${record.tunnelName}".`,
+      );
+      continue;
+    }
     try {
       r.kill(orphanPid, "SIGTERM");
       r.log(`✓ Stopped orphan cloudflared connector (pid ${orphanPid}).`);

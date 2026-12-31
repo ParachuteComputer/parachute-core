@@ -68,6 +68,7 @@ describe("stopHub", () => {
           aliveNow = false;
         },
         alive: () => aliveNow,
+        ownerCheck: () => true,
         sleep: async () => {},
         now: () => 0,
         pidOnPort: () => undefined,
@@ -94,6 +95,7 @@ describe("stopHub", () => {
           signals.push(sig as NodeJS.Signals);
         },
         alive: () => true,
+        ownerCheck: () => true,
         sleep: async () => {
           t += 1000;
         },
@@ -178,6 +180,7 @@ describe("stopHub", () => {
         },
         // Stale recorded pid (77) is dead; orphan PID (4242) is alive.
         alive: (pid) => (pid === 77 ? false : orphanAlive),
+        ownerCheck: () => true,
         sleep: async () => {},
         now: () => 0,
         pidOnPort: () => 4242,
@@ -210,6 +213,7 @@ describe("stopHub", () => {
           orphanAlive = false;
         },
         alive: () => orphanAlive,
+        ownerCheck: () => true,
         sleep: async () => {},
         now: () => 0,
         pidOnPort: () => 9999,

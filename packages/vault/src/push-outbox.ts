@@ -19,8 +19,9 @@
  */
 import type { Database } from "bun:sqlite";
 import { createHmac, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { readRegularFileNoFollowResult } from "./fs-trust.ts";
 import { getNote } from "../core/src/notes.ts";
 import { hasOutbox } from "../core/src/notification-outbox.ts";
 export { clearOutbox, enqueueNotification, ensureOutbox, hasOutbox, OUTBOX_DDL } from "../core/src/notification-outbox.ts";
@@ -44,8 +45,14 @@ export const PUSH_LOOPBACK_KEY_FILE = "push-loopback.key";
 const LABEL = "parachute-push-loopback-v1\0";
 
 function loopbackSecret(path: string): Buffer {
-  const read = () => {
-    const b = Buffer.from(readFileSync(path, "utf8").trim(), "base64url");
+  const read = (): Buffer => {
+    const res = readRegularFileNoFollowResult(path, { maxBytes: 4096 });
+    if (!res.ok) {
+      const err = new Error(res.message) as NodeJS.ErrnoException;
+      err.code = res.code;
+      throw err;
+    }
+    const b = Buffer.from(res.content.trim(), "base64url");
     if (b.length !== 32) throw new Error(`${path} is not a push loopback key`);
     return b;
   };

@@ -648,6 +648,7 @@ describe("exposeCloudflareUp", () => {
         runner,
         spawner,
         alive: (pid) => pid === 99999,
+        processOwned: () => true,
         kill: (pid, sig) => killed.push({ pid, sig }),
         log: () => {},
         manifestPath: env.manifestPath,
@@ -706,6 +707,7 @@ describe("exposeCloudflareUp", () => {
         runner,
         spawner,
         alive: () => true, // all candidate pids report alive
+        processOwned: () => true,
         kill: (pid) => killed.push(pid),
         // pgrep surfaces two orphans the state record didn't track.
         connectorPids: () => [88888, 77777],
@@ -1038,6 +1040,7 @@ describe("exposeCloudflareUp", () => {
           spawner,
           // The legacy connector (70001) is alive; the new spawn is 70100.
           alive: (pid) => pid === 70001,
+          processOwned: () => true,
           kill: (pid) => killed.push(pid),
           connectorPids: () => [],
           resolveHost: async () => ["104.16.0.1"],
@@ -1701,6 +1704,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
+        processOwned: () => true,
         kill: (pid) => killed.push(pid),
         log: (l) => logs.push(l),
       });
@@ -1880,6 +1884,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
+        processOwned: () => true,
         kill: (pid) => killed.push(pid),
         // pgrep finds the tracked pid (skipped — already signalled) plus an
         // untracked orphan 66666 serving the same tunnel.
@@ -1924,6 +1929,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
+        processOwned: () => true,
         kill: (pid) => killed.push(pid),
         log: () => {},
         tunnelName: "alpha",
@@ -2012,6 +2018,7 @@ describe("exposeCloudflareOff", () => {
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
           alive: () => true,
+          processOwned: () => true,
           kill: (pid) => killed.push(pid),
           log: () => {},
           // No tunnelName — resolved from state.
@@ -2054,6 +2061,7 @@ describe("exposeCloudflareOff", () => {
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
           alive: () => true,
+          processOwned: () => true,
           kill: (pid) => killed.push(pid),
           log: (l) => logs.push(l),
           // No tunnelName — bare `off` means "stop all public Cloudflare exposure".
@@ -2325,6 +2333,7 @@ describe("reboot-persistent connector service wiring", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
+        processOwned: () => true,
         kill: (pid) => killed.push(pid),
         connectorPids: () => [],
         removeService,

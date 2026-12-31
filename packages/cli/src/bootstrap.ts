@@ -18,6 +18,7 @@
 //
 // Exit codes: 0 done · 2 flags (or an account by another name already exists) · 5 home unusable · 1 anything else.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readOperatorTokenFileNoFollow } from "@openparachute/hub/src/fs-trust.ts";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -216,9 +217,10 @@ type HubModules = {
  */
 async function usableOperatorToken(db: Database, home: string, userId: string, issuer: string, m: HubModules): Promise<boolean> {
   const path = join(home, m.op.OPERATOR_TOKEN_FILENAME);
-  if (!existsSync(path)) return false;
+  const res = readOperatorTokenFileNoFollow(path);
+  if (!res.ok) return false;
   try {
-    const token = readFileSync(path, "utf8").trim();
+    const token = res.content.trim();
     const { payload: claims } = await m.jwt.validateAccessToken(db, token, issuer);
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
     const left = Number(claims.exp) - Date.now() / 1000;

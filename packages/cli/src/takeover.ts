@@ -67,6 +67,7 @@ import { fileURLToPath } from "node:url";
 import { dlopen, FFIType } from "bun:ffi";
 import core from "../../../package.json" with { type: "json" };
 import { fencePath, fenceText, unfencedOldUnits } from "@openparachute/hub/src/core-host.ts";
+import { createTempLog, sanitizeForTerminal } from "@openparachute/hub/src/fs-trust.ts";
 import { databases, homeDir, readDatabase, schemaOf } from "./home.ts";
 import { bundleRoot } from "./install.ts";
 import {
@@ -1474,14 +1475,14 @@ async function checkRun(d: Detected, kids: string[], from: From | undefined, log
   // inside serve reads them in-process (T-1003); a vault child (the child build) still fetches them from this origin.
   Object.assign(env, { PARACHUTE_HOME: d.home, PARACHUTE_HUB_ORIGIN: d.issuer, PARACHUTE_HUB_JWKS_ORIGIN: hub, PARACHUTE_TAKEOVER_CHECK: "1" });
   for (const k of ["PORT", "PARACHUTE_BIND_HOST", "PARACHUTE_HUB_ORIGINS", "VAULT_BIND"]) delete env[k];
-  const logPath = join(tmpdir(), `parachute-takeover-check-${process.pid}.log`);
+  const tempLog = createTempLog("parachute-takeover-check-");
   // The command core's unit runs (in a bundle its bin/parachute-core, which puts the bundle's own bin and runtime
   // first on PATH), so the check run finds by name what the unit will: this install's own, then the unit's PATH.
   const proc = Bun.spawn([...coreCommand(), "serve", "--listen", `127.0.0.1:${port}`], {
     env,
     stdin: "ignore",
-    stdout: Bun.file(logPath),
-    stderr: Bun.file(logPath),
+    stdout: tempLog.fd,
+    stderr: tempLog.fd,
   });
   const problems: string[] = [];
   try {
@@ -1489,7 +1490,7 @@ async function checkRun(d: Detected, kids: string[], from: From | undefined, log
     if (!ready || proc.exitCode !== null) {
       let tail = "";
       try {
-        tail = readFileSync(logPath, "utf8").trim().split("\n").slice(-6).join(" / ");
+        tail = tempLog.readTail(6).map(sanitizeForTerminal).join(" / ");
       } catch {}
       problems.push(`v0.8 did not become ready on this home (exit ${proc.exitCode ?? "none"}): ${tail.replace(/pvk_[\w-]+/g, "pvk_…")}`);
       return problems;
@@ -1516,7 +1517,7 @@ async function checkRun(d: Detected, kids: string[], from: From | undefined, log
     }
     const left = await stopCheckLeftovers(d.home);
     if (left.length) log(`  stopped ${left.length} process${left.length === 1 ? "" : "es"} the check run left (pid ${left.join(", ")})`);
-    rmSync(logPath, { force: true });
+    tempLog.cleanup();
   }
 }
 

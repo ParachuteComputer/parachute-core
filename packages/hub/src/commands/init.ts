@@ -39,6 +39,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { coreUnitEntry } from "../core-host.ts";
 import { type ExposeState, readExposeState } from "../expose-state.ts";
+import { fetchLocal } from "../fs-trust.ts";
 import { type EnsureHubOpts, HUB_DEFAULT_PORT, HUB_SVC, readHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { deriveHubOrigin } from "../hub-origin.ts";
@@ -661,24 +662,23 @@ async function defaultFetchBootstrapToken(loopbackUrl: string): Promise<string |
   const debug = (msg: string): void => {
     if (process.env.PARACHUTE_DEBUG) console.error(`[init][bootstrap-token] ${msg}`);
   };
-  try {
-    const res = await fetch(`${loopbackUrl.replace(/\/+$/, "")}/admin/setup`, {
+  const res = await fetchLocal<{ bootstrapToken?: unknown }>(
+    `${loopbackUrl.replace(/\/+$/, "")}/admin/setup`,
+    {
       headers: { accept: "application/json" },
-    });
-    if (!res.ok) {
-      debug(`probe returned ${res.status}; not printing a token`);
-      return undefined;
-    }
-    const body = (await res.json()) as { bootstrapToken?: unknown };
-    if (typeof body.bootstrapToken === "string" && body.bootstrapToken.length > 0) {
-      return body.bootstrapToken;
-    }
-    debug("probe ok but no bootstrapToken in body (already-claimed or no gate active)");
-    return undefined;
-  } catch (err) {
-    debug(`probe failed: ${err instanceof Error ? err.message : String(err)}`);
+      validate: (b) => Boolean(b && typeof b === "object" && !Array.isArray(b)),
+    },
+  );
+  if (!res.ok) {
+    debug(`probe failed (${res.reason}, status ${res.status}); not printing a token`);
     return undefined;
   }
+  const token = res.body.bootstrapToken;
+  if (typeof token === "string" && token.length > 0 && !/[\x00-\x1f\x7f]/.test(token)) {
+    return token;
+  }
+  debug("probe ok but no valid bootstrapToken in body (already-claimed or no gate active)");
+  return undefined;
 }
 
 /**

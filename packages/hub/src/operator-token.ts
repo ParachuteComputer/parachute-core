@@ -27,12 +27,13 @@
  * key.
  */
 import type { Database } from "bun:sqlite";
-import { promises as fs, readFileSync } from "node:fs";
+import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { decodeJwt } from "jose";
 import { configDir } from "./config.ts";
 import { readEmbeddedState } from "./embedded-home.ts";
 import { EXPOSE_STATE_PATH, readExposeState } from "./expose-state.ts";
+import { readOperatorTokenFileNoFollow } from "./fs-trust.ts";
 import { validateHostAdminToken } from "./host-admin-token-validation.ts";
 import { recordedHubPort } from "./hub-control.ts";
 import { resolveHubIssuer } from "./hub-issuer.ts";
@@ -152,12 +153,9 @@ export function operatorTokenPath(dir: string = configDir()): string {
  * because the question is about the bytes on disk, not their validity.
  */
 export function readOperatorTokenJti(dir: string = configDir()): string | null {
-  let token: string;
-  try {
-    token = readFileSync(operatorTokenPath(dir), "utf8").trim();
-  } catch {
-    return null;
-  }
+  const res = readOperatorTokenFileNoFollow(operatorTokenPath(dir));
+  if (!res.ok) return null;
+  const token = res.content.trim();
   if (token.length === 0) return null;
   try {
     const jti = decodeJwt(token).jti;
@@ -281,31 +279,25 @@ export async function writeOperatorTokenFile(
  */
 export async function readOperatorTokenFile(dir: string = configDir()): Promise<string | null> {
   const path = operatorTokenPath(dir);
-  try {
-    const buf = await fs.readFile(path, "utf8");
-    await warnIfWorldReadable(path);
-    const trimmed = buf.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+  const res = readOperatorTokenFileNoFollow(path);
+  if (!res.ok) {
+    if (res.code === "ENOENT") return null;
+    const err = new Error(res.message) as NodeJS.ErrnoException;
+    err.code = res.code;
     throw err;
   }
+  warnIfWorldReadable(path, res.mode);
+  const trimmed = res.content.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
-async function warnIfWorldReadable(path: string): Promise<void> {
-  try {
-    const stat = await fs.stat(path);
-    const looseBits = stat.mode & 0o077;
-    if (looseBits !== 0) {
-      const mode = (stat.mode & 0o777).toString(8).padStart(4, "0");
-      console.error(
-        `parachute: operator token file at ${path} has mode ${mode} (group/other can read it). Run \`chmod 0600 ${path}\` to lock it down.`,
-      );
-    }
-  } catch {
-    // If stat fails (file vanished between read and stat, or platform
-    // doesn't expose mode bits), skip the warning — the read already
-    // succeeded, and this is defense-in-depth, not a hard gate.
+function warnIfWorldReadable(path: string, fileMode: number): void {
+  const looseBits = fileMode & 0o077;
+  if (looseBits !== 0) {
+    const mode = (fileMode & 0o777).toString(8).padStart(4, "0");
+    console.error(
+      `parachute: operator token file at ${path} has mode ${mode} (group/other can read it). Run \`chmod 0600 ${path}\` to lock it down.`,
+    );
   }
 }
 

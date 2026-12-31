@@ -99,6 +99,8 @@ function makeFakeCutover(over: Partial<CutoverDeps> = {}): FakeCutover {
     // Default ownership probe: unattributable (returns undefined) — hermetic, no
     // real `ps` shell-out. Tests that exercise the ownership check override it.
     ownerOfPid: () => undefined,
+    // Fake pids in unit tests aren't in /proc; tests of real ownership checks override this.
+    processOwned: () => true,
     portListening: async (port) => world.listening.has(port),
     stopHub: async () => {
       trace.push("stopHub");

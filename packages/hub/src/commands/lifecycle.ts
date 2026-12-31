@@ -1,8 +1,15 @@
-import { existsSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { rethrowIfMissing } from "@openparachute/depcheck";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { readExposeState } from "../expose-state.ts";
+import {
+  followFilesNoFollow,
+  followFileStreamNoFollow,
+  readTailLinesNoFollow,
+  sanitizeForTerminal,
+  statRegularNoFollow,
+} from "../fs-trust.ts";
 import { HUB_SVC, recordedHubPort, readHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { deriveHubOrigin } from "../hub-origin.ts";
@@ -634,33 +641,31 @@ export interface LogsOpts {
    * in-process; tests inject a deterministic stream.
    */
   followStream?: (path: string) => ReadableStream<Uint8Array>;
+  /** Optional abort signal for stopping fd-based follow loops (tests). */
+  signal?: AbortSignal;
 }
 
-/** Default `followStream`: tail the file from its end, stdout piped to us. */
-function defaultFollowStream(path: string): ReadableStream<Uint8Array> {
+const MAX_PLAIN_LOG_BYTES = 512 * 1024;
+const MAX_HUB_FILTER_BYTES = 4 * 1024 * 1024;
+const MAX_HUB_FILTER_LINES = 50_000;
+
+/** Default `followStream`: stream appended bytes safely via an O_NOFOLLOW fd. */
+function defaultFollowStream(path: string, allowedRoot: string, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  return followFileStreamNoFollow(path, { allowedRoot, fromEnd: true, signal });
+}
+
+function pathExistsNoFollow(path: string): boolean {
   try {
-    // Inherit env so `tail` sees PATH, etc. Bun.spawn defaults to empty
-    // env — see api-modules-ops.ts:defaultRun.
-    const proc = Bun.spawn(["tail", "-n", "0", "-f", path], {
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "inherit",
-      env: process.env,
-    });
-    return proc.stdout;
-  } catch (err) {
-    // A missing `tail` (minimal container without coreutils) surfaces the
-    // friendly install UX instead of a raw spawn throw (cli.ts top-level
-    // catch renders the MissingDependencyError).
-    rethrowIfMissing(err, "tail");
-    throw err;
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
   }
 }
 
 /**
  * Pump a byte stream line-by-line, emitting only lines that carry `prefix`
- * (stripped). Line-buffered the same way the supervisor's `pumpLines` is, so
- * chunk boundaries inside a line don't drop or split matches.
+ * (stripped) and sanitized for terminal output.
  */
 async function pumpFilteredLines(
   stream: ReadableStream<Uint8Array>,
@@ -671,7 +676,7 @@ async function pumpFilteredLines(
   const decoder = new TextDecoder();
   let buf = "";
   const emit = (line: string): void => {
-    if (line.startsWith(prefix)) output(line.slice(prefix.length));
+    if (line.startsWith(prefix)) output(sanitizeForTerminal(line.slice(prefix.length)));
   };
   try {
     while (true) {
@@ -689,12 +694,6 @@ async function pumpFilteredLines(
   } finally {
     reader.releaseLock();
   }
-}
-
-/** Split a log file's content into lines, dropping the trailing newline. */
-function splitLogLines(content: string): string[] {
-  const trimmed = content.replace(/\n$/, "");
-  return trimmed === "" ? [] : trimmed.split("\n");
 }
 
 export async function logs(svc: string, opts: LogsOpts = {}): Promise<number> {
@@ -717,80 +716,81 @@ export async function logs(svc: string, opts: LogsOpts = {}): Promise<number> {
     // (read as it is: `logs` only looks, and must not heal services.json on the way)
     const entry = readManifestUnchanged(manifestPath).services.find((s) => s.name === svc);
     if (!entry) {
-      log(`unknown service "${svc}". known: ${[HUB_SVC, ...knownServices()].join(", ")}`);
+      log(sanitizeForTerminal(`unknown service "${svc}". known: ${[HUB_SVC, ...knownServices()].join(", ")}`));
       return 1;
     }
   }
 
-  // Per-file plain reader (the pre-#652 behavior): tail/print one log file.
+  // Per-file plain reader: open safely under configDir (no symlinks), bound tail, sanitize lines.
   const readPlain = async (path: string): Promise<number> => {
-    if (follow) {
-      const spawner = opts.tailSpawner ?? {
-        spawn(cmd) {
-          // Inherit env so `tail` sees PATH, etc. Bun.spawn defaults to empty
-          // env — see api-modules-ops.ts:defaultRun.
-          try {
-            const proc = Bun.spawn([...cmd], {
-              stdio: ["ignore", "inherit", "inherit"],
-              env: process.env,
-            });
-            return proc.pid;
-          } catch (err) {
-            // A missing `tail` (minimal container without coreutils) surfaces
-            // the friendly install UX instead of a raw spawn throw. The CLI
-            // top-level catch in cli.ts renders the MissingDependencyError.
-            rethrowIfMissing(err, "tail");
-            throw err;
-          }
-        },
-      };
-      spawner.spawn(["tail", "-n", String(lines), "-f", path], path);
-      // tail runs until user Ctrl-C; block this process until it exits.
-      // When called from the real CLI, process.exit wraps us; in tests a
-      // stub spawner returns immediately and we fall through.
-      return 0;
+    if (!statRegularNoFollow(path, configDir)) {
+      log(sanitizeForTerminal(`refusing to read non-regular or symlinked log file at ${path}`));
+      return 1;
     }
-    // Non-follow path: read last N lines synchronously for a clean one-shot.
-    const tail = splitLogLines(await Bun.file(path).text()).slice(-lines);
-    for (const line of tail) log(line);
+    if (follow) {
+      if (opts.tailSpawner) {
+        opts.tailSpawner.spawn(["tail", "-n", String(lines), "-f", path], path);
+        return 0;
+      }
+      return followFilesNoFollow([path], {
+        allowedRoot: configDir,
+        lines,
+        signal: opts.signal,
+        write: (line) => log(line),
+        onError: (msg) => log(msg),
+      });
+    }
+    const tail = readTailLinesNoFollow(path, lines, {
+      allowedRoot: configDir,
+      maxBytes: MAX_PLAIN_LOG_BYTES,
+    });
+    if (tail === null) {
+      log(sanitizeForTerminal(`refusing to read non-regular or symlinked log file at ${path}`));
+      return 1;
+    }
+    for (const line of tail) log(sanitizeForTerminal(line));
     return 0;
   };
 
   const legacyPath = logPathFor(svc, configDir);
   const hubLogPath = logPathFor(HUB_SVC, configDir);
-  const legacyExists = svc !== HUB_SVC && existsSync(legacyPath);
-  const hubLogExists = existsSync(hubLogPath);
+  const legacyPresent = svc !== HUB_SVC && pathExistsNoFollow(legacyPath);
+  const hubLogPresent = pathExistsNoFollow(hubLogPath);
+  const legacyStat = legacyPresent ? statRegularNoFollow(legacyPath, configDir) : null;
+  const hubLogStat = hubLogPresent ? statRegularNoFollow(hubLogPath, configDir) : null;
 
-  // Source selection (hub#652): under hub-as-supervisor (Phase 5b) a module's
-  // stdout/stderr is multiplexed into the HUB log with a `[<svc>] ` line
-  // prefix (supervisor.ts pipeOutput) — the per-service file stops advancing
-  // at the cutover. Prefer whichever file is fresher: a pre-supervised
-  // install is still actively writing the per-service file (it wins); on a
-  // supervised box the hub log is the live stream and the per-service file
-  // is a stale remnant (it loses). `logs hub` always reads the hub log
-  // unfiltered — the interleaved prefixed stream IS the hub's own log.
+  if (legacyPresent && !legacyStat) {
+    log(sanitizeForTerminal(`refusing to read non-regular or symlinked log file at ${legacyPath}`));
+    return 1;
+  }
+  if (hubLogPresent && !hubLogStat) {
+    log(sanitizeForTerminal(`refusing to read non-regular or symlinked log file at ${hubLogPath}`));
+    return 1;
+  }
+
+  // Source selection (hub#652): prefer whichever regular file is fresher.
   const useHubStream =
     svc !== HUB_SVC &&
-    hubLogExists &&
-    (!legacyExists || statSync(hubLogPath).mtimeMs >= statSync(legacyPath).mtimeMs);
+    hubLogStat !== null &&
+    (legacyStat === null || hubLogStat.mtimeMs >= legacyStat.mtimeMs);
 
   if (!useHubStream) {
-    if (!existsSync(legacyPath)) {
-      // Distinguish "daemon never started" from "daemon is running but the
-      // log file is missing" (hub#335). The latter shape surfaces when a
-      // module self-registers + spawns its own logger without going through
-      // the hub (no hub-managed log file), or when an operator deletes the
-      // log mid-run. Previously both shapes printed the same
-      // `parachute start ${svc}` hint, leading operators to think their
-      // running daemon hadn't started.
+    if (!legacyStat && svc !== HUB_SVC) {
       const state = processState(svc, configDir, alive);
       if (state.status === "running") {
-        const whereabouts =
-          svc === HUB_SVC
-            ? `no log file at ${legacyPath}`
-            : `no log file at ${legacyPath} and no hub log at ${hubLogPath}`;
         log(
-          `${svc} is running (pid ${state.pid}) but ${whereabouts}. The daemon may be writing logs elsewhere — check its stdout/stderr or its own log destination.`,
+          `${svc} is running (pid ${state.pid}) but no log file at ${legacyPath} and no hub log at ${hubLogPath}. The daemon may be writing logs elsewhere — check its stdout/stderr or its own log destination.`,
+        );
+        return 0;
+      }
+      log(`no logs yet for ${svc}. \`parachute start ${svc}\` to begin.`);
+      return 0;
+    }
+    if (svc === HUB_SVC && !hubLogStat) {
+      const state = processState(svc, configDir, alive);
+      if (state.status === "running") {
+        log(
+          `${svc} is running (pid ${state.pid}) but no log file at ${legacyPath}. The daemon may be writing logs elsewhere — check its stdout/stderr or its own log destination.`,
         );
         return 0;
       }
@@ -800,29 +800,27 @@ export async function logs(svc: string, opts: LogsOpts = {}): Promise<number> {
     return readPlain(legacyPath);
   }
 
-  // Supervised path (hub#652): the service's lines in the hub log, prefix
-  // stripped. Stripped rather than kept: every line would otherwise repeat
-  // the name the operator just typed, while the module's own output shape
-  // (e.g. surface's `[app-dcr]` sub-prefixes) stays intact — the same shape
-  // its per-service file had pre-cutover.
+  // Supervised path (hub#652): read bounded tail of the hub log safely, filter by prefix, strip, sanitize.
   const prefix = `[${svc}] `;
-  const matched = splitLogLines(await Bun.file(hubLogPath).text())
+  const hubLines = readTailLinesNoFollow(hubLogPath, MAX_HUB_FILTER_LINES, {
+    allowedRoot: configDir,
+    maxBytes: MAX_HUB_FILTER_BYTES,
+  });
+  if (hubLines === null) {
+    log(sanitizeForTerminal(`refusing to read non-regular or symlinked log file at ${hubLogPath}`));
+    return 1;
+  }
+  const matched = hubLines
     .filter((l) => l.startsWith(prefix))
-    .map((l) => l.slice(prefix.length));
+    .map((l) => sanitizeForTerminal(l.slice(prefix.length)));
 
   if (matched.length === 0 && !follow) {
-    if (legacyExists) {
-      // Transitional shape: nothing for this service in the hub log, but a
-      // (staler) per-service file exists — e.g. the module last ran detached,
-      // pre-cutover. Show it, with a note so a stale file isn't mistaken for
-      // the live stream (the exact hub#652 trap).
+    if (legacyStat) {
       log(
         `note: no ${svc} lines in the hub log (${hubLogPath}); showing the per-service log at ${legacyPath}.`,
       );
       return readPlain(legacyPath);
     }
-    // Keep the hub#335 shapes coherent with the hub-stream source: a live
-    // pidfile here means a daemon the hub isn't logging for.
     const state = processState(svc, configDir, alive);
     if (state.status === "running") {
       log(
@@ -837,14 +835,16 @@ export async function logs(svc: string, opts: LogsOpts = {}): Promise<number> {
   for (const line of matched.slice(-lines)) log(line);
 
   if (follow) {
-    // Print the filtered backlog above, then follow new hub-log lines through
-    // the same filter. Runs until the tail is killed (Ctrl-C takes down the
-    // whole foreground process group); in tests the injected stream closes.
     if (matched.length === 0) {
       log(`(no prior ${svc} lines — waiting for new output…)`);
     }
-    const source = opts.followStream ?? defaultFollowStream;
-    await pumpFilteredLines(source(hubLogPath), prefix, log);
+    try {
+      const source = opts.followStream ?? ((p: string) => defaultFollowStream(p, configDir, opts.signal));
+      await pumpFilteredLines(source(hubLogPath), prefix, log);
+    } catch {
+      log(sanitizeForTerminal(`refusing to follow non-regular or symlinked log file at ${hubLogPath}`));
+      return 1;
+    }
   }
   return 0;
 }

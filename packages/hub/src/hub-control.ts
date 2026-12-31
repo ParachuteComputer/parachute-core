@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import { isEmbeddedHome } from "./embedded-home.ts";
+import { type ProcessOwnerMarker, processOwnedBy } from "./fs-trust.ts";
 import { readHubInstanceFile } from "./hub-instance.ts";
 import { type AliveFn, clearPid, defaultAlive, readPid, runDir } from "./process-state.ts";
 
@@ -269,6 +270,11 @@ export interface StopHubOpts {
    * PID is dead but the port is still bound.
    */
   canonicalPort?: number;
+  /**
+   * Ownership check run before any signal (defaults to `processOwnedBy` reading
+   * `/proc/<pid>/cmdline` and `environ`, or `ps` on macOS).
+   */
+  ownerCheck?: (pid: number, marker: ProcessOwnerMarker) => boolean;
   log?: (line: string) => void;
 }
 
@@ -282,14 +288,13 @@ export async function stopHub(opts: StopHubOpts = {}): Promise<boolean> {
   const pollIntervalMs = opts.pollIntervalMs ?? 100;
   const pidOnPort = opts.pidOnPort ?? defaultPidOnPort;
   const canonicalPort = opts.canonicalPort ?? HUB_DEFAULT_PORT;
+  const ownerCheck = opts.ownerCheck ?? processOwnedBy;
   const log = opts.log ?? (() => {});
+  const hubMarker: ProcessOwnerMarker = { home: configDir, cmdlineAny: ["parachute"] };
 
   // Resolve target PID: prefer the recorded pidfile (always-correct when
-  // present + live), but fall back to probing the canonical hub port for
-  // orphan processes. hub#287 — a stale or missing hub.port left
-  // `parachute stop hub` / `parachute restart hub` blind to a bun proc
-  // still holding 1939, leaving the operator stuck with EADDRINUSE on
-  // the next `start`.
+  // present + live + owned by this hub home), but fall back to probing the
+  // canonical hub port for orphan processes owned by this hub home.
   let pid = readPid(HUB_SVC, configDir);
   let killedOrphan = false;
 
@@ -299,11 +304,22 @@ export async function stopHub(opts: StopHubOpts = {}): Promise<boolean> {
     // stale one we just cleared).
     clearPid(HUB_SVC, configDir);
     pid = undefined;
+  } else if (pid !== undefined && !ownerCheck(pid, hubMarker)) {
+    log(
+      `Refusing to signal PID ${pid} from ${HUB_SVC}.pid: process is not owned by this Parachute hub home (${configDir}).`,
+    );
+    pid = undefined;
   }
 
   if (pid === undefined) {
     const orphanPid = pidOnPort(canonicalPort);
     if (orphanPid !== undefined && alive(orphanPid)) {
+      if (!ownerCheck(orphanPid, hubMarker)) {
+        log(
+          `Refusing to signal PID ${orphanPid} holding port ${canonicalPort}: process is not owned by this Parachute hub home (${configDir}).`,
+        );
+        return false;
+      }
       log(
         `Detected orphan hub process holding port ${canonicalPort} (PID ${orphanPid}); stopping it.`,
       );
@@ -331,6 +347,10 @@ export async function stopHub(opts: StopHubOpts = {}): Promise<boolean> {
     await sleep(pollIntervalMs);
   }
   if (alive(pid)) {
+    if (!ownerCheck(pid, hubMarker)) {
+      log(`PID ${pid} is no longer owned by this Parachute hub home; skipping SIGKILL.`);
+      return false;
+    }
     log(`hub didn't exit after ${killWaitMs}ms; sending SIGKILL.`);
     try {
       kill(pid, "SIGKILL");

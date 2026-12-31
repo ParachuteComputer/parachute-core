@@ -12,8 +12,14 @@
  * periodic B2 revocation sweep, and a push failure never fails a revocation.
  */
 import type { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  fetchLocal,
+  isLoopbackUrl,
+  processOwnedBy,
+  readRegularFileNoFollow,
+  type ProcessOwnerMarker,
+} from "./fs-trust.ts";
 import { signAccessToken } from "./jwt-sign.ts";
 import { readManifestLenient } from "./services-manifest.ts";
 import { isVaultEntry } from "./well-known.ts";
@@ -54,6 +60,7 @@ export function collectSameBoxVaultPorts(opts: {
   configDir?: string;
   embeddedVaultPort?: number;
   excludePort?: number;
+  ownerCheck?: (pid: number, marker: ProcessOwnerMarker) => boolean;
 }): number[] {
   const ports = new Set<number>();
   if (opts.manifestPath) {
@@ -76,13 +83,25 @@ export function collectSameBoxVaultPorts(opts: {
   }
   if (opts.configDir) {
     const readyPath = join(opts.configDir, "run", "ready.json");
-    if (existsSync(readyPath)) {
+    const raw = readRegularFileNoFollow(readyPath, { maxBytes: 64 * 1024 });
+    if (raw !== null) {
       try {
-        const parsed = JSON.parse(readFileSync(readyPath, "utf8")) as { vault_listen?: unknown };
-        if (typeof parsed.vault_listen === "string") {
-          const m = /:(\d+)$/.exec(parsed.vault_listen.trim());
-          const p = m ? Number(m[1]) : 0;
-          if (Number.isInteger(p) && p > 0) ports.add(p);
+        const parsed = JSON.parse(raw) as { pid?: unknown; vault_listen?: unknown };
+        const ownerCheck = opts.ownerCheck ?? processOwnedBy;
+        if (
+          typeof parsed.pid === "number" &&
+          Number.isSafeInteger(parsed.pid) &&
+          parsed.pid > 1 &&
+          ownerCheck(parsed.pid, { home: opts.configDir, cmdlineAny: ["parachute"] }) &&
+          typeof parsed.vault_listen === "string"
+        ) {
+          const trimmed = parsed.vault_listen.trim();
+          const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+          if (isLoopbackUrl(candidate)) {
+            const u = new URL(candidate);
+            const p = u.port ? Number(u.port) : 0;
+            if (Number.isInteger(p) && p > 0 && p <= 65535) ports.add(p);
+          }
         }
       } catch {
         // Stale or partial ready.json — ignore.
@@ -122,9 +141,9 @@ export async function notifyLocalVaultsOfRevocation(opts: {
     bodies.push(JSON.stringify({ jtis: jtis.slice(i, i + MAX_JTIS_PER_PUSH) }));
   }
   await Promise.all(
-    ports.flatMap((port) => bodies.map(async (body) => {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/internal/revocations`, {
+    ports.flatMap((port) =>
+      bodies.map(async (body) => {
+        await fetchLocal(`http://127.0.0.1:${port}/internal/revocations`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -132,12 +151,9 @@ export async function notifyLocalVaultsOfRevocation(opts: {
           },
           body,
           signal: AbortSignal.timeout(timeoutMs),
+          validate: (b) => Boolean(b && typeof b === "object" && (b as { ok?: unknown }).ok === true),
         });
-        await res.arrayBuffer();
-      } catch {
-        // Best-effort: vault may be stopped, remote, or an older build without
-        // /internal/revocations. Periodic B2 sweep remains as defense-in-depth.
-      }
-    })),
+      }),
+    ),
   );
 }

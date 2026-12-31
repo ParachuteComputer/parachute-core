@@ -1,13 +1,13 @@
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
+import { readRegularFileNoFollowResult } from "../fs-trust.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
 
@@ -138,10 +138,14 @@ function validate(raw: unknown, path: string): CloudflaredState {
 export function readCloudflaredState(
   path: string = CLOUDFLARED_STATE_PATH,
 ): CloudflaredState | undefined {
-  if (!existsSync(path)) return undefined;
+  const res = readRegularFileNoFollowResult(path, { maxBytes: 1024 * 1024 });
+  if (!res.ok) {
+    if (res.code === "ENOENT") return undefined;
+    throw new CloudflaredStateError(`refusing to read ${path}: ${res.message} (${res.code})`);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    raw = JSON.parse(res.content);
   } catch (err) {
     throw new CloudflaredStateError(
       `failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`,

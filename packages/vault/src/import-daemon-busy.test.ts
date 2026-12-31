@@ -114,17 +114,31 @@ describe("import daemon-busy guard (vault#323)", () => {
     writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 1940 }] }));
     expect(vaultOriginsForHome(home, 2040)).toEqual(["http://127.0.0.1:1940", "http://127.0.0.1:2040"]);
     rmSync(join(home, "services.json"));
-    // A standalone home with a live ready.json probes it and its own ports (the pid may have been reused)
-    mkdirSync(join(home, "run"), { recursive: true });
-    writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ vault_listen: "127.0.0.1:2041", pid: process.pid }));
-    writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 2042 }] }));
-    expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041", "http://127.0.0.1:2042", "http://127.0.0.1:2043"]);
-    // ...an embedded one only its ready.json
-    writeFileSync(join(home, "embedded.json"), "{}");
-    expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041"]);
-    rmSync(join(home, "embedded.json"));
-    rmSync(join(home, "services.json"));
-    rmSync(join(home, "run"), { recursive: true });
+    // Spawn a lightweight stub process whose cmdline + PARACHUTE_HOME match this home.
+    const stubScript = join(home, "parachute-vault-stub.ts");
+    writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
+    const stubProc = Bun.spawn(["bun", stubScript], {
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      // A standalone home with a live owned ready.json probes it and its own ports (the pid may have been reused)
+      mkdirSync(join(home, "run"), { recursive: true });
+      writeFileSync(join(home, "run", "ready.json"), JSON.stringify({ vault_listen: "127.0.0.1:2041", pid: stubProc.pid }));
+      writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 2042 }] }));
+      expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041", "http://127.0.0.1:2042", "http://127.0.0.1:2043"]);
+      // ...an embedded one only its ready.json
+      writeFileSync(join(home, "embedded.json"), "{}");
+      expect(vaultOriginsForHome(home, 2043)).toEqual(["http://127.0.0.1:2041"]);
+      rmSync(join(home, "embedded.json"));
+      rmSync(join(home, "services.json"));
+      rmSync(join(home, "run"), { recursive: true });
+    } finally {
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
+    }
 
     // Embedded home (`bootstrap --embedded` writes embedded.json and omits port:) -> never probes services.json or 1940
     writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
@@ -147,6 +161,14 @@ describe("import daemon-busy guard (vault#323)", () => {
     initSchema(db);
     db.close();
 
+    const stubScript = join(home, "parachute-vault-stub.ts");
+    writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
+    const stubProc = Bun.spawn(["bun", stubScript], {
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -155,10 +177,10 @@ describe("import daemon-busy guard (vault#323)", () => {
     try {
       writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
       mkdirSync(join(home, "run"), { recursive: true });
-      // Live pid (this test process) + server.port -> refuses import
+      // Live owned pid + server.port -> refuses import
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ vault_listen: `127.0.0.1:${server.port}`, pid: process.pid }),
+        JSON.stringify({ vault_listen: `127.0.0.1:${server.port}`, pid: stubProc.pid }),
       );
       const liveRes = await runCli(
         ["import", srcDir, "--vault", "default", "--yes"],
@@ -179,6 +201,8 @@ describe("import daemon-busy guard (vault#323)", () => {
       expect(staleRes.exitCode, `stderr: ${staleRes.stderr}`).toBe(0);
       expect(staleRes.stderr).not.toMatch(/vault daemon is running on port/);
     } finally {
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
       server.stop(true);
     }
   });
