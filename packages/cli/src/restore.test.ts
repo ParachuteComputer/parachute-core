@@ -5,7 +5,7 @@
 import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, restoreWays, runBackup } from "./backup.ts";
@@ -158,7 +158,8 @@ describe("parachute restore", () => {
     // What was edited since is rescued, beside the home.
     const rescued = JSON.parse(readFileSync(join(out.rescue_dir, "journal.json"), "utf8"));
     expect(rescued.changed.map((n: { id: string; content: string }) => [n.id, n.content]).sort()).toEqual([["n1", "edited after the snapshot"], ["n2", "written after the snapshot"]]);
-    expect(dirname(out.rescue_dir)).toBe(h.base);
+    // restoreHome resolves symlinks in home (e.g. when tmpdir() is behind one).
+    expect(dirname(out.rescue_dir)).toBe(realpathSync(h.base));
     // The live home moved aside whole, never deleted; the restored home is 0700 and its files 0600.
     expect(readFileSync(join(out.moved_aside, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("changed after");
     expect(existsSync(join(out.moved_aside, "hub.db"))).toBe(true);
@@ -426,7 +427,8 @@ describe("parachute restore", () => {
     expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "journal", as: "journal-back", attachments: { restored: 1 } });
     // R4-P2-01: how the copy takes back the vault's own name, and that keys made for it must be issued again.
     const reclaim: string[] = JSON.parse(r.out).reclaim;
-    expect(reclaim[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    // restoreVault resolves symlinks in home (e.g. when tmpdir() is behind one).
+    expect(reclaim[0]).toStartWith(`cp -a ${join(realpathSync(h.home), "vault", "data", "journal")} `);
     expect(reclaim.slice(1)).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
     expect(r.err + r.out).toContain("`parachute vault rm journal --yes`, then `parachute vault rename journal-back journal --yes`");
     expect(r.err + r.out).toContain("issue new ones");
@@ -474,7 +476,8 @@ describe("parachute restore", () => {
     const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
     const first: string[] = JSON.parse(r.out).reclaim;
-    expect(first[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    // restoreVault resolves symlinks in home (e.g. when tmpdir() is behind one).
+    expect(first[0]).toStartWith(`cp -a ${join(realpathSync(h.home), "vault", "data", "journal")} `);
     expect(first.slice(1)).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
     // A damaged header SQLite refuses outright: the same.
     bytes.fill(0x41, 0, 100);
@@ -482,7 +485,7 @@ describe("parachute restore", () => {
     const again = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back2", "--json"], h.home, {}, o, e));
     expect(again.code, again.err).toBe(0);
     const reclaim: string[] = JSON.parse(again.out).reclaim;
-    expect(reclaim[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(reclaim[0]).toStartWith(`cp -a ${join(realpathSync(h.home), "vault", "data", "journal")} `);
     expect(reclaim.slice(1)).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back2 journal --yes"]);
   }, 60_000);
 
@@ -968,7 +971,8 @@ describe("parachute restore", () => {
     writeFileSync(h.photo, "somebody else's bytes");
     const r = h.whole();
     expect(r.code).toBe(1);
-    expect(r.err).toContain(`${h.photo} is there already, with other content`);
+    // restoreHome resolves symlinks in the shared ASSETS_DIR (e.g. when tmpdir() is behind one).
+    expect(r.err).toContain(`${realpathSync(h.photo)} is there already, with other content`);
     expect(r.err).toContain("Nothing was changed");
     expect(readFileSync(h.photo, "utf8")).toBe("somebody else's bytes");
     untouched(h);
