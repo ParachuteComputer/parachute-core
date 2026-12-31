@@ -12,8 +12,8 @@
  * start.sh was failing and the daemon was respawning in a crash loop.
  */
 
-import { readFileSync, existsSync } from "fs";
-import { join } from "path";
+import { readFileSync, existsSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
+import { dirname, join, resolve, sep } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
 import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
 
@@ -53,7 +53,7 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
       redirect: "manual", // a vault never redirects, and another server must not send us elsewhere
     });
     const latencyMs = Date.now() - start;
-    if (resp.ok) {
+    if (resp.status === 200) {
       const text = await resp.text();
       let vault = false;
       try {
@@ -61,6 +61,9 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
       } catch {} // not JSON: not a vault
       return { status: "healthy", statusCode: resp.status, latencyMs, vault };
     }
+    try {
+      await resp.body?.cancel();
+    } catch {}
     return { status: "unhealthy", statusCode: resp.status, latencyMs };
   } catch (err: any) {
     const latencyMs = Date.now() - start;
@@ -83,7 +86,7 @@ export async function checkHealth(port: number | string, timeoutMs = 2000): Prom
 }
 
 /**
- * Poll /health until it returns healthy or the overall budget expires.
+ * Poll /health until it returns a vault's healthy response or the overall budget expires.
  * Used by `vault restart` to turn a fire-and-forget launchctl bounce into a
  * blocking operation with a clear success/failure signal.
  */
@@ -105,7 +108,7 @@ export async function waitForHealthy(
     const probeBudget = Math.min(perProbeTimeoutMs, remainingBeforeProbe);
     if (probeBudget <= 0) break;
     last = await checkHealth(port, probeBudget);
-    if (last.status === "healthy") return last;
+    if (last.status === "healthy" && last.vault) return last;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await new Promise((r) => setTimeout(r, Math.min(intervalMs, remaining)));
@@ -163,20 +166,42 @@ export async function probeVaultPorts(): Promise<Array<{ origin: string; port: s
   );
 }
 
+/** True when `candidate` is strictly inside `root` (both already resolved). */
+export function isPathWithinDir(candidate: string, root: string): boolean {
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return candidate.startsWith(prefix);
+}
+
 /**
- * Return the last `n` lines of a file. Safe on missing files (returns null
- * so callers can render "no log file" rather than propagating ENOENT).
+ * Return the last `n` lines of a regular file. Safe on missing files (returns null
+ * so callers can render "no log file" rather than propagating ENOENT). Refuses
+ * symlinks and paths whose resolved real path falls outside `allowedRoot`
+ * (defaults to two levels above `path`, matching `<vault>/logs/vault.err`).
  */
-export function tailFile(path: string, n: number): string | null {
-  if (!existsSync(path)) return null;
+export function tailFile(path: string, n: number, allowedRoot?: string): string | null {
+  let fd: number | undefined;
   try {
-    const content = readFileSync(path, "utf8");
+    if (lstatSync(path).isSymbolicLink()) return null;
+    const realPath = realpathSync(path);
+    const rootPath = allowedRoot ?? dirname(dirname(resolve(path)));
+    const realRoot = realpathSync(rootPath);
+    if (!isPathWithinDir(realPath, realRoot)) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(realPath, flags);
+    if (!fstatSync(fd).isFile()) return null;
+    const content = readFileSync(fd, "utf8");
     if (!content) return "";
     const lines = content.split("\n");
     // Drop trailing empty line from a terminating \n so the tail isn't blank.
     if (lines[lines.length - 1] === "") lines.pop();
     return lines.slice(-n).join("\n");
-  } catch (err) {
+  } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
   }
 }
