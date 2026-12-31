@@ -372,17 +372,50 @@ describe("P1-8 — `transcription status` reflects running server's live state",
 
   });
 
-  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server", async () => {
+  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server with a live owned pid", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pv-auth-"));
+    homes.push(home);
+    mkdirSync(join(home, "run"), { recursive: true });
+    const ownCurrentPid = (pid: number) => pid === process.pid;
     const seen: Array<string | null> = [];
     const fetchImpl = (async (_url: string, init: RequestInit) => {
       seen.push(new Headers(init.headers).get("authorization"));
       return Response.json({ status: "ok", transcription: { status: "ready", ready: true, active: true, provider: "local" } });
     }) as unknown as typeof fetch;
     const env = { VAULT_AUTH_TOKEN: "made-up-token" };
-    await fetchLiveTranscriptionStatus({ env, vaultUrl: "http://127.0.0.1:2940", fetchImpl });
-    await fetchLiveTranscriptionStatus({ env, vaultUrl: "http://192.168.1.5:2940", fetchImpl });
-    // Loopback probes anonymously first to confirm vault /health shape before sending VAULT_AUTH_TOKEN.
+
+    // No ready.json / services.json pid: never sends bearer even on loopback.
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid });
+    expect(seen).toEqual([null]);
+
+    // services.json without pid: never sends bearer.
+    seen.length = 0;
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({ services: [{ name: "parachute-vault", port: 2940 }] }),
+    );
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid });
+    expect(seen).toEqual([null]);
+
+    // services.json with live owned pid: probes anonymously first, then sends bearer on loopback only.
+    seen.length = 0;
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({ services: [{ name: "parachute-vault", port: 2940, pid: process.pid }] }),
+    );
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://127.0.0.1:2940", fetchImpl, processOwnedImpl: ownCurrentPid });
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, vaultUrl: "http://192.168.1.5:2940", fetchImpl, processOwnedImpl: ownCurrentPid });
     expect(seen).toEqual([null, "Bearer made-up-token", null]);
+
+    // ready.json with live owned pid: probes anonymously first, then sends bearer.
+    seen.length = 0;
+    rmSync(join(home, "services.json"));
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+    );
+    await fetchLiveTranscriptionStatus({ env, homeDir: home, fetchImpl, processOwnedImpl: ownCurrentPid });
+    expect(seen).toEqual([null, "Bearer made-up-token"]);
   });
 
   test("formatTranscriptionStatusLines surfaces live engine_broken even when local files look ready on disk", () => {
@@ -473,9 +506,11 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       `TRANSCRIPTION_ENGINE=local\nWHISPER_CPP_BIN_DIR=${binDir}\n`,
     );
 
-    // Run a lightweight server script whose cmdline + PARACHUTE_HOME match this home
-    // (real ownership check via /proc/<pid> in the spawned CLI subprocess).
-    const mockServerScript = join(home, "parachute-vault-mock.ts");
+    // Run a lightweight server script at a real vault server entrypoint path with matching PARACHUTE_HOME
+    // (real exact-argv ownership check via /proc/<pid> in the spawned CLI subprocess).
+    const mockServerDir = join(home, "packages", "vault", "src");
+    mkdirSync(mockServerDir, { recursive: true });
+    const mockServerScript = join(mockServerDir, "server.ts");
     writeFileSync(
       mockServerScript,
       `
