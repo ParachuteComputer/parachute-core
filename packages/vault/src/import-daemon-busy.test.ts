@@ -214,4 +214,87 @@ describe("import daemon-busy guard (vault#323)", () => {
       server.stop(true);
     }
   });
+
+  test("N1: embedded home with live ready.json missing or mismatched startTime refuses import, history-import, and stop", async () => {
+    const { vaultOriginsForHome, probeVaultPorts } = await import("./health.ts");
+    const { runHistoryImport } = await import("./history-import.ts");
+    const { Database } = await import("bun:sqlite");
+    const { initSchema } = await import("../core/src/schema.ts");
+    const db = new Database(join(home, "vault", "data", "default", "vault.db"));
+    initSchema(db);
+    db.close();
+
+    const stubProc = Bun.spawn(["sleep", "30"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response(JSON.stringify({ status: "ok" })),
+    });
+    const closedProbe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    const closedPort = closedProbe.port!;
+    closedProbe.stop(true);
+
+    const prevHome = process.env.PARACHUTE_HOME;
+    process.env.PARACHUTE_HOME = home;
+    try {
+      writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
+      mkdirSync(join(home, "run"), { recursive: true });
+
+      for (const rec of [
+        { vault_listen: `127.0.0.1:${server.port}`, pid: stubProc.pid },
+        { vault_listen: `127.0.0.1:${server.port}`, pid: stubProc.pid, startTime: "wrong-start" },
+      ]) {
+        writeFileSync(join(home, "run", "ready.json"), JSON.stringify(rec));
+        expect(vaultOriginsForHome(home, 1940)).toEqual([`http://127.0.0.1:${server.port}`]);
+        expect((await probeVaultPorts()).length).toBeGreaterThan(0);
+
+        const impRes = await runCli(
+          ["import", srcDir, "--vault", "default", "--yes"],
+          { PARACHUTE_HOME: home },
+        );
+        expect(impRes.exitCode).toBe(1);
+        expect(impRes.stderr).toContain(`vault daemon is running on port ${server.port}`);
+
+        await expect(
+          runHistoryImport(["prepare", "--vault", "default", "--source", srcDir, "--through", "HEAD", "--output", join(home, "m1.json")]),
+        ).rejects.toThrow(/Stop the vault daemon/i);
+      }
+
+      // Even when vault_listen is not listening, an unproven live pid never reads as stopped.
+      for (const rec of [
+        { vault_listen: `127.0.0.1:${closedPort}`, pid: stubProc.pid },
+        { vault_listen: `127.0.0.1:${closedPort}`, pid: stubProc.pid, startTime: "wrong-start" },
+      ]) {
+        writeFileSync(join(home, "run", "ready.json"), JSON.stringify(rec));
+        const probes = await probeVaultPorts();
+        expect(probes.length).toBeGreaterThan(0);
+
+        const impRes = await runCli(
+          ["import", srcDir, "--vault", "default", "--yes"],
+          { PARACHUTE_HOME: home },
+        );
+        expect(impRes.exitCode).toBe(1);
+        expect(impRes.stderr).toMatch(/start time|unverified|cannot prove/i);
+
+        await expect(
+          runHistoryImport(["prepare", "--vault", "default", "--source", srcDir, "--through", "HEAD", "--output", join(home, "m2.json")]),
+        ).rejects.toThrow(/start time|Stop the vault daemon/i);
+
+        const stopRes = await runCli(["stop"], { PARACHUTE_HOME: home });
+        expect(stopRes.exitCode).toBe(1);
+        expect(stopRes.stderr).toMatch(/start time|Cannot confirm/i);
+        expect(stopRes.stdout).not.toContain("Vault is not running");
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+      else process.env.PARACHUTE_HOME = prevHome;
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
+      server.stop(true);
+    }
+  });
 });

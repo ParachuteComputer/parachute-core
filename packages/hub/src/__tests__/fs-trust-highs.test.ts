@@ -494,21 +494,48 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       expect(offLogs.join("\n")).toContain(`--force-pid ${child.pid}`);
       expect(offLogs.join("\n")).toContain("sleep 30");
 
-      // Up-path records startTime for newly spawned connector and refuses unrecorded/mismatched prior PIDs.
+      // Up-path refuses to replace a live legacy prior record (keeps state, returns 1).
       const cfHome = join(h.dir, "cloudflared");
       mkdirSync(cfHome, { recursive: true });
       writeFileSync(join(cfHome, "cert.pem"), "---");
       writeFileSync(join(cfHome, `${uuid}.json`), "{}");
       writeManifest({ services: [] }, join(h.dir, "services.json"));
       writeHubPort(19999, h.dir);
-      const runnerResults = [
-        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
-        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "parachute-test-example-com" }]), stderr: "" },
-        { code: 0, stdout: "", stderr: "" },
-      ];
-      let ri = 0;
+      const makeRunner = () => {
+        const runnerResults = [
+          { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+          { code: 0, stdout: JSON.stringify([{ id: uuid, name: "parachute-test-example-com" }]), stderr: "" },
+          { code: 0, stdout: "", stderr: "" },
+        ];
+        let ri = 0;
+        return async () => runnerResults[ri++] ?? { code: 0, stdout: "", stderr: "" };
+      };
+      const refusedUp = await exposeCloudflareUp("test.example.com", {
+        runner: makeRunner(),
+        spawner: { spawn: () => 55555 },
+        alive: (p) => p === child.pid,
+        readStartTime: (p) => (p === 55555 ? "spawned-start-55555" : child.startTime),
+        kill: (p) => killed.push(p),
+        connectorPids: () => [child.pid],
+        log: () => {},
+        manifestPath: join(h.dir, "services.json"),
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configPath: cfgPath,
+        logPath: join(h.dir, "cf", "cloudflared.log"),
+        cloudflaredHome: cfHome,
+        configDir: h.dir,
+        skipHub: true,
+      });
+      expect(refusedUp).toBe(1);
+      expect(killed).toEqual([]);
+      expect(child.alive()).toBe(true);
+      expect(readCloudflaredState(statePath)?.tunnels["parachute-test-example-com"]?.pid).toBe(child.pid);
+
+      // With no prior record, up-path records startTime for newly spawned connector and refuses unrecorded orphan PIDs.
+      rmSync(statePath);
       await exposeCloudflareUp("test.example.com", {
-        runner: async () => runnerResults[ri++] ?? { code: 0, stdout: "", stderr: "" },
+        runner: makeRunner(),
         spawner: { spawn: () => 55555 },
         alive: (p) => p === child.pid,
         readStartTime: (p) => (p === 55555 ? "spawned-start-55555" : child.startTime),
@@ -940,6 +967,430 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       expect(await done).toBe(0);
       expect(emitted).toEqual(["from-b", "€"]);
     } finally {
+      h.cleanup();
+    }
+  });
+
+  test("N2 exposeCloudflareOff keeps state, expose-state, and service on record or orphan refusal and exits 1", async () => {
+    const h = makeDir("pcli-r5-n2-");
+    const child = spawnSleeper();
+    try {
+      const uuid = "22222222-2222-2222-2222-222222222222";
+      const tunnelName = "parachute-n2-example-com";
+      const statePath = join(h.dir, "cloudflared-state.json");
+      const exposeStatePath = join(h.dir, "expose-state.json");
+      const cfgPath = join(h.dir, "cf", "config.yml");
+      const seedExpose = () =>
+        writeFileSync(
+          exposeStatePath,
+          JSON.stringify({
+            version: 1,
+            layer: "public",
+            mode: "subdomain",
+            canonicalFqdn: "n2.example.com",
+            port: 29391,
+            funnel: false,
+            entries: [],
+            hubOrigin: "https://n2.example.com",
+          }),
+        );
+
+      // 1. Legacy record without startTime -> refuses, keeps record & expose-state, skips removeService, exits 1.
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: child.pid,
+              tunnelUuid: uuid,
+              tunnelName,
+              hostname: "n2.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: cfgPath,
+            },
+          },
+        },
+        statePath,
+      );
+      seedExpose();
+      const killed: number[] = [];
+      const removed: string[] = [];
+      const logsOut: string[] = [];
+      const code1 = await exposeCloudflareOff({
+        statePath,
+        exposeStatePath,
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === child.pid,
+        kill: (p) => killed.push(p),
+        readCommand: () => "sleep 30",
+        connectorPids: () => [],
+        removeService: (a) => {
+          removed.push(a.tunnelName);
+          return { removed: false, messages: [] };
+        },
+        log: (l) => logsOut.push(l),
+      });
+      expect(code1).toBe(1);
+      expect(killed).toEqual([]);
+      expect(removed).toEqual([]);
+      expect(logsOut.join("\n")).not.toContain("no longer reachable");
+      expect(logsOut.join("\n")).toContain(`--tunnel-name ${tunnelName} --force-pid ${child.pid}`);
+      expect(readCloudflaredState(statePath)?.tunnels[tunnelName]?.pid).toBe(child.pid);
+      expect(existsSync(exposeStatePath)).toBe(true);
+
+      // 2. Retry with --force-pid succeeds now because the record was kept.
+      const code1Retry = await exposeCloudflareOff({
+        statePath,
+        exposeStatePath,
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        tunnelName,
+        forcePid: child.pid,
+        alive: (p) => p === child.pid,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(code1Retry).toBe(0);
+      expect(killed).toEqual([child.pid]);
+      expect(existsSync(statePath)).toBe(false);
+      expect(existsSync(exposeStatePath)).toBe(false);
+
+      // 3. Orphan refusal after stopping recorded PID -> still keeps record & expose-state and exits 1.
+      killed.length = 0;
+      logsOut.length = 0;
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: 55555,
+              startTime: "st-55555",
+              tunnelUuid: uuid,
+              tunnelName,
+              hostname: "n2.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: cfgPath,
+            },
+          },
+        },
+        statePath,
+      );
+      seedExpose();
+      const codeOrphan = await exposeCloudflareOff({
+        statePath,
+        exposeStatePath,
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === 55555 || p === 66666,
+        readStartTime: (p) => (p === 55555 ? "st-55555" : undefined),
+        kill: (p) => killed.push(p),
+        readCommand: () => "cloudflared tunnel run",
+        connectorPids: () => [55555, 66666],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: (l) => logsOut.push(l),
+      });
+      expect(codeOrphan).toBe(1);
+      expect(killed).toEqual([55555]);
+      expect(logsOut.join("\n")).not.toContain("no longer reachable");
+      expect(logsOut.join("\n")).toContain(`--tunnel-name ${tunnelName} --force-pid 66666`);
+      expect(readCloudflaredState(statePath)?.tunnels[tunnelName]?.pid).toBe(55555);
+      expect(existsSync(exposeStatePath)).toBe(true);
+    } finally {
+      child.stop();
+      h.cleanup();
+    }
+  });
+
+  test("N3 exposeCloudflareUp keeps legacy shared-tunnel record and stops migration when legacy PID lacks startTime", async () => {
+    const h = makeDir("pcli-r5-n3-");
+    try {
+      const legacyUuid = "33333333-3333-3333-3333-333333333333";
+      const newUuid = "44444444-4444-4444-4444-444444444444";
+      const statePath = join(h.dir, "cloudflared-state.json");
+      const exposeStatePath = join(h.dir, "expose-state.json");
+      const cfgPath = join(h.dir, "cf", "config.yml");
+      const cfHome = join(h.dir, "cloudflared");
+      mkdirSync(cfHome, { recursive: true });
+      writeFileSync(join(cfHome, "cert.pem"), "---");
+      writeFileSync(join(cfHome, `${newUuid}.json`), "{}");
+      writeManifest({ services: [] }, join(h.dir, "services.json"));
+      writeHubPort(19998, h.dir);
+
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            parachute: {
+              pid: 70001,
+              tunnelUuid: legacyUuid,
+              tunnelName: "parachute",
+              hostname: "legacy.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: join(h.dir, "legacy", "config.yml"),
+            },
+          },
+        },
+        statePath,
+      );
+
+      const makeRunner = () => {
+        const res = [
+          { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+          { code: 0, stdout: JSON.stringify([{ id: newUuid, name: "parachute-n3-example-com" }]), stderr: "" },
+          { code: 0, stdout: "", stderr: "" },
+        ];
+        let i = 0;
+        return async () => res[i++] ?? { code: 0, stdout: "", stderr: "" };
+      };
+
+      const killed: number[] = [];
+      const removed: string[] = [];
+      const spawned: string[][] = [];
+      const logsOut: string[] = [];
+      const code1 = await exposeCloudflareUp("n3.example.com", {
+        runner: makeRunner(),
+        spawner: {
+          spawn: (cmd) => {
+            spawned.push(cmd);
+            return 70100;
+          },
+        },
+        alive: (p) => p === 70001,
+        readStartTime: (p) => (p === 70100 ? "st-70100" : undefined),
+        readCommand: () => "cloudflared tunnel run",
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        removeService: (a) => {
+          removed.push(a.tunnelName);
+          return { removed: false, messages: [] };
+        },
+        log: (l) => logsOut.push(l),
+        manifestPath: join(h.dir, "services.json"),
+        statePath,
+        exposeStatePath,
+        configPath: cfgPath,
+        logPath: join(h.dir, "cf", "cloudflared.log"),
+        cloudflaredHome: cfHome,
+        configDir: h.dir,
+        skipHub: true,
+      });
+
+      expect(code1).toBe(1);
+      expect(killed).toEqual([]);
+      expect(removed).toEqual([]);
+      expect(spawned).toEqual([]);
+      expect(existsSync(cfgPath)).toBe(false);
+      expect(existsSync(exposeStatePath)).toBe(false);
+      expect(readCloudflaredState(statePath)?.tunnels.parachute?.pid).toBe(70001);
+      expect(logsOut.join("\n")).toContain("--force-pid 70001");
+
+      // Retrying with --force-pid 70001 stops legacy, drops legacy record, and migrates.
+      const code2 = await exposeCloudflareUp("n3.example.com", {
+        runner: makeRunner(),
+        spawner: {
+          spawn: (cmd) => {
+            spawned.push(cmd);
+            return 70100;
+          },
+        },
+        forcePid: 70001,
+        alive: (p) => p === 70001,
+        readStartTime: (p) => (p === 70100 ? "st-70100" : undefined),
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        removeService: (a) => {
+          removed.push(a.tunnelName);
+          return { removed: false, messages: [] };
+        },
+        log: () => {},
+        manifestPath: join(h.dir, "services.json"),
+        statePath,
+        exposeStatePath,
+        configPath: cfgPath,
+        logPath: join(h.dir, "cf", "cloudflared.log"),
+        cloudflaredHome: cfHome,
+        configDir: h.dir,
+        skipHub: true,
+      });
+      expect(code2).toBe(0);
+      expect(removed).toEqual(["parachute"]);
+      expect(killed).toEqual([70001]);
+      expect(readCloudflaredState(statePath)?.tunnels.parachute).toBeUndefined();
+      expect(readCloudflaredState(statePath)?.tunnels["parachute-n3-example-com"]?.pid).toBe(70100);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("N4 macOS readProcessStartTime invokes ps with LC_ALL=C and TZ=UTC", () => {
+    const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv | undefined }> = [];
+    const out = readProcessStartTime(4242, {
+      platform: "darwin",
+      env: {
+        PATH: "/usr/bin:/bin",
+        LC_ALL: "fr_FR.UTF-8",
+        LC_TIME: "de_DE.UTF-8",
+        LANG: "de_DE.UTF-8",
+        TZ: "America/Denver",
+      },
+      spawnSyncImpl: ((cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        calls.push({ cmd, args, env: opts.env });
+        return { status: 0, stdout: "Thu Dec 31 20:26:08 2026\n" };
+      }) as unknown as typeof import("node:child_process").spawnSync,
+    });
+    expect(out).toBe("Thu Dec 31 20:26:08 2026");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.cmd).toBe("ps");
+    expect(calls[0]!.args).toEqual(["-o", "lstart=", "-p", "4242"]);
+    expect(calls[0]!.env?.LC_ALL).toBe("C");
+    expect(calls[0]!.env?.TZ).toBe("UTC");
+  });
+
+  test("N5 exposeCloudflareUp records startTime for service-managed connector so re-expose restarts it", async () => {
+    const h = makeDir("pcli-r5-n5-");
+    try {
+      const uuid = "55555555-5555-5555-5555-555555555555";
+      const tunnelName = "parachute-n5-example-com";
+      const statePath = join(h.dir, "cloudflared-state.json");
+      const exposeStatePath = join(h.dir, "expose-state.json");
+      const cfgPath = join(h.dir, "cf", "config.yml");
+      const cfHome = join(h.dir, "cloudflared");
+      mkdirSync(cfHome, { recursive: true });
+      writeFileSync(join(cfHome, "cert.pem"), "---");
+      writeFileSync(join(cfHome, `${uuid}.json`), "{}");
+      writeManifest({ services: [] }, join(h.dir, "services.json"));
+      writeHubPort(19997, h.dir);
+
+      const makeRunner = () => {
+        const res = [
+          { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+          { code: 0, stdout: JSON.stringify([{ id: uuid, name: tunnelName }]), stderr: "" },
+          { code: 0, stdout: "", stderr: "" },
+        ];
+        let i = 0;
+        return async () => res[i++] ?? { code: 0, stdout: "", stderr: "" };
+      };
+      const killed: number[] = [];
+      const common = {
+        tunnelName,
+        spawner: { spawn: () => 99999 },
+        alive: (p: number) => p === 93333,
+        readStartTime: (p: number) => (p === 93333 ? "st-93333" : undefined),
+        kill: (p: number) => killed.push(p),
+        connectorPids: () => [93333],
+        installService: () => ({ outcome: "installed" as const, kind: "systemd-user" as const, servicePath: "/x.service", messages: [] }),
+        log: () => {},
+        manifestPath: join(h.dir, "services.json"),
+        statePath,
+        exposeStatePath,
+        configPath: cfgPath,
+        logPath: join(h.dir, "cf", "cloudflared.log"),
+        cloudflaredHome: cfHome,
+        configDir: h.dir,
+        skipHub: true,
+      };
+
+      expect(await exposeCloudflareUp("n5a.example.com", { ...common, runner: makeRunner() })).toBe(0);
+      const rec = readCloudflaredState(statePath)?.tunnels[tunnelName];
+      expect(rec?.pid).toBe(93333);
+      expect(rec?.startTime).toBe("st-93333");
+      expect(rec?.serviceManaged).toBe(true);
+
+      // Re-expose with same --tunnel-name and changed hostname stops the old managed connector.
+      expect(await exposeCloudflareUp("n5b.example.com", { ...common, runner: makeRunner() })).toBe(0);
+      expect(killed).toEqual([93333]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("N6 & N7 hub cli forwards --force-pid on auto-detect off and TTY --cloudflare without --domain, rejects on tailnet, and fixes expose --help", async () => {
+    const h = makeDir("pcli-r5-n6-");
+    const child = spawnSleeper();
+    const emptyBin = join(h.dir, "empty-bin");
+    mkdirSync(emptyBin, { recursive: true });
+    try {
+      const { exposeHelp } = await import("../help.ts");
+      const help = exposeHelp();
+      expect(help).toMatch(/The apex must be a zone on\s+your Cloudflare account\./);
+      expect(help).toMatch(/--force-pid <pid>\s+authorize signalling a legacy\/orphan cloudflared PID/);
+
+      // 1. `expose public off --force-pid <child.pid>` (auto-detects Cloudflare) forwards --force-pid.
+      const statePath = join(h.dir, "cloudflared-state.json");
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            "parachute-n6-example-com": {
+              pid: child.pid,
+              tunnelUuid: "66666666-6666-6666-6666-666666666666",
+              tunnelName: "parachute-n6-example-com",
+              hostname: "n6.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: join(h.dir, "cf", "config.yml"),
+            },
+          },
+        },
+        statePath,
+      );
+      const hubCli = resolve(import.meta.dir, "..", "cli.ts");
+      const offProc = Bun.spawn(
+        [process.execPath, hubCli, "expose", "public", "off", "--force-pid", String(child.pid)],
+        {
+          env: { ...process.env, HOME: h.dir, PARACHUTE_HOME: h.dir, PATH: emptyBin },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const offCode = await offProc.exited;
+      const offOut = await new Response(offProc.stdout).text();
+      expect(offCode).toBe(0);
+      expect(offOut).toContain("Tore down Cloudflare Tunnel");
+      expect(existsSync(statePath)).toBe(false);
+
+      // 2. `expose public --cloudflare --tunnel-name custom --force-pid 4242` (missing --domain in TTY) forwards forcePid & tunnelName.
+      const interactiveMod = resolve(import.meta.dir, "..", "commands", "expose-interactive.ts");
+      const probeScript = join(h.dir, "tty-probe.ts");
+      writeFileSync(
+        probeScript,
+        `
+import { mock } from "bun:test";
+Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+mock.module(${JSON.stringify(interactiveMod)}, () => ({
+  exposePublicInteractive: async (opts: unknown) => {
+    console.log("CAPTURED:" + JSON.stringify(opts));
+    return 0;
+  },
+}));
+`,
+      );
+      const ttyProc = Bun.spawn(
+        ["bun", "--preload", probeScript, hubCli, "expose", "public", "--cloudflare", "--tunnel-name", "custom", "--force-pid", "4242"],
+        { env: { ...process.env, HOME: h.dir, PARACHUTE_HOME: h.dir }, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(await ttyProc.exited).toBe(0);
+      const ttyOut = await new Response(ttyProc.stdout).text();
+      const line = ttyOut.split("\n").find((l) => l.startsWith("CAPTURED:"));
+      expect(line).toBeDefined();
+      const captured = JSON.parse(line!.slice("CAPTURED:".length)) as {
+        cloudflareOpts?: { forcePid?: number; tunnelName?: string };
+      };
+      expect(captured.cloudflareOpts?.forcePid).toBe(4242);
+      expect(captured.cloudflareOpts?.tunnelName).toBe("custom");
+
+      // 3. `expose public --tailnet --force-pid 4242` rejects cleanly instead of silently dropping.
+      const tailProc = Bun.spawn(
+        ["bun", hubCli, "expose", "public", "--tailnet", "--force-pid", "4242"],
+        { env: { ...process.env, HOME: h.dir, PARACHUTE_HOME: h.dir }, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(await tailProc.exited).toBe(1);
+      expect(await new Response(tailProc.stderr).text()).toContain("--force-pid");
+    } finally {
+      child.stop();
       h.cleanup();
     }
   });

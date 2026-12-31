@@ -76,9 +76,13 @@ of serve, run from this install, never from `PATH`) and stops it with itself.
   migrated and the vault answers. By then `run/ready.json` exists (written atomically, removed on a clean stop):
 
   ```json
-  {"ready": true, "pid": 4242, "listen": "127.0.0.1:5100", "vault_listen": "127.0.0.1:5101",
+  {"ready": true, "pid": 4242, "startTime": "42424242", "listen": "127.0.0.1:5100", "vault_listen": "127.0.0.1:5101",
    "issuer": "http://127.0.0.1:5100", "version": "0.8.0-pre.2", "started_at": "2026-11-05T09:00:00.000Z"}
   ```
+  `startTime` is the running process's start-time token (Linux `/proc/<pid>/stat` field 22; macOS
+  `LC_ALL=C TZ=UTC ps -o lstart= -p <pid>`). Vault credential-sending discovery and hub revocation pushes require
+  `(pid, startTime)` to match the live process; import safety probes still refuse on any live `pid` even when
+  `startTime` is missing or mismatched.
 - While it holds the home, a second serve, `parachute-vault serve`, and the install, upgrade, expose, migrate and
   module commands exit 2 with `managed_by_host`; the matching HTTP routes answer 409
   `{"error":{"code":"managed_by_host",…}}`.

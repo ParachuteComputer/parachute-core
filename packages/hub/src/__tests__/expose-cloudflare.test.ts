@@ -1185,6 +1185,7 @@ describe("exposeCloudflareUp", () => {
         seedCreds(env, uuid); // healthy local creds → plain reuse, no recreate (#593)
         const legacy: CloudflaredTunnelRecord = {
           pid: 71001,
+          startTime: "st-71001",
           tunnelUuid: uuid,
           tunnelName: "parachute",
           hostname: "our.parachute.computer",
@@ -1205,6 +1206,7 @@ describe("exposeCloudflareUp", () => {
           runner,
           spawner,
           alive: () => true,
+          readStartTime: (pid) => (pid === 71001 ? "st-71001" : undefined),
           kill: () => {},
           connectorPids: () => [],
           resolveHost: async () => ["104.16.0.1"],
@@ -1884,6 +1886,7 @@ describe("exposeCloudflareOff", () => {
         env.statePath,
       );
       const killed: number[] = [];
+      const logs: string[] = [];
       const code = await exposeCloudflareOff({
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
@@ -1892,12 +1895,13 @@ describe("exposeCloudflareOff", () => {
         kill: (pid) => killed.push(pid),
         // pgrep finds the tracked pid (already signalled) plus an unrecorded orphan 66666 (refused without --force-pid).
         connectorPids: () => [55555, 66666],
-        log: () => {},
+        log: (l) => logs.push(l),
       });
-      expect(code).toBe(0);
-      // Tracked pid with matching startTime is stopped; unrecorded pgrep orphan 66666 is refused.
+      // Tracked pid with matching startTime is stopped; unrecorded pgrep orphan 66666 is refused, so off exits 1 and keeps state.
+      expect(code).toBe(1);
       expect(killed).toEqual([55555]);
-      expect(existsSync(env.statePath)).toBe(false);
+      expect(existsSync(env.statePath)).toBe(true);
+      expect(logs.join("\n")).toContain("--force-pid 66666");
     } finally {
       env.cleanup();
     }

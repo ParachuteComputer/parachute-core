@@ -501,9 +501,9 @@ Flags:
                           (requires --domain)
   --domain <hostname>     fully-qualified hostname to route through the tunnel
                           (e.g. vault.example.com). The apex must be a zone on
+                          your Cloudflare account.
   --force-pid <pid>       authorize signalling a legacy/orphan cloudflared PID
                           that has no recorded start time
-                          your Cloudflare account.
   --tunnel-name <name>    Cloudflare tunnel name. Defaults to a per-hostname
                           name (e.g. vault.example.com → parachute-vault-example-com)
                           so each machine gets its OWN dedicated tunnel —

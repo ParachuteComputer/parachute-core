@@ -2068,6 +2068,11 @@ async function cmdStop() {
   const probes = await probeVaultPorts();
   const up = probes.filter((p) => p.health.status !== "error");
   if (up.length === 0) {
+    const unverified = probes.find((p) => p.unverifiedPid);
+    if (unverified) {
+      console.error(`Cannot confirm whether vault is stopped: ${unverified.health.error}.`);
+      process.exit(1);
+    }
     const error = probes[0]?.health.error;
     console.log(`Vault is not running (${error ? `error: ${error}` : "not-listening"}).`);
     return;
@@ -2916,6 +2921,14 @@ async function cmdImport(args: string[]) {
   const answering = await probeVaultPorts();
   const running = answering.find((p) => p.health.status !== "error");
   if (!running && answering[0]) {
+    if (answering[0].unverifiedPid) {
+      console.error(
+        `error: ${answering[0].health.error}.\n` +
+          `Stop it (or, if you confirmed it is not this home's vault, remove run/ready.json) before importing.\n` +
+          `The import requires exclusive write access to the SQLite database.`,
+      );
+      process.exit(1);
+    }
     console.error(
       `error: port ${answering[0].port} is in use, and what is there didn't answer (${answering[0].health.error}). It may be this home's vault daemon.\n` +
         `Once it answers, stop it with \`parachute stop\`; if that port is another server's, change what names it (PORT, vault/.env or config.yaml).\n` +

@@ -689,6 +689,12 @@ async function main(argv: string[]): Promise<number> {
         );
         return 1;
       }
+      if (flagExtract.forcePid !== undefined && (layer !== "public" || flagExtract.tailnet)) {
+        console.error(
+          "parachute expose: --force-pid only applies to Cloudflare exposure (`expose public`).",
+        );
+        return 1;
+      }
 
       // Cloudflare mode is a separate execution path — different detector,
       // different state file, different process model (it spawns cloudflared
@@ -729,7 +735,7 @@ async function main(argv: string[]): Promise<number> {
             return await exposePublicInteractive({
               preselect: "cloudflare",
               exposeOpts: { supervisor: {} },
-              cloudflareOpts: { supervisor: {} },
+              cloudflareOpts: cfOpts,
             });
           }
           console.error("parachute expose public --cloudflare: --domain <hostname> is required.");
@@ -771,6 +777,11 @@ async function main(argv: string[]): Promise<number> {
         return await exposePublic("up", exposeOpts);
       }
 
+      const cfForceOpts = {
+        supervisor: {},
+        ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
+      };
+
       // Interactive picker: `parachute expose public` with no provider flags,
       // running under a TTY on both stdin and stdout, routes through a guided
       // flow that offers Tailscale vs. Cloudflare, walks provider setup, and
@@ -779,7 +790,7 @@ async function main(argv: string[]): Promise<number> {
         const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
         // `exposeOpts` already carries `supervisor: {}`; thread it into the
         // Cloudflare branch too so the unit-arm applies regardless of pick.
-        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: { supervisor: {} } });
+        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: cfForceOpts });
       }
 
       // Non-TTY auto-pick: detect which provider is configured and run it.
@@ -802,7 +813,7 @@ async function main(argv: string[]): Promise<number> {
         // branch too so the Phase 4 unit-arm applies regardless of auto-pick.
         return await exposePublicAutoPick({
           tailscaleOpts: exposeOpts,
-          cloudflareOpts: { supervisor: {} },
+          cloudflareOpts: cfForceOpts,
         });
       }
 
@@ -820,7 +831,7 @@ async function main(argv: string[]): Promise<number> {
         // threaded everywhere.
         return await runExposePublicOffAutoDetect({
           tailscaleOffOpts: exposeOpts,
-          cloudflareOffOpts: { supervisor: {} },
+          cloudflareOffOpts: cfForceOpts,
         });
       }
 

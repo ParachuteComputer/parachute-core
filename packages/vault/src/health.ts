@@ -16,7 +16,13 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { readFileSync, existsSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
 import { isAbsolute, join, sep } from "path";
 import { discoverRunningVaultUrl } from "./transcription-status.ts";
-import { configRoot, DEFAULT_PORT, parsePort, resolveVaultPort, savedVaultPort } from "./config.ts";
+import { configRoot, DEFAULT_PORT, parsePort, processAlive, resolveVaultPort, savedVaultPort } from "./config.ts";
+import {
+  matchesProcessIdentity,
+  parseExactLoopbackOrigin,
+  readProcessStartTime,
+  readRegularFileNoFollow,
+} from "./fs-trust.ts";
 
 export type HealthStatus =
   | "healthy"         // port bound + /health 200
@@ -117,11 +123,52 @@ export async function waitForHealthy(
   return last;
 }
 
+interface LiveReadyRecord {
+  pid: number;
+  url: string;
+  startTime?: string;
+  pidVerified: boolean;
+}
+
+function readLiveReadyRecord(home: string): LiveReadyRecord | undefined {
+  const raw = readRegularFileNoFollow(join(home, "run", "ready.json"), { maxBytes: 256 * 1024 });
+  if (raw === null) return undefined;
+  try {
+    const ready = JSON.parse(raw) as { pid?: unknown; startTime?: unknown; vault_listen?: unknown };
+    if (
+      typeof ready.pid !== "number" ||
+      !Number.isSafeInteger(ready.pid) ||
+      ready.pid <= 0 ||
+      ready.pid > 0x7fffffff ||
+      !processAlive(ready.pid)
+    ) {
+      return undefined;
+    }
+    if (typeof ready.vault_listen !== "string") return undefined;
+    const url = parseExactLoopbackOrigin(ready.vault_listen);
+    if (!url) return undefined;
+    const hasStartTime = typeof ready.startTime === "string" && ready.startTime.length > 0;
+    const pidVerified =
+      hasStartTime &&
+      matchesProcessIdentity({ pid: ready.pid, startTime: ready.startTime as string }, readProcessStartTime);
+    return {
+      pid: ready.pid,
+      url,
+      ...(hasStartTime ? { startTime: ready.startTime as string } : {}),
+      pidVerified,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Every origin where a vault daemon belonging to `home` could answer (F-05); empty when this `PARACHUTE_HOME` has
  * no vault that could be running. The import guard probes each and refuses if any answers.
  *
- *   1. a live `<home>/run/ready.json` (loopback http `vault_listen` with a port, path/query ignored, while its numeric `pid` is alive)
+ *   1. a live `<home>/run/ready.json` (exact loopback http `vault_listen` with a port, path/query ignored, while its
+ *      safe-integer `pid` is alive — even if `startTime` is missing or mismatched; strict `(pid, startTime)` matching
+ *      is for sending credentials, not this safety probe)
  *   2. non-embedded, as well: the `services.json` row (it may be stale) and each valid port in `ports` (where this
  *      home's settings say a standalone vault listens), else the default port
  *
@@ -130,8 +177,8 @@ export async function waitForHealthy(
  */
 export function vaultOriginsForHome(home: string, ...ports: Array<number | undefined>): string[] {
   const out = new Set<string>();
-  const ready = discoverRunningVaultUrl({ homeDir: home, existsImpl: (p) => !p.endsWith("services.json") && existsSync(p) });
-  if (ready) out.add(ready);
+  const ready = readLiveReadyRecord(home);
+  if (ready) out.add(ready.url);
   // An embedded home publishes its running vault only in `run/ready.json`.
   if (existsSync(join(home, "embedded.json"))) return [...out];
   // A standalone home: also its registered row and its own port (a ready.json's pid may have been reused).
@@ -150,11 +197,17 @@ export function vaultOriginsForHome(home: string, ...ports: Array<number | undef
  * daemon rely on this. The port only the shell's `PORT` names (a foreground `serve` whose services.json row was
  * rewritten since) is as likely an unrelated server's, so there an answer that isn't shaped like a vault's doesn't
  * count. Each origin is asked once, so no second answer can contradict the first. No answer in time, or a 503 there,
- * says neither: it comes back as `error`, and the imports refuse on it.
+ * says neither: it comes back as `error`, and the imports refuse on it. An unproven live `pid` in `run/ready.json`
+ * (missing or mismatched `startTime`) also comes back as `error` with `unverifiedPid: true` even if its port is not
+ * listening, so callers never treat it as stopped.
  */
-export async function probeVaultPorts(): Promise<Array<{ origin: string; port: string; health: HealthResult }>> {
-  const own = vaultOriginsForHome(configRoot(), savedVaultPort());
-  const origins = vaultOriginsForHome(configRoot(), savedVaultPort(), resolveVaultPort());
+export async function probeVaultPorts(): Promise<
+  Array<{ origin: string; port: string; health: HealthResult; unverifiedPid?: true }>
+> {
+  const home = configRoot();
+  const ready = readLiveReadyRecord(home);
+  const own = vaultOriginsForHome(home, savedVaultPort());
+  const origins = vaultOriginsForHome(home, savedVaultPort(), resolveVaultPort());
   const probes = await Promise.all(
     origins.map(async (origin) => {
       let health = await checkHealth(origin);
@@ -162,9 +215,24 @@ export async function probeVaultPorts(): Promise<Array<{ origin: string; port: s
       return { origin, port: new URL(origin).port || origin, health };
     }),
   );
-  return probes.filter(
+  const hits: Array<{ origin: string; port: string; health: HealthResult; unverifiedPid?: true }> = probes.filter(
     ({ origin, health }) => health.status === "error" || health.vault || (own.includes(origin) && health.status !== "not-listening"),
   );
+  if (ready && !ready.pidVerified && !hits.some((p) => p.origin === ready.url)) {
+    hits.push({
+      origin: ready.url,
+      port: new URL(ready.url).port || ready.url,
+      health: {
+        status: "error",
+        error:
+          ready.startTime === undefined
+            ? `PID ${ready.pid} in run/ready.json is alive with no start time recorded; cannot prove the vault is stopped`
+            : `PID ${ready.pid} in run/ready.json is alive with a mismatched start time; cannot prove the vault is stopped`,
+      },
+      unverifiedPid: true,
+    });
+  }
+  return hits;
 }
 
 /** True when `candidate` is strictly inside `root` (both already resolved). */

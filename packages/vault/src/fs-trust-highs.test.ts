@@ -403,4 +403,28 @@ console.log(String(srv.port));
       h.cleanup();
     }
   });
+
+  test("N4 macOS readProcessStartTime invokes ps with LC_ALL=C and TZ=UTC", () => {
+    const calls: Array<{ cmd: string; args: string[]; env: NodeJS.ProcessEnv | undefined }> = [];
+    const out = readProcessStartTime(4242, {
+      platform: "darwin",
+      env: {
+        PATH: "/usr/bin:/bin",
+        LC_ALL: "fr_FR.UTF-8",
+        LC_TIME: "de_DE.UTF-8",
+        LANG: "de_DE.UTF-8",
+        TZ: "America/Denver",
+      },
+      spawnSyncImpl: ((cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        calls.push({ cmd, args, env: opts.env });
+        return { status: 0, stdout: "Thu Dec 31 20:26:08 2026\n" };
+      }) as unknown as typeof import("node:child_process").spawnSync,
+    });
+    expect(out).toBe("Thu Dec 31 20:26:08 2026");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.cmd).toBe("ps");
+    expect(calls[0]!.args).toEqual(["-o", "lstart=", "-p", "4242"]);
+    expect(calls[0]!.env?.LC_ALL).toBe("C");
+    expect(calls[0]!.env?.TZ).toBe("UTC");
+  });
 });

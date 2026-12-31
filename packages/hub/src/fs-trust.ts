@@ -637,20 +637,27 @@ export function parseProcStatStartTime(statText: string): string | undefined {
 /**
  * Read the live start time token for `pid`:
  *   - Linux: `/proc/<pid>/stat` field 22 (`starttime`)
- *   - macOS: `ps -o lstart= -p <pid>`
+ *   - macOS: `LC_ALL=C TZ=UTC ps -o lstart= -p <pid>`
  * Returns `undefined` when unavailable or invalid.
  */
-export function readProcessStartTime(pid: number): string | undefined {
+export function readProcessStartTime(
+  pid: number,
+  opts: { platform?: NodeJS.Platform; spawnSyncImpl?: typeof spawnSync; env?: NodeJS.ProcessEnv } = {},
+): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
-  if (process.platform === "linux") {
+  const platform = opts.platform ?? process.platform;
+  if (platform === "linux") {
     const raw = readRegularFileNoFollow(`/proc/${pid}/stat`, { maxBytes: 16 * 1024 });
     return raw !== null ? parseProcStatStartTime(raw) : undefined;
   }
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     try {
-      const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      const runSpawn = opts.spawnSyncImpl ?? spawnSync;
+      const baseEnv = opts.env ?? process.env;
+      const res = runSpawn("ps", ["-o", "lstart=", "-p", String(pid)], {
         encoding: "utf8",
         timeout: 2000,
+        env: { ...baseEnv, LC_ALL: "C", TZ: "UTC" },
       });
       if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
       const line = res.stdout.trim();
