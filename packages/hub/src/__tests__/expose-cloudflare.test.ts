@@ -2136,13 +2136,13 @@ describe("reboot-persistent connector service wiring", () => {
       const code = await exposeCloudflareUp("vault.example.com", {
         runner,
         spawner,
-        // The service-spawned connector (93333) is alive; no prior record exists
-        // so the orphan sweep finds nothing else to kill.
+        // The service-spawned connector (93333) is alive; readServicePid reports it
+        // directly from the service manager (no duplicate transient spawn).
         alive: (pid) => pid === 93333,
+        readStartTime: (pid) => (pid === 93333 ? "st-93333" : undefined),
+        readServicePid: () => 93333,
         kill: () => {},
-        // Service manages the connector; report a live pid so the up-path
-        // records it WITHOUT spawning a transient one.
-        connectorPids: () => [93333],
+        connectorPids: () => [],
         installService,
         log: (l) => logs.push(l),
         manifestPath: env.manifestPath,
@@ -2163,14 +2163,15 @@ describe("reboot-persistent connector service wiring", () => {
       expect(installCalls[0]!.tunnelName).toBe(DERIVED);
       expect(installCalls[0]!.configPath).toBe(env.configPath);
       // Exactly one connector: the service owns it, so NO transient spawn ran
-      // (connectorPids surfaced the service-spawned pid).
+      // (readServicePid surfaced the service-spawned pid).
       expect(seen).toHaveLength(0);
 
       const state = readCloudflaredState(env.statePath);
       const rec = findTunnelRecord(state, DERIVED);
       expect(rec?.serviceManaged).toBe(true);
-      // Recorded pid is the service-spawned connector's pid (from connectorPids).
+      // Recorded pid + startTime come from the service manager.
       expect(rec?.pid).toBe(93333);
+      expect(rec?.startTime).toBe("st-93333");
 
       const joined = logs.join("\n");
       expect(joined).toContain("Installed launchd LaunchAgent");

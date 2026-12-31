@@ -689,7 +689,12 @@ async function main(argv: string[]): Promise<number> {
         );
         return 1;
       }
-      if (flagExtract.forcePid !== undefined && (layer !== "public" || flagExtract.tailnet)) {
+      if (
+        flagExtract.forcePid !== undefined &&
+        (layer !== "public" ||
+          flagExtract.tailnet ||
+          (flagExtract.skipProviderCheck && !flagExtract.cloudflare))
+      ) {
         console.error(
           "parachute expose: --force-pid only applies to Cloudflare exposure (`expose public`).",
         );

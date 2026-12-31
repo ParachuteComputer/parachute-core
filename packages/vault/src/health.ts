@@ -178,14 +178,19 @@ function readLiveReadyRecord(home: string): LiveReadyRecord | undefined {
 export function vaultOriginsForHome(home: string, ...ports: Array<number | undefined>): string[] {
   const out = new Set<string>();
   const ready = readLiveReadyRecord(home);
-  if (ready) out.add(ready.url);
+  if (ready?.pidVerified) out.add(ready.url);
   // An embedded home publishes its running vault only in `run/ready.json`.
-  if (existsSync(join(home, "embedded.json"))) return [...out];
-  // A standalone home: also its registered row and its own port (a ready.json's pid may have been reused).
+  if (existsSync(join(home, "embedded.json"))) {
+    if (ready) out.add(ready.url);
+    return [...out];
+  }
+  // A standalone home: its registered row and its own port come first so an
+  // unverified ready.json (e.g. a reused pid) does not hijack status probes.
   const registered = discoverRunningVaultUrl({ homeDir: home, existsImpl: (p) => !p.endsWith("ready.json") && existsSync(p) });
   if (registered) out.add(registered);
   const valid = ports.filter((p) => parsePort(p) !== undefined);
   for (const port of valid.length > 0 ? valid : [DEFAULT_PORT]) out.add(`http://127.0.0.1:${port}`);
+  if (ready) out.add(ready.url);
   return [...out];
 }
 
@@ -218,19 +223,31 @@ export async function probeVaultPorts(): Promise<
   const hits: Array<{ origin: string; port: string; health: HealthResult; unverifiedPid?: true }> = probes.filter(
     ({ origin, health }) => health.status === "error" || health.vault || (own.includes(origin) && health.status !== "not-listening"),
   );
-  if (ready && !ready.pidVerified && !hits.some((p) => p.origin === ready.url)) {
-    hits.push({
-      origin: ready.url,
-      port: new URL(ready.url).port || ready.url,
-      health: {
-        status: "error",
-        error:
-          ready.startTime === undefined
-            ? `PID ${ready.pid} in run/ready.json is alive with no start time recorded; cannot prove the vault is stopped`
-            : `PID ${ready.pid} in run/ready.json is alive with a mismatched start time; cannot prove the vault is stopped`,
-      },
-      unverifiedPid: true,
-    });
+  if (ready && !ready.pidVerified) {
+    const reason =
+      ready.startTime === undefined
+        ? `PID ${ready.pid} in run/ready.json is alive with no start time recorded; cannot prove the vault is stopped`
+        : `PID ${ready.pid} in run/ready.json is alive with a mismatched start time; cannot prove the vault is stopped`;
+    const existing = hits.find((p) => p.origin === ready.url);
+    if (existing) {
+      if (existing.health.status === "error") {
+        existing.unverifiedPid = true;
+        existing.health = {
+          ...existing.health,
+          error: existing.health.error ? `${reason} (${existing.health.error})` : reason,
+        };
+      }
+    } else {
+      hits.push({
+        origin: ready.url,
+        port: new URL(ready.url).port || ready.url,
+        health: {
+          status: "error",
+          error: reason,
+        },
+        unverifiedPid: true,
+      });
+    }
   }
   return hits;
 }

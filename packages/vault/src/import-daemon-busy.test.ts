@@ -297,4 +297,87 @@ describe("import daemon-busy guard (vault#323)", () => {
       server.stop(true);
     }
   });
+
+  test("R6 Codex-N4 & Claude-N7: unverified live ready.json whose /health times out is reported once as unverified and cmdStop exits 1", async () => {
+    const { probeVaultPorts } = await import("./health.ts");
+    const stubProc = Bun.spawn(["sleep", "30"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const hanging = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Promise<Response>(() => {}),
+    });
+    const prevHome = process.env.PARACHUTE_HOME;
+    process.env.PARACHUTE_HOME = home;
+    try {
+      writeFileSync(join(home, "embedded.json"), JSON.stringify({ issuer: "http://127.0.0.1:1939", accepted_issuers: [] }));
+      mkdirSync(join(home, "run"), { recursive: true });
+      const origin = `http://127.0.0.1:${hanging.port}`;
+
+      for (const rec of [
+        { vault_listen: `127.0.0.1:${hanging.port}`, pid: stubProc.pid },
+        { vault_listen: `127.0.0.1:${hanging.port}`, pid: stubProc.pid, startTime: "wrong-start" },
+      ]) {
+        writeFileSync(join(home, "run", "ready.json"), JSON.stringify(rec));
+        const probes = await probeVaultPorts();
+        const matching = probes.filter((p) => p.origin === origin);
+        expect(matching).toHaveLength(1);
+        expect(matching[0]!.unverifiedPid).toBe(true);
+        expect(matching[0]!.health.status).toBe("error");
+        expect(matching[0]!.health.error).toMatch(/start time/i);
+        expect(matching[0]!.health.error).toMatch(/timeout/i);
+
+        const stopRes = await runCli(["stop"], { PARACHUTE_HOME: home });
+        expect(stopRes.exitCode).toBe(1);
+        expect(stopRes.stderr).toMatch(/Cannot confirm whether vault is stopped/i);
+        expect(stopRes.stdout).not.toContain("Vault is not running");
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+      else process.env.PARACHUTE_HOME = prevHome;
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
+      hanging.stop(true);
+    }
+  }, 15_000);
+
+  test("R6 Claude-N6: standalone home puts saved/registered port before an unverified ready.json origin", async () => {
+    const { vaultOriginsForHome, probeVaultPorts } = await import("./health.ts");
+    const stubProc = Bun.spawn(["sleep", "30"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const stalePortServer = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    const stalePort = stalePortServer.port!;
+    stalePortServer.stop(true);
+    const prevHome = process.env.PARACHUTE_HOME;
+    process.env.PARACHUTE_HOME = home;
+    try {
+      mkdirSync(join(home, "run"), { recursive: true });
+      mkdirSync(join(home, "vault"), { recursive: true });
+      writeFileSync(join(home, "vault", "config.yaml"), "port: 2045\n");
+      writeFileSync(join(home, "services.json"), JSON.stringify({ services: [{ name: "parachute-vault", port: 2044 }] }));
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({ vault_listen: `127.0.0.1:${stalePort}`, pid: stubProc.pid, startTime: "wrong-start" }),
+      );
+      expect(vaultOriginsForHome(home, 2045)).toEqual([
+        "http://127.0.0.1:2044",
+        "http://127.0.0.1:2045",
+        `http://127.0.0.1:${stalePort}`,
+      ]);
+      // Safety probe still catches the unverified ready.json origin.
+      const probes = await probeVaultPorts();
+      expect(probes.some((p) => p.origin === `http://127.0.0.1:${stalePort}` && p.unverifiedPid === true)).toBe(true);
+    } finally {
+      if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+      else process.env.PARACHUTE_HOME = prevHome;
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
+    }
+  });
 });
