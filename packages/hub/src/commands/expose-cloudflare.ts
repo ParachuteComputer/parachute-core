@@ -1,17 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
-import {
-  type ProcessIdentity,
-  type ReadStartTimeFn,
-  formatRefuseNoStartTime,
-  formatRefuseStartTimeMismatch,
-  matchesProcessIdentity,
-  openAppendRegularNoFollow,
-  readProcessCommand,
-  readProcessStartTime,
-  sanitizeLogLine,
-} from "../fs-trust.ts";
 import {
   DEFAULT_TUNNEL_NAME,
   cloudflaredPathsFor,
@@ -23,7 +12,6 @@ import {
   type InstallResult,
   type RemoveResult,
   installConnectorService,
-  readConnectorServicePid,
   removeConnectorService,
 } from "../cloudflare/connector-service.ts";
 import {
@@ -129,21 +117,15 @@ export interface CloudflaredSpawner {
 export const defaultCloudflaredSpawner: CloudflaredSpawner = {
   spawn(cmd, logFile) {
     mkdirSync(dirname(logFile), { recursive: true });
-    const fd = openAppendRegularNoFollow(logFile, 0o600);
+    const fd = openSync(logFile, "a");
     // Inherit env so cloudflared sees HOME (where it reads ~/.cloudflared/),
     // PATH, etc. Bun.spawn defaults to empty env — see api-modules-ops.ts.
-    try {
-      const proc = Bun.spawn([...cmd], {
-        stdio: ["ignore", fd, fd],
-        env: process.env,
-      });
-      proc.unref();
-      return proc.pid;
-    } finally {
-      try {
-        closeSync(fd);
-      } catch {}
-    }
+    const proc = Bun.spawn([...cmd], {
+      stdio: ["ignore", fd, fd],
+      env: process.env,
+    });
+    proc.unref();
+    return proc.pid;
   },
 };
 
@@ -356,16 +338,6 @@ export interface ExposeCloudflareOpts {
   }) => InstallResult;
   removeService?: (args: { tunnelName: string }) => RemoveResult;
   /**
-   * Query the installed OS service manager for the connector's live main PID.
-   * Defaults to `readConnectorServicePid` when `installService` is not
-   * overridden (production or `connectorServiceDeps`). Never inferred from
-   * `connectorPids` (`pgrep`).
-   */
-  readServicePid?: (args: {
-    tunnelName: string;
-    kind?: InstallResult["kind"];
-  }) => number | undefined;
-  /**
    * Override the side-effect deps the default install/remove implementations
    * use (platform, getuid, fs, run). Only consulted when `installService` /
    * `removeService` aren't injected directly. Lets a test pin `platform` /
@@ -476,15 +448,6 @@ export interface ExposeCloudflareOpts {
    * want to assert.
    */
   supervisor?: ExposeSupervisorOpts;
-  /**
-   * Live start-time reader for exact `(pid, startTime)` verification before any
-   * signal and when recording a newly spawned connector (defaults to `readProcessStartTime`).
-   */
-  readStartTime?: ReadStartTimeFn;
-  /** Best-effort command reader for refusal messages (defaults to `readProcessCommand`). */
-  readCommand?: (pid: number) => string | undefined;
-  /** Explicit `--force-pid <n>` authorization for a legacy record or orphan lacking startTime. */
-  forcePid?: number;
 }
 
 interface Resolved {
@@ -492,9 +455,6 @@ interface Resolved {
   spawner: CloudflaredSpawner;
   alive: AliveFn;
   kill: KillFn;
-  readStartTime: ReadStartTimeFn;
-  readCommand: (pid: number) => string | undefined;
-  forcePid: number | undefined;
   connectorPids: ConnectorPidsFn;
   installService: (args: {
     tunnelName: string;
@@ -502,10 +462,6 @@ interface Resolved {
     logPath: string;
   }) => InstallResult;
   removeService: (args: { tunnelName: string }) => RemoveResult;
-  readServicePid: (args: {
-    tunnelName: string;
-    kind?: InstallResult["kind"];
-  }) => number | undefined;
   resolveHost: ResolveHostFn;
   verifyConnection: VerifyConnectionFn;
   verifyTimeoutMs: number;
@@ -553,9 +509,6 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
     spawner: opts.spawner ?? defaultCloudflaredSpawner,
     alive: opts.alive ?? defaultAlive,
     kill: opts.kill ?? defaultKill,
-    readStartTime: opts.readStartTime ?? readProcessStartTime,
-    readCommand: opts.readCommand ?? readProcessCommand,
-    forcePid: opts.forcePid,
     // Defaulting policy mirrors lifecycle's startReadyMs (hub#487): the real
     // implementations shell out (`pgrep`) / hit the network (DNS). When a test
     // injects a fake `spawner` but no explicit seam, fall back to inert stubs
@@ -597,18 +550,6 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
                 : {}),
             })
         : () => ({ removed: false, messages: [] })),
-    readServicePid:
-      opts.readServicePid ??
-      (opts.installService === undefined &&
-      (opts.spawner === undefined || opts.connectorServiceDeps !== undefined)
-        ? (args) =>
-            readConnectorServicePid({
-              ...args,
-              ...(opts.connectorServiceDeps !== undefined
-                ? { deps: opts.connectorServiceDeps }
-                : {}),
-            })
-        : () => undefined),
     resolveHost:
       opts.resolveHost ??
       (opts.spawner === undefined ? defaultResolveHost : async () => ["104.16.0.1"]),
@@ -757,54 +698,6 @@ export async function exposeCloudflareUp(
     r.log(`After login, re-run: parachute expose public --cloudflare --domain ${hostname}`);
     return 1;
   }
-
-  // Check recorded prior/legacy connector identities BEFORE mutating anything
-  // (hub unit, tunnels, DNS routes, config, services, or state).
-  const stateBefore = readCloudflaredState(r.statePath);
-  const prior = findTunnelRecord(stateBefore, r.tunnelName);
-  const legacy =
-    r.tunnelName !== DEFAULT_TUNNEL_NAME
-      ? findTunnelRecord(stateBefore, DEFAULT_TUNNEL_NAME)
-      : undefined;
-  const tunnelFlag =
-    r.tunnelName !== deriveTunnelName(hostname) ? ` --tunnel-name ${r.tunnelName}` : "";
-  const upRerun = (targetPid: number) =>
-    `with \`parachute expose public --cloudflare --domain ${hostname}${tunnelFlag} --force-pid ${targetPid}\``;
-  const offCmd = (target: CloudflaredTunnelRecord) =>
-    `parachute expose public --cloudflare off --tunnel-name ${target.tunnelName} --force-pid ${target.pid}`;
-  const priorNeedsForce = Boolean(prior && prior.startTime === undefined && r.alive(prior.pid));
-  const legacyNeedsForce = Boolean(
-    legacy && legacy.startTime === undefined && r.alive(legacy.pid),
-  );
-  const bothNeedForce = Boolean(priorNeedsForce && legacyNeedsForce && prior!.pid !== legacy!.pid);
-  const priorOutcome = prior
-    ? checkProcessForSignal(r, prior, upRerun(prior.pid))
-    : ("stale" as const);
-  const legacyOutcome = legacy
-    ? checkProcessForSignal(r, legacy, upRerun(legacy.pid))
-    : ("stale" as const);
-  if (priorOutcome === "refuse" || legacyOutcome === "refuse") {
-    if (bothNeedForce) {
-      r.log(
-        `Both "${prior!.tunnelName}" (PID ${prior!.pid}) and "${legacy!.tunnelName}" (PID ${legacy!.pid}) have no recorded start time; --force-pid accepts one PID at a time. Stop one first:`,
-      );
-      r.log(`  ${offCmd(prior!)}`);
-      r.log(`  ${offCmd(legacy!)}`);
-    } else if (priorOutcome === "refuse" && priorNeedsForce) {
-      r.log(`Or stop "${prior!.tunnelName}" first: \`${offCmd(prior!)}\``);
-    } else if (legacyOutcome === "refuse" && legacyNeedsForce) {
-      r.log(`Or stop "${legacy!.tunnelName}" first: \`${offCmd(legacy!)}\``);
-    }
-    return 1;
-  }
-  const priorPreStartTime =
-    prior && priorOutcome === "signal"
-      ? (prior.startTime ?? r.readStartTime(prior.pid))
-      : undefined;
-  const legacyPreStartTimeInitial =
-    legacy && legacyOutcome === "signal"
-      ? (legacy.startTime ?? r.readStartTime(legacy.pid))
-      : undefined;
 
   // No vault gate here (hub#564). cloudflared's ingress targets the HUB port
   // (see `servicePort: hubPort` in `writeConfig` below + the long comment
@@ -974,66 +867,70 @@ export async function exposeCloudflareUp(
   r.log(`✓ Wrote ${r.configPath}`);
 
   // Orphan-connector sweep (hub#487). Before spawning a fresh connector, kill
-  // EVERY verified cloudflared connector currently serving this tunnel so
-  // exactly one process serves the config.yml we just wrote. Pre-fix, each
-  // re-expose spawned a new connector without killing the prior ones (state
-  // tracked only the most-recent pid), so orphans accumulated and edge routing
-  // became nondeterministic. We union two sources:
+  // EVERY cloudflared connector currently serving this tunnel so exactly one
+  // process serves the config.yml we just wrote. Pre-fix, each re-expose
+  // spawned a new connector without killing the prior ones (state tracked only
+  // the most-recent pid), so orphans accumulated and edge routing became
+  // nondeterministic. We union two sources:
   //   - the pid recorded in cloudflared-state.json (the prior `parachute`-
   //     spawned connector for this tunnel name), and
   //   - any pid found by scanning running processes for this tunnel's UUID or
   //     config path (catches orphans the state file lost track of — crashed
   //     mid-rewrite, or started by hand for this tunnel).
-  if (prior && priorOutcome === "signal") {
-    const stopped = stopVerifiedProcess(r, prior, priorPreStartTime, {
-      stoppedMsg: `Stopped prior cloudflared connector (pid ${prior.pid}).`,
-      alreadyGoneMsg: `Stopped prior cloudflared connector (pid ${prior.pid}).`,
-      failPrefix: "Failed to stop prior cloudflared connector",
-    });
-    if (!stopped) return 1;
+  const stateBefore = readCloudflaredState(r.statePath);
+  const prior = findTunnelRecord(stateBefore, r.tunnelName);
+  const toKill = new Set<number>();
+  if (prior && r.alive(prior.pid)) toKill.add(prior.pid);
+  for (const pid of r.connectorPids(tunnel.id, r.configPath)) {
+    if (r.alive(pid)) toKill.add(pid);
   }
-  const refusedOrphanPids = new Set<number>();
-  for (const orphanPid of r.connectorPids(tunnel.id, r.configPath)) {
-    if (orphanPid === prior?.pid || !r.alive(orphanPid)) continue;
-    const outcome = checkProcessForSignal(r, { pid: orphanPid }, upRerun(orphanPid));
-    if (outcome === "signal") {
-      try {
-        r.kill(orphanPid, "SIGTERM");
-        r.log(`Stopped prior cloudflared connector (pid ${orphanPid}).`);
-      } catch (err) {
-        if (isEsrch(err)) {
-          r.log(`Stopped prior cloudflared connector (pid ${orphanPid}).`);
-        } else {
-          r.log(
-            `Failed to stop orphan cloudflared connector (pid ${orphanPid}): ${err instanceof Error ? err.message : String(err)}`,
-          );
-          return 1;
-        }
-      }
-    } else if (outcome === "refuse") {
-      refusedOrphanPids.add(orphanPid);
+  for (const deadPid of toKill) {
+    try {
+      r.kill(deadPid, "SIGTERM");
+      r.log(`Stopped prior cloudflared connector (pid ${deadPid}).`);
+    } catch {
+      // Process is already gone — safe to ignore; we replace the record below.
     }
   }
 
+  // Legacy shared-tunnel migration sweep (#491). Aaron's running boxes were
+  // exposed under the old single account-wide `"parachute"` tunnel; the bug
+  // was that a second box reusing that name collided connectors. Now that the
+  // default is per-hostname, a box upgrading and re-exposing will create/route
+  // a NEW dedicated tunnel — but the OLD `"parachute"` connector is still
+  // running, still registered on the shared tunnel, still able to pick up
+  // load-balanced requests for OTHER hosts. Kill it + drop its state record so
+  // the box self-heals immediately on this expose instead of at the next
+  // reboot. Only fires when (a) we actually migrated AWAY from "parachute"
+  // (the new derived name differs) and (b) a live legacy record exists.
+  // `routeDns` above already used `--overwrite-dns`, so this hostname's CNAME
+  // has been repointed to the new tunnel — the legacy connector can't serve it
+  // anymore regardless; this just stops it from serving anyone else's.
   let migratedState = stateBefore;
-  if (legacy) {
-    const preLegacyStart =
-      legacyOutcome === "signal"
-        ? (legacyPreStartTimeInitial ?? r.readStartTime(legacy.pid))
-        : undefined;
-    const legacyRemoval = r.removeService({ tunnelName: DEFAULT_TUNNEL_NAME });
-    for (const line of legacyRemoval.messages) r.log(line);
-    if (legacyOutcome === "signal") {
-      const stopped = stopVerifiedProcess(r, legacy, preLegacyStart, {
-        stoppedMsg: `Stopped legacy shared-tunnel connector (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`,
-        alreadyGoneMsg: legacyRemoval.removed
-          ? `Stopped legacy shared-tunnel connector service (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`
-          : `Legacy shared-tunnel connector (pid ${legacy.pid}) already exited (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`,
-        failPrefix: "Failed to stop legacy shared-tunnel connector",
-      });
-      if (!stopped) return 1;
+  if (r.tunnelName !== DEFAULT_TUNNEL_NAME) {
+    const legacy = findTunnelRecord(stateBefore, DEFAULT_TUNNEL_NAME);
+    if (legacy) {
+      // Remove any boot service for the legacy shared tunnel before killing its
+      // connector, so a service doesn't restart the connector we're migrating
+      // away from. Best-effort + idempotent (no-op when no service file exists,
+      // which is the common pre-0.6.2 case).
+      const legacyRemoval = r.removeService({ tunnelName: DEFAULT_TUNNEL_NAME });
+      for (const line of legacyRemoval.messages) r.log(line);
+      if (r.alive(legacy.pid)) {
+        try {
+          r.kill(legacy.pid, "SIGTERM");
+        } catch {
+          // Already gone between read and kill — fine; we drop the record below.
+        }
+        r.log(
+          `Stopped legacy shared-tunnel connector (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`,
+        );
+      }
+      // Drop the legacy shared-tunnel record whether or not its connector was
+      // still alive. A dead record would otherwise linger across re-exposes
+      // until the next `off`; clearing it here keeps state tidy (#491 review).
+      migratedState = withoutTunnelRecord(stateBefore, DEFAULT_TUNNEL_NAME);
     }
-    migratedState = withoutTunnelRecord(stateBefore, DEFAULT_TUNNEL_NAME);
   }
 
   // Install the reboot-persistent connector OS service (launchd / systemd) so
@@ -1041,9 +938,9 @@ export async function exposeCloudflareUp(
   // that died on restart (0.6.2). When the service installs successfully it
   // *becomes* the connector: it spawns + supervises `cloudflared tunnel run`,
   // so we do NOT also leave a duplicate transient connector — exactly one
-  // process serves the config we wrote. We ask the OS service manager directly
-  // for the service's MainPID (never adopting an unverified orphan from pgrep)
-  // and record its live startTime.
+  // process serves the config we wrote. We then discover the service-spawned
+  // connector's pid (by UUID/config match) to record in state so the next
+  // up-path's orphan sweep + the off-path's kill target the right process.
   //
   // Graceful fallback: if the service tool is missing / the install fails, we
   // fall back to the prior transient `proc.unref()` spawn and warn it won't
@@ -1057,52 +954,37 @@ export async function exposeCloudflareUp(
   for (const line of installResult.messages) r.log(line);
 
   let pid: number;
-  let startTime: string | undefined;
   let serviceManaged = false;
   if (installResult.outcome === "installed") {
     serviceManaged = true;
-    const rawServicePid = r.readServicePid({
-      tunnelName: r.tunnelName,
-      kind: installResult.kind,
-    });
-    const validServicePid =
-      rawServicePid !== undefined &&
-      Number.isSafeInteger(rawServicePid) &&
-      rawServicePid > 1 &&
-      rawServicePid <= 0x7fffffff &&
-      !refusedOrphanPids.has(rawServicePid) &&
-      r.alive(rawServicePid);
-    if (rawServicePid !== undefined && refusedOrphanPids.has(rawServicePid)) {
-      r.log(
-        `⚠ Not adopting PID ${rawServicePid} as the service-managed connector: it was refused during the initial orphan sweep.`,
-      );
-    }
-    if (validServicePid) {
-      pid = rawServicePid;
-      startTime = r.readStartTime(pid);
-      if (typeof startTime !== "string" || startTime.length === 0) {
-        startTime = undefined;
-        r.log(
-          `⚠ Could not read start time for service connector PID ${pid}; future stops will require --force-pid ${pid}.`,
-        );
-      }
+    // The service (`enable --now` / `bootstrap` with RunAtLoad) already started
+    // the connector; discover its pid for the state record so the next up-path's
+    // orphan sweep + the off-path's kill target the right process. In practice
+    // the connector is up by the time we look here.
+    const managedPids = r.connectorPids(tunnel.id, r.configPath).filter((p) => r.alive(p));
+    if (managedPids.length > 0) {
+      pid = managedPids[0]!;
     } else {
+      // Service is enabled (survives reboot) but we couldn't see its connector
+      // yet. Spawn a transient one so state carries a live pid + connectivity
+      // is immediate; the service takes over on the next reboot regardless.
       pid = r.spawner.spawn(["cloudflared", "tunnel", "--config", r.configPath, "run"], r.logPath);
-      startTime = r.readStartTime(pid);
     }
   } else {
+    // Fallback: no boot service. Spawn the transient connector (won't survive
+    // a reboot — warned below).
     pid = r.spawner.spawn(["cloudflared", "tunnel", "--config", r.configPath, "run"], r.logPath);
-    startTime = r.readStartTime(pid);
   }
 
   const record: CloudflaredTunnelRecord = {
     pid,
-    ...(typeof startTime === "string" && startTime.length > 0 ? { startTime } : {}),
     tunnelUuid: tunnel.id,
     tunnelName: r.tunnelName,
     hostname,
     startedAt: r.now().toISOString(),
     configPath: r.configPath,
+    // Only serialize the flag when true — keep the state JSON clean for the
+    // common (transient-fallback) case; absent reads as unmanaged.
     ...(serviceManaged ? { serviceManaged: true } : {}),
   };
   writeCloudflaredState(withTunnelRecord(migratedState, record), r.statePath);
@@ -1283,162 +1165,52 @@ export async function exposeCloudflareUp(
   return 0;
 }
 
-type CheckSignalOutcome = "signal" | "stale" | "refuse";
-
-function isEsrch(err: unknown): boolean {
-  return (err as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
-}
-
-function checkProcessForSignal(
-  r: Resolved,
-  identity: ProcessIdentity,
-  rerunHint: string,
-): CheckSignalOutcome {
-  if (!r.alive(identity.pid)) return "stale";
-  if (identity.startTime !== undefined) {
-    const live = r.readStartTime(identity.pid);
-    if (typeof live === "string" && live.length > 0) {
-      if (live === identity.startTime) return "signal";
-      r.log(
-        `${formatRefuseStartTimeMismatch(identity.pid, r.readCommand(identity.pid))} Treating the recorded connector as stale and continuing without signalling it.`,
-      );
-      return "stale";
-    }
-    if (!r.alive(identity.pid)) return "stale";
-    const cmd = sanitizeLogLine(r.readCommand(identity.pid) ?? "command unavailable");
-    r.log(
-      `Refusing to signal PID ${identity.pid} (${cmd}): could not read its start time to verify ownership.`,
-    );
-    return "refuse";
-  }
-  if (Number.isSafeInteger(r.forcePid) && r.forcePid === identity.pid && identity.pid > 1) {
-    return "signal";
-  }
-  r.log(formatRefuseNoStartTime(identity.pid, r.readCommand(identity.pid), rerunHint));
-  return "refuse";
-}
-
-/**
- * Re-check liveness and startTime right before sending SIGTERM (e.g. after
- * `removeService`, which may stop the connector synchronously or race with PID
- * reuse). Returns true when stopped/stale (safe to continue), false on failure
- * or unverifiable live ownership.
- */
-function stopVerifiedProcess(
-  r: Resolved,
-  identity: ProcessIdentity,
-  expectedStartTime: string | undefined,
-  msgs: { stoppedMsg: string; alreadyGoneMsg: string; failPrefix: string },
-): boolean {
-  if (!r.alive(identity.pid)) {
-    r.log(msgs.alreadyGoneMsg);
-    return true;
-  }
-  if (expectedStartTime !== undefined) {
-    const verifyIdentity = { pid: identity.pid, startTime: expectedStartTime };
-    if (!matchesProcessIdentity(verifyIdentity, r.readStartTime)) {
-      if (!r.alive(identity.pid)) {
-        r.log(msgs.alreadyGoneMsg);
-        return true;
-      }
-      const liveAfter = r.readStartTime(identity.pid);
-      if (typeof liveAfter === "string" && liveAfter.length > 0 && liveAfter !== expectedStartTime) {
-        r.log(
-          `${formatRefuseStartTimeMismatch(identity.pid, r.readCommand(identity.pid))} Treating the recorded connector as stale and continuing without signalling it.`,
-        );
-        return true;
-      }
-      const cmd = sanitizeLogLine(r.readCommand(identity.pid) ?? "command unavailable");
-      r.log(
-        `Refusing to signal PID ${identity.pid} (${cmd}): could not verify ownership before stopping.`,
-      );
-      return false;
-    }
-  }
-  try {
-    r.kill(identity.pid, "SIGTERM");
-    r.log(msgs.stoppedMsg);
-    return true;
-  } catch (err) {
-    if (isEsrch(err)) {
-      r.log(msgs.alreadyGoneMsg);
-      return true;
-    }
-    r.log(`✗ ${msgs.failPrefix}: ${err instanceof Error ? err.message : String(err)}`);
-    return false;
-  }
-}
-
 /**
  * Tear down ONE tunnel record: SIGTERM its connector, sweep any orphan
  * connectors for it (hub#487), drop its state record, and emit the
  * reuse-hint copy. Pure-ish over `r` + the current state: returns the state
  * with the record removed (or undefined when that empties it) plus an exit
  * code, so the caller commits the disk write once after tearing down one or
- * many tunnels. Already-gone (including ESRCH after `removeService`) counts as
- * stopped; non-ESRCH kill errors or unproven live PIDs keep the record.
+ * many tunnels. The connector kill is non-fatal-on-already-gone, fatal only
+ * when SIGTERM itself errors on a live pid.
  */
 function teardownOne(
   r: Resolved,
   state: CloudflaredState | undefined,
   record: CloudflaredTunnelRecord,
 ): { state: CloudflaredState | undefined; code: number } {
-  if (!isValidTunnelName(record.tunnelName)) {
-    r.log(
-      `Refusing to tear down invalid tunnel name "${record.tunnelName}".`,
-    );
-    return { state, code: 1 };
-  }
-  const expectedConfigPath = cloudflaredPathsFor(record.tunnelName, r.configDir).configPath;
-  const offHint = (pid: number) =>
-    `with \`parachute expose public --cloudflare off --tunnel-name ${record.tunnelName} --force-pid ${pid}\``;
-  const recordOutcome = checkProcessForSignal(r, record, offHint(record.pid));
-  if (recordOutcome === "refuse") {
-    return { state, code: 1 };
-  }
-  const preRemoveStartTime =
-    recordOutcome === "signal"
-      ? (record.startTime ?? r.readStartTime(record.pid))
-      : undefined;
+  // Remove the reboot-persistent connector service FIRST (when one owns this
+  // tunnel) so a still-enabled launchd/systemd service doesn't immediately
+  // restart the connector we SIGTERM below. `removeConnectorService` is
+  // idempotent + best-effort: a missing service file is a no-op (covers
+  // transient-fallback tunnels and pre-0.6.2 records, which carry no service).
+  // We always attempt it — even when `serviceManaged` is unset — so a record
+  // written before this field existed, or an out-of-band service file, still
+  // gets swept. The removal stops the service, after which the SIGTERM is final.
   const removal = r.removeService({ tunnelName: record.tunnelName });
   for (const line of removal.messages) r.log(line);
-  if (recordOutcome === "signal") {
-    const stopped = stopVerifiedProcess(r, record, preRemoveStartTime, {
-      stoppedMsg: `✓ Stopped cloudflared (pid ${record.pid}, tunnel "${record.tunnelName}").`,
-      alreadyGoneMsg: removal.removed
-        ? `✓ Stopped cloudflared service (pid ${record.pid}, tunnel "${record.tunnelName}").`
-        : `✓ Stopped cloudflared (pid ${record.pid}, tunnel "${record.tunnelName}").`,
-      failPrefix: "Failed to stop cloudflared",
-    });
-    if (!stopped) return { state, code: 1 };
-  } else if (!r.alive(record.pid)) {
+  if (r.alive(record.pid)) {
+    try {
+      r.kill(record.pid, "SIGTERM");
+      r.log(`✓ Stopped cloudflared (pid ${record.pid}, tunnel "${record.tunnelName}").`);
+    } catch (err) {
+      r.log(`✗ Failed to stop cloudflared: ${err instanceof Error ? err.message : String(err)}`);
+      return { state, code: 1 };
+    }
+  } else {
     r.log(`cloudflared (pid ${record.pid}) wasn't running; clearing stale state.`);
   }
-  let orphanRefused = false;
-  for (const orphanPid of r.connectorPids(record.tunnelUuid, expectedConfigPath)) {
+  // Sweep any orphan connectors for this tunnel that the state record didn't
+  // track (hub#487) so `off` leaves exactly zero connectors serving it. Match
+  // by UUID/config-path; skip the record pid we already signalled above.
+  for (const orphanPid of r.connectorPids(record.tunnelUuid, record.configPath)) {
     if (orphanPid === record.pid || !r.alive(orphanPid)) continue;
-    const outcome = checkProcessForSignal(r, { pid: orphanPid }, offHint(orphanPid));
-    if (outcome === "refuse") {
-      orphanRefused = true;
-      continue;
-    }
-    if (outcome === "stale") continue;
     try {
       r.kill(orphanPid, "SIGTERM");
       r.log(`✓ Stopped orphan cloudflared connector (pid ${orphanPid}).`);
-    } catch (err) {
-      if (isEsrch(err)) {
-        r.log(`✓ Stopped orphan cloudflared connector (pid ${orphanPid}).`);
-      } else {
-        r.log(
-          `✗ Failed to stop orphan cloudflared connector (pid ${orphanPid}): ${err instanceof Error ? err.message : String(err)}`,
-        );
-        orphanRefused = true;
-      }
+    } catch {
+      // Already gone between probe and kill — fine.
     }
-  }
-  if (orphanRefused) {
-    return { state, code: 1 };
   }
   r.log(`  ${record.hostname} is no longer reachable through this machine.`);
   r.log(
@@ -1512,12 +1284,10 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     if (result.code !== 0) failed = true;
   }
 
-  if (state !== stateBefore) {
-    if (state) {
-      writeCloudflaredState(state, r.statePath);
-    } else {
-      clearCloudflaredState(r.statePath);
-    }
+  if (state) {
+    writeCloudflaredState(state, r.statePath);
+  } else {
+    clearCloudflaredState(r.statePath);
   }
   // Clear the shared expose-state.json when no Cloudflare tunnels remain, so
   // downstream consumers stop resolving the now-dead public URL (mirrors the

@@ -1,13 +1,13 @@
 import {
   existsSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
-import { readRegularFileNoFollowResult } from "../fs-trust.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
 
@@ -18,8 +18,6 @@ export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json")
  */
 export interface CloudflaredTunnelRecord {
   pid: number;
-  /** OS process start time token (`/proc/<pid>/stat` field 22 on Linux, `ps -o lstart=` on macOS). */
-  startTime?: string;
   tunnelUuid: string;
   tunnelName: string;
   hostname: string;
@@ -94,12 +92,6 @@ function validateRecord(raw: unknown, path: string): CloudflaredTunnelRecord {
   // Optional — present from 0.6.2 onward. A non-boolean (or absent) value
   // reads as unmanaged so legacy state files keep validating.
   if (r.serviceManaged === true) record.serviceManaged = true;
-  if (r.startTime !== undefined) {
-    if (typeof r.startTime !== "string" || r.startTime.length === 0 || /[\0\r\n]/.test(r.startTime)) {
-      throw new CloudflaredStateError(`${path}: startTime must be a non-empty string`);
-    }
-    record.startTime = r.startTime;
-  }
   return record;
 }
 
@@ -146,14 +138,10 @@ function validate(raw: unknown, path: string): CloudflaredState {
 export function readCloudflaredState(
   path: string = CLOUDFLARED_STATE_PATH,
 ): CloudflaredState | undefined {
-  const res = readRegularFileNoFollowResult(path, { maxBytes: 1024 * 1024 });
-  if (!res.ok) {
-    if (res.code === "ENOENT") return undefined;
-    throw new CloudflaredStateError(`refusing to read ${path}: ${res.message} (${res.code})`);
-  }
+  if (!existsSync(path)) return undefined;
   let raw: unknown;
   try {
-    raw = JSON.parse(res.content);
+    raw = JSON.parse(readFileSync(path, "utf8"));
   } catch (err) {
     throw new CloudflaredStateError(
       `failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`,

@@ -175,7 +175,6 @@ function extractExposeProviderFlags(args: string[]): {
   skipProviderCheck: boolean;
   domain?: string;
   tunnelName?: string;
-  forcePid?: number;
   rest: string[];
   error?: string;
 } {
@@ -185,7 +184,6 @@ function extractExposeProviderFlags(args: string[]): {
   let skipProviderCheck = false;
   let domain: string | undefined;
   let tunnelName: string | undefined;
-  let forcePid: number | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--cloudflare") {
@@ -256,30 +254,6 @@ function extractExposeProviderFlags(args: string[]): {
       }
       continue;
     }
-    if (a === "--force-pid" || a?.startsWith("--force-pid=")) {
-      const raw = a === "--force-pid" ? args[++i] : a.slice("--force-pid=".length);
-      const parsed = raw !== undefined ? parseForcePid(raw) : undefined;
-      if (parsed === undefined) {
-        return {
-          cloudflare,
-          tailnet,
-          skipProviderCheck,
-          rest,
-          error: "--force-pid requires an integer PID > 1",
-        };
-      }
-      if (forcePid !== undefined) {
-        return {
-          cloudflare,
-          tailnet,
-          skipProviderCheck,
-          rest,
-          error: "--force-pid given twice",
-        };
-      }
-      forcePid = parsed;
-      continue;
-    }
     if (a !== undefined) rest.push(a);
   }
   const out: {
@@ -288,7 +262,6 @@ function extractExposeProviderFlags(args: string[]): {
     skipProviderCheck: boolean;
     domain?: string;
     tunnelName?: string;
-    forcePid?: number;
     rest: string[];
   } = {
     cloudflare,
@@ -298,7 +271,6 @@ function extractExposeProviderFlags(args: string[]): {
   };
   if (domain !== undefined) out.domain = domain;
   if (tunnelName !== undefined) out.tunnelName = tunnelName;
-  if (forcePid !== undefined) out.forcePid = forcePid;
   return out;
 }
 
@@ -689,17 +661,6 @@ async function main(argv: string[]): Promise<number> {
         );
         return 1;
       }
-      if (
-        flagExtract.forcePid !== undefined &&
-        (layer !== "public" ||
-          flagExtract.tailnet ||
-          (flagExtract.skipProviderCheck && !flagExtract.cloudflare))
-      ) {
-        console.error(
-          "parachute expose: --force-pid only applies to Cloudflare exposure (`expose public`).",
-        );
-        return 1;
-      }
 
       // Cloudflare mode is a separate execution path — different detector,
       // different state file, different process model (it spawns cloudflared
@@ -721,7 +682,6 @@ async function main(argv: string[]): Promise<number> {
         const cfOpts = {
           supervisor: {},
           ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
-          ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
         };
         if (action === "off") {
           return await exposeCloudflareOff(cfOpts);
@@ -740,7 +700,7 @@ async function main(argv: string[]): Promise<number> {
             return await exposePublicInteractive({
               preselect: "cloudflare",
               exposeOpts: { supervisor: {} },
-              cloudflareOpts: cfOpts,
+              cloudflareOpts: { supervisor: {} },
             });
           }
           console.error("parachute expose public --cloudflare: --domain <hostname> is required.");
@@ -782,11 +742,6 @@ async function main(argv: string[]): Promise<number> {
         return await exposePublic("up", exposeOpts);
       }
 
-      const cfForceOpts = {
-        supervisor: {},
-        ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
-      };
-
       // Interactive picker: `parachute expose public` with no provider flags,
       // running under a TTY on both stdin and stdout, routes through a guided
       // flow that offers Tailscale vs. Cloudflare, walks provider setup, and
@@ -795,7 +750,7 @@ async function main(argv: string[]): Promise<number> {
         const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
         // `exposeOpts` already carries `supervisor: {}`; thread it into the
         // Cloudflare branch too so the unit-arm applies regardless of pick.
-        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: cfForceOpts });
+        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: { supervisor: {} } });
       }
 
       // Non-TTY auto-pick: detect which provider is configured and run it.
@@ -818,7 +773,7 @@ async function main(argv: string[]): Promise<number> {
         // branch too so the Phase 4 unit-arm applies regardless of auto-pick.
         return await exposePublicAutoPick({
           tailscaleOpts: exposeOpts,
-          cloudflareOpts: cfForceOpts,
+          cloudflareOpts: { supervisor: {} },
         });
       }
 
@@ -836,7 +791,7 @@ async function main(argv: string[]): Promise<number> {
         // threaded everywhere.
         return await runExposePublicOffAutoDetect({
           tailscaleOffOpts: exposeOpts,
-          cloudflareOffOpts: cfForceOpts,
+          cloudflareOffOpts: { supervisor: {} },
         });
       }
 
