@@ -115,7 +115,9 @@ describe("import daemon-busy guard (vault#323)", () => {
     expect(vaultOriginsForHome(home, 2040)).toEqual(["http://127.0.0.1:1940", "http://127.0.0.1:2040"]);
     rmSync(join(home, "services.json"));
     // Spawn a lightweight stub process whose cmdline + PARACHUTE_HOME match this home.
-    const stubScript = join(home, "parachute-vault-stub.ts");
+    const stubDir = join(home, "packages", "vault", "src");
+    mkdirSync(stubDir, { recursive: true });
+    const stubScript = join(stubDir, "server.ts");
     writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
     const stubProc = Bun.spawn(["bun", stubScript], {
       env: { ...process.env, PARACHUTE_HOME: home },
@@ -161,7 +163,9 @@ describe("import daemon-busy guard (vault#323)", () => {
     initSchema(db);
     db.close();
 
-    const stubScript = join(home, "parachute-vault-stub.ts");
+    const stubDir = join(home, "packages", "vault", "src");
+    mkdirSync(stubDir, { recursive: true });
+    const stubScript = join(stubDir, "server.ts");
     writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
     const stubProc = Bun.spawn(["bun", stubScript], {
       env: { ...process.env, PARACHUTE_HOME: home },

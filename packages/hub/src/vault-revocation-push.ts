@@ -92,7 +92,7 @@ export function collectSameBoxVaultPorts(opts: {
           typeof parsed.pid === "number" &&
           Number.isSafeInteger(parsed.pid) &&
           parsed.pid > 1 &&
-          ownerCheck(parsed.pid, { home: opts.configDir, cmdlineAny: ["parachute"] }) &&
+          ownerCheck(parsed.pid, { home: opts.configDir, role: "vault" }) &&
           typeof parsed.vault_listen === "string"
         ) {
           const trimmed = parsed.vault_listen.trim();

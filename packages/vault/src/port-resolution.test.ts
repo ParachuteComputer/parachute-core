@@ -949,7 +949,9 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
     const home = mkdtempSync(join(tmpdir(), "vault-status-order-"));
     const dead = Bun.spawn({ cmd: ["true"] });
     await dead.exited;
-    const stubScript = join(home, "parachute-vault-stub.ts");
+    const stubDir = join(home, "packages", "vault", "src");
+    mkdirSync(stubDir, { recursive: true });
+    const stubScript = join(stubDir, "server.ts");
     writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
     const stubProc = Bun.spawn(["bun", stubScript], {
       env: { ...process.env, PARACHUTE_HOME: home },
@@ -1113,7 +1115,9 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       fetch: () => Response.json(vaultHealthBody),
     });
     const home = mkdtempSync(join(tmpdir(), "vault-status-listen-"));
-    const stubScript = join(home, "parachute-vault-stub.ts");
+    const stubDir = join(home, "packages", "vault", "src");
+    mkdirSync(stubDir, { recursive: true });
+    const stubScript = join(stubDir, "server.ts");
     writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
     const stubProc = Bun.spawn(["bun", stubScript], {
       env: { ...process.env, PARACHUTE_HOME: home },

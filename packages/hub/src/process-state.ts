@@ -42,7 +42,7 @@ export function logPath(svc: string, configDir: string = CONFIG_DIR): string {
 }
 
 export function readPid(svc: string, configDir: string = CONFIG_DIR): number | undefined {
-  return readPidNoFollow(pidPath(svc, configDir));
+  return readPidNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
 }
 
 export function writePid(svc: string, pid: number, configDir: string = CONFIG_DIR): void {
@@ -50,7 +50,7 @@ export function writePid(svc: string, pid: number, configDir: string = CONFIG_DI
     throw new Error(`invalid pid: ${String(pid)}`);
   }
   const p = pidPath(svc, configDir);
-  writeFileAtomicNoFollow(p, `${pid}\n`, 0o600);
+  writeFileAtomicNoFollow(p, `${pid}\n`, 0o600, { allowedRoot: configDir });
 }
 
 export function clearPid(svc: string, configDir: string = CONFIG_DIR): void {
@@ -104,7 +104,7 @@ export function processState(
   configDir: string = CONFIG_DIR,
   alive: AliveFn = defaultAlive,
 ): ProcessState {
-  const rec = readPidWithStatNoFollow(pidPath(svc, configDir));
+  const rec = readPidWithStatNoFollow(pidPath(svc, configDir), { allowedRoot: configDir });
   if (!rec) return { status: "unknown" };
   if (!alive(rec.pid)) return { status: "stopped", pid: rec.pid };
   return { status: "running", pid: rec.pid, startedAt: rec.mtime };

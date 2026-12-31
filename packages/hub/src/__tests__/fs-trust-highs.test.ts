@@ -10,7 +10,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { cloudflaredPathsFor } from "../cloudflare/config.ts";
 import { readCloudflaredState, writeCloudflaredState } from "../cloudflare/state.ts";
 import { doctor } from "../commands/doctor.ts";
 import {
@@ -21,6 +22,11 @@ import {
 import { init } from "../commands/init.ts";
 import { logs } from "../commands/lifecycle.ts";
 import { cutoverToSupervised } from "../commands/migrate-cutover.ts";
+import {
+  followFilesNoFollow,
+  processOwnedBy,
+  writeFileAtomicNoFollow,
+} from "../fs-trust.ts";
 import { stopHub, writeHubPort } from "../hub-control.ts";
 import { readOperatorTokenFile, readOperatorTokenJti } from "../operator-token.ts";
 import { ensureLogPath, pidPath, processState, readPid, writePid } from "../process-state.ts";
@@ -512,6 +518,423 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       const target = pushLoopbackKeyPath(h.dir);
       symlinkSync(outside, target);
       expect(() => ensurePushLoopbackSecret(target)).toThrow();
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("N2 stopHub and migrate-cutover refuse an unrelated process whose cmdline contains 'parachute' under default HOME", async () => {
+    const h = makeDir("pcli-n2-");
+    const fakeHome = join(h.dir, "userhome");
+    const configDir = join(fakeHome, ".parachute");
+    mkdirSync(configDir, { recursive: true });
+    const fakeFile = join(h.dir, "parachute.txt");
+    writeFileSync(fakeFile, "not a hub\n");
+    const env: Record<string, string | undefined> = { ...process.env, HOME: fakeHome };
+    delete env.PARACHUTE_HOME;
+    const decoy = Bun.spawn(["bun", "-e", "setTimeout(() => {}, 30000)", fakeFile], {
+      env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      // stopHub pidfile path
+      writePid("hub", decoy.pid, configDir);
+      const signals: Array<{ pid: number; sig: unknown }> = [];
+      let t = 0;
+      const stopped = await stopHub({
+        configDir,
+        alive: (p) => p === decoy.pid,
+        kill: (pid, sig) => signals.push({ pid, sig }),
+        pidOnPort: () => undefined,
+        sleep: async () => {
+          t += 1000;
+        },
+        now: () => t,
+        killWaitMs: 100,
+      });
+      expect(stopped).toBe(false);
+      expect(signals).toEqual([]);
+
+      // stopHub port-orphan path
+      rmSync(pidPath("hub", configDir), { force: true });
+      const stoppedOrphan = await stopHub({
+        configDir,
+        alive: (p) => p === decoy.pid,
+        kill: (pid, sig) => signals.push({ pid, sig }),
+        pidOnPort: () => decoy.pid,
+        sleep: async () => {
+          t += 1000;
+        },
+        now: () => t,
+        killWaitMs: 100,
+      });
+      expect(stoppedOrphan).toBe(false);
+      expect(signals).toEqual([]);
+
+      // migrate-cutover module pidfile + orphan port sweep
+      const manifestPath = join(configDir, "services.json");
+      writeManifest(
+        {
+          services: [
+            { name: "parachute-vault", port: 29410, paths: ["/vault"], health: "/health", version: "0.9.1" },
+          ],
+        },
+        manifestPath,
+      );
+      writePid("vault", decoy.pid, configDir);
+      const kills: number[] = [];
+      const res = await cutoverToSupervised({
+        configDir,
+        manifestPath,
+        port: 29391,
+        log: () => {},
+        pollMs: 0,
+        timeoutMs: 0,
+        deps: {
+          alive: (p) => p === decoy.pid,
+          kill: (pid) => kills.push(pid),
+          pidOnPort: (port) => (port === 29391 || port === 29410 ? decoy.pid : undefined),
+          ownerOfPid: (p) => (p === decoy.pid ? `bun -e setTimeout ${fakeFile}` : undefined),
+          portListening: async (port) => port === 29391 || port === 29410,
+          stopHub: async () => false,
+          isHubUnitInstalled: () => false,
+          probeHealth: async () => false,
+          sleep: async () => {},
+          writeUnitWithoutStarting: () => ({ written: true, outcome: "installed", messages: [] }),
+          installAndStartHubUnit: async () => ({
+            outcome: "started",
+            port: 29391,
+            install: { outcome: "installed", kind: "systemd-user", messages: [] },
+            messages: [],
+          }),
+          disableStaleModuleUnits: () => ({ actions: [] }),
+        },
+      });
+      expect(res.outcome).toBe("port-stuck");
+      expect(kills).toEqual([]);
+      expect(decoy.exitCode).toBeNull();
+    } finally {
+      try {
+        decoy.kill("SIGKILL");
+      } catch {}
+      h.cleanup();
+    }
+  });
+
+  test("N2 processOwnedBy matches exact hub argv elements and rejects substrings or mismatched --home", () => {
+    const home = "/tmp/pcli-exact-home";
+    const mk = (argv: string[], environ: Record<string, string>) => () => ({
+      cmdline: argv.join(" "),
+      argv,
+      environ,
+    });
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub" },
+        { inspect: mk(["/usr/local/bin/bun", "/opt/parachute/packages/hub/src/cli.ts", "serve"], { PARACHUTE_HOME: home }) },
+      ),
+    ).toBe(true);
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub" },
+        { inspect: mk(["/usr/local/bin/parachute-core", "serve", "--embedded", "--home", home], { HOME: "/home/u" }) },
+      ),
+    ).toBe(true);
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub" },
+        { inspect: mk(["/usr/local/bin/parachute-core", "serve", "--embedded", "--home", "/other/home"], { PARACHUTE_HOME: home }) },
+      ),
+    ).toBe(false);
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub" },
+        { inspect: mk(["vim", "/tmp/parachute.txt"], { HOME: "/tmp", PARACHUTE_HOME: home }) },
+      ),
+    ).toBe(false);
+    expect(
+      processOwnedBy(
+        4242,
+        { home, role: "hub" },
+        { inspect: mk(["/usr/local/bin/bun", "/tmp/other.ts", "parachute"], { PARACHUTE_HOME: home }) },
+      ),
+    ).toBe(false);
+  });
+
+  test("N3 expose-cloudflare ignores forged record markers and matches exact configPath from our config", async () => {
+    const h = makeDir("pcli-n3-");
+    try {
+      const statePath = join(h.dir, "cloudflared-state.json");
+      const tunnelName = "parachute-test-example-com";
+      const expectedCfg = cloudflaredPathsFor(tunnelName, h.dir).configPath;
+      const otherCloudflared = {
+        cmdline: "/usr/bin/cloudflared tunnel --config /other/tunnel/config.yml run",
+        argv: ["/usr/bin/cloudflared", "tunnel", "--config", "/other/tunnel/config.yml", "run"],
+      };
+      const ownCloudflared = {
+        cmdline: `/usr/bin/cloudflared tunnel --config ${expectedCfg} run`,
+        argv: ["/usr/bin/cloudflared", "tunnel", "--config", expectedCfg, "run"],
+      };
+      const forgedPid = 44444;
+      const ownPid = 44445;
+
+      // Forged record supplies short substring configPath="cloudflared" and tunnelUuid="run".
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: forgedPid,
+              tunnelUuid: "run",
+              tunnelName,
+              hostname: "test.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: "cloudflared",
+            },
+          },
+        },
+        statePath,
+      );
+      const killed: number[] = [];
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === forgedPid,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [forgedPid],
+        removeService: () => ({ removed: false, messages: [] }),
+        processOwned: (pid, marker) =>
+          processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
+        log: () => {},
+      });
+      expect(killed).toEqual([]);
+
+      // Invalid tunnelName traversal record must also be refused.
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            "../escape": {
+              pid: forgedPid,
+              tunnelUuid: "run",
+              tunnelName: "../escape",
+              hostname: "test.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: "cloudflared",
+            },
+          },
+        },
+        statePath,
+      );
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === forgedPid,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [forgedPid],
+        removeService: () => ({ removed: false, messages: [] }),
+        processOwned: (pid, marker) =>
+          processOwnedBy(pid, marker, { inspect: () => ownCloudflared }),
+        log: () => {},
+      });
+      expect(killed).toEqual([]);
+
+      // Legitimate tunnel running our exact derived configPath IS stopped even if record.configPath was wrong.
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: ownPid,
+              tunnelUuid: "11111111-1111-1111-1111-111111111111",
+              tunnelName,
+              hostname: "test.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: "/stale/ignored/config.yml",
+            },
+          },
+        },
+        statePath,
+      );
+      await exposeCloudflareOff({
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configDir: h.dir,
+        manifestPath: join(h.dir, "services.json"),
+        alive: (p) => p === ownPid,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        processOwned: (pid, marker) =>
+          processOwnedBy(pid, marker, { inspect: () => ownCloudflared }),
+        log: () => {},
+      });
+      expect(killed).toEqual([ownPid]);
+
+      // Up-path prior & legacy records ignore forged record markers too.
+      const killedUp: number[] = [];
+      const legacyUuid = "22222222-2222-2222-2222-222222222222";
+      const uuid = "11111111-1111-1111-1111-111111111111";
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            [tunnelName]: {
+              pid: forgedPid,
+              tunnelUuid: "run",
+              tunnelName,
+              hostname: "test.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: "cloudflared",
+            },
+            parachute: {
+              pid: 44446,
+              tunnelUuid: "run",
+              tunnelName: "parachute",
+              hostname: "old.example.com",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              configPath: "cloudflared",
+            },
+          },
+        },
+        statePath,
+      );
+      const cfHome = join(h.dir, "cloudflared-home");
+      mkdirSync(cfHome, { recursive: true });
+      writeFileSync(join(cfHome, "cert.pem"), "---");
+      writeFileSync(join(cfHome, `${uuid}.json`), "{}");
+      writeFileSync(join(cfHome, `${legacyUuid}.json`), "{}");
+      writeManifest({ services: [] }, join(h.dir, "services.json"));
+      writeHubPort(19999, h.dir);
+      const runnerResults = [
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: tunnelName }]), stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ];
+      let ri = 0;
+      await exposeCloudflareUp("test.example.com", {
+        runner: async () => runnerResults[ri++] ?? { code: 0, stdout: "", stderr: "" },
+        spawner: { spawn: () => 55555 },
+        alive: (p) => p === forgedPid || p === 44446,
+        kill: (p) => killedUp.push(p),
+        connectorPids: () => [forgedPid],
+        processOwned: (pid, marker) =>
+          processOwnedBy(pid, marker, { inspect: () => otherCloudflared }),
+        log: () => {},
+        manifestPath: join(h.dir, "services.json"),
+        statePath,
+        exposeStatePath: join(h.dir, "expose-state.json"),
+        configPath: expectedCfg,
+        logPath: join(h.dir, "cloudflared", tunnelName, "cloudflared.log"),
+        cloudflaredHome: cfHome,
+        configDir: h.dir,
+        skipHub: true,
+      });
+      expect(killedUp).toEqual([]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("N4 writePid and writeFileAtomicNoFollow refuse symlinked parent or intermediate directories", () => {
+    const h = makeDir("pcli-n4-");
+    const outside = makeDir("pcli-n4-out-");
+    try {
+      const victim = join(outside.dir, "hub.pid");
+      writeFileSync(victim, "KEEP-ME\n");
+
+      // Symlinked <configDir>/hub/run -> outside
+      mkdirSync(join(h.dir, "hub"), { recursive: true });
+      symlinkSync(outside.dir, join(h.dir, "hub", "run"));
+      expect(() => writePid("hub", 12345, h.dir)).toThrow();
+      expect(readFileSync(victim, "utf8")).toBe("KEEP-ME\n");
+
+      // Symlinked intermediate <configDir>/svc -> outside
+      symlinkSync(outside.dir, join(h.dir, "svc"));
+      expect(() => writePid("svc", 12345, h.dir)).toThrow();
+      expect(existsSync(join(outside.dir, "run", "svc.pid"))).toBe(false);
+
+      // Direct writeFileAtomicNoFollow into symlinked parent dir (without allowedRoot)
+      const directTarget = join(h.dir, "hub", "run", "hub.pid");
+      expect(() => writeFileAtomicNoFollow(directTarget, "evil\n", 0o600)).toThrow();
+      expect(readFileSync(victim, "utf8")).toBe("KEEP-ME\n");
+    } finally {
+      outside.cleanup();
+      h.cleanup();
+    }
+  });
+
+  test("N5 openAppendRegularNoFollow refuses a FIFO without blocking", async () => {
+    const h = makeDir("pcli-n5-");
+    try {
+      const fifo = join(h.dir, "cloudflared.log");
+      const mk = Bun.spawnSync(["mkfifo", fifo]);
+      expect(mk.exitCode).toBe(0);
+
+      // Run in a child with a hard timeout so a blocking openSync fails cleanly instead of hanging.
+      const fsTrustPath = resolve(import.meta.dir, "..", "fs-trust.ts");
+      const proc = Bun.spawn(
+        [
+          "bun",
+          "-e",
+          `import { openAppendRegularNoFollow } from ${JSON.stringify(fsTrustPath)};
+           try { openAppendRegularNoFollow(${JSON.stringify(fifo)}, 0o600); console.log("OPENED"); }
+           catch (e) { console.log("THREW:" + (e && e.code ? e.code : String(e))); }`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }, 1500);
+      await proc.exited;
+      clearTimeout(timer);
+      const out = await new Response(proc.stdout).text();
+      expect(timedOut).toBe(false);
+      expect(out.trim()).toMatch(/^THREW:(ENXIO|ENOTFILE)$/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("N7 followFilesNoFollow caps carry buffer for continuous bytes without newlines", async () => {
+    const h = makeDir("pcli-n7-");
+    try {
+      const logFile = join(h.dir, "app.log");
+      writeFileSync(logFile, "");
+      const ac = new AbortController();
+      const emitted: string[] = [];
+      const done = followFilesNoFollow([logFile], {
+        allowedRoot: h.dir,
+        lines: 0,
+        pollMs: 15,
+        signal: ac.signal,
+        write: (line) => emitted.push(line),
+      });
+      await Bun.sleep(40);
+      const totalBytes = 200 * 1024;
+      writeFileSync(logFile, "a".repeat(totalBytes));
+      await Bun.sleep(120);
+      ac.abort();
+      expect(await done).toBe(0);
+      expect(emitted.length).toBeGreaterThanOrEqual(3);
+      for (const chunk of emitted) {
+        expect(chunk.length).toBeLessThanOrEqual(64 * 1024);
+      }
+      expect(emitted.join("").length).toBeGreaterThanOrEqual(192 * 1024);
     } finally {
       h.cleanup();
     }

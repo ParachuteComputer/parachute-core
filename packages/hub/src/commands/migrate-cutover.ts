@@ -436,7 +436,11 @@ async function stopDetachedModule(
     clearPid(target.short, configDir);
     return;
   }
-  const marker: ProcessOwnerMarker = { home: configDir, cmdlineAny: ["parachute"] };
+  const marker: ProcessOwnerMarker = {
+    home: configDir,
+    role: "module",
+    moduleShort: target.short,
+  };
   if (!deps.processOwned(pid, marker)) {
     log(
       `  ⚠ refusing to signal PID ${pid} from ${target.short}.pid: process is not owned by this Parachute home (${configDir}).`,
@@ -516,9 +520,11 @@ function sweepOrphanOnPort(
     startCmdHint: attribute.startCmdHint,
     ownerOfPid: deps.ownerOfPid,
   });
-  const owned =
-    attributable &&
-    deps.processOwned(orphan, { home: attribute.home, cmdlineAny: ["parachute"] });
+  const ownerMarker: ProcessOwnerMarker =
+    attribute.short === HUB_SVC
+      ? { home: attribute.home, role: "hub" }
+      : { home: attribute.home, role: "module", moduleShort: attribute.short };
+  const owned = attributable && deps.processOwned(orphan, ownerMarker);
   if (!owned) {
     const desc = cmdline ? `${cmdline}` : "command line unavailable";
     log(
@@ -540,10 +546,7 @@ function sweepOrphanOnPort(
   }
   // Best-effort SIGKILL follow-up if still alive (no long wait — the
   // verify-ports-free step below polls + escalates the failure if it persists).
-  if (
-    deps.alive(orphan) &&
-    deps.processOwned(orphan, { home: attribute.home, cmdlineAny: ["parachute"] })
-  ) {
+  if (deps.alive(orphan) && deps.processOwned(orphan, ownerMarker)) {
     try {
       deps.kill(orphan, "SIGKILL");
     } catch {

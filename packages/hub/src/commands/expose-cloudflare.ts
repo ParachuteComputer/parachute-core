@@ -893,17 +893,17 @@ export async function exposeCloudflareUp(
   //     mid-rewrite, or started by hand for this tunnel).
   const stateBefore = readCloudflaredState(r.statePath);
   const prior = findTunnelRecord(stateBefore, r.tunnelName);
-  const toKill = new Map<number, string[]>();
+  const toKill = new Map<number, string>();
   if (prior && r.alive(prior.pid)) {
-    toKill.set(prior.pid, [tunnel.id, r.configPath, prior.tunnelUuid, prior.configPath]);
+    toKill.set(prior.pid, r.configPath);
   }
   for (const pid of r.connectorPids(tunnel.id, r.configPath)) {
     if (r.alive(pid) && !toKill.has(pid)) {
-      toKill.set(pid, [tunnel.id, r.configPath]);
+      toKill.set(pid, r.configPath);
     }
   }
-  for (const [deadPid, markers] of toKill) {
-    if (!r.processOwned(deadPid, { executable: "cloudflared", cmdlineAny: markers })) {
+  for (const [deadPid, expectedConfigPath] of toKill) {
+    if (!r.processOwned(deadPid, cloudflaredMarker(expectedConfigPath))) {
       r.log(
         `Refusing to signal PID ${deadPid}: process is not a cloudflared connector for this tunnel.`,
       );
@@ -941,12 +941,8 @@ export async function exposeCloudflareUp(
       const legacyRemoval = r.removeService({ tunnelName: DEFAULT_TUNNEL_NAME });
       for (const line of legacyRemoval.messages) r.log(line);
       if (r.alive(legacy.pid)) {
-        if (
-          r.processOwned(legacy.pid, {
-            executable: "cloudflared",
-            cmdlineAny: [legacy.tunnelUuid, legacy.configPath],
-          })
-        ) {
+        const legacyConfigPath = cloudflaredPathsFor(DEFAULT_TUNNEL_NAME, r.configDir).configPath;
+        if (r.processOwned(legacy.pid, cloudflaredMarker(legacyConfigPath))) {
           try {
             r.kill(legacy.pid, "SIGTERM");
           } catch {
@@ -1200,6 +1196,15 @@ export async function exposeCloudflareUp(
   return 0;
 }
 
+function cloudflaredMarker(configPath: string): ProcessOwnerMarker {
+  return {
+    executable: "cloudflared",
+    argvAt: { 1: "tunnel" },
+    argvTokens: ["run"],
+    argvFlags: [{ flag: "--config", value: configPath, isPath: true }],
+  };
+}
+
 /**
  * Tear down ONE tunnel record: SIGTERM its connector, sweep any orphan
  * connectors for it (hub#487), drop its state record, and emit the
@@ -1214,6 +1219,14 @@ function teardownOne(
   state: CloudflaredState | undefined,
   record: CloudflaredTunnelRecord,
 ): { state: CloudflaredState | undefined; code: number } {
+  if (!isValidTunnelName(record.tunnelName)) {
+    r.log(
+      `Refusing to tear down invalid tunnel name "${record.tunnelName}".`,
+    );
+    return { state, code: 1 };
+  }
+  const expectedConfigPath = cloudflaredPathsFor(record.tunnelName, r.configDir).configPath;
+  const marker = cloudflaredMarker(expectedConfigPath);
   // Remove the reboot-persistent connector service FIRST (when one owns this
   // tunnel) so a still-enabled launchd/systemd service doesn't immediately
   // restart the connector we SIGTERM below. `removeConnectorService` is
@@ -1225,12 +1238,7 @@ function teardownOne(
   const removal = r.removeService({ tunnelName: record.tunnelName });
   for (const line of removal.messages) r.log(line);
   if (r.alive(record.pid)) {
-    if (
-      !r.processOwned(record.pid, {
-        executable: "cloudflared",
-        cmdlineAny: [record.tunnelUuid, record.configPath],
-      })
-    ) {
+    if (!r.processOwned(record.pid, marker)) {
       r.log(
         `Refusing to signal PID ${record.pid}: process is not a cloudflared connector for tunnel "${record.tunnelName}".`,
       );
@@ -1247,16 +1255,11 @@ function teardownOne(
     r.log(`cloudflared (pid ${record.pid}) wasn't running; clearing stale state.`);
   }
   // Sweep any orphan connectors for this tunnel that the state record didn't
-  // track (hub#487) so `off` leaves exactly zero connectors serving it. Match
-  // by UUID/config-path; skip the record pid we already signalled above.
-  for (const orphanPid of r.connectorPids(record.tunnelUuid, record.configPath)) {
+  // track (hub#487) so `off` leaves exactly zero connectors serving it. Verify
+  // every candidate against our derived config path (never record fields).
+  for (const orphanPid of r.connectorPids(record.tunnelUuid, expectedConfigPath)) {
     if (orphanPid === record.pid || !r.alive(orphanPid)) continue;
-    if (
-      !r.processOwned(orphanPid, {
-        executable: "cloudflared",
-        cmdlineAny: [record.tunnelUuid, record.configPath],
-      })
-    ) {
+    if (!r.processOwned(orphanPid, marker)) {
       r.log(
         `Refusing to signal orphan PID ${orphanPid}: process is not a cloudflared connector for tunnel "${record.tunnelName}".`,
       );

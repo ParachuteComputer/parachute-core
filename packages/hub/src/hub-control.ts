@@ -290,7 +290,7 @@ export async function stopHub(opts: StopHubOpts = {}): Promise<boolean> {
   const canonicalPort = opts.canonicalPort ?? HUB_DEFAULT_PORT;
   const ownerCheck = opts.ownerCheck ?? processOwnedBy;
   const log = opts.log ?? (() => {});
-  const hubMarker: ProcessOwnerMarker = { home: configDir, cmdlineAny: ["parachute"] };
+  const hubMarker: ProcessOwnerMarker = { home: configDir, role: "hub" };
 
   // Resolve target PID: prefer the recorded pidfile (always-correct when
   // present + live + owned by this hub home), but fall back to probing the

@@ -8,27 +8,28 @@
  * imports from `@openparachute/hub/src/fs-trust.ts`. Checked by
  * `packages/cli/src/fs-trust-highs.test.ts`.
  */
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { dlopen, FFIType, ptr, read as ffiRead } from "bun:ffi";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   constants as fsConstants,
+  existsSync,
   fchmodSync,
   fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readlinkSync,
   readSync,
   realpathSync,
-  renameSync,
   rmSync,
   writeSync,
   type Stats,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
@@ -63,11 +64,18 @@ export type ReadRegularResult =
   | { ok: true; content: string; stat: Stats }
   | { ok: false; code: string; message: string };
 
-type OpenAtFn = (dirfd: number, name: string, flags: number) => number;
-let cachedOpenAt: OpenAtFn | null | undefined;
+interface DirOps {
+  openat: (dirfd: number, name: string, flags: number, mode?: number) => number;
+  mkdirat: (dirfd: number, name: string, mode: number) => number;
+  renameat: (olddirfd: number, oldpath: string, newdirfd: number, newpath: string) => number;
+  unlinkat: (dirfd: number, name: string, flags: number) => number;
+  errno: () => number | null;
+}
 
-function getOpenAt(): OpenAtFn | null {
-  if (cachedOpenAt !== undefined) return cachedOpenAt;
+let cachedDirOps: DirOps | null | undefined;
+
+function getDirOps(): DirOps | null {
+  if (cachedDirOps !== undefined) return cachedDirOps;
   const libName =
     process.platform === "darwin"
       ? "libSystem.B.dylib"
@@ -75,21 +83,72 @@ function getOpenAt(): OpenAtFn | null {
         ? "libc.so.6"
         : null;
   if (!libName) {
-    cachedOpenAt = null;
+    cachedDirOps = null;
     return null;
   }
+  const errnoSym = process.platform === "darwin" ? "__error" : "__errno_location";
   try {
     const lib = dlopen(libName, {
-      openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      // Note: on Linux x86_64/arm64 `openat` takes its 4th `mode` arg in a register;
+      // on macOS arm64 variadic args use the stack, so callers always follow O_CREAT
+      // with `fchmodSync(fd, mode)`.
+      openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.u32], returns: FFIType.i32 },
+      mkdirat: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+      renameat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+      unlinkat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      [errnoSym]: { args: [], returns: FFIType.ptr },
     });
-    cachedOpenAt = (dirfd, name, flags) => {
-      const buf = Buffer.from(`${name}\0`, "utf8");
-      return lib.symbols.openat(dirfd, ptr(buf), flags);
+    const readErrno = (): number | null => {
+      try {
+        const p = (lib.symbols[errnoSym] as () => ReturnType<typeof ptr>)();
+        return p ? ffiRead.i32(p, 0) : null;
+      } catch {
+        return null;
+      }
+    };
+    cachedDirOps = {
+      openat: (dirfd, name, flags, mode = 0) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.openat(dirfd, ptr(buf), flags, mode);
+      },
+      mkdirat: (dirfd, name, mode) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.mkdirat(dirfd, ptr(buf), mode);
+      },
+      renameat: (olddirfd, oldpath, newdirfd, newpath) => {
+        const oldBuf = Buffer.from(`${oldpath}\0`, "utf8");
+        const newBuf = Buffer.from(`${newpath}\0`, "utf8");
+        return lib.symbols.renameat(olddirfd, ptr(oldBuf), newdirfd, ptr(newBuf));
+      },
+      unlinkat: (dirfd, name, flags) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.unlinkat(dirfd, ptr(buf), flags);
+      },
+      errno: readErrno,
     };
   } catch {
-    cachedOpenAt = null;
+    cachedDirOps = null;
   }
-  return cachedOpenAt;
+  return cachedDirOps;
+}
+
+function errnoCodeFromNum(num: number | null, fallback = "EIO"): string {
+  if (num === null) return fallback;
+  const e = osConstants.errno;
+  if (num === e.ENOENT) return "ENOENT";
+  if (num === e.ELOOP) return "ELOOP";
+  if (num === e.ENOTDIR) return "ENOTDIR";
+  if (num === e.EEXIST) return "EEXIST";
+  if (num === e.EACCES) return "EACCES";
+  if (num === e.EPERM) return "EPERM";
+  if (num === e.ENXIO) return "ENXIO";
+  return fallback;
+}
+
+function makeErrnoError(code: string, message: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
 }
 
 function splitRawAbsolute(p: string): string[] | null {
@@ -178,8 +237,8 @@ export function openRegularNoFollowResult(
 
   if (opts.allowedRoot !== undefined) {
     const oDirectory = fsConstants.O_DIRECTORY;
-    const openAt = getOpenAt();
-    if (!openAt || typeof oDirectory !== "number" || oDirectory === 0) {
+    const ops = getDirOps();
+    if (!ops || typeof oDirectory !== "number" || oDirectory === 0) {
       return { ok: false, code: "ENOSYS", message: "openat/O_DIRECTORY is unavailable on this platform" };
     }
     let dirFd: number | undefined;
@@ -191,9 +250,10 @@ export function openRegularNoFollowResult(
       }
       dirFd = openSync(target.root, oRdonly | oDirectory | oNofollow);
       for (let i = 0; i < target.segments.length - 1; i++) {
-        const nextFd = openAt(dirFd, target.segments[i]!, oRdonly | oDirectory | oNofollow);
+        const nextFd = ops.openat(dirFd, target.segments[i]!, oRdonly | oDirectory | oNofollow);
         if (nextFd < 0) {
-          return { ok: false, code: "ELOOP", message: `refusing to traverse ${path}` };
+          const code = errnoCodeFromNum(ops.errno(), "ELOOP");
+          return { ok: false, code, message: `refusing to traverse ${path}` };
         }
         const prev = dirFd;
         dirFd = nextFd;
@@ -201,15 +261,14 @@ export function openRegularNoFollowResult(
           closeSync(prev);
         } catch {}
       }
-      const openedFd = openAt(
+      const openedFd = ops.openat(
         dirFd,
         target.segments[target.segments.length - 1]!,
         oRdonly | oNofollow | oNonblock,
       );
       if (openedFd < 0) {
-        // Distinguish ENOENT when safe? openat via ffi doesn't reliably expose errno in Bun,
-        // so return ENOENT only when caller's target genuinely isn't there; otherwise ELOOP/EIO.
-        return { ok: false, code: "EOPENAT", message: `failed to open ${path} safely` };
+        const code = errnoCodeFromNum(ops.errno(), "EOPENAT");
+        return { ok: false, code, message: `failed to open ${path} safely` };
       }
       fileFd = openedFd;
       const parentFd = dirFd;
@@ -344,26 +403,24 @@ export function readOperatorTokenFileNoFollow(
 }
 
 /**
- * Open a regular file for append with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW`
- * and verify `fstatSync(fd).isFile()`. Throws on symlinks or non-regular files.
+ * Open a regular file for append with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK`
+ * and verify `fstatSync(fd).isFile()`. Throws on symlinks, FIFOs, or other non-regular files
+ * without blocking.
  */
 export function openAppendRegularNoFollow(path: string, mode = 0o600): number {
   const oNofollow = requireNoFollowFlag();
   if (oNofollow === null) {
-    const err = new Error("O_NOFOLLOW is unavailable on this platform") as NodeJS.ErrnoException;
-    err.code = "ENOSYS";
-    throw err;
+    throw makeErrnoError("ENOSYS", "O_NOFOLLOW is unavailable on this platform");
   }
+  const oNonblock = fsConstants.O_NONBLOCK ?? 0;
   const fd = openSync(
     path,
-    fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | oNofollow,
+    fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | oNofollow | oNonblock,
     mode,
   );
   try {
     if (!fstatSync(fd).isFile()) {
-      const err = new Error(`${path} is not a regular file`) as NodeJS.ErrnoException;
-      err.code = "ENOTFILE";
-      throw err;
+      throw makeErrnoError("ENOTFILE", `${path} is not a regular file`);
     }
     return fd;
   } catch (err) {
@@ -375,30 +432,104 @@ export function openAppendRegularNoFollow(path: string, mode = 0o600): number {
 }
 
 /**
- * Atomically write a file using a random sibling temp name opened with
- * `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`, `fchmod` to `mode`, then rename.
+ * Atomically write a file inside its parent directory opened with
+ * `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, using a random temp name created via
+ * `openat(dirFd, ..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)`,
+ * `fchmod` to `mode`, and `renameat(dirFd, tmpName, dirFd, baseName)`.
+ *
+ * When `opts.allowedRoot` is supplied, every directory segment below
+ * `realpath(allowedRoot)` is walked (and created on `ENOENT` only) via
+ * `mkdirat` + `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` so an
+ * intermediate symlinked directory can never redirect the write or rename.
  */
 export function writeFileAtomicNoFollow(
   path: string,
   content: string | Uint8Array,
   mode = 0o600,
+  opts: { allowedRoot?: string } = {},
 ): void {
   const oNofollow = requireNoFollowFlag();
-  if (oNofollow === null) {
-    const err = new Error("O_NOFOLLOW is unavailable on this platform") as NodeJS.ErrnoException;
-    err.code = "ENOSYS";
-    throw err;
+  const oDirectory = fsConstants.O_DIRECTORY;
+  const ops = getDirOps();
+  if (oNofollow === null || typeof oDirectory !== "number" || oDirectory === 0 || !ops) {
+    throw makeErrnoError("ENOSYS", "O_NOFOLLOW/O_DIRECTORY/openat are unavailable on this platform");
   }
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${randomBytes(12).toString("hex")}.tmp`;
+  if (!path || path.includes("\0") || path.endsWith(sep)) {
+    throw makeErrnoError("EINVAL", `invalid target path: ${path}`);
+  }
+  const oRdonly = fsConstants.O_RDONLY;
   const buf = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
+
+  let dirFd: number | undefined;
+  let baseName: string;
   let fd: number | undefined;
+  let tmpName: string | undefined;
   try {
-    fd = openSync(
-      tmp,
+    if (opts.allowedRoot !== undefined) {
+      if (!existsSync(opts.allowedRoot)) {
+        mkdirSync(opts.allowedRoot, { recursive: true, mode: 0o700 });
+      }
+      const target = relativeSegments(path, opts.allowedRoot);
+      if (!target) {
+        throw makeErrnoError("EINVAL", `path ${path} is outside ${opts.allowedRoot}`);
+      }
+      dirFd = openSync(target.root, oRdonly | oDirectory | oNofollow);
+      for (let i = 0; i < target.segments.length - 1; i++) {
+        const seg = target.segments[i]!;
+        let nextFd = ops.openat(dirFd, seg, oRdonly | oDirectory | oNofollow);
+        if (nextFd < 0) {
+          const code = errnoCodeFromNum(ops.errno(), "ELOOP");
+          if (code !== "ENOENT") {
+            throw makeErrnoError(code, `refusing to traverse ${path} (${code})`);
+          }
+          const mk = ops.mkdirat(dirFd, seg, 0o700);
+          if (mk < 0) {
+            const mkCode = errnoCodeFromNum(ops.errno(), "EIO");
+            if (mkCode !== "EEXIST") {
+              throw makeErrnoError(mkCode, `failed to create directory segment ${seg} for ${path}`);
+            }
+          }
+          nextFd = ops.openat(dirFd, seg, oRdonly | oDirectory | oNofollow);
+          if (nextFd < 0) {
+            const retryCode = errnoCodeFromNum(ops.errno(), "ELOOP");
+            throw makeErrnoError(retryCode, `refusing to traverse ${path} (${retryCode})`);
+          }
+        }
+        const prev = dirFd;
+        dirFd = nextFd;
+        try {
+          closeSync(prev);
+        } catch {}
+      }
+      baseName = target.segments[target.segments.length - 1]!;
+    } else {
+      const parent = dirname(path);
+      baseName = basename(path);
+      if (!baseName || baseName === "." || baseName === ".." || baseName.includes("\0")) {
+        throw makeErrnoError("EINVAL", `invalid filename for ${path}`);
+      }
+      try {
+        dirFd = openSync(parent, oRdonly | oDirectory | oNofollow);
+      } catch (err) {
+        if (errnoCode(err) !== "ENOENT") throw err;
+        mkdirSync(parent, { recursive: true, mode: 0o700 });
+        dirFd = openSync(parent, oRdonly | oDirectory | oNofollow);
+      }
+    }
+
+    tmpName = `${baseName}.${randomBytes(12).toString("hex")}.tmp`;
+    const createdFd = ops.openat(
+      dirFd,
+      tmpName,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | oNofollow,
       mode,
     );
+    if (createdFd < 0) {
+      const code = errnoCodeFromNum(ops.errno(), "EIO");
+      tmpName = undefined;
+      throw makeErrnoError(code, `failed to create temp file for ${path} (${code})`);
+    }
+    fd = createdFd;
     let offset = 0;
     while (offset < buf.length) {
       offset += writeSync(fd, buf, offset, buf.length - offset);
@@ -406,17 +537,30 @@ export function writeFileAtomicNoFollow(
     fchmodSync(fd, mode);
     closeSync(fd);
     fd = undefined;
-    renameSync(tmp, path);
+    const renamed = ops.renameat(dirFd, tmpName, dirFd, baseName);
+    if (renamed < 0) {
+      const code = errnoCodeFromNum(ops.errno(), "EIO");
+      throw makeErrnoError(code, `failed to rename temp file into ${path} (${code})`);
+    }
+    tmpName = undefined;
   } catch (err) {
     if (fd !== undefined) {
       try {
         closeSync(fd);
       } catch {}
     }
-    try {
-      rmSync(tmp, { force: true });
-    } catch {}
+    if (dirFd !== undefined && tmpName !== undefined) {
+      try {
+        ops.unlinkat(dirFd, tmpName, 0);
+      } catch {}
+    }
     throw err;
+  } finally {
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {}
+    }
   }
 }
 
@@ -424,8 +568,14 @@ export function writeFileAtomicNoFollow(
 // PID reading & ownership verification
 // ---------------------------------------------------------------------------
 
-export function readPidWithStatNoFollow(path: string): { pid: number; mtime: Date } | undefined {
-  const res = readRegularFileNoFollowResult(path, { maxBytes: 64 });
+export function readPidWithStatNoFollow(
+  path: string,
+  opts: { allowedRoot?: string } = {},
+): { pid: number; mtime: Date } | undefined {
+  const res = readRegularFileNoFollowResult(path, {
+    maxBytes: 64,
+    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
+  });
   if (!res.ok) return undefined;
   const raw = res.content.trim();
   if (!/^\d+$/.test(raw)) return undefined;
@@ -439,8 +589,11 @@ export function readPidWithStatNoFollow(path: string): { pid: number; mtime: Dat
  * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. Returns `undefined` for missing files,
  * symlinks, FIFOs/directories, oversized files, or non-integer contents.
  */
-export function readPidNoFollow(path: string): number | undefined {
-  return readPidWithStatNoFollow(path)?.pid;
+export function readPidNoFollow(
+  path: string,
+  opts: { allowedRoot?: string } = {},
+): number | undefined {
+  return readPidWithStatNoFollow(path, opts)?.pid;
 }
 
 export interface ProcessSnapshot {
@@ -448,21 +601,41 @@ export interface ProcessSnapshot {
   cmdline: string;
   /** Individual argv tokens when available (from `/proc/<pid>/cmdline`). */
   argv?: string[];
+  /** Process working directory when available (from `/proc/<pid>/cwd`). */
+  cwd?: string;
   /** Environment variables map (from `/proc/<pid>/environ` or macOS `ps eww`). */
   environ?: Record<string, string>;
   /** Raw macOS `ps eww` output line when structured environ could not be parsed unambiguously. */
   rawEnvironLine?: string;
 }
 
+export interface ProcessArgvFlagSpec {
+  flag: string;
+  value: string;
+  isPath?: boolean;
+}
+
 export interface ProcessOwnerMarker {
-  /** Required `PARACHUTE_HOME` match (canonicalized). */
+  /** Required Parachute home match (canonicalized; `--home` argv flag overrides env when present). */
   home?: string;
-  /** Executable basename (case-insensitive) that `argv[0]` / first token must match. */
+  /**
+   * Executable matcher on `argv[0]`:
+   * - absolute/relative path (contains `/` or `\`): exact canonical path equality
+   * - bare name: exact `basename(argv[0])` equality (never substring)
+   */
   executable?: string;
-  /** Every substring (case-insensitive) must appear in cmdline. */
-  cmdlineAll?: readonly string[];
-  /** At least one substring (case-insensitive) must appear in cmdline. */
-  cmdlineAny?: readonly string[];
+  /** Exact argv elements required at specific indices (e.g. `{ 1: "tunnel" }`). */
+  argvAt?: Readonly<Record<number, string>>;
+  /** Exact argv elements that must appear as complete tokens (never substrings). */
+  argvTokens?: readonly string[];
+  /** Exact flag+value pairs (`[flag, value]` or `[flag=value]`) that must appear unambiguously once. */
+  argvFlags?: readonly ProcessArgvFlagSpec[];
+  /** Exact Parachute service role matcher (`"hub"`, `"vault"`, or `"module"`). */
+  role?: "hub" | "vault" | "module";
+  /** Module short name when `role === "module"` (e.g. `"vault"`, `"scribe"`). */
+  moduleShort?: string;
+  /** Optional explicit executable/entrypoint paths allowed for `role` (from our config). */
+  entryPaths?: readonly string[];
 }
 
 export interface ProcessInspectDeps {
@@ -475,6 +648,13 @@ function canonicalPath(p: string): string {
   } catch {
     return resolve(p);
   }
+}
+
+function resolveSnapshotPath(p: string, cwd?: string): string | null {
+  if (!p || p.includes("\0")) return null;
+  if (isAbsolute(p)) return canonicalPath(p);
+  if (!cwd) return null;
+  return canonicalPath(join(cwd, p));
 }
 
 function parseEnvironEntries(raw: string): Record<string, string> {
@@ -493,9 +673,13 @@ function defaultInspectProcess(pid: number): ProcessSnapshot | null {
       if (cmdRaw === null) return null;
       const argv = cmdRaw.split("\0").filter((s) => s.length > 0);
       if (argv.length === 0) return null;
+      let cwd: string | undefined;
+      try {
+        cwd = readlinkSync(`/proc/${pid}/cwd`);
+      } catch {}
       const envRaw = readRegularFileNoFollow(`/proc/${pid}/environ`, { maxBytes: 256 * 1024 });
       const environ = envRaw !== null ? parseEnvironEntries(envRaw) : undefined;
-      return { cmdline: argv.join(" "), argv, environ };
+      return { cmdline: argv.join(" "), argv, cwd, environ };
     } catch {
       return null;
     }
@@ -546,9 +730,30 @@ function hasEnvData(snap: ProcessSnapshot): boolean {
   return snap.environ !== undefined || snap.rawEnvironLine !== undefined;
 }
 
-function matchHome(snap: ProcessSnapshot, expectedHome: string): boolean {
+function argvFlagValues(argv: readonly string[], flag: string): string[] {
+  const out: string[] = [];
+  const prefix = `${flag}=`;
+  for (let i = 1; i < argv.length; i++) {
+    const tok = argv[i]!;
+    if (tok === flag) {
+      if (i + 1 < argv.length) out.push(argv[i + 1]!);
+      i++;
+    } else if (tok.startsWith(prefix)) {
+      out.push(tok.slice(prefix.length));
+    }
+  }
+  return out;
+}
+
+function matchHome(snap: ProcessSnapshot, argv: readonly string[], expectedHome: string): boolean {
   if (!hasEnvData(snap)) return false;
   const want = canonicalPath(expectedHome);
+  const homeFlags = argvFlagValues(argv, "--home");
+  if (homeFlags.length > 1) return false;
+  if (homeFlags.length === 1) {
+    const resolvedFlag = resolveSnapshotPath(homeFlags[0]!, snap.cwd);
+    return resolvedFlag !== null && resolvedFlag === want;
+  }
   const theirs = extractEnvValue(snap, "PARACHUTE_HOME");
   if (theirs !== undefined) {
     return theirs.length > 0 && canonicalPath(theirs) === want;
@@ -562,15 +767,190 @@ function matchHome(snap: ProcessSnapshot, expectedHome: string): boolean {
   return false;
 }
 
-function firstCommandToken(snap: ProcessSnapshot): string {
-  if (snap.argv && snap.argv.length > 0) return snap.argv[0]!;
-  return snap.cmdline.trim().split(/\s+/)[0] ?? "";
+function endsWithSegments(segs: readonly string[], suffix: readonly string[]): boolean {
+  if (segs.length < suffix.length) return false;
+  const offset = segs.length - suffix.length;
+  for (let i = 0; i < suffix.length; i++) {
+    if (segs[offset + i] !== suffix[i]) return false;
+  }
+  return true;
+}
+
+const BUN_VALUE_FLAGS = new Set(["--config", "--env-file", "--cwd", "--preload", "-r", "--main-fields", "--conditions"]);
+const BUN_BOOL_FLAGS = new Set(["--no-env-file", "--watch", "--hot", "--smol", "--bun", "--no-deprecation", "--no-install"]);
+
+function findBunScriptIndex(argv: readonly string[]): number | null {
+  let i = 1;
+  while (i < argv.length) {
+    const tok = argv[i]!;
+    if (tok === "--") {
+      return i + 1 < argv.length ? i + 1 : null;
+    }
+    if (tok === "-e" || tok === "--eval" || tok === "-p" || tok === "--print") {
+      return null;
+    }
+    if (BUN_BOOL_FLAGS.has(tok)) {
+      i++;
+      continue;
+    }
+    if (BUN_VALUE_FLAGS.has(tok)) {
+      i += 2;
+      continue;
+    }
+    if (
+      tok.startsWith("--config=") ||
+      tok.startsWith("--env-file=") ||
+      tok.startsWith("--cwd=") ||
+      tok.startsWith("--preload=")
+    ) {
+      i++;
+      continue;
+    }
+    if (tok.startsWith("-")) return null;
+    return i;
+  }
+  return null;
+}
+
+function isHubScript(segs: readonly string[], scriptBase: string, nextArg: string | undefined): boolean {
+  if ((scriptBase === "parachute" || scriptBase === "parachute-core") && nextArg === "serve") {
+    return true;
+  }
+  if (
+    nextArg === "serve" &&
+    (endsWithSegments(segs, ["packages", "cli", "src", "parachute.ts"]) ||
+      endsWithSegments(segs, ["packages", "cli", "src", "parachute-core.ts"]) ||
+      endsWithSegments(segs, ["lib", "packages", "cli", "src", "parachute.ts"]) ||
+      endsWithSegments(segs, ["lib", "packages", "cli", "src", "parachute-core.ts"]) ||
+      endsWithSegments(segs, ["packages", "hub", "src", "cli.ts"]) ||
+      endsWithSegments(segs, ["@openparachute", "hub", "src", "cli.ts"]) ||
+      endsWithSegments(segs, ["parachute-hub", "src", "cli.ts"]))
+  ) {
+    return true;
+  }
+  return (
+    endsWithSegments(segs, ["packages", "hub", "src", "hub-server.ts"]) ||
+    endsWithSegments(segs, ["@openparachute", "hub", "src", "hub-server.ts"]) ||
+    endsWithSegments(segs, ["parachute-hub", "src", "hub-server.ts"])
+  );
+}
+
+function isVaultScript(segs: readonly string[], scriptBase: string, nextArg: string | undefined): boolean {
+  if (isHubScript(segs, scriptBase, nextArg)) return true;
+  if (scriptBase === "parachute-vault" && nextArg === "serve") return true;
+  if (
+    nextArg === "serve" &&
+    (endsWithSegments(segs, ["packages", "vault", "src", "cli.ts"]) ||
+      endsWithSegments(segs, ["@openparachute", "vault", "src", "cli.ts"]) ||
+      endsWithSegments(segs, ["parachute-vault", "src", "cli.ts"]))
+  ) {
+    return true;
+  }
+  return (
+    endsWithSegments(segs, ["packages", "vault", "src", "server.ts"]) ||
+    endsWithSegments(segs, ["@openparachute", "vault", "src", "server.ts"]) ||
+    endsWithSegments(segs, ["parachute-vault", "src", "server.ts"])
+  );
+}
+
+function matchModuleScript(
+  segs: readonly string[],
+  scriptBase: string,
+  nextArg: string | undefined,
+  moduleShort: string,
+): boolean {
+  if (moduleShort === "hub") return isHubScript(segs, scriptBase, nextArg);
+  if (moduleShort === "vault") return isVaultScript(segs, scriptBase, nextArg);
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(moduleShort)) return false;
+  const pkgName = `parachute-${moduleShort}`;
+  if (scriptBase === pkgName && nextArg === "serve") return true;
+  if (
+    nextArg === "serve" &&
+    (endsWithSegments(segs, ["packages", moduleShort, "src", "cli.ts"]) ||
+      endsWithSegments(segs, ["@openparachute", moduleShort, "src", "cli.ts"]) ||
+      endsWithSegments(segs, ["@openparachute", pkgName, "src", "cli.ts"]) ||
+      endsWithSegments(segs, [pkgName, "src", "cli.ts"]))
+  ) {
+    return true;
+  }
+  return (
+    endsWithSegments(segs, ["packages", moduleShort, "src", "server.ts"]) ||
+    endsWithSegments(segs, ["@openparachute", moduleShort, "src", "server.ts"]) ||
+    endsWithSegments(segs, ["@openparachute", pkgName, "src", "server.ts"]) ||
+    endsWithSegments(segs, [pkgName, "src", "server.ts"])
+  );
+}
+
+function matchRole(
+  snap: ProcessSnapshot,
+  argv: readonly string[],
+  role: "hub" | "vault" | "module",
+  moduleShort?: string,
+  entryPaths?: readonly string[],
+): boolean {
+  const exe = argv[0]!;
+  const exeBase = basename(exe);
+  const resolvedExe = resolveSnapshotPath(exe, snap.cwd);
+  const entrySet = entryPaths && entryPaths.length > 0 ? new Set(entryPaths.map(canonicalPath)) : null;
+
+  if (entrySet && resolvedExe && entrySet.has(resolvedExe)) {
+    const base = basename(resolvedExe);
+    if (base === "hub-server.ts" || base === "server.ts" || argv[1] === "serve") return true;
+  }
+
+  // Direct executable invocation (no bun wrapper).
+  if (role === "hub") {
+    if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
+  } else if (role === "vault") {
+    if (
+      (exeBase === "parachute-vault" || exeBase === "parachute" || exeBase === "parachute-core") &&
+      argv[1] === "serve"
+    ) {
+      return true;
+    }
+  } else if (role === "module") {
+    if (!moduleShort) return false;
+    if (moduleShort === "hub") {
+      if ((exeBase === "parachute" || exeBase === "parachute-core") && argv[1] === "serve") return true;
+    } else if (moduleShort === "vault") {
+      if (
+        (exeBase === "parachute-vault" || exeBase === "parachute" || exeBase === "parachute-core") &&
+        argv[1] === "serve"
+      ) {
+        return true;
+      }
+    } else if (/^[a-z0-9][a-z0-9_-]*$/i.test(moduleShort)) {
+      if (exeBase === `parachute-${moduleShort}` && argv[1] === "serve") return true;
+    } else {
+      return false;
+    }
+  }
+
+  // Bun script invocation: check exact script path segments, never substrings.
+  const isBun = exeBase === "bun" || (resolvedExe !== null && basename(resolvedExe) === "bun");
+  if (!isBun) return false;
+  const scriptIdx = findBunScriptIndex(argv);
+  if (scriptIdx === null) return false;
+  const script = argv[scriptIdx]!;
+  const nextArg = argv[scriptIdx + 1];
+  const resolvedScript = resolveSnapshotPath(script, snap.cwd);
+  if (resolvedScript === null) return false;
+  if (entrySet && entrySet.has(resolvedScript)) {
+    const base = basename(resolvedScript);
+    return base === "hub-server.ts" || base === "server.ts" || nextArg === "serve";
+  }
+  const segs = resolvedScript.split(sep).filter(Boolean);
+  const scriptBase = basename(script);
+  if (role === "hub") return isHubScript(segs, scriptBase, nextArg);
+  if (role === "vault") return isVaultScript(segs, scriptBase, nextArg);
+  return moduleShort ? matchModuleScript(segs, scriptBase, nextArg, moduleShort) : false;
 }
 
 /**
  * Verify that `pid` is a real user process (> 1) owned by this Parachute home
  * or service before sending any signal or trusting a recorded port/URL.
- * Fails closed whenever process metadata cannot be read or the marker is empty.
+ * Matches exact argv elements and environment/home values (never substrings).
+ * Fails closed whenever structured argv/metadata cannot be read or the marker is empty.
  */
 export function processOwnedBy(
   pid: number,
@@ -580,25 +960,58 @@ export function processOwnedBy(
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) return false;
   const hasHome = typeof marker.home === "string" && marker.home.length > 0;
   const hasExec = typeof marker.executable === "string" && marker.executable.length > 0;
-  const all = (marker.cmdlineAll ?? []).filter((s) => s.length > 0);
-  const any = (marker.cmdlineAny ?? []).filter((s) => s.length > 0);
-  if (!hasHome && !hasExec && all.length === 0 && any.length === 0) return false;
+  const hasRole = marker.role === "hub" || marker.role === "vault" || marker.role === "module";
+  const argvAtEntries = marker.argvAt ? Object.entries(marker.argvAt) : [];
+  const argvTokens = marker.argvTokens ?? [];
+  const argvFlags = marker.argvFlags ?? [];
+  if (
+    !hasHome &&
+    !hasExec &&
+    !hasRole &&
+    argvAtEntries.length === 0 &&
+    argvTokens.length === 0 &&
+    argvFlags.length === 0
+  ) {
+    return false;
+  }
 
   const snap = (deps.inspect ?? defaultInspectProcess)(pid);
-  if (!snap || !snap.cmdline.trim()) return false;
+  // Require structured argv tokens so spaces inside filenames/args cannot spoof element boundaries.
+  if (!snap || !Array.isArray(snap.argv) || snap.argv.length === 0) return false;
+  const argv = snap.argv;
 
-  const lowerCmd = snap.cmdline.toLowerCase();
   if (hasExec) {
-    const exeBase = basename(firstCommandToken(snap)).toLowerCase();
-    if (exeBase !== marker.executable!.toLowerCase()) return false;
+    const exe = marker.executable!;
+    if (exe.includes("/") || exe.includes("\\")) {
+      const got = resolveSnapshotPath(argv[0]!, snap.cwd);
+      const want = canonicalPath(exe);
+      if (got === null || got !== want) return false;
+    } else if (basename(argv[0]!) !== exe) {
+      return false;
+    }
   }
-  if (all.length > 0 && !all.every((needle) => lowerCmd.includes(needle.toLowerCase()))) {
+  if (hasRole && !matchRole(snap, argv, marker.role!, marker.moduleShort, marker.entryPaths)) {
     return false;
   }
-  if (any.length > 0 && !any.some((needle) => lowerCmd.includes(needle.toLowerCase()))) {
-    return false;
+  for (const [idxStr, expected] of argvAtEntries) {
+    const idx = Number(idxStr);
+    if (!Number.isInteger(idx) || idx < 0 || argv[idx] !== expected) return false;
   }
-  if (hasHome && !matchHome(snap, marker.home!)) {
+  for (const token of argvTokens) {
+    if (!argv.includes(token)) return false;
+  }
+  for (const spec of argvFlags) {
+    const values = argvFlagValues(argv, spec.flag);
+    if (values.length !== 1) return false;
+    if (spec.isPath) {
+      const got = resolveSnapshotPath(values[0]!, snap.cwd);
+      const want = canonicalPath(spec.value);
+      if (got === null || got !== want) return false;
+    } else if (values[0] !== spec.value) {
+      return false;
+    }
+  }
+  if (hasHome && !matchHome(snap, argv, marker.home!)) {
     return false;
   }
   return true;
@@ -878,6 +1291,8 @@ export function followFileStreamNoFollow(
  * every emitted line through `sanitizeLogLine`. Refuses symlinks and non-regular
  * files anywhere below `allowedRoot`.
  */
+const DEFAULT_MAX_FOLLOW_CARRY = 64 * 1024;
+
 export async function followFilesNoFollow(
   paths: readonly string[],
   opts: {
@@ -889,7 +1304,13 @@ export async function followFilesNoFollow(
     onError?: (msg: string) => void;
   },
 ): Promise<number> {
-  const handles: Array<{ path: string; fd: number; offset: number; carry: string }> = [];
+  const handles: Array<{
+    path: string;
+    fd: number;
+    offset: number;
+    carry: string;
+    decoder: TextDecoder;
+  }> = [];
   const closeAll = () => {
     for (const h of handles) {
       try {
@@ -926,13 +1347,20 @@ export async function followFilesNoFollow(
       opts.onError?.(sanitizeLogLine(`refusing to read ${path}: ${opened.message}`));
       return 1;
     }
-    handles.push({ path, fd: opened.fd, offset: opened.stat.size, carry: "" });
+    handles.push({ path, fd: opened.fd, offset: opened.stat.size, carry: "", decoder: new TextDecoder() });
   }
 
   if (handles.length === 0) {
     opts.onError?.(sanitizeLogLine(`no readable log files at ${paths.join(", ")}`));
     return 1;
   }
+
+  const flushCarry = (h: { carry: string }) => {
+    while (h.carry.length >= DEFAULT_MAX_FOLLOW_CARRY) {
+      opts.write(sanitizeLogLine(h.carry.slice(0, DEFAULT_MAX_FOLLOW_CARRY)));
+      h.carry = h.carry.slice(DEFAULT_MAX_FOLLOW_CARRY);
+    }
+  };
 
   try {
     for (const h of handles) {
@@ -942,25 +1370,33 @@ export async function followFilesNoFollow(
         }
       }
     }
-    const decoder = new TextDecoder();
     const drain = () => {
       for (const h of handles) {
+        if (opts.signal?.aborted) return;
         const st = fstatSync(h.fd);
         if (st.size < h.offset) {
           h.offset = 0;
           h.carry = "";
+          h.decoder = new TextDecoder();
         }
         while (st.size > h.offset) {
+          if (opts.signal?.aborted) return;
           const chunk = Buffer.allocUnsafe(Math.min(st.size - h.offset, 64 * 1024));
           const n = readSync(h.fd, chunk, 0, chunk.length, h.offset);
           if (n <= 0) break;
           h.offset += n;
-          h.carry += decoder.decode(chunk.subarray(0, n), { stream: true });
-          let nl = h.carry.indexOf("\n");
-          while (nl !== -1) {
-            opts.write(sanitizeLogLine(h.carry.slice(0, nl)));
-            h.carry = h.carry.slice(nl + 1);
-            nl = h.carry.indexOf("\n");
+          const text = h.decoder.decode(chunk.subarray(0, n), { stream: true });
+          const parts = text.split("\n");
+          if (parts.length === 1) {
+            h.carry += parts[0]!;
+            flushCarry(h);
+          } else {
+            opts.write(sanitizeLogLine(h.carry + parts[0]!));
+            for (let i = 1; i < parts.length - 1; i++) {
+              opts.write(sanitizeLogLine(parts[i]!));
+            }
+            h.carry = parts[parts.length - 1]!;
+            flushCarry(h);
           }
         }
       }
