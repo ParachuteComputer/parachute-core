@@ -2309,9 +2309,10 @@ async function teardownOne(
   return { removed: true, code: 0 };
 }
 
-function funnelOwnsExposeState(path: string): boolean {
+function tailscaleOwnsExposeState(path: string): boolean {
   try {
-    return readExposeState(path)?.funnel === true;
+    const state = readExposeState(path);
+    return state !== undefined && (state.layer !== "public" || state.funnel);
   } catch {
     return false;
   }
@@ -2483,9 +2484,9 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         // the dead tunnel's origin; retention remains the only safe choice here.
         // A saved pendingHostname keeps the state file alive with no tunnels in it.
         if (listTunnelRecords(state).length === 0 && !anyReplaced && !failed) {
-          // A Tailscale Funnel brought up later owns expose-state.json and the
+          // A Tailscale exposure brought up later owns expose-state.json and the
           // vault's origin now. Leave both, or its teardown finds nothing.
-          if (!funnelOwnsExposeState(r.exposeStatePath)) {
+          if (!tailscaleOwnsExposeState(r.exposeStatePath)) {
             clearedAll = true;
             clearExposeState(r.exposeStatePath);
           }

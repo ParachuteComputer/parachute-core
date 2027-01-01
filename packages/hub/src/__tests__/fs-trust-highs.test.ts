@@ -2956,24 +2956,26 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R2 review: off leaves expose-state.json alone when a Tailscale Funnel owns it", async () => {
+  test("R2 review: off leaves expose-state.json alone when a Tailscale exposure owns it", async () => {
     const env = makeCfEnv();
     try {
+      for (const [layer, funnel] of [["public", true], ["tailnet", false]] as const) {
       const t = seedTunnel(env);
-      const funnel = JSON.stringify({
+      const shared = JSON.stringify({
         version: 1,
-        layer: "public",
+        layer,
         mode: "path",
         canonicalFqdn: "box.example.ts.net",
         port: 1939,
-        funnel: true,
+        funnel,
         entries: [{ kind: "proxy", mount: "/", target: "http://127.0.0.1:1939", service: "hub" }],
         hubOrigin: "https://box.example.ts.net",
       });
-      writeFileSync(env.exposeStatePath, funnel);
+      writeFileSync(env.exposeStatePath, shared);
       expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(0);
       expect(existsSync(env.statePath)).toBe(false);
-      expect(readFileSync(env.exposeStatePath, "utf8")).toBe(funnel);
+      expect(readFileSync(env.exposeStatePath, "utf8")).toBe(shared);
+      }
     } finally {
       env.cleanup();
     }
