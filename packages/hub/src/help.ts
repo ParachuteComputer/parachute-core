@@ -511,7 +511,9 @@ Flags:
                           Override only to pin a specific name.
   --force-pid <pid>       Authorize signalling this exact PID when no start time
                           is recorded (legacy state record or orphan process).
-                          Cloudflare only; never overrides a start-time mismatch.
+                          If a recorded PID's start time can't be read, this
+                          works once. Cloudflare only; never overrides a
+                          start-time mismatch.
   --skip-provider-check   bypass non-TTY auto-detect, default to Tailscale
                           Funnel as before. Intended for CI / scripts whose
                           environment is already pre-flighted.

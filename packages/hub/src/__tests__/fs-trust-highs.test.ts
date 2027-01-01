@@ -1683,8 +1683,8 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(() => readCloudflaredState(env.statePath)).toThrow(CloudflaredStateError);
       rmSync(env.statePath);
 
-      writeFileSync(env.statePath, " ".repeat(300 * 1024));
-      expect(() => readCloudflaredState(env.statePath)).toThrow(CloudflaredStateError);
+      writeFileSync(env.statePath, " ".repeat(1100 * 1024));
+      expect(() => readCloudflaredState(env.statePath)).toThrow(/EFBIG|exceeds/);
 
       for (const bad of ["../escape", "a/b", "bad..name"]) {
         writeFileSync(
@@ -2839,7 +2839,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
 
   /** `up` options with a fresh runner, whose replies are used up by each run. */
   function seedRunner(t: ReturnType<typeof seedTunnel>) {
-    const { runner } = makeCfRunner([
+    const { runner, calls } = makeCfRunner([
       { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
       {
         code: 0,
@@ -2848,7 +2848,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       },
       { code: 0, stdout: "", stderr: "" },
     ]);
-    return { ...t.up, runner };
+    return { ...t.up, runner, calls };
   }
 
   test("R2 review: a connector that drains for 30s after SIGTERM is waited for, not reported stuck", async () => {
@@ -4018,7 +4018,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R4 review: off on a record with no start time: an exited connector's PID isn't signalled on re-run, and a failed state write doesn't stop the cleanup", async () => {
+  test("R4 review: off on a record with no start time: an exited connector's PID isn't signalled on re-run, and a failed state write stops cleanly", async () => {
     const env = makeCfEnv();
     const stateDir = join(env.configDir, "state");
     try {
@@ -4047,13 +4047,16 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       seedTunnel(env, { startTime: undefined });
       mkdirSync(stateDir);
       const statePath = join(stateDir, "cloudflared-state.json");
-      writeFileSync(statePath, readFileSync(env.statePath));
+      const original = readFileSync(env.statePath, "utf8");
+      writeFileSync(statePath, original);
       writeFileSync(`${statePath}.lock`, "");
       writeFileSync(env.exposeStatePath, "{}");
       chmodSync(stateDir, 0o500);
-      await expect(exposeCloudflareOff({ ...off, statePath })).rejects.toThrow("could not remove");
-      expect(existsSync(env.exposeStatePath)).toBe(false);
-      expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+      // Temp-file-then-rename fails in a read-only dir: returns 1 and leaves everything intact.
+      expect(await exposeCloudflareOff({ ...off, statePath })).toBe(1);
+      expect(readFileSync(statePath, "utf8")).toBe(original);
+      expect(existsSync(env.exposeStatePath)).toBe(true);
+      expect(readFileSync(vaultEnvPath, "utf8")).toContain("PARACHUTE_HUB_ORIGIN");
     } finally {
       if (existsSync(stateDir)) chmodSync(stateDir, 0o700);
       env.cleanup();
@@ -4212,25 +4215,19 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("R5 Codex-N1: failed stopped-record write + failed cleanup never leaves an untimed record a retry trusts", async () => {
     if (process.getuid?.() === 0) return;
 
-    // Case A: read-only state dir + failed expose-state unlink with an already-exited connector.
-    // On retry after PID reuse, off --force-pid must not signal the unrelated process.
+    // Case A: failed expose-state unlink with an already-exited connector.
+    // On retry after PID reuse, off --force-pid must not signal the unrelated process,
+    // and clears the exited record even when the reused PID's start time is unreadable.
     for (const retryStartTime of ["st-unrelated", undefined] as const) {
       const env = makeCfEnv();
-      const stateDir = join(env.configDir, "state-ro-a");
       try {
         const t = seedTunnel(env, { startTime: undefined });
-        mkdirSync(stateDir);
-        const statePath = join(stateDir, "cloudflared-state.json");
-        writeFileSync(statePath, readFileSync(env.statePath));
-        writeFileSync(`${statePath}.lock`, "");
         mkdirSync(env.exposeStatePath);
-        chmodSync(stateDir, 0o500);
 
         let reused = false;
         const killed: number[] = [];
         const off = {
           ...t.off,
-          statePath,
           forcePid: 97001,
           alive: () => reused,
           readStartTime: () => (reused ? retryStartTime : undefined),
@@ -4242,58 +4239,49 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
 
         expect(await exposeCloudflareOff(off)).toBe(1);
         expect(killed).toEqual([]);
+        expect(readCloudflaredState(env.statePath)?.tunnels["custom-tun"]?.startTime).toBe(
+          "exited",
+        );
 
-        chmodSync(stateDir, 0o700);
         rmSync(env.exposeStatePath, { recursive: true });
         reused = true;
-        const retryCode = await exposeCloudflareOff(off);
+        expect(await exposeCloudflareOff(off)).toBe(0);
         expect(killed).toEqual([]);
-        expect(retryCode).toBe(retryStartTime === undefined ? 1 : 0);
       } finally {
-        if (existsSync(stateDir)) chmodSync(stateDir, 0o700);
         env.cleanup();
       }
     }
 
-    // Case B: read-only state dir + failed expose-state unlink with a LIVE connector.
-    // The start time is saved in place, the connector is stopped, and the retry is safe.
+    // Case B: read-only state dir with a LIVE connector fails cleanly (temp-file-then-rename
+    // only, no in-place overwrite), stops nothing, and leaves the old file intact.
     {
       const env = makeCfEnv();
       const stateDir = join(env.configDir, "state-ro-b");
       try {
         const t = seedTunnel(env, { startTime: undefined });
+        const original = readFileSync(env.statePath, "utf8");
         mkdirSync(stateDir);
         const statePath = join(stateDir, "cloudflared-state.json");
-        writeFileSync(statePath, readFileSync(env.statePath));
+        writeFileSync(statePath, original);
         writeFileSync(`${statePath}.lock`, "");
         mkdirSync(env.exposeStatePath);
         chmodSync(stateDir, 0o500);
 
         const killed: number[] = [];
-        let live = "st-connector";
         const off = {
           ...t.off,
           statePath,
           forcePid: 97001,
-          alive: () => killed.length === 0 || live === "st-unrelated",
-          readStartTime: () => live,
+          alive: () => true,
+          readStartTime: () => "st-connector",
           kill: (p: number) => {
             killed.push(p);
           },
           sleep: async () => {},
         };
         expect(await exposeCloudflareOff(off)).toBe(1);
-        expect(killed).toEqual([97001]);
-        expect(readCloudflaredState(statePath)?.tunnels["custom-tun"]).toEqual({
-          ...t.rec,
-          startTime: "st-connector",
-        });
-
-        chmodSync(stateDir, 0o700);
-        rmSync(env.exposeStatePath, { recursive: true });
-        live = "st-unrelated";
-        expect(await exposeCloudflareOff(off)).toBe(0);
-        expect(killed).toEqual([97001]);
+        expect(killed).toEqual([]);
+        expect(readFileSync(statePath, "utf8")).toBe(original);
       } finally {
         if (existsSync(stateDir)) chmodSync(stateDir, 0o700);
         env.cleanup();
@@ -4501,6 +4489,558 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         expect(readFileSync(vaultEnvPath, "utf8")).toBe(otherVaultEnv);
         expect(restartCalls).toBe(0);
       }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R6 Codex-N2: state writes are temp-file-then-rename only; a read-only dir fails cleanly and leaves the old file intact", async () => {
+    if (process.getuid?.() === 0) return;
+    for (const live of [true, false]) {
+      const env = makeCfEnv();
+      const stateDir = join(env.configDir, "state-ro-r6");
+      const statePath = join(stateDir, "cloudflared-state.json");
+      try {
+        const t = seedTunnel(env, { startTime: undefined });
+        const original = readFileSync(env.statePath, "utf8");
+        mkdirSync(stateDir);
+        writeFileSync(statePath, original);
+        writeFileSync(`${statePath}.lock`, "");
+        chmodSync(stateDir, 0o500);
+
+        expect(
+          await exposeCloudflareOff({
+            ...t.off,
+            statePath,
+            forcePid: 97001,
+            alive: () => live,
+            readStartTime: () => (live ? "st-connector" : undefined),
+            kill: () => {
+              throw new Error("must not signal when atomic state write fails");
+            },
+            removeService: () => {
+              throw new Error("must not remove service when atomic state write fails");
+            },
+            sleep: async () => {},
+          }),
+        ).toBe(1);
+        expect(t.out()).toContain(`Could not update ${statePath}`);
+        expect(readFileSync(statePath, "utf8")).toBe(original);
+      } finally {
+        if (existsSync(stateDir)) chmodSync(stateDir, 0o700);
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R6 Codex-N1: --force-pid with unreadable start time signals only after state write succeeds and while the lock is still held", async () => {
+    // Case A: off & up hold the state lock when SIGTERM is sent, after writing "unknown".
+    for (const verb of ["off", "up"] as const) {
+      const env = makeCfEnv();
+      try {
+        const t = seedTunnel(env, { startTime: undefined });
+        const killed: number[] = [];
+        let stateAtKill: string | undefined;
+        let lockProbe: Promise<string> | undefined;
+        const seams = {
+          forcePid: 97001,
+          alive: () => killed.length === 0,
+          readStartTime: () => undefined,
+          kill: (p: number) => {
+            killed.push(p);
+            stateAtKill = readCloudflaredState(env.statePath)?.tunnels["custom-tun"]?.startTime;
+            // Probe non-blocking lock acquisition from a fresh fd while inside kill().
+            lockProbe = withCloudflaredStateLock(env.statePath, () => "acquired", {
+              allowedRoot: env.configDir,
+              timeoutMs: 0,
+              pollMs: 1,
+            }).catch((err) => (err instanceof CloudflaredLockError ? "locked" : `other:${err}`));
+          },
+          sleep: async () => {},
+        };
+        const code =
+          verb === "off"
+            ? await exposeCloudflareOff({ ...t.off, ...seams })
+            : await exposeCloudflareUp("vault.example.com", {
+                ...seedRunner(t),
+                ...seams,
+                installService: () => ({ outcome: "fallback" as const, messages: [] }),
+                spawner: { spawn: () => 97099 },
+              });
+        expect(code).toBe(0);
+        expect(killed).toEqual([97001]);
+        expect(stateAtKill).toBe("unknown");
+        expect(await lockProbe).toBe("locked");
+      } finally {
+        env.cleanup();
+      }
+    }
+
+    // Case B: the lock is lost, or the record changes, just before the signal: nothing is signalled.
+    for (const verb of ["off", "up"] as const) {
+      for (const loss of ["unlinked", "replaced", "record"] as const) {
+        const env = makeCfEnv();
+        const lock = `${env.statePath}.lock`;
+        try {
+          const t = seedTunnel(env, { startTime: undefined });
+          const killed: number[] = [];
+          let probes = 0;
+          const change = () => {
+            if (loss === "record") {
+              writeCloudflaredState(
+                { version: 2, tunnels: { "custom-tun": { ...t.rec, startTime: "other" } } },
+                env.statePath,
+              );
+              return;
+            }
+            rmSync(lock);
+            if (loss === "replaced") writeFileSync(lock, "");
+          };
+          const seams = {
+            forcePid: 97001,
+            // Liveness is read by the check, by the stop, then again under the lock.
+            alive: () => {
+              if (++probes === (loss === "record" ? 2 : 3)) change();
+              return true;
+            },
+            readStartTime: () => undefined,
+            kill: (p: number) => {
+              killed.push(p);
+            },
+            sleep: async () => {},
+          };
+          expect(
+            verb === "off"
+              ? await exposeCloudflareOff({ ...t.off, ...seams })
+              : await exposeCloudflareUp("vault.example.com", {
+                  ...seedRunner(t),
+                  ...seams,
+                  installService: () => {
+                    throw new Error("must not install after a refused stop");
+                  },
+                }),
+          ).toBe(1);
+          expect(killed).toEqual([]);
+          expect(t.out()).toContain("Did not signal PID 97001");
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+
+    // Case C: lock unavailable/refused signals nothing and leaves state untouched (off and up).
+    for (const verb of ["off", "up"] as const) {
+      const env = makeCfEnv();
+      const lock = `${env.statePath}.lock`;
+      try {
+        const t = seedTunnel(env, { startTime: undefined });
+        const original = readFileSync(env.statePath, "utf8");
+        const victim = join(env.root, "hardlink-target");
+        writeFileSync(victim, "");
+        linkSync(victim, lock);
+        const run = () =>
+          verb === "off"
+            ? exposeCloudflareOff({
+                ...t.off,
+                forcePid: 97001,
+                alive: () => true,
+                readStartTime: () => undefined,
+                kill: () => {
+                  throw new Error("must not signal when lock fails");
+                },
+                sleep: async () => {},
+              })
+            : exposeCloudflareUp("vault.example.com", {
+                ...seedRunner(t),
+                forcePid: 97001,
+                alive: () => true,
+                readStartTime: () => undefined,
+                kill: () => {
+                  throw new Error("must not signal when lock fails");
+                },
+                sleep: async () => {},
+              });
+        await expect(run()).rejects.toThrow(CloudflaredLockError);
+        expect(readFileSync(env.statePath, "utf8")).toBe(original);
+      } finally {
+        env.cleanup();
+      }
+    }
+
+    // Case D: up lock lost/refused between save and stop phase signals nothing.
+    {
+      const env = makeCfEnv();
+      const lock = `${env.statePath}.lock`;
+      try {
+        const t = seedTunnel(env, { startTime: undefined });
+        const killed: number[] = [];
+        const victim = join(env.root, "hardlink-mid");
+        writeFileSync(victim, "");
+        expect(
+          await exposeCloudflareUp("vault.example.com", {
+            ...seedRunner(t),
+            forcePid: 97001,
+            alive: () => true,
+            readStartTime: () => undefined,
+            resolveHost: async () => {
+              rmSync(lock, { force: true });
+              linkSync(victim, lock);
+              return ["104.16.0.1"];
+            },
+            kill: (p: number) => {
+              killed.push(p);
+            },
+            sleep: async () => {},
+          }),
+        ).toBe(1);
+        expect(killed).toEqual([]);
+        expect(t.out()).toContain("Did not signal PID 97001");
+      } finally {
+        env.cleanup();
+      }
+    }
+
+    // Case E: state write fails in up (read-only dir) with --force-pid and unreadable start time
+    // signals nothing, runs no DNS route, and leaves old state intact.
+    if (process.getuid?.() !== 0) {
+      const env = makeCfEnv();
+      const stateDir = join(env.configDir, "state-ro-up");
+      const statePath = join(stateDir, "cloudflared-state.json");
+      try {
+        const t = seedTunnel(env, { startTime: undefined });
+        const killed: number[] = [];
+        const run = seedRunner(t);
+        const original = readFileSync(env.statePath, "utf8");
+        mkdirSync(stateDir);
+        writeFileSync(statePath, original);
+        writeFileSync(`${statePath}.lock`, "");
+        chmodSync(stateDir, 0o500);
+        expect(
+          await exposeCloudflareUp("vault.example.com", {
+            ...run,
+            statePath,
+            forcePid: 97001,
+            alive: () => true,
+            readStartTime: () => undefined,
+            kill: (p: number) => {
+              killed.push(p);
+            },
+            sleep: async () => {},
+          }),
+        ).toBe(1);
+        expect(killed).toEqual([]);
+        expect(t.out()).toContain(`Could not update ${statePath}`);
+        expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+        expect(readFileSync(statePath, "utf8")).toBe(original);
+      } finally {
+        if (existsSync(stateDir)) chmodSync(stateDir, 0o700);
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R6 review: an orphan authorized by --force-pid with an unreadable start time is signalled only under the lock", async () => {
+    for (const verb of ["off", "up"] as const) {
+      for (const lockLost of [false, true]) {
+        const env = makeCfEnv();
+        try {
+          // The record itself is timed and dead; only the orphan (97050) runs.
+          const t = seedTunnel(env);
+          const killed: number[] = [];
+          let probe: Promise<string> | undefined;
+          let reads = 0;
+          const seams = {
+            forcePid: 97050,
+            alive: (p: number) => {
+              // Third read is the one under the lock: drop the lock file there.
+              if (p === 97050 && ++reads === 3 && lockLost) rmSync(`${env.statePath}.lock`);
+              return p === 97050 && killed.length === 0;
+            },
+            readStartTime: (p: number) => (p === 97050 ? undefined : `st-${p}`),
+            connectorPids: () => (killed.length === 0 ? [97050] : []),
+            kill: (p: number) => {
+              killed.push(p);
+              probe = withCloudflaredStateLock(env.statePath, () => "acquired", {
+                allowedRoot: env.configDir,
+                timeoutMs: 0,
+                pollMs: 1,
+              }).catch((err) => (err instanceof CloudflaredLockError ? "locked" : `other:${err}`));
+            },
+            sleep: async () => {},
+          };
+          const run =
+            verb === "off"
+              ? exposeCloudflareOff({ ...t.off, ...seams })
+              : exposeCloudflareUp("vault.example.com", {
+                  ...seedRunner(t),
+                  ...seams,
+                  installService: () => ({ outcome: "fallback" as const, messages: [] }),
+                  spawner: { spawn: () => 97099 },
+                });
+          if (lockLost) {
+            expect(await run).toBe(1);
+            expect(killed).toEqual([]);
+          } else {
+            expect(await run).toBe(0);
+            expect(killed).toEqual([97050]);
+            expect(await probe).toBe("locked");
+          }
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+  });
+
+  test("R6 review: the state lock is free while a stopped connector drains", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env, { startTime: undefined });
+      let killed = false;
+      let drained = false;
+      const during: string[] = [];
+      expect(
+        await exposeCloudflareOff({
+          ...t.off,
+          forcePid: 97001,
+          alive: () => !drained,
+          readStartTime: () => undefined,
+          kill: () => {
+            killed = true;
+          },
+          sleep: async () => {
+            expect(killed).toBe(true);
+            during.push(
+              await withCloudflaredStateLock(env.statePath, () => "acquired", {
+                allowedRoot: env.configDir,
+                timeoutMs: 0,
+              }).catch(() => "locked"),
+            );
+            drained = true;
+          },
+        }),
+      ).toBe(0);
+      expect(during).toEqual(["acquired"]);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R6 review: a record marked exited doesn't block off when another user's process has the PID", async () => {
+    if (process.getuid?.() === 0) return;
+    const env = makeCfEnv();
+    try {
+      // PID 1 belongs to root, so the real liveness probe answers EPERM.
+      const t = seedTunnel(env, { pid: 1, startTime: "exited" });
+      const kill = () => {
+        throw new Error("must not signal");
+      };
+      expect(await exposeCloudflareOff({ ...t.off, connectorPids: () => [1], kill })).toBe(1);
+      expect(await exposeCloudflareOff({ ...t.off, kill })).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R6 review: a state file too large to save again is refused before up or off stops anything", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const text = JSON.stringify({
+        version: 2,
+        tunnels: { "custom-tun": t.rec },
+        pendingHostname: "b".repeat(300 * 1024),
+      });
+      writeFileSync(env.statePath, text);
+      const never = (what: string) => () => {
+        throw new Error(`must not ${what}`);
+      };
+      const seams = {
+        alive: () => true,
+        kill: never("signal"),
+        removeService: never("remove a service"),
+        installService: never("install a service"),
+        spawner: { spawn: never("spawn") },
+        sleep: async () => {},
+      };
+      await expect(exposeCloudflareOff({ ...t.off, ...seams })).rejects.toThrow("too large");
+      const run = seedRunner(t);
+      await expect(exposeCloudflareUp("vault.example.com", { ...run, ...seams })).rejects.toThrow(
+        "too large",
+      );
+      expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+      expect(readFileSync(env.statePath, "utf8")).toBe(text);
+
+      // Large only because of the tunnel being removed: `off` still works.
+      const t2 = seedTunnel(env);
+      const big = { ...t2.rec, hostname: "h".repeat(300 * 1024) };
+      writeFileSync(env.statePath, JSON.stringify({ version: 2, tunnels: { "custom-tun": big } }));
+      expect(await exposeCloudflareOff({ ...t2.off, alive: () => false })).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R6 Codex-N3: read limit is 1 MiB and write limit is 256 KiB (exact boundaries)", async () => {
+    const env = makeCfEnv();
+    try {
+      const READ_LIMIT = 1024 * 1024;
+      const WRITE_LIMIT = 256 * 1024;
+
+      // Exact write boundary: 256 KiB succeeds; 256 KiB + 1 throws without touching disk.
+      const baseState = {
+        version: 2 as const,
+        tunnels: {
+          "custom-tun": makeCfRecord({
+            tunnelName: "custom-tun",
+            configPath: env.configPath,
+          }),
+        },
+        pendingHostname: "",
+      };
+      const emptyLen = Buffer.byteLength(`${JSON.stringify(baseState, null, 2)}\n`, "utf8");
+      const atWriteLimit = {
+        ...baseState,
+        pendingHostname: "a".repeat(WRITE_LIMIT - emptyLen),
+      };
+      expect(Buffer.byteLength(`${JSON.stringify(atWriteLimit, null, 2)}\n`, "utf8")).toBe(
+        WRITE_LIMIT,
+      );
+      writeCloudflaredState(atWriteLimit, env.statePath);
+      expect(readCloudflaredState(env.statePath)?.pendingHostname).toBe(
+        atWriteLimit.pendingHostname,
+      );
+
+      const savedBytes = readFileSync(env.statePath, "utf8");
+      const overWriteLimit = {
+        ...baseState,
+        pendingHostname: "a".repeat(WRITE_LIMIT - emptyLen + 1),
+      };
+      expect(Buffer.byteLength(`${JSON.stringify(overWriteLimit, null, 2)}\n`, "utf8")).toBe(
+        WRITE_LIMIT + 1,
+      );
+      expect(() => writeCloudflaredState(overWriteLimit, env.statePath)).toThrow(
+        CloudflaredStateError,
+      );
+      expect(readFileSync(env.statePath, "utf8")).toBe(savedBytes);
+
+      // Exact read boundary: 1 MiB succeeds; 1 MiB + 1 throws CloudflaredStateError (EFBIG).
+      const smallJson = JSON.stringify({
+        version: 2,
+        tunnels: { "custom-tun": makeCfRecord({ tunnelName: "custom-tun" }) },
+      });
+      writeFileSync(env.statePath, `${smallJson}${" ".repeat(READ_LIMIT - smallJson.length)}`);
+      expect(readFileSync(env.statePath).length).toBe(READ_LIMIT);
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.pid).toBe(42420);
+
+      writeFileSync(env.statePath, `${smallJson}${" ".repeat(READ_LIMIT - smallJson.length + 1)}`);
+      expect(readFileSync(env.statePath).length).toBe(READ_LIMIT + 1);
+      expect(() => readCloudflaredState(env.statePath)).toThrow(CloudflaredStateError);
+
+      // Compact file under 256 KiB whose pretty-printed + startTime update exceeds 256 KiB:
+      // read succeeds, saveMissingStartTimes refuses cleanly without signalling or modifying disk.
+      const t = seedTunnel(env, { startTime: undefined });
+      const nearLimitRec = {
+        ...t.rec,
+      };
+      const compactState = {
+        version: 2 as const,
+        tunnels: { "custom-tun": nearLimitRec },
+        pendingHostname: "b".repeat(WRITE_LIMIT - 400),
+      };
+      const compactText = JSON.stringify(compactState);
+      expect(Buffer.byteLength(compactText, "utf8")).toBeLessThan(WRITE_LIMIT);
+      const prettyWithStart = `${JSON.stringify({ ...compactState, tunnels: { "custom-tun": { ...nearLimitRec, startTime: "unknown" } } }, null, 2)}\n`;
+      expect(Buffer.byteLength(prettyWithStart, "utf8")).toBeGreaterThan(WRITE_LIMIT);
+      writeFileSync(env.statePath, compactText);
+
+      expect(
+        await exposeCloudflareOff({
+          ...t.off,
+          forcePid: 97001,
+          alive: () => true,
+          readStartTime: () => undefined,
+          kill: () => {
+            throw new Error("must not signal when serialized state exceeds write limit");
+          },
+          sleep: async () => {},
+        }),
+      ).toBe(1);
+      expect(t.out()).toContain("too large");
+      expect(t.out()).not.toContain("Failed to stop");
+      expect(readFileSync(env.statePath, "utf8")).toBe(compactText);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R6 Claude-N1: a record marked exited does not block off or up when the reused PID has an unreadable start time", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env, { startTime: undefined });
+      mkdirSync(env.exposeStatePath);
+      expect(
+        await exposeCloudflareOff({
+          ...t.off,
+          alive: () => false,
+          kill: () => {
+            throw new Error("must not signal dead pid");
+          },
+          sleep: async () => {},
+        }),
+      ).toBe(1);
+      expect(readCloudflaredState(env.statePath)?.tunnels["custom-tun"]?.startTime).toBe("exited");
+
+      // Reused PID with unreadable start time (and not a connector) must clear cleanly without signalling.
+      rmSync(env.exposeStatePath, { recursive: true });
+      expect(
+        await exposeCloudflareOff({
+          ...t.off,
+          alive: () => true,
+          readStartTime: () => undefined,
+          connectorPids: () => [],
+          kill: () => {
+            throw new Error("must not signal unrelated reused pid");
+          },
+          sleep: async () => {},
+        }),
+      ).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+
+      // If the reused PID DOES match this tunnel's argv in connectorPids, off still refuses.
+      const t2 = seedTunnel(env, { startTime: "exited" });
+      expect(
+        await exposeCloudflareOff({
+          ...t2.off,
+          alive: () => true,
+          readStartTime: () => undefined,
+          connectorPids: () => [97001],
+          kill: () => {
+            throw new Error("must not signal mismatched connector");
+          },
+          sleep: async () => {},
+        }),
+      ).toBe(1);
+      expect(existsSync(env.statePath)).toBe(true);
+
+      // up also proceeds when prior is marked exited and the reused PID has an unreadable start time.
+      const t3 = seedTunnel(env, { startTime: "exited" });
+      expect(
+        await exposeCloudflareUp("vault.example.com", {
+          ...seedRunner(t3),
+          alive: (p) => p === 97001,
+          readStartTime: (p) => (p === 97001 ? undefined : `st-${p}`),
+          connectorPids: () => [],
+          installService: () => ({ outcome: "fallback", messages: [] }),
+          spawner: { spawn: () => 97099 },
+          kill: () => {
+            throw new Error("must not signal unrelated reused pid");
+          },
+          sleep: async () => {},
+        }),
+      ).toBe(0);
     } finally {
       env.cleanup();
     }

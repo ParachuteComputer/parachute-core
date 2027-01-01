@@ -27,7 +27,6 @@ import {
   isCloudflaredLoggedIn,
 } from "../cloudflare/detect.ts";
 import {
-  CLOUDFLARED_STATE_MAX_BYTES,
   CLOUDFLARED_STATE_PATH,
   type CloudflaredState,
   type CloudflaredTunnelRecord,
@@ -35,9 +34,9 @@ import {
   findTunnelRecord,
   isValidTunnelName,
   listTunnelRecords,
-  overwriteCloudflaredStateInPlace,
   readCloudflaredState,
   sameTunnelRecord,
+  serializeCloudflaredState,
   withCloudflaredStateLock,
   withTunnelRecord,
   withoutTunnelRecord,
@@ -1159,6 +1158,14 @@ function checkRecordIdentity(
 ): RecordCheck {
   const liveness = probeAlive(r, record.pid);
   if (liveness === "dead") return { kind: "dead" };
+  if (record.startTime === EXITED_START_TIME) {
+    return {
+      kind: "stale",
+      pid: record.pid,
+      liveStartTime: r.readStartTime(record.pid) ?? "",
+      message: formatRefuseStartTimeMismatch(record.pid, safeCommand(r, record.pid)),
+    };
+  }
   if (liveness === "eperm") {
     return {
       kind: "eperm",
@@ -1253,14 +1260,7 @@ async function saveMissingStartTimes(
       }
       if (!state) return records;
       try {
-        try {
-          writeCloudflaredState(state, r.statePath, fsOpts);
-        } catch (err) {
-          r.log(`⚠ ${err instanceof Error ? err.message : String(err)}`);
-          // A read-only directory or a full disk blocks the temp file, not the
-          // state file itself. Every check on the file is made again here.
-          overwriteCloudflaredStateInPlace(state, r.statePath, fsOpts);
-        }
+        writeCloudflaredState(state, r.statePath, fsOpts);
       } catch (err) {
         r.log(
           `✗ Could not update ${r.statePath}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1286,6 +1286,52 @@ type StopOutcome =
   | { status: "stale"; liveStartTime: string }
   | { status: "failed" };
 
+/**
+ * `--force-pid` named a PID whose start time can't be read, so nothing proves it
+ * is ours. Send the signal only with the state lock held and the saved record
+ * unchanged (Codex R6 N1). The lock is released before the wait for the process
+ * to exit, which can outlast another command's wait for the lock.
+ */
+async function underStateLock(
+  r: Resolved,
+  pid: number,
+  saved: CloudflaredTunnelRecord | undefined,
+  sendTerm: () => StopOutcome | undefined,
+): Promise<StopOutcome | undefined> {
+  const fsOpts = stateFsOpts(r);
+  let sent = false;
+  let ended: StopOutcome | undefined;
+  try {
+    await withCloudflaredStateLock(
+      r.statePath,
+      (lock) => {
+        const state = readCloudflaredState(r.statePath, fsOpts);
+        if (saved && !sameTunnelRecord(findTunnelRecord(state, saved.tunnelName), saved)) {
+          throw new Error(`the record for tunnel "${saved.tunnelName}" changed`);
+        }
+        // It may have exited while this waited for the lock.
+        if (probeAlive(r, pid) === "dead") {
+          ended = { status: "stopped", signalled: false };
+          return;
+        }
+        lock.assertHeld();
+        sent = true;
+        ended = sendTerm();
+      },
+      { ...fsOpts, createParent: false },
+    );
+  } catch (err) {
+    // Losing the lock after the signal changes nothing here: wait for the exit.
+    if (!sent && !ended) {
+      r.log(
+        `✗ Did not signal PID ${pid} (${safeCommand(r, pid)}): ${err instanceof Error ? err.message : String(err)}. It may still be running and public. Check what it is, stop it yourself if it is cloudflared, then re-run.`,
+      );
+      return { status: "failed" };
+    }
+  }
+  return ended;
+}
+
 async function stopVerifiedProcess(
   r: Resolved,
   pid: number,
@@ -1294,6 +1340,8 @@ async function stopVerifiedProcess(
     removedService: boolean;
     authorizedBy: "identity" | "force";
     signalledPids?: Set<number>;
+    /** The record this PID came from, as saved; it must be unchanged to signal unproven. */
+    saved?: CloudflaredTunnelRecord | undefined;
   },
 ): Promise<StopOutcome> {
   const liveness = probeAlive(r, pid);
@@ -1331,15 +1379,23 @@ async function stopVerifiedProcess(
     return { status: "failed" };
   }
 
-  try {
-    r.kill(pid, "SIGTERM");
-  } catch (err) {
-    if (isEsrch(err)) return { status: "stopped", signalled: false };
-    r.log(
-      `✗ Failed to stop cloudflared (pid ${pid}): ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return { status: "failed" };
-  }
+  const sendTerm = (): StopOutcome | undefined => {
+    try {
+      r.kill(pid, "SIGTERM");
+      return undefined;
+    } catch (err) {
+      if (isEsrch(err)) return { status: "stopped", signalled: false };
+      r.log(
+        `✗ Failed to stop cloudflared (pid ${pid}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { status: "failed" };
+    }
+  };
+  const ended =
+    expectedStartTime === undefined
+      ? await underStateLock(r, pid, opts.saved, sendTerm)
+      : sendTerm();
+  if (ended) return ended;
 
   opts.signalledPids?.add(pid);
   for (let attempt = 0; attempt < STOP_WAIT_POLLS; attempt++) {
@@ -1581,6 +1637,8 @@ export async function exposeCloudflareUp(
   // Prove the state lock can be taken now, not after the connector is running.
   await withCloudflaredStateLock(r.statePath, () => {}, fsOpts);
   const initialState = readCloudflaredState(r.statePath, fsOpts);
+  // Same for the size limit: leave room for the record saved at the end.
+  if (initialState) serializeCloudflaredState(initialState, r.statePath, 16 * 1024);
   const prior = findTunnelRecord(initialState, r.tunnelName);
   const legacy =
     r.tunnelName !== DEFAULT_TUNNEL_NAME
@@ -1662,11 +1720,15 @@ export async function exposeCloudflareUp(
   const staleIdentities = new Map<number, string>();
   if (prior && priorCheck?.kind !== "service-managed") {
     excludedFromOrphanSweep.add(prior.pid);
-    if (priorCheck?.kind === "stale") staleIdentities.set(prior.pid, priorCheck.liveStartTime);
+    if (priorCheck?.kind === "stale" && priorCheck.liveStartTime) {
+      staleIdentities.set(prior.pid, priorCheck.liveStartTime);
+    }
   }
   if (legacy && legacyCheck?.kind !== "service-managed") {
     excludedFromOrphanSweep.add(legacy.pid);
-    if (legacyCheck?.kind === "stale") staleIdentities.set(legacy.pid, legacyCheck.liveStartTime);
+    if (legacyCheck?.kind === "stale" && legacyCheck.liveStartTime) {
+      staleIdentities.set(legacy.pid, legacyCheck.liveStartTime);
+    }
   }
 
   // No vault gate here (hub#564). cloudflared's ingress targets the HUB port
@@ -1827,6 +1889,7 @@ export async function exposeCloudflareUp(
   ];
   const savedRecords = await saveMissingStartTimes(r, toStop);
   if (!savedRecords) return 1;
+  const savedPrior = prior ? savedRecords[0] : undefined;
   const savedLegacy = legacy ? savedRecords.at(-1) : undefined;
 
   if (!tunnel) {
@@ -1959,6 +2022,7 @@ export async function exposeCloudflareUp(
       removedService: false,
       authorizedBy: "force",
       signalledPids,
+      saved: savedPrior,
     });
     if (stopRes.status === "failed") return 1;
     if (stopRes.status === "stale") {
@@ -2008,6 +2072,7 @@ export async function exposeCloudflareUp(
         removedService: legacyRemoval.removed,
         authorizedBy: legacyCheck.kind === "verified" ? "identity" : "force",
         signalledPids,
+        saved: savedLegacy,
       });
       if (stopRes.status === "failed") return 1;
       if (stopRes.status === "stale") {
@@ -2036,6 +2101,7 @@ export async function exposeCloudflareUp(
       removedService: false,
       authorizedBy: priorCheck.kind === "verified" ? "identity" : "force",
       signalledPids,
+      saved: savedPrior,
     });
     if (stopRes.status === "failed") return 1;
     if (stopRes.status === "stale") {
@@ -2496,6 +2562,7 @@ async function teardownOne(
     const stopRes = await stopVerifiedProcess(r, record.pid, expectedStart, {
       removedService: removal.removed,
       authorizedBy: check.kind === "verified" ? "identity" : "force",
+      saved: record,
     });
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
@@ -2525,6 +2592,7 @@ async function teardownOne(
     const stopRes = await stopVerifiedProcess(r, orphanPid, expectedStart, {
       removedService: removal.removed,
       authorizedBy: "force",
+      saved: record,
     });
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
@@ -2562,7 +2630,7 @@ async function teardownOne(
 function tailscaleOwnsExposeState(path: string, fsOpts: { allowedRoot?: string }): boolean {
   if (isEmbeddedHome(dirname(path))) return false;
   const res = readRegularFileNoFollowResult(path, {
-    maxBytes: CLOUDFLARED_STATE_MAX_BYTES,
+    maxBytes: 256 * 1024,
     ...fsOpts,
   });
   if (!res.ok) return false;
@@ -2632,8 +2700,14 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     targets = records;
   }
 
-  // Prove the state lock can be taken before stopping anything.
+  // Prove the state lock can be taken, and that what stays in the state file is
+  // small enough to save, before stopping anything.
   await withCloudflaredStateLock(r.statePath, () => {}, { ...fsOpts, createParent: false });
+  const remaining = targets.reduce<CloudflaredState | undefined>(
+    (state, { tunnelName }) => withoutTunnelRecord(state, tunnelName),
+    stateBefore,
+  );
+  if (remaining) serializeCloudflaredState(remaining, r.statePath);
 
   // Rule 1 (Check, then act): verify every target record and orphan connector
   // BEFORE removing any service, signalling any process, or modifying state.

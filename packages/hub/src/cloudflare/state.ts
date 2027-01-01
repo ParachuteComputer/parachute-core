@@ -6,10 +6,11 @@ import {
   unlinkNoFollow,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
-import { overwriteRegularFileInPlaceNoFollow, withExclusiveLockNoFollow } from "./config.ts";
+import { withExclusiveLockNoFollow } from "./config.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
-export const CLOUDFLARED_STATE_MAX_BYTES = 256 * 1024;
+export const CLOUDFLARED_STATE_MAX_READ_BYTES = 1024 * 1024;
+export const CLOUDFLARED_STATE_MAX_WRITE_BYTES = 256 * 1024;
 
 /**
  * Tunnel-name validation. Conservative shape matching Cloudflare tunnel
@@ -31,7 +32,10 @@ export interface CloudflaredTunnelRecord {
   pid: number;
   /**
    * Process start-time token captured from `/proc/<pid>/stat` (Linux) or
-   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS) when Parachute learned this PID.
+   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS) when Parachute learned this PID,
+   * or one of two sentinel marks written for an untimed record before teardown:
+   * `"unknown"` (live PID whose start time could not be read — refuses while
+   * alive) or `"exited"` (PID had already exited — any live PID is reused).
    * Optional so legacy state files keep validating; missing `startTime` fails
    * closed on teardown/re-expose unless `--force-pid <pid>` is passed.
    */
@@ -186,7 +190,7 @@ export interface CloudflaredStateLockOpts extends CloudflaredStateFsOpts {
 
 export async function withCloudflaredStateLock<T>(
   path: string,
-  fn: () => T | Promise<T>,
+  fn: (lock: { assertHeld: () => void }) => T | Promise<T>,
   opts: CloudflaredStateLockOpts = {},
 ): Promise<T> {
   let fnThrew = false;
@@ -194,9 +198,9 @@ export async function withCloudflaredStateLock<T>(
   try {
     return await withExclusiveLockNoFollow(
       `${path}.lock`,
-      async () => {
+      async (lock) => {
         try {
-          return await fn();
+          return await fn(lock);
         } catch (err) {
           fnThrew = true;
           fnErr = err;
@@ -243,7 +247,7 @@ export function readCloudflaredState(
   opts: CloudflaredStateFsOpts = {},
 ): CloudflaredState | undefined {
   const res = readRegularFileNoFollowResult(path, {
-    maxBytes: CLOUDFLARED_STATE_MAX_BYTES,
+    maxBytes: CLOUDFLARED_STATE_MAX_READ_BYTES,
     ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
   });
   if (!res.ok) {
@@ -263,6 +267,22 @@ export function readCloudflaredState(
   return validate(raw, path);
 }
 
+/** The file's text; throws when it, plus `headroom` bytes, is over the write limit. */
+export function serializeCloudflaredState(
+  state: CloudflaredState,
+  path: string,
+  headroom = 0,
+): string {
+  const content = `${JSON.stringify(state, null, 2)}\n`;
+  const bytes = Buffer.byteLength(content, "utf8");
+  if (bytes + headroom > CLOUDFLARED_STATE_MAX_WRITE_BYTES) {
+    throw new CloudflaredStateError(
+      `refusing to update ${path}: the saved state would be too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES - headroom})`,
+    );
+  }
+  return content;
+}
+
 export function writeCloudflaredState(
   state: CloudflaredState,
   path: string = CLOUDFLARED_STATE_PATH,
@@ -270,21 +290,8 @@ export function writeCloudflaredState(
 ): void {
   writeFileAtomicNoFollow(
     path,
-    `${JSON.stringify(state, null, 2)}\n`,
+    serializeCloudflaredState(state, path),
     0o600,
-    opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {},
-  );
-}
-
-/** Compact JSON leaves room for an added field, since the file can't grow. */
-export function overwriteCloudflaredStateInPlace(
-  state: CloudflaredState,
-  path: string = CLOUDFLARED_STATE_PATH,
-  opts: CloudflaredStateFsOpts = {},
-): void {
-  overwriteRegularFileInPlaceNoFollow(
-    path,
-    JSON.stringify(state),
     opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {},
   );
 }
