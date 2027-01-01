@@ -11,7 +11,29 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  installConnectorService,
+  readConnectorServicePid,
+  removeConnectorService,
+} from "../cloudflare/connector-service.ts";
+import {
+  CloudflaredStateError,
+  type CloudflaredTunnelRecord,
+  findTunnelRecord,
+  readCloudflaredState,
+  writeCloudflaredState,
+} from "../cloudflare/state.ts";
 import { doctor } from "../commands/doctor.ts";
+import {
+  defaultCloudflaredSpawner,
+  defaultProbeAlive,
+  exposeCloudflareOff,
+  exposeCloudflareUp,
+  findConnectorPids,
+  matchesCloudflaredArgv,
+} from "../commands/expose-cloudflare.ts";
+import { exposePublicInteractive } from "../commands/expose-interactive.ts";
+import { exposePublicAutoPick } from "../commands/expose-public-auto.ts";
 import { init } from "../commands/init.ts";
 import { logs } from "../commands/lifecycle.ts";
 import { cutoverToSupervised } from "../commands/migrate-cutover.ts";
@@ -812,5 +834,976 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     expect(calls[0]!.args).toEqual(["-o", "lstart=", "-p", "4242"]);
     expect(calls[0]!.env?.LC_ALL).toBe("C");
     expect(calls[0]!.env?.TZ).toBe("UTC");
+  });
+});
+
+function makeCfEnv() {
+  const h = makeDir("pcli-cf-fst-");
+  const configDir = join(h.dir, "parachute");
+  const cloudflaredHome = join(h.dir, "cloudflared");
+  const manifestPath = join(configDir, "services.json");
+  const statePath = join(configDir, "cloudflared-state.json");
+  const exposeStatePath = join(configDir, "expose-state.json");
+  const configPath = join(configDir, "cloudflared", "custom-tun", "config.yml");
+  const logPath = join(configDir, "cloudflared", "custom-tun", "cloudflared.log");
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(cloudflaredHome, { recursive: true });
+  writeHubPort(1939, configDir);
+  writeFileSync(join(cloudflaredHome, "cert.pem"), "---");
+  writeFileSync(manifestPath, JSON.stringify({ services: [] }, null, 2));
+  return {
+    root: h.dir,
+    configDir,
+    cloudflaredHome,
+    manifestPath,
+    statePath,
+    exposeStatePath,
+    configPath,
+    logPath,
+    cleanup: h.cleanup,
+  };
+}
+
+function makeCfRecord(overrides: Partial<CloudflaredTunnelRecord> = {}): CloudflaredTunnelRecord {
+  return {
+    pid: 42420,
+    tunnelUuid: "11111111-2222-3333-4444-555555555555",
+    tunnelName: "custom-tun",
+    hostname: "vault.example.com",
+    startedAt: "2026-12-31T00:00:00.000Z",
+    configPath: "/tmp/custom-tun/config.yml",
+    ...overrides,
+  };
+}
+
+function makeCfRunner(results: Array<{ code: number; stdout: string; stderr: string }>) {
+  const calls: string[][] = [];
+  let i = 0;
+  return {
+    calls,
+    runner: async (cmd: readonly string[]) => {
+      calls.push([...cmd]);
+      const r = results[i++];
+      if (!r) throw new Error(`unexpected runner call #${i}: ${cmd.join(" ")}`);
+      return r;
+    },
+  };
+}
+
+describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
+  test("#5 Rule 1 & Rule 2: up checks prior + legacy before any mutation or tunnel call, and prints non-circular off hints when both lack startTime", async () => {
+    const env = makeCfEnv();
+    try {
+      const prior = makeCfRecord({
+        pid: 41001,
+        tunnelName: "custom-tun",
+        configPath: env.configPath,
+      });
+      const legacy = makeCfRecord({
+        pid: 41002,
+        tunnelName: "parachute",
+        tunnelUuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        configPath: join(env.configDir, "cloudflared", "parachute", "config.yml"),
+      });
+      writeCloudflaredState(
+        { version: 2, tunnels: { "custom-tun": prior, parachute: legacy } },
+        env.statePath,
+      );
+      const { runner, calls } = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+      ]);
+      const logsOut: string[] = [];
+      const kills: number[] = [];
+      let spawned = 0;
+      let removed = 0;
+      let installed = 0;
+      const code = await exposeCloudflareUp("vault.example.com", {
+        runner,
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 99999;
+          },
+        },
+        alive: (p) => p === 41001 || p === 41002,
+        kill: (p) => kills.push(p),
+        removeService: () => {
+          removed++;
+          return { removed: false, messages: [] };
+        },
+        installService: () => {
+          installed++;
+          return { outcome: "fallback", messages: [] };
+        },
+        readStartTime: () => "st-live",
+        readCommand: (p) => `proc-${p}`,
+        log: (l) => logsOut.push(l),
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(code).toBe(1);
+      // Only --version preflight ran — no tunnel list/create/delete/routeDns.
+      expect(calls).toEqual([["cloudflared", "--version"]]);
+      expect(kills).toEqual([]);
+      expect(spawned).toBe(0);
+      expect(removed).toBe(0);
+      expect(installed).toBe(0);
+      expect(existsSync(env.configPath)).toBe(false);
+      expect(existsSync(env.exposeStatePath)).toBe(false);
+      const out = logsOut.join("\n");
+      expect(out).toContain("off --tunnel-name custom-tun --force-pid 41001");
+      expect(out).toContain("off --tunnel-name parachute --force-pid 41002");
+      expect(out).toContain("proc-41001");
+      expect(out).toContain("proc-41002");
+      // State kept verbatim.
+      expect(readCloudflaredState(env.statePath)?.tunnels["custom-tun"]).toEqual(prior);
+      expect(readCloudflaredState(env.statePath)?.tunnels.parachute).toEqual(legacy);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 Rule 1: up refuses an unproven orphan before create/delete/routeDns/install/spawn", async () => {
+    const env = makeCfEnv();
+    try {
+      const uuid = "22222222-3333-4444-5555-666666666666";
+      writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
+      const { runner, calls } = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+      ]);
+      const logsOut: string[] = [];
+      let killed = 0;
+      let installed = 0;
+      let spawned = 0;
+      const code = await exposeCloudflareUp("vault.example.com", {
+        runner,
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 99999;
+          },
+        },
+        alive: (p) => p === 55111,
+        kill: () => killed++,
+        connectorPids: () => [55111],
+        installService: () => {
+          installed++;
+          return { outcome: "fallback", messages: [] };
+        },
+        readCommand: () => "cloudflared tunnel run",
+        log: (l) => logsOut.push(l),
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(code).toBe(1);
+      expect(calls).toHaveLength(2); // --version + tunnel list only; no route dns
+      expect(killed).toBe(0);
+      expect(installed).toBe(0);
+      expect(spawned).toBe(0);
+      expect(existsSync(env.configPath)).toBe(false);
+      expect(logsOut.join("\n")).toContain("--tunnel-name custom-tun --force-pid 55111");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 R7 Codex-N1: --force-pid never bypasses a stale startTime mismatch for legacy or prior records appearing in connectorPids", async () => {
+    const env = makeCfEnv();
+    try {
+      const uuid = "33333333-4444-5555-6666-777777777777";
+      writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
+      const legacy = makeCfRecord({
+        pid: 62001,
+        startTime: "st-old",
+        tunnelName: "parachute",
+        tunnelUuid: "legacy-uuid",
+      });
+      writeCloudflaredState({ version: 2, tunnels: { parachute: legacy } }, env.statePath);
+      const { runner, calls } = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+      ]);
+      const killed: number[] = [];
+      const logsOut: string[] = [];
+      const code = await exposeCloudflareUp("vault.example.com", {
+        runner,
+        spawner: { spawn: () => 99999 },
+        alive: (p) => p === 62001,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [62001],
+        readStartTime: () => "st-reused",
+        readCommand: () => "cloudflared tunnel run",
+        forcePid: 62001,
+        log: (l) => logsOut.push(l),
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(code).toBe(1);
+      expect(killed).toEqual([]);
+      expect(calls).toHaveLength(2);
+      expect(logsOut.join("\n")).toContain("start time does not match");
+      expect(readCloudflaredState(env.statePath)?.tunnels.parachute).toEqual(legacy);
+
+      // Same check for `prior`.
+      const prior = makeCfRecord({
+        pid: 62002,
+        startTime: "st-old",
+        tunnelName: "custom-tun",
+        tunnelUuid: uuid,
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": prior } }, env.statePath);
+      const r2 = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+      ]);
+      const code2 = await exposeCloudflareUp("vault.example.com", {
+        runner: r2.runner,
+        spawner: { spawn: () => 99999 },
+        alive: (p) => p === 62002,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [62002],
+        readStartTime: () => "st-reused",
+        forcePid: 62002,
+        log: () => {},
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(code2).toBe(1);
+      expect(killed).toEqual([]);
+      expect(r2.calls).toHaveLength(2);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 R7 Codex-N2 & Rule 3: forced legacy record with unreadable pre-removal startTime never signals a live PID after removeService returns removed:true; ESRCH/dead succeeds", async () => {
+    const env = makeCfEnv();
+    try {
+      const rec = makeCfRecord({ pid: 73001, tunnelName: "custom-tun", configPath: env.configPath });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": rec } }, env.statePath);
+      const killed: number[] = [];
+      const logsOut: string[] = [];
+      const code = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        forcePid: 73001,
+        alive: (p) => p === 73001,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        readStartTime: () => undefined,
+        removeService: () => ({ removed: true, messages: ["removed unit"] }),
+        log: (l) => logsOut.push(l),
+      });
+      expect(code).toBe(1);
+      expect(killed).toEqual([]);
+      expect(existsSync(env.statePath)).toBe(true);
+      expect(logsOut.join("\n")).toMatch(/may have been reused|pre-removal start time/i);
+
+      // When removeService actually stopped the process (dead afterward), succeeds and clears state.
+      let aliveAfter = true;
+      const code2 = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        forcePid: 73001,
+        alive: (p) => p === 73001 && aliveAfter,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        readStartTime: () => undefined,
+        removeService: () => {
+          aliveAfter = false;
+          return { removed: true, messages: ["removed unit"] };
+        },
+        log: () => {},
+      });
+      expect(code2).toBe(0);
+      expect(killed).toEqual([]);
+      expect(existsSync(env.statePath)).toBe(false);
+
+      // ESRCH on SIGTERM counts as success; EPERM fails and keeps state.
+      const verified = makeCfRecord({
+        pid: 73002,
+        startTime: "st-73002",
+        tunnelName: "custom-tun",
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": verified } }, env.statePath);
+      const epermCode = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        alive: (p) => p === 73002,
+        readStartTime: () => "st-73002",
+        kill: () => {
+          const e = new Error("Operation not permitted") as NodeJS.ErrnoException;
+          e.code = "EPERM";
+          throw e;
+        },
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(epermCode).toBe(1);
+      expect(existsSync(env.statePath)).toBe(true);
+
+      const esrchCode = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        alive: (p) => p === 73002,
+        readStartTime: () => "st-73002",
+        kill: () => {
+          const e = new Error("No such process") as NodeJS.ErrnoException;
+          e.code = "ESRCH";
+          throw e;
+        },
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(esrchCode).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 R7 Codex-N3 & Claude-N1/N2: installed service never spawns duplicate transient connector and never adopts stale or just-signalled PID", async () => {
+    const env = makeCfEnv();
+    try {
+      const uuid = "44444444-5555-6666-7777-888888888888";
+      writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
+
+      // Case A: readServicePid returns undefined -> NO transient spawn, exit 1.
+      let spawned = 0;
+      const rA = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ]);
+      const logsA: string[] = [];
+      const codeA = await exposeCloudflareUp("vault.example.com", {
+        runner: rA.runner,
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 88001;
+          },
+        },
+        alive: () => false,
+        kill: () => {},
+        connectorPids: () => [],
+        installService: () => ({
+          outcome: "installed",
+          kind: "systemd-user",
+          servicePath: "/tmp/x.service",
+          messages: [],
+        }),
+        readServicePid: () => undefined,
+        readStartTime: () => "st-svc",
+        resolveHost: async () => ["104.16.0.1"],
+        sleep: async () => {},
+        log: (l) => logsA.push(l),
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(codeA).toBe(1);
+      expect(spawned).toBe(0);
+      expect(logsA.join("\n")).not.toContain("✓ Cloudflare tunnel up");
+
+      // Case B (Claude N2): just-signalled prior PID 94444 returned by readServicePid -> refused, no spawn, exit 1.
+      const prior = makeCfRecord({
+        pid: 94444,
+        startTime: "st-94444",
+        tunnelName: "custom-tun",
+        tunnelUuid: uuid,
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": prior } }, env.statePath);
+      const killed: number[] = [];
+      const rB = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ]);
+      const codeB = await exposeCloudflareUp("vault.example.com", {
+        runner: rB.runner,
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 88002;
+          },
+        },
+        alive: (p) => p === 94444,
+        kill: (p) => killed.push(p),
+        connectorPids: () => [],
+        installService: () => ({
+          outcome: "installed",
+          kind: "systemd-user",
+          servicePath: "/tmp/x.service",
+          messages: [],
+        }),
+        readServicePid: () => 94444,
+        readStartTime: () => "st-94444",
+        resolveHost: async () => ["104.16.0.1"],
+        sleep: async () => {},
+        log: () => {},
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(killed).toEqual([94444]);
+      expect(codeB).toBe(1);
+      expect(spawned).toBe(0);
+
+      // Case C (Claude N1): prior was stale (50000 had st-old, now st-live); readServicePid still returns (50000, st-live) -> refused.
+      const stalePrior = makeCfRecord({
+        pid: 50000,
+        startTime: "st-old",
+        tunnelName: "custom-tun",
+        tunnelUuid: uuid,
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": stalePrior } }, env.statePath);
+      const rC = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ]);
+      const codeC = await exposeCloudflareUp("vault.example.com", {
+        runner: rC.runner,
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 88003;
+          },
+        },
+        alive: (p) => p === 50000,
+        kill: () => {
+          throw new Error("must not kill stale prior");
+        },
+        connectorPids: () => [],
+        installService: () => ({
+          outcome: "installed",
+          kind: "systemd-user",
+          servicePath: "/tmp/x.service",
+          messages: [],
+        }),
+        readServicePid: () => 50000,
+        readStartTime: () => "st-live",
+        resolveHost: async () => ["104.16.0.1"],
+        sleep: async () => {},
+        log: () => {},
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(codeC).toBe(1);
+      expect(spawned).toBe(0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 R7 Claude-N1: installConnectorService restarts an existing Linux systemd unit and surfaces restart failure", () => {
+    const unitPath = "/home/op/.config/systemd/user/parachute-cloudflared-custom-tun.service";
+    const files = new Map<string, string>([[unitPath, "[Unit]\n"]]);
+    const calls: string[][] = [];
+    const res = installConnectorService({
+      tunnelName: "custom-tun",
+      configPath: "/tmp/config.yml",
+      logPath: "/tmp/cf.log",
+      deps: {
+        platform: "linux",
+        getuid: () => 1000,
+        homeDir: () => "/home/op",
+        userName: () => "op",
+        which: (b) => `/usr/bin/${b}`,
+        run: (cmd) => {
+          calls.push([...cmd]);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        writeFile: (p, c) => void files.set(p, c),
+        removeFile: (p) => void files.delete(p),
+        readFile: (p) => files.get(p),
+        exists: (p) => files.has(p),
+      },
+    });
+    expect(res.outcome).toBe("installed");
+    expect(res.restartFailed).toBeUndefined();
+    expect(calls).toContainEqual([
+      "systemctl",
+      "--user",
+      "restart",
+      "parachute-cloudflared-custom-tun.service",
+    ]);
+
+    const resFail = installConnectorService({
+      tunnelName: "custom-tun",
+      configPath: "/tmp/config.yml",
+      logPath: "/tmp/cf.log",
+      deps: {
+        platform: "linux",
+        getuid: () => 1000,
+        homeDir: () => "/home/op",
+        userName: () => "op",
+        which: (b) => `/usr/bin/${b}`,
+        run: (cmd) => {
+          if (cmd.includes("restart")) return { code: 1, stdout: "", stderr: "boom" };
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        writeFile: (p, c) => void files.set(p, c),
+        removeFile: (p) => void files.delete(p),
+        readFile: (p) => files.get(p),
+        exists: (p) => files.has(p),
+      },
+    });
+    expect(resFail.restartFailed).toBe(true);
+    expect(resFail.messages.join("\n")).toContain("boom");
+
+    // readConnectorServicePid parses Linux MainPID and macOS launchctl print.
+    expect(
+      readConnectorServicePid({
+        tunnelName: "custom-tun",
+        deps: {
+          platform: "linux",
+          getuid: () => 1000,
+          homeDir: () => "/home/op",
+          userName: () => "op",
+          which: () => "/usr/bin/systemctl",
+          run: () => ({ code: 0, stdout: "54321\n", stderr: "" }),
+          writeFile: () => {},
+          removeFile: () => {},
+          readFile: () => undefined,
+          exists: () => false,
+        },
+      }),
+    ).toBe(54321);
+    expect(
+      readConnectorServicePid({
+        tunnelName: "custom-tun",
+        deps: {
+          platform: "darwin",
+          getuid: () => 501,
+          homeDir: () => "/home/op",
+          userName: () => "op",
+          which: () => "/bin/launchctl",
+          run: () => ({ code: 0, stdout: "state = running\n\tpid = 65432\n", stderr: "" }),
+          writeFile: () => {},
+          removeFile: () => {},
+          readFile: () => undefined,
+          exists: () => false,
+        },
+      }),
+    ).toBe(65432);
+    expect(
+      readConnectorServicePid({
+        tunnelName: "../bad",
+        deps: {
+          platform: "linux",
+          getuid: () => 1000,
+          homeDir: () => "/home/op",
+          userName: () => "op",
+          which: () => "/usr/bin/systemctl",
+          run: () => {
+            throw new Error("must not run");
+          },
+          writeFile: () => {},
+          removeFile: () => {},
+          readFile: () => undefined,
+          exists: () => false,
+        },
+      }),
+    ).toBeUndefined();
+  });
+
+  test("#5 R7 Codex-N4: concurrent state update written during provisioning is preserved", async () => {
+    const env = makeCfEnv();
+    try {
+      const uuid = "55555555-6666-7777-8888-999999999999";
+      const concurrent = makeCfRecord({
+        pid: 77001,
+        startTime: "st-conc",
+        tunnelName: "other-tun",
+        hostname: "other.example.com",
+      });
+      const { runner } = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: "[]", stderr: "" },
+        { code: 0, stdout: `Created tunnel custom-tun with id ${uuid}\n`, stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ]);
+      const code = await exposeCloudflareUp("vault.example.com", {
+        runner,
+        spawner: { spawn: () => 77002 },
+        alive: () => false,
+        kill: () => {},
+        connectorPids: () => [],
+        readStartTime: () => "st-77002",
+        resolveHost: async () => {
+          // Simulate a concurrent `up` for another tunnel finishing before we write state.
+          writeCloudflaredState(
+            { version: 2, tunnels: { "other-tun": concurrent } },
+            env.statePath,
+          );
+          return ["104.16.0.1"];
+        },
+        log: () => {},
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(code).toBe(0);
+      const st = readCloudflaredState(env.statePath);
+      expect(findTunnelRecord(st, "other-tun")).toEqual(concurrent);
+      expect(findTunnelRecord(st, "custom-tun")?.startTime).toBe("st-77002");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 R7 Claude-N3: off refuses to clear state when a mismatched PID still appears in connectorPids", async () => {
+    const env = makeCfEnv();
+    try {
+      const rec = makeCfRecord({
+        pid: 51000,
+        startTime: "st-old",
+        tunnelName: "custom-tun",
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": rec } }, env.statePath);
+      const killed: number[] = [];
+      const code = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        alive: (p) => p === 51000,
+        readStartTime: () => "st-new",
+        connectorPids: () => [51000],
+        forcePid: 51000,
+        kill: (p) => killed.push(p),
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(code).toBe(1);
+      expect(killed).toEqual([]);
+      expect(existsSync(env.statePath)).toBe(true);
+
+      // When NOT in connectorPids (reused by unrelated process), clears stale state without signalling.
+      const code2 = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        alive: (p) => p === 51000,
+        readStartTime: () => "st-new",
+        connectorPids: () => [],
+        kill: (p) => killed.push(p),
+        removeService: () => ({ removed: false, messages: [] }),
+        log: () => {},
+      });
+      expect(code2).toBe(0);
+      expect(killed).toEqual([]);
+      expect(existsSync(env.statePath)).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#5 R7 Claude-N4: failed orphan kill (EPERM) aborts before stopping the working prior connector", async () => {
+    const env = makeCfEnv();
+    try {
+      const uuid = "66666666-7777-8888-9999-000000000000";
+      writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
+      const prior = makeCfRecord({
+        pid: 81001,
+        startTime: "st-81001",
+        tunnelName: "custom-tun",
+        tunnelUuid: uuid,
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": prior } }, env.statePath);
+      const { runner } = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ]);
+      const killed: number[] = [];
+      const code = await exposeCloudflareUp("vault.example.com", {
+        runner,
+        spawner: { spawn: () => 81099 },
+        alive: (p) => p === 81001 || p === 81002,
+        readStartTime: (p) => (p === 81001 ? "st-81001" : "st-81002"),
+        connectorPids: () => [81002],
+        forcePid: 81002,
+        kill: (p) => {
+          killed.push(p);
+          if (p === 81002) {
+            const e = new Error("Operation not permitted") as NodeJS.ErrnoException;
+            e.code = "EPERM";
+            throw e;
+          }
+        },
+        resolveHost: async () => ["104.16.0.1"],
+        log: () => {},
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(code).toBe(1);
+      expect(killed).toEqual([81002]); // prior 81001 was NOT stopped
+      expect(readCloudflaredState(env.statePath)?.tunnels["custom-tun"]).toEqual(prior);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("#11 & Rule 5: connector log refuses symlink/FIFO, state file refuses symlink/oversize and bad tunnelName", () => {
+    const env = makeCfEnv();
+    try {
+      const victim = join(env.root, "victim.txt");
+      writeFileSync(victim, "KEEP\n");
+      const linkLog = join(env.configDir, "link.log");
+      symlinkSync(victim, linkLog);
+      expect(() => defaultCloudflaredSpawner.spawn(["true"], linkLog)).toThrow();
+      expect(readFileSync(victim, "utf8")).toBe("KEEP\n");
+
+      const fifoLog = join(env.configDir, "fifo.log");
+      expect(Bun.spawnSync(["mkfifo", fifoLog]).exitCode).toBe(0);
+      expect(() => defaultCloudflaredSpawner.spawn(["true"], fifoLog)).toThrow();
+
+      const outsideState = join(env.root, "outside-state.json");
+      writeFileSync(outsideState, JSON.stringify({ version: 2, tunnels: {} }));
+      symlinkSync(outsideState, env.statePath);
+      expect(() => readCloudflaredState(env.statePath)).toThrow(CloudflaredStateError);
+      rmSync(env.statePath);
+
+      writeFileSync(env.statePath, " ".repeat(300 * 1024));
+      expect(() => readCloudflaredState(env.statePath)).toThrow(CloudflaredStateError);
+
+      for (const bad of ["../escape", "a/b", "bad..name"]) {
+        writeFileSync(
+          env.statePath,
+          JSON.stringify({ version: 2, tunnels: { [bad]: makeCfRecord({ tunnelName: bad }) } }),
+        );
+        expect(() => readCloudflaredState(env.statePath)).toThrow(CloudflaredStateError);
+        expect(removeConnectorService({ tunnelName: bad }).removed).toBe(false);
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("Rule 6: orphan sweep uses pgrep -af on Linux, ps with LC_ALL=C TZ=UTC on macOS, exact argv matching, and surfaces EPERM", () => {
+    const cfg = "/tmp/my dir/config.yml";
+    const uuid = "12345678-1234-1234-1234-1234567890ab";
+    expect(matchesCloudflaredArgv(["/usr/local/bin/cloudflared", "tunnel", "--config", cfg, "run"], uuid, cfg)).toBe(true);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", `--config=${cfg}`, "run"], uuid, cfg)).toBe(true);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "run", uuid], uuid, cfg)).toBe(true);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", `${cfg}.bak`, "run"], uuid, cfg)).toBe(false);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "run", `${uuid}-extra`], uuid, cfg)).toBe(false);
+    expect(matchesCloudflaredArgv(["bash", "-c", `cloudflared tunnel --config "${cfg}" run`], uuid, cfg)).toBe(false);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "info", uuid], uuid, cfg)).toBe(false);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", "/other/config.yml", "run", uuid], uuid, cfg)).toBe(false);
+    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", cfg, "--config", "/other/config.yml", "run"], uuid, cfg)).toBe(false);
+
+    const linuxCalls: Array<{ cmd: string; args: string[] }> = [];
+    const linuxPids = findConnectorPids(uuid, cfg, {
+      platform: "linux",
+      spawnSyncImpl: ((cmd: string, args: string[]) => {
+        linuxCalls.push({ cmd, args });
+        return { status: 0, stdout: "2222 /usr/local/bin/cloudflared\n3333 /usr/local/bin/cloudflared\n", stderr: "" };
+      }) as unknown as typeof import("node:child_process").spawnSync,
+      readCmdline: (pid) =>
+        pid === 2222
+          ? ["/usr/local/bin/cloudflared", "tunnel", "--config", cfg, "run"]
+          : ["/usr/local/bin/cloudflared", "tunnel", "--config", `${cfg}.bak`, "run"],
+    });
+    expect(linuxCalls).toEqual([{ cmd: "pgrep", args: ["-af", "cloudflared"] }]);
+    expect(linuxPids).toEqual([2222]);
+
+    const macCalls: Array<{ cmd: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const macPids = findConnectorPids(uuid, cfg, {
+      platform: "darwin",
+      env: { LC_ALL: "fr_FR.UTF-8", TZ: "America/Denver" },
+      spawnSyncImpl: ((cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        macCalls.push({ cmd, args, env: opts.env });
+        return {
+          status: 0,
+          stdout: `4444 /usr/local/bin/cloudflared tunnel --config ${cfg} run\n5555 grep ${uuid}\n`,
+          stderr: "",
+        };
+      }) as unknown as typeof import("node:child_process").spawnSync,
+    });
+    expect(macCalls[0]!.cmd).toBe("ps");
+    expect(macCalls[0]!.env?.LC_ALL).toBe("C");
+    expect(macCalls[0]!.env?.TZ).toBe("UTC");
+    expect(macPids).toEqual([4444]);
+
+    expect(
+      defaultProbeAlive(4242, () => {
+        const e = new Error("Operation not permitted") as NodeJS.ErrnoException;
+        e.code = "EPERM";
+        throw e;
+      }),
+    ).toBe("eperm");
+    expect(
+      defaultProbeAlive(4242, () => {
+        const e = new Error("No such process") as NodeJS.ErrnoException;
+        e.code = "ESRCH";
+        throw e;
+      }),
+    ).toBe("dead");
+  });
+
+  test("Rule 9 & Claude-N5/N6: --force-pid is forwarded on Cloudflare paths, rejected on Tailscale picker/auto-pick, and allowed on expose public off --skip-provider-check", async () => {
+    const h = makeDir("pcli-cf-cli-");
+    try {
+      // Interactive picker: choosing Tailscale with forcePid rejects instead of dropping.
+      let tsCalled = false;
+      const intLogs: string[] = [];
+      const intCode = await exposePublicInteractive({
+        cloudflareOpts: { forcePid: 4242, tunnelName: "my-tun" },
+        log: (l) => intLogs.push(l),
+        prompt: async () => "1",
+        cloudflaredHome: join(h.dir, "cf"),
+        lastProviderPath: join(h.dir, "last.json"),
+        runner: async (cmd) =>
+          cmd[0] === "tailscale" && cmd[1] === "version"
+            ? { code: 0, stdout: "1.80.0\n", stderr: "" }
+            : cmd[0] === "tailscale"
+              ? {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    Self: { DNSName: "box.ts.net.", CapMap: { "https://tailscale.com/cap/funnel": ["*"] } },
+                  }),
+                  stderr: "",
+                }
+              : { code: 127, stdout: "", stderr: "" },
+        exposePublicImpl: async () => {
+          tsCalled = true;
+          return 0;
+        },
+        exposeCloudflareUpImpl: async () => 0,
+      });
+      expect(intCode).toBe(1);
+      expect(tsCalled).toBe(false);
+      expect(intLogs.join("\n")).toContain("--force-pid");
+
+      // Auto-pick: only tailnet ready with forcePid rejects instead of dropping.
+      const autoLogs: string[] = [];
+      const autoCode = await exposePublicAutoPick({
+        cloudflareOpts: { forcePid: 4242 },
+        log: (l) => autoLogs.push(l),
+        detectProvidersImpl: async () => ({
+          tailnet: { available: true, loggedIn: true, funnelEnabled: true },
+          cloudflare: { available: false, loggedIn: false },
+        }),
+        exposePublicImpl: async () => {
+          tsCalled = true;
+          return 0;
+        },
+        exposeCloudflareUpImpl: async () => 0,
+      });
+      expect(autoCode).toBe(1);
+      expect(tsCalled).toBe(false);
+      expect(autoLogs.join("\n")).toContain("--force-pid");
+
+      // CLI flags: Claude N5 (`expose public off --skip-provider-check --force-pid 4242` is NOT rejected).
+      const hubCli = resolve(import.meta.dir, "..", "cli.ts");
+      const run = async (args: string[]) => {
+        const proc = Bun.spawn([process.execPath, hubCli, ...args], {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, HOME: h.dir, PARACHUTE_HOME: h.dir },
+        });
+        const [stdout, stderr, code] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { code, stdout, stderr };
+      };
+      const offSkip = await run(["expose", "public", "off", "--skip-provider-check", "--force-pid", "4242"]);
+      expect(offSkip.code).toBe(0);
+      expect(offSkip.stderr).not.toContain("only applies to Cloudflare");
+
+      for (const bad of [
+        ["expose", "public", "--tailnet", "--force-pid", "4242"],
+        ["expose", "tailnet", "--force-pid", "4242"],
+        ["expose", "public", "--skip-provider-check", "--force-pid", "4242"],
+        ["expose", "public", "--cloudflare", "--force-pid", "1"],
+        ["expose", "public", "--cloudflare", "--force-pid", "abc"],
+      ]) {
+        const res = await run(bad);
+        expect(res.code).toBe(1);
+      }
+      const help = await run(["expose", "--help"]);
+      expect(help.code).toBe(0);
+      expect(help.stdout).toContain("--force-pid");
+    } finally {
+      h.cleanup();
+    }
   });
 });

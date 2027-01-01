@@ -164,6 +164,12 @@ export async function exposePublicAutoPick(opts: ExposePublicAutoOpts = {}): Pro
   if (!tsReady && !cfReady) return reportNeitherReady(r, availability);
 
   if (tsReady) {
+    if (r.cloudflareOpts.forcePid !== undefined) {
+      r.log(
+        "parachute expose public: --force-pid only applies to Cloudflare exposure (not Tailscale Funnel).",
+      );
+      return 1;
+    }
     r.log("Auto-detected Tailscale Funnel as the only configured provider.");
     return r.exposePublicImpl("up", r.tailscaleOpts);
   }

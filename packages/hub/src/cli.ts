@@ -163,6 +163,8 @@ function extractNamedFlag(
  *   --domain=<host>           hostname for the Cloudflare path
  *   --tunnel-name=<name>      named tunnel override (#32); defaults to a
  *                                       per-hostname dedicated name (#491)
+ *   --force-pid=<pid>         authorize signalling an exact PID when no
+ *                                       start time is recorded (Cloudflare only)
  *
  * Returns the stripped argv so the layer/action parser sees `[layer, action?]`
  * regardless of flag placement. `--tailnet` + `--cloudflare` together is
@@ -175,6 +177,7 @@ function extractExposeProviderFlags(args: string[]): {
   skipProviderCheck: boolean;
   domain?: string;
   tunnelName?: string;
+  forcePid?: number;
   rest: string[];
   error?: string;
 } {
@@ -184,6 +187,7 @@ function extractExposeProviderFlags(args: string[]): {
   let skipProviderCheck = false;
   let domain: string | undefined;
   let tunnelName: string | undefined;
+  let forcePid: number | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--cloudflare") {
@@ -196,6 +200,31 @@ function extractExposeProviderFlags(args: string[]): {
     }
     if (a === "--skip-provider-check") {
       skipProviderCheck = true;
+      continue;
+    }
+    if (a === "--force-pid" || a?.startsWith("--force-pid=")) {
+      const raw = a === "--force-pid" ? args[i + 1] : a.slice("--force-pid=".length);
+      const parsed = raw !== undefined ? parseForcePid(raw) : undefined;
+      if (parsed === undefined) {
+        return {
+          cloudflare,
+          tailnet,
+          skipProviderCheck,
+          rest,
+          error: "--force-pid requires an integer PID > 1",
+        };
+      }
+      if (forcePid !== undefined) {
+        return {
+          cloudflare,
+          tailnet,
+          skipProviderCheck,
+          rest,
+          error: "--force-pid given twice",
+        };
+      }
+      forcePid = parsed;
+      if (a === "--force-pid") i++;
       continue;
     }
     if (a === "--domain") {
@@ -262,6 +291,7 @@ function extractExposeProviderFlags(args: string[]): {
     skipProviderCheck: boolean;
     domain?: string;
     tunnelName?: string;
+    forcePid?: number;
     rest: string[];
   } = {
     cloudflare,
@@ -271,6 +301,7 @@ function extractExposeProviderFlags(args: string[]): {
   };
   if (domain !== undefined) out.domain = domain;
   if (tunnelName !== undefined) out.tunnelName = tunnelName;
+  if (forcePid !== undefined) out.forcePid = forcePid;
   return out;
 }
 
@@ -662,6 +693,16 @@ async function main(argv: string[]): Promise<number> {
         return 1;
       }
 
+      if (
+        flagExtract.forcePid !== undefined &&
+        (layer !== "public" ||
+          flagExtract.tailnet ||
+          (action === "up" && !flagExtract.cloudflare && flagExtract.skipProviderCheck))
+      ) {
+        console.error("parachute expose: --force-pid only applies to Cloudflare exposure.");
+        return 1;
+      }
+
       // Cloudflare mode is a separate execution path — different detector,
       // different state file, different process model (it spawns cloudflared
       // rather than driving tailscale serve/funnel). Route to it early.
@@ -682,6 +723,7 @@ async function main(argv: string[]): Promise<number> {
         const cfOpts = {
           supervisor: {},
           ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
+          ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
         };
         if (action === "off") {
           return await exposeCloudflareOff(cfOpts);
@@ -694,13 +736,12 @@ async function main(argv: string[]): Promise<number> {
           // doesn't block on an invisible prompt.
           if (isTtyInteractive()) {
             const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
-            // Thread `supervisor: {}` into BOTH provider opts so the interactive
-            // path takes the Phase 4 unit-arm on a unit-managed box regardless of
-            // which provider the operator picks (design §4.3).
+            // Thread `supervisor: {}` into BOTH provider opts and preserve
+            // `--tunnel-name` / `--force-pid` on the Cloudflare branch.
             return await exposePublicInteractive({
               preselect: "cloudflare",
               exposeOpts: { supervisor: {} },
-              cloudflareOpts: { supervisor: {} },
+              cloudflareOpts: cfOpts,
             });
           }
           console.error("parachute expose public --cloudflare: --domain <hostname> is required.");
@@ -726,6 +767,10 @@ async function main(argv: string[]): Promise<number> {
         supervisor: {},
         ...(hubExtract.hubOrigin ? { hubOrigin: hubExtract.hubOrigin } : {}),
       };
+      const cfForwardOpts = {
+        supervisor: {},
+        ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
+      };
 
       // Lazy-load the Tailscale-Funnel entry points the same way the Cloudflare /
       // interactive / auto-pick paths above load theirs. Reaching here means we're
@@ -748,9 +793,9 @@ async function main(argv: string[]): Promise<number> {
       // hands back to the flag-driven entry points.
       if (layer === "public" && action === "up" && isTtyInteractive()) {
         const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
-        // `exposeOpts` already carries `supervisor: {}`; thread it into the
-        // Cloudflare branch too so the unit-arm applies regardless of pick.
-        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: { supervisor: {} } });
+        // `exposeOpts` already carries `supervisor: {}`; thread it (and any
+        // `--force-pid`) into the Cloudflare branch too.
+        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: cfForwardOpts });
       }
 
       // Non-TTY auto-pick: detect which provider is configured and run it.
@@ -769,11 +814,11 @@ async function main(argv: string[]): Promise<number> {
       // guessing intent.
       if (layer === "public" && action === "up" && !flagExtract.skipProviderCheck) {
         const { exposePublicAutoPick } = await import("./commands/expose-public-auto.ts");
-        // `tailscaleOpts` carries `supervisor: {}`; thread it into the Cloudflare
-        // branch too so the Phase 4 unit-arm applies regardless of auto-pick.
+        // `tailscaleOpts` carries `supervisor: {}`; thread it (and any
+        // `--force-pid`) into the Cloudflare branch too.
         return await exposePublicAutoPick({
           tailscaleOpts: exposeOpts,
-          cloudflareOpts: { supervisor: {} },
+          cloudflareOpts: cfForwardOpts,
         });
       }
 
@@ -783,15 +828,11 @@ async function main(argv: string[]): Promise<number> {
       // remember which provider they brought up last.
       if (layer === "public" && action === "off") {
         const { runExposePublicOffAutoDetect } = await import("./commands/expose-off-auto.ts");
-        // `tailscaleOffOpts` carries `supervisor: {}`; thread it into the
-        // Cloudflare teardown leg too so the Phase 4 supervisor resolution is
-        // consistent across both providers on the auto-detect path (matching
-        // the explicit `--cloudflare off` branch above). Harmless today
-        // (exposeCloudflareOff has no stopHub call) but keeps `supervisor: {}`
-        // threaded everywhere.
+        // `tailscaleOffOpts` carries `supervisor: {}`; thread it (and any
+        // `--force-pid`) into the Cloudflare teardown leg too.
         return await runExposePublicOffAutoDetect({
           tailscaleOffOpts: exposeOpts,
-          cloudflareOffOpts: { supervisor: {} },
+          cloudflareOffOpts: cfForwardOpts,
         });
       }
 

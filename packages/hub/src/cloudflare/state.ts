@@ -1,15 +1,25 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
+import {
+  readRegularFileNoFollowResult,
+  unlinkNoFollow,
+  writeFileAtomicNoFollow,
+} from "../fs-trust.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
+export const CLOUDFLARED_STATE_MAX_BYTES = 256 * 1024;
+
+/**
+ * Tunnel-name validation. Conservative shape matching Cloudflare tunnel
+ * identifiers — alphanumerics, hyphens, underscores, max 64 chars — rejecting
+ * `/`, `\\`, `..`, NUL, and whitespace so names are always safe path segments
+ * and systemd/launchd identifiers.
+ */
+export function isValidTunnelName(name: string): boolean {
+  if (name.length === 0 || name.length > 64) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name);
+}
 
 /**
  * Per-tunnel state. The fields that used to live at the top of the file in
@@ -18,6 +28,13 @@ export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json")
  */
 export interface CloudflaredTunnelRecord {
   pid: number;
+  /**
+   * Process start-time token captured from `/proc/<pid>/stat` (Linux) or
+   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS) when Parachute learned this PID.
+   * Optional so legacy state files keep validating; missing `startTime` fails
+   * closed on teardown/re-expose unless `--force-pid <pid>` is passed.
+   */
+  startTime?: string;
   tunnelUuid: string;
   tunnelName: string;
   hostname: string;
@@ -70,7 +87,7 @@ function requireString(r: Record<string, unknown>, key: string, path: string): s
 
 function requirePositiveInt(r: Record<string, unknown>, key: string, path: string): number {
   const v = r[key];
-  if (typeof v !== "number" || !Number.isInteger(v) || v <= 0) {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0 || v > 0x7fffffff) {
     throw new CloudflaredStateError(`${path}: ${key} must be a positive integer`);
   }
   return v;
@@ -81,14 +98,30 @@ function validateRecord(raw: unknown, path: string): CloudflaredTunnelRecord {
     throw new CloudflaredStateError(`${path}: tunnel record must be an object`);
   }
   const r = raw as Record<string, unknown>;
+  const tunnelName = requireString(r, "tunnelName", path);
+  if (!isValidTunnelName(tunnelName)) {
+    throw new CloudflaredStateError(
+      `${path}: tunnelName must be alphanumeric with -/_ (got "${tunnelName}")`,
+    );
+  }
   const record: CloudflaredTunnelRecord = {
     pid: requirePositiveInt(r, "pid", path),
     tunnelUuid: requireString(r, "tunnelUuid", path),
-    tunnelName: requireString(r, "tunnelName", path),
+    tunnelName,
     hostname: requireString(r, "hostname", path),
     startedAt: requireString(r, "startedAt", path),
     configPath: requireString(r, "configPath", path),
   };
+  if (r.startTime !== undefined) {
+    if (
+      typeof r.startTime !== "string" ||
+      r.startTime.length === 0 ||
+      /[\0\r\n]/.test(r.startTime)
+    ) {
+      throw new CloudflaredStateError(`${path}: startTime must be a non-empty single-line string`);
+    }
+    record.startTime = r.startTime;
+  }
   // Optional — present from 0.6.2 onward. A non-boolean (or absent) value
   // reads as unmanaged so legacy state files keep validating.
   if (r.serviceManaged === true) record.serviceManaged = true;
@@ -135,13 +168,36 @@ function validate(raw: unknown, path: string): CloudflaredState {
   return withPending({ version: 2, tunnels });
 }
 
+export interface CloudflaredStateFsOpts {
+  allowedRoot?: string;
+}
+
+function isMissingRegularPath(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+  }
+}
+
 export function readCloudflaredState(
   path: string = CLOUDFLARED_STATE_PATH,
+  opts: CloudflaredStateFsOpts = {},
 ): CloudflaredState | undefined {
-  if (!existsSync(path)) return undefined;
+  const res = readRegularFileNoFollowResult(path, {
+    maxBytes: CLOUDFLARED_STATE_MAX_BYTES,
+    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
+  });
+  if (!res.ok) {
+    if (res.code === "ENOENT" || (res.code === "EOPENAT" && isMissingRegularPath(path))) {
+      return undefined;
+    }
+    throw new CloudflaredStateError(`refusing to read ${path}: ${res.message} (${res.code})`);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    raw = JSON.parse(res.content);
   } catch (err) {
     throw new CloudflaredStateError(
       `failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`,
@@ -153,17 +209,21 @@ export function readCloudflaredState(
 export function writeCloudflaredState(
   state: CloudflaredState,
   path: string = CLOUDFLARED_STATE_PATH,
+  opts: CloudflaredStateFsOpts = {},
 ): void {
-  if (!existsSync(dirname(path))) {
-    mkdirSync(dirname(path), { recursive: true });
-  }
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-  renameSync(tmp, path);
+  writeFileAtomicNoFollow(
+    path,
+    `${JSON.stringify(state, null, 2)}\n`,
+    0o600,
+    opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {},
+  );
 }
 
-export function clearCloudflaredState(path: string = CLOUDFLARED_STATE_PATH): void {
-  if (existsSync(path)) unlinkSync(path);
+export function clearCloudflaredState(
+  path: string = CLOUDFLARED_STATE_PATH,
+  opts: CloudflaredStateFsOpts = {},
+): void {
+  unlinkNoFollow(path, { allowedRoot: opts.allowedRoot ?? dirname(path) });
 }
 
 /** Look up a tunnel record by name. */

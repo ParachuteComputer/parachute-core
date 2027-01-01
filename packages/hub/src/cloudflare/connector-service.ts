@@ -13,6 +13,7 @@ import {
   renderManagedSystemdUnit,
   systemdUnitPathForName,
 } from "../managed-unit.ts";
+import { isValidTunnelName } from "./state.ts";
 
 /**
  * Reboot-persistent cloudflared connector.
@@ -173,6 +174,12 @@ export interface InstallResult {
   kind?: "launchd" | "systemd-user" | "systemd-system" | "unsupported";
   /** Path of the written service file (when outcome === "installed"). */
   servicePath?: string;
+  /**
+   * True when an existing Linux systemd unit was rewritten and `daemon-reload`
+   * + `enable --now` succeeded, but `systemctl restart` failed. Callers must
+   * NOT spawn a duplicate transient connector or adopt the old MainPID.
+   */
+  restartFailed?: boolean;
   /** Human-readable lines for the CLI to print (warnings, hints). */
   messages: string[];
 }
@@ -222,6 +229,14 @@ function connectorMessages(): ManagedUnitMessages {
  */
 export function installConnectorService(opts: ConnectorServiceOpts): InstallResult {
   const deps = opts.deps ?? defaultServiceDeps;
+  if (!isValidTunnelName(opts.tunnelName)) {
+    return {
+      outcome: "fallback",
+      messages: [
+        `Invalid tunnel name "${opts.tunnelName}"; refusing to install connector service.`,
+      ],
+    };
+  }
   const cloudflaredPath = deps.which("cloudflared");
   if (!cloudflaredPath) {
     return {
@@ -238,6 +253,13 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
     };
   }
 
+  const isLinuxSystemd = deps.platform === "linux" && deps.which("systemctl") !== null;
+  const root = (deps.getuid() ?? 1000) === 0;
+  const unitName = systemdUnitName(opts.tunnelName);
+  const scope = root ? [] : ["--user"];
+  const existedBefore =
+    isLinuxSystemd && deps.exists(systemdUnitPath(opts.tunnelName, deps.homeDir(), root));
+
   const result: ManagedUnitInstallResult = installManagedUnit({
     unit: connectorUnit({
       tunnelName: opts.tunnelName,
@@ -249,7 +271,66 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
     messages: connectorMessages(),
     // start: true (default) — the connector's behavior is unchanged.
   });
+  // `systemctl enable --now` is a no-op on an already-active unit, so on
+  // re-expose an existing unit keeps running the old config unless restarted.
+  if (result.outcome === "installed" && isLinuxSystemd && existedBefore) {
+    const restarted = deps.run(["systemctl", ...scope, "restart", unitName]);
+    if (restarted.code !== 0) {
+      return {
+        ...result,
+        restartFailed: true,
+        messages: [
+          ...result.messages,
+          `systemctl restart ${unitName} failed (${restarted.stderr.trim() || "unknown error"}).`,
+        ],
+      };
+    }
+  }
   return result;
+}
+
+/**
+ * Read the live main PID owned by the installed connector service (read-only).
+ * Returns `undefined` when unavailable, not running, or invalid (`<= 1`).
+ */
+export function readConnectorServicePid(opts: {
+  tunnelName: string;
+  deps?: ConnectorServiceDeps;
+}): number | undefined {
+  if (!isValidTunnelName(opts.tunnelName)) return undefined;
+  const deps = opts.deps ?? defaultServiceDeps;
+  try {
+    if (deps.platform === "linux") {
+      const root = (deps.getuid() ?? 1000) === 0;
+      const scope = root ? [] : ["--user"];
+      const res = deps.run([
+        "systemctl",
+        ...scope,
+        "show",
+        "-p",
+        "MainPID",
+        "--value",
+        systemdUnitName(opts.tunnelName),
+      ]);
+      if (res.code !== 0 || typeof res.stdout !== "string") return undefined;
+      const trimmed = res.stdout.trim();
+      if (!/^\d+$/.test(trimmed)) return undefined;
+      const pid = Number(trimmed);
+      return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+    }
+    if (deps.platform === "darwin") {
+      const uid = deps.getuid() ?? 0;
+      const res = deps.run(["launchctl", "print", `gui/${uid}/${launchdLabel(opts.tunnelName)}`]);
+      if (res.code !== 0 || typeof res.stdout !== "string") return undefined;
+      const match = /^\s*pid\s*=\s*(\d+)\s*$/m.exec(res.stdout);
+      if (!match) return undefined;
+      const pid = Number(match[1]);
+      return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 export interface RemoveResult {
@@ -272,6 +353,14 @@ export function removeConnectorService(opts: {
   tunnelName: string;
   deps?: ConnectorServiceDeps;
 }): RemoveResult {
+  if (!isValidTunnelName(opts.tunnelName)) {
+    return {
+      removed: false,
+      messages: [
+        `Invalid tunnel name "${opts.tunnelName}"; refusing to remove connector service.`,
+      ],
+    };
+  }
   const deps = opts.deps ?? defaultServiceDeps;
   const result: ManagedUnitRemoveResult = removeManagedUnit({
     launchdLabel: launchdLabel(opts.tunnelName),
