@@ -163,10 +163,7 @@ function isEperm(err: unknown): boolean {
  * Probe liveness without collapsing `EPERM` into "dead": only `ESRCH` means
  * the process is gone. Any unexpected error fails closed as `"alive"`.
  */
-export function defaultProbeAlive(
-  pid: number,
-  killFn: KillFn = defaultKill,
-): AliveProbeResult {
+export function defaultProbeAlive(pid: number, killFn: KillFn = defaultKill): AliveProbeResult {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return "dead";
   try {
     killFn(pid, 0);
@@ -386,7 +383,8 @@ export function findConnectorPids(
         }
         const pids: number[] = [];
         for (const pid of procPids) {
-          if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === selfPid) continue;
+          if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === selfPid)
+            continue;
           const argv = readCmdline(pid);
           if (!argv) continue;
           if (matchesCloudflaredArgv(argv, tunnelUuid, configPath)) {
@@ -973,7 +971,11 @@ function stateFsOpts(r: Resolved): { allowedRoot?: string } {
  */
 export function readProcessName(
   pid: number,
-  opts: { platform?: NodeJS.Platform; spawnSyncImpl?: typeof spawnSync; env?: NodeJS.ProcessEnv } = {},
+  opts: {
+    platform?: NodeJS.Platform;
+    spawnSyncImpl?: typeof spawnSync;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
   const platform = opts.platform ?? process.platform;
@@ -1188,7 +1190,11 @@ async function stopVerifiedProcess(
     }
     if (expectedStartTime !== undefined) {
       const liveStart = r.readStartTime(pid);
-      if (typeof liveStart === "string" && liveStart.length > 0 && liveStart !== expectedStartTime) {
+      if (
+        typeof liveStart === "string" &&
+        liveStart.length > 0 &&
+        liveStart !== expectedStartTime
+      ) {
         r.log(formatRefuseStartTimeMismatch(pid, safeCommand(r, pid)));
         return { status: "stale", liveStartTime: liveStart };
       }
@@ -1205,7 +1211,11 @@ async function stopVerifiedProcess(
   }
   if (expectedStartTime !== undefined) {
     const finalStart = r.readStartTime(pid);
-    if (typeof finalStart === "string" && finalStart.length > 0 && finalStart !== expectedStartTime) {
+    if (
+      typeof finalStart === "string" &&
+      finalStart.length > 0 &&
+      finalStart !== expectedStartTime
+    ) {
       r.log(formatRefuseStartTimeMismatch(pid, safeCommand(r, pid)));
       return { status: "stale", liveStartTime: finalStart };
     }
@@ -1413,7 +1423,9 @@ export async function exposeCloudflareUp(
       );
       for (const b of blockers) {
         if (b.kind === "refused-no-start-time") {
-          r.log(`  ${formatRefuseNoStartTime(b.pid, safeCommand(r, b.pid), offHint(b.name, b.pid))}`);
+          r.log(
+            `  ${formatRefuseNoStartTime(b.pid, safeCommand(r, b.pid), offHint(b.name, b.pid))}`,
+          );
         } else {
           r.log(`  ${b.message}`);
         }
@@ -1521,7 +1533,11 @@ export async function exposeCloudflareUp(
 
   const refusedOrphanPids = new Set<number>();
   const orphanTargets = new Map<number, string | undefined>();
-  const orphanBlockers: Array<{ kind: "refused" | "stale" | "eperm"; pid: number; message: string }> = [];
+  const orphanBlockers: Array<{
+    kind: "refused" | "stale" | "eperm";
+    pid: number;
+    message: string;
+  }> = [];
 
   for (const orphanPid of detectedOrphans) {
     if (priorCheck?.kind === "service-managed" && priorCheck.servicePid === orphanPid) {
@@ -1575,7 +1591,9 @@ export async function exposeCloudflareUp(
       (priorCheck?.kind === "forced" ? 1 : 0) +
       (legacyCheck?.kind === "forced" ? 1 : 0);
     if (needForceCount > 1) {
-      r.log("Multiple unverified cloudflared connectors are running; stop them before re-exposing:");
+      r.log(
+        "Multiple unverified cloudflared connectors are running; stop them before re-exposing:",
+      );
     }
     for (const b of orphanBlockers) r.log(b.message);
     return 1;
@@ -2125,19 +2143,16 @@ async function teardownOne(
   for (const line of removal.messages) r.log(line);
 
   if (check.kind === "service-managed") {
-    const stopRes = await verifyServiceStopped(
-      r,
-      record,
-      check.servicePid,
-      check.serviceStartTime,
-    );
+    const stopRes = await verifyServiceStopped(r, record, check.servicePid, check.serviceStartTime);
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
     }
     if (check.servicePid !== undefined || removal.removed) {
       r.log(`✓ Stopped connector service for tunnel "${record.tunnelName}".`);
     } else {
-      r.log(`No running connector service for tunnel "${record.tunnelName}"; clearing stale state.`);
+      r.log(
+        `No running connector service for tunnel "${record.tunnelName}"; clearing stale state.`,
+      );
     }
   } else if (check.kind === "verified" || check.kind === "forced") {
     const expectedStart = check.kind === "verified" ? check.startTime : check.liveStartTime;
@@ -2310,7 +2325,9 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         const st = r.readStartTime(orphanPid);
         orphanTargets.set(orphanPid, typeof st === "string" && st.length > 0 ? st : undefined);
       } else {
-        blockers.push(formatRefuseNoStartTime(orphanPid, safeCommand(r, orphanPid), offHint(orphanPid)));
+        blockers.push(
+          formatRefuseNoStartTime(orphanPid, safeCommand(r, orphanPid), offHint(orphanPid)),
+        );
       }
     }
 

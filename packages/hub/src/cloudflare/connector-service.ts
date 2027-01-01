@@ -356,9 +356,7 @@ export function removeConnectorService(opts: {
   if (!isValidTunnelName(opts.tunnelName)) {
     return {
       removed: false,
-      messages: [
-        `Invalid tunnel name "${opts.tunnelName}"; refusing to remove connector service.`,
-      ],
+      messages: [`Invalid tunnel name "${opts.tunnelName}"; refusing to remove connector service.`],
     };
   }
   const deps = opts.deps ?? defaultServiceDeps;

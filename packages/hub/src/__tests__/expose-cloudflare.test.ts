@@ -2446,6 +2446,10 @@ function makeCfSupervisorStub(opts?: {
         stub.selfHealCalls.push({ issuer: o.issuer });
         return { kind: "fresh" };
       },
+      // Stub the hub version probe too. Without it the real probe reads
+      // /health on the default hub port (1939), so the test depended on
+      // whatever hub was running on the machine.
+      ensureHubVersion: async () => ({ outcome: "match", installedVersion: "test", messages: [] }),
     },
   };
   return stub;

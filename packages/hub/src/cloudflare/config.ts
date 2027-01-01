@@ -1,9 +1,9 @@
-import { dlopen, FFIType, ptr, read as ffiRead } from "bun:ffi";
+import { FFIType, dlopen, read as ffiRead, ptr } from "bun:ffi";
 import {
   closeSync,
-  constants as fsConstants,
   existsSync,
   fchmodSync,
+  constants as fsConstants,
   fstatSync,
   mkdirSync,
   openSync,
@@ -156,7 +156,10 @@ function requireDirOps(): {
   const oNofollow = fsConstants.O_NOFOLLOW;
   const oDirectory = fsConstants.O_DIRECTORY;
   if (!ops || !oNofollow || !oDirectory) {
-    throw makeErrnoError("ENOSYS", "O_NOFOLLOW/O_DIRECTORY/openat are unavailable on this platform");
+    throw makeErrnoError(
+      "ENOSYS",
+      "O_NOFOLLOW/O_DIRECTORY/openat are unavailable on this platform",
+    );
   }
   return {
     ops,

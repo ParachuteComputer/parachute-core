@@ -180,7 +180,7 @@ export interface CloudflaredStateLockOpts extends CloudflaredStateFsOpts {
 }
 
 export async function withCloudflaredStateLock<T>(
-  path: string = CLOUDFLARED_STATE_PATH,
+  path: string,
   fn: () => T | Promise<T>,
   opts: CloudflaredStateLockOpts = {},
 ): Promise<T> {
