@@ -167,8 +167,8 @@ function extractNamedFlag(
  *   --domain=<host>           hostname for the Cloudflare path
  *   --tunnel-name=<name>      named tunnel override (#32); defaults to a
  *                                       per-hostname dedicated name (#491)
- *   --force-pid=<pid>         authorize signalling an exact PID when no
- *                                       start time is recorded (Cloudflare only)
+ *   --force-pid=<pid>         authorize signalling an unrecorded cloudflared
+ *                                       with this exact PID (Cloudflare only)
  *
  * Returns the stripped argv so the layer/action parser sees `[layer, action?]`
  * regardless of flag placement. `--tailnet` + `--cloudflare` together is

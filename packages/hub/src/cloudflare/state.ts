@@ -32,12 +32,10 @@ export interface CloudflaredTunnelRecord {
   pid: number;
   /**
    * Process start-time token captured from `/proc/<pid>/stat` (Linux) or
-   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS) when Parachute learned this PID,
-   * or one of two sentinel marks written for an untimed record before teardown:
-   * `"unknown"` (live PID whose start time could not be read — refuses while
-   * alive) or `"exited"` (PID had already exited — any live PID is reused).
-   * Optional so legacy state files keep validating; missing `startTime` fails
-   * closed on teardown/re-expose unless `--force-pid <pid>` is passed.
+   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS) when Parachute learned this PID.
+   * Optional so legacy state files keep validating; while a PID is alive,
+   * missing `startTime` fails closed on teardown/re-expose (stop the process
+   * yourself, then run `off` again).
    */
   startTime?: string;
   tunnelUuid: string;
@@ -267,17 +265,13 @@ export function readCloudflaredState(
   return validate(raw, path);
 }
 
-/** The file's text; throws when it, plus `headroom` bytes, is over the write limit. */
-export function serializeCloudflaredState(
-  state: CloudflaredState,
-  path: string,
-  headroom = 0,
-): string {
+/** The file's text; throws when it is over the 256 KiB write limit. */
+export function serializeCloudflaredState(state: CloudflaredState, path: string): string {
   const content = `${JSON.stringify(state, null, 2)}\n`;
   const bytes = Buffer.byteLength(content, "utf8");
-  if (bytes + headroom > CLOUDFLARED_STATE_MAX_WRITE_BYTES) {
+  if (bytes > CLOUDFLARED_STATE_MAX_WRITE_BYTES) {
     throw new CloudflaredStateError(
-      `refusing to update ${path}: the saved state would be too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES - headroom})`,
+      `refusing to update ${path}: the saved state would be too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES})`,
     );
   }
   return content;
