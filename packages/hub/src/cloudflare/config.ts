@@ -455,11 +455,15 @@ export async function withExclusiveLockNoFollow<T>(
         throw makeErrnoError(probeCode, `refusing to use lock ${lockPath} (${probeCode})`);
       }
       let isRegular = false;
-      let staleIno: number | undefined;
+      let reclaimed = false;
       try {
         const st = fstatSync(probeFd);
         isRegular = st.isFile();
-        if (isRegular && lockHolderIsGone(probeFd)) staleIno = st.ino;
+        if (isRegular && lockHolderIsGone(probeFd)) {
+          // While probeFd is open the inode number can't be reused by a new lock.
+          unlinkIfSameInode(parent, st.ino);
+          reclaimed = true;
+        }
       } finally {
         try {
           closeSync(probeFd);
@@ -468,10 +472,7 @@ export async function withExclusiveLockNoFollow<T>(
       if (!isRegular) {
         throw makeErrnoError("ENOTFILE", `refusing to use non-regular lock ${lockPath}`);
       }
-      if (staleIno !== undefined) {
-        unlinkIfSameInode(parent, staleIno);
-        continue;
-      }
+      if (reclaimed && Date.now() < deadline) continue;
       if (Date.now() >= deadline) {
         throw makeErrnoError(
           "EAGAIN",

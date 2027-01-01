@@ -2474,6 +2474,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         connectorPids: () => [95002],
         installService: () => ({ outcome: "fallback", messages: ["systemctl failed"] }),
         resolveHost: async () => ["104.16.0.1"],
+        sleep: async () => {},
         log: () => {},
         manifestPath: env.manifestPath,
         statePath: env.statePath,
@@ -2828,15 +2829,18 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     const env = makeCfEnv();
     try {
       const t = seedTunnel(env, { serviceManaged: true });
-      // bootout stopped the old service, then bootstrap and load both failed.
+      // bootout told the old service to stop, then bootstrap and load both
+      // failed while it was still draining.
       let servicePid: number | undefined = 97001;
+      let draining = false;
+      let polls = 0;
       const order: string[] = [];
       const code = await exposeCloudflareUp("vault.example.com", {
         ...t.up,
         alive: (p) => p === servicePid,
         readServicePid: () => servicePid,
         installService: () => {
-          servicePid = undefined;
+          draining = true;
           return { outcome: "fallback", messages: [] };
         },
         removeService: () => {
@@ -2849,7 +2853,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             return 97003;
           },
         },
-        sleep: async () => {},
+        sleep: async () => {
+          if (draining && ++polls === 200) servicePid = undefined;
+        },
       });
       expect(code).toBe(0);
       expect(order).toEqual(["remove", "spawn"]);
@@ -2948,6 +2954,64 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     } finally {
       env.cleanup();
     }
+  });
+
+  test("R2 review: off leaves expose-state.json alone when a Tailscale Funnel owns it", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const funnel = JSON.stringify({
+        version: 1,
+        layer: "public",
+        mode: "path",
+        canonicalFqdn: "box.example.ts.net",
+        port: 1939,
+        funnel: true,
+        entries: [{ kind: "proxy", mount: "/", target: "http://127.0.0.1:1939", service: "hub" }],
+        hubOrigin: "https://box.example.ts.net",
+      });
+      writeFileSync(env.exposeStatePath, funnel);
+      expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+      expect(readFileSync(env.exposeStatePath, "utf8")).toBe(funnel);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R2 review: service removal survives a missing systemctl and stops a service whose unit file is gone", () => {
+    const calls: string[][] = [];
+    const deps = {
+      platform: "linux" as NodeJS.Platform,
+      getuid: () => 1000,
+      homeDir: () => "/home/op",
+      userName: () => "op",
+      which: (b: string): string | null => `/usr/bin/${b}`,
+      run: (cmd: readonly string[]) => {
+        calls.push([...cmd]);
+        return { code: 0, stdout: cmd.includes("show") ? "4242\n" : "", stderr: "" };
+      },
+      writeFile: () => {},
+      removeFile: () => {},
+      readFile: () => undefined,
+      exists: () => false,
+    };
+    expect(removeConnectorService({ tunnelName: "custom-tun", deps }).removed).toBe(true);
+    expect(calls.at(-1)).toEqual(["systemctl", "--user", "stop", "parachute-cloudflared-custom-tun.service"]);
+
+    const missing = removeConnectorService({
+      tunnelName: "custom-tun",
+      deps: {
+        ...deps,
+        which: () => null,
+        exists: () => true,
+        run: () => {
+          throw new Error("Executable not found in $PATH: systemctl");
+        },
+      },
+    });
+    expect(missing.removed).toBe(false);
+    expect(missing.messages.join("\n")).toContain("parachute-cloudflared-custom-tun.service");
   });
 
   test("R2 review: `expose public off --tunnel-name A` leaves tunnel B up", async () => {

@@ -54,6 +54,7 @@ import {
   EXPOSE_STATE_PATH,
   type ExposeState,
   clearExposeState,
+  readExposeState,
   writeExposeState,
 } from "../expose-state.ts";
 import {
@@ -1959,8 +1960,14 @@ export async function exposeCloudflareUp(
     startTime = verifiedStart;
   } else {
     if (priorCheck?.kind === "service-managed") {
-      // Ask again: the failed install may have stopped the old service already.
-      const servicePid = r.readServicePid({ tunnelName: r.tunnelName });
+      // Ask again: the failed install may have stopped the old service already,
+      // or it may still be draining.
+      let servicePid = r.readServicePid({ tunnelName: r.tunnelName });
+      for (let i = 0; typeof servicePid === "number" && i < STOP_WAIT_POLLS; i++) {
+        if (i === STOP_NOTICE_POLL) r.log(STOP_NOTICE);
+        await r.sleep(STOP_POLL_MS);
+        servicePid = r.readServicePid({ tunnelName: r.tunnelName });
+      }
       if (servicePid !== undefined) {
         r.log(
           servicePid === "unknown"
@@ -2302,6 +2309,14 @@ async function teardownOne(
   return { removed: true, code: 0 };
 }
 
+function funnelOwnsExposeState(path: string): boolean {
+  try {
+    return readExposeState(path)?.funnel === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Promise<number> {
   // The off-path has no hostname to derive a name from. When `--tunnel-name`
   // is set we use it; otherwise we resolve from cloudflared-state.json (below).
@@ -2468,8 +2483,12 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         // the dead tunnel's origin; retention remains the only safe choice here.
         // A saved pendingHostname keeps the state file alive with no tunnels in it.
         if (listTunnelRecords(state).length === 0 && !anyReplaced && !failed) {
-          clearedAll = true;
-          clearExposeState(r.exposeStatePath);
+          // A Tailscale Funnel brought up later owns expose-state.json and the
+          // vault's origin now. Leave both, or its teardown finds nothing.
+          if (!funnelOwnsExposeState(r.exposeStatePath)) {
+            clearedAll = true;
+            clearExposeState(r.exposeStatePath);
+          }
         }
       },
       { ...fsOpts, createParent: false },

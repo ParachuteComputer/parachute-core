@@ -769,8 +769,12 @@ async function main(argv: string[]): Promise<number> {
       };
       const cfForwardOpts = {
         supervisor: {},
-        ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
         ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
+      };
+      // The picker and `off` honour `--tunnel-name`; auto-pick drops it (see below).
+      const cfNamedOpts = {
+        ...cfForwardOpts,
+        ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
       };
 
       // Lazy-load the Tailscale-Funnel entry points the same way the Cloudflare /
@@ -796,7 +800,7 @@ async function main(argv: string[]): Promise<number> {
         const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
         // `exposeOpts` already carries `supervisor: {}`; thread it (and any
         // `--force-pid`) into the Cloudflare branch too.
-        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: cfForwardOpts });
+        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: cfNamedOpts });
       }
 
       // Non-TTY auto-pick: detect which provider is configured and run it.
@@ -833,7 +837,7 @@ async function main(argv: string[]): Promise<number> {
         // `--force-pid`) into the Cloudflare teardown leg too.
         return await runExposePublicOffAutoDetect({
           tailscaleOffOpts: exposeOpts,
-          cloudflareOffOpts: cfForwardOpts,
+          cloudflareOffOpts: cfNamedOpts,
         });
       }
 

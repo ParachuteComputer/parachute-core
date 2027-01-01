@@ -437,7 +437,7 @@ describe("removeConnectorService", () => {
     const f = fakeDeps({ platform: "darwin" });
     const result = removeConnectorService({ tunnelName: TUNNEL, deps: f.deps });
     expect(result.removed).toBe(false);
-    // Nothing run — pure no-op so the off-path always succeeds at clearing state.
-    expect(f.calls.length).toBe(0);
+    // Only the read-only "is it still running?" question; nothing is stopped.
+    expect(f.calls.map((c) => c.slice(0, 2))).toEqual([["launchctl", "print"]]);
   });
 });

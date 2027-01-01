@@ -373,12 +373,35 @@ export function removeConnectorService(opts: {
     };
   }
   const deps = opts.deps ?? defaultServiceDeps;
-  const result: ManagedUnitRemoveResult = removeManagedUnit({
-    launchdLabel: launchdLabel(opts.tunnelName),
-    systemdUnitName: systemdUnitName(opts.tunnelName),
-    deps,
-    removedLaunchdMessage: (label) => `Removed launchd LaunchAgent ${label}.`,
-    removedSystemdMessage: (unitName) => `Removed systemd unit ${unitName}.`,
-  });
-  return result;
+  const unitName = systemdUnitName(opts.tunnelName);
+  const label = launchdLabel(opts.tunnelName);
+  try {
+    const result: ManagedUnitRemoveResult = removeManagedUnit({
+      launchdLabel: label,
+      systemdUnitName: unitName,
+      deps,
+      removedLaunchdMessage: (l) => `Removed launchd LaunchAgent ${l}.`,
+      removedSystemdMessage: (u) => `Removed systemd unit ${u}.`,
+    });
+    if (result.removed || typeof readConnectorServicePid({ ...opts, deps }) !== "number") {
+      return result;
+    }
+    // The unit file is gone (a failed refresh deletes it) but the service still
+    // runs, so stop it by name.
+    if (deps.platform === "darwin") {
+      deps.run(["launchctl", "bootout", `gui/${deps.getuid() ?? 0}/${label}`]);
+    } else {
+      const scope = (deps.getuid() ?? 1000) === 0 ? [] : ["--user"];
+      deps.run(["systemctl", ...scope, "stop", unitName]);
+    }
+    return { removed: true, messages: ["Stopped a connector service that had no service file."] };
+  } catch (err) {
+    // Spawning a missing systemctl/launchctl throws.
+    return {
+      removed: false,
+      messages: [
+        `Could not remove the connector service ${deps.platform === "darwin" ? label : unitName}: ${err instanceof Error ? err.message : String(err)}. If its file exists, delete it by hand.`,
+      ],
+    };
+  }
 }
