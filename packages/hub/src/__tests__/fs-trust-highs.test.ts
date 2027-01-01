@@ -6795,18 +6795,26 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
     const env = makeCfEnv();
     try {
       const t = seedTunnel(env, { serviceManaged: true });
+      writeFileSync(env.exposeStatePath, "{}");
       const before = readFileSync(env.statePath, "utf8");
+      const seams = { ...t.off, alive: () => false, readServicePid: () => "unknown" as const };
       const code = await exposeCloudflareOff({
-        ...t.off,
-        alive: () => false,
-        readServicePid: () => "unknown",
+        ...seams,
         removeService: () => {
           throw new Error("must not touch the service");
         },
       });
       expect(code).toBe(1);
-      expect(t.out()).toContain(`then remove the tunnel from ${env.statePath}`);
+      expect(t.out()).toContain(`set the tunnel's "serviceManaged" to false in ${env.statePath}`);
       expect(readFileSync(env.statePath, "utf8")).toBe(before);
+      // Following that advice lets off finish, public address included.
+      writeFileSync(
+        env.statePath,
+        before.replace('"serviceManaged": true', '"serviceManaged": false'),
+      );
+      expect(await exposeCloudflareOff(seams)).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+      expect(existsSync(env.exposeStatePath)).toBe(false);
     } finally {
       env.cleanup();
     }
@@ -6832,6 +6840,9 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
     for (const [platform, stdout, want] of [
       ["darwin", "\tstate = not running\n", undefined],
       ["darwin", "\tstate = spawn scheduled\n", undefined],
+      ["darwin", "\tstate = waiting\n", undefined],
+      ["darwin", "\tstate = spawn failed\n", undefined],
+      ["darwin", "\tstate = exited\n", undefined],
       ["darwin", "\tstate = running\n", "unknown"],
       ["darwin", "\tstate = SIGTERMed\n", "unknown"],
       ["darwin", "", "unknown"],

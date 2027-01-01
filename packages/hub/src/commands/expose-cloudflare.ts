@@ -1306,7 +1306,7 @@ function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord)
     return {
       kind: "service-unknown",
       pid: record.pid,
-      message: `Could not ask the service manager about the connector for tunnel "${record.tunnelName}", so it may still be running. Re-run where systemctl/launchctl is installed and works, such as a normal login session. If this machine no longer has one, stop that connector yourself, then remove the tunnel from ${r.statePath}.`,
+      message: `Could not ask the service manager about the connector for tunnel "${record.tunnelName}", so it may still be running. Re-run where systemctl/launchctl is installed and works, such as a normal login session. If this machine no longer has one, stop that connector yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`,
     };
   }
   const servicePid = isValidPid(rawPid) ? rawPid : undefined;
