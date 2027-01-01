@@ -12,6 +12,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -45,6 +46,7 @@ import {
   exposeCloudflareUp,
   findConnectorPids,
   matchesCloudflaredArgv,
+  readProcessArgv,
   readProcessName,
   startTimeDigits,
 } from "../commands/expose-cloudflare.ts";
@@ -4851,7 +4853,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           '"'.repeat(36),
         ],
         startedAt: ["yesterday", "2026-12-31", "2026-12-31T23:59:59.999Z\n"],
-        startTime: ["9".repeat(21), "", "12a", "-1", "1.5", "Thu Dec 31 20:26:08 2026", '"1"'],
+        startTime: ["9".repeat(21), "", "12a", "-1", "1.5", "jeu. 31 déc. 20:26:08 2026", '"1"'],
         configPath: [`/${"p".repeat(4096)}`, "/a\n/b", "/a\u009b2J"],
       };
       const badStates = Object.entries(bad).flatMap(([key, values]) =>
@@ -5863,6 +5865,399 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       }
     } finally {
       env.cleanup();
+    }
+  });
+
+  test("R10 Codex-N1: a record saved with the raw macOS start time still works for up and off, and is never written back raw", async () => {
+    const raw = "Thu Dec 31 20:26:08 2026";
+    for (const verb of ["up", "off"] as const) {
+      for (const live of [raw, "Thu Dec 31 20:26:09 2026"]) {
+        const env = makeCfEnv();
+        try {
+          const t = seedTunnel(env);
+          const state = {
+            version: 2 as const,
+            tunnels: { "custom-tun": { ...t.rec, startTime: raw } },
+          };
+          expect(() => writeCloudflaredState(state, env.statePath)).toThrow(/startTime/);
+          writeFileSync(env.statePath, JSON.stringify(state));
+          const killed: number[] = [];
+          const seams = {
+            alive: (p: number) => p === 97001 && killed.length === 0,
+            readStartTime: () => live,
+            kill: (p: number) => {
+              killed.push(p);
+            },
+            sleep: async () => {},
+          };
+          const code =
+            verb === "off"
+              ? await exposeCloudflareOff({ ...t.off, ...seams })
+              : await exposeCloudflareUp("vault.example.com", {
+                  ...seedRunner(t),
+                  ...seams,
+                  spawner: { spawn: () => fakeConnector(97002) },
+                });
+          expect(code, `${verb} ${live}`).toBe(0);
+          // A PID reused one second later is another process.
+          expect(killed, `${verb} ${live}`).toEqual(live === raw ? [97001] : []);
+          if (verb === "off") expect(existsSync(env.statePath)).toBe(false);
+          else expect(readFileSync(env.statePath, "utf8")).not.toContain("Dec 31");
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+  });
+
+  test("R10 Codex-N2: a recorded process that isn't this tunnel's cloudflared is never signalled", async () => {
+    const other = "/tmp/other/config.yml";
+    for (const verb of ["up", "off"] as const) {
+      for (const when of ["before the run", "under the lock"] as const) {
+        for (const argv of [
+          undefined,
+          ["/usr/bin/postgres", "-D", "/srv/db"],
+          ["vim", "cloudflared", "tunnel", "run", "custom-tun"],
+          ["cloudflared", "tunnel", "--config", other, "run"],
+          ["cloudflared", "tunnel", "run", "other-tun"],
+        ]) {
+          const env = makeCfEnv();
+          try {
+            const t = seedTunnel(env);
+            const before = readFileSync(env.statePath, "utf8");
+            const ours = ["cloudflared", "tunnel", "--config", env.configPath, "run"];
+            let reads = 0;
+            const run = seedRunner(t);
+            const removed: string[] = [];
+            const seams = {
+              alive: (p: number) => p === 97001,
+              readArgv: () => (++reads === 1 && when === "under the lock" ? ours : argv),
+              kill: () => {
+                throw new Error("must not signal");
+              },
+              removeService: ({ tunnelName }: { tunnelName: string }) => {
+                removed.push(tunnelName);
+                return { removed: false, messages: [] as string[] };
+              },
+              sleep: async () => {},
+            };
+            const code =
+              verb === "off"
+                ? await exposeCloudflareOff({ ...t.off, ...seams })
+                : await exposeCloudflareUp("vault.example.com", {
+                    ...run,
+                    ...seams,
+                    spawner: {
+                      spawn: () => {
+                        throw new Error("must not spawn");
+                      },
+                    },
+                  });
+            const label = `${verb}, ${when}, ${argv?.join(" ")}`;
+            expect(code, label).toBe(1);
+            expect(t.out(), label).toContain("isn't a cloudflared connector for tunnel");
+            expect(t.out(), label).not.toContain("/srv/db");
+            expect(readFileSync(env.statePath, "utf8"), label).toBe(before);
+            if (when === "before the run") {
+              expect(removed, label).toEqual([]);
+              expect(
+                run.calls.some((c) => c.includes("route")),
+                label,
+              ).toBe(false);
+            }
+          } finally {
+            env.cleanup();
+          }
+        }
+      }
+    }
+  });
+
+  test("R10 Codex-N2: an orphan whose PID changed hands after the sweep isn't signalled by --force-pid", async () => {
+    for (const verb of ["up", "off"] as const) {
+      const env = makeCfEnv();
+      try {
+        const t = seedTunnel(env);
+        const code =
+          verb === "off"
+            ? await exposeCloudflareOff({
+                ...t.off,
+                forcePid: 97060,
+                alive: (p) => p === 97060,
+                connectorPids: () => [97060],
+                readArgv: () => ["sshd"],
+                kill: () => {
+                  throw new Error("must not signal");
+                },
+              })
+            : await exposeCloudflareUp("vault.example.com", {
+                ...seedRunner(t),
+                spawner: { spawn: () => fakeConnector(97002) },
+                forcePid: 97060,
+                alive: (p) => p === 97060,
+                connectorPids: () => [97060],
+                readArgv: () => ["sshd"],
+                kill: () => {
+                  throw new Error("must not signal");
+                },
+              });
+        expect(code, verb).toBe(1);
+        expect(t.out(), verb).toContain("isn't a cloudflared connector for tunnel");
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R10 Codex-N2: with real processes, off stops a connector and leaves an unrelated program running", async () => {
+    for (const ours of [true, false]) {
+      const env = makeCfEnv();
+      // `sh` runs the script file named "tunnel" in its directory, so the process has
+      // a connector's exact argv. `read` blocks on the open stdin without a child.
+      writeFileSync(join(env.root, "tunnel"), "read line\n");
+      const child = Bun.spawn(
+        ["/bin/sh", "tunnel", "--config", ours ? env.configPath : "/tmp/other.yml", "run"],
+        { argv0: "cloudflared", cwd: env.root, stdin: "pipe", stdout: "ignore", stderr: "ignore" },
+      );
+      try {
+        // Wait out the moment between fork and exec.
+        while (readProcessArgv(child.pid, env.configPath)?.[0] !== "cloudflared")
+          await Bun.sleep(5);
+        const t = seedTunnel(env, {
+          pid: child.pid,
+          startTime: startTimeDigits(readProcessStartTime(child.pid)),
+        });
+        const { readStartTime: _fake, ...off } = t.off;
+        expect(await exposeCloudflareOff(off)).toBe(ours ? 0 : 1);
+        expect(defaultProbeAlive(child.pid)).toBe(ours ? "dead" : "alive");
+        expect(existsSync(env.statePath)).toBe(!ours);
+      } finally {
+        child.kill("SIGKILL");
+        await child.exited;
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R10 Codex-N2: on macOS the argv comes from an untruncated ps line, spaces in the config path kept", () => {
+    const configPath = "/Users/a b/.parachute/cloudflared/t/config.yml";
+    const calls: string[][] = [];
+    const argv = readProcessArgv(4242, configPath, {
+      platform: "darwin",
+      spawnSyncImpl: ((cmd: string, args: string[]) => {
+        calls.push([cmd, ...args]);
+        return {
+          status: 0,
+          stdout: `/opt/homebrew/bin/cloudflared tunnel --config ${configPath} run\n`,
+        };
+      }) as unknown as typeof spawnSync,
+    });
+    expect(calls).toEqual([["ps", "-ww", "-o", "args=", "-p", "4242"]]);
+    expect(argv).toEqual([
+      "/opt/homebrew/bin/cloudflared",
+      "tunnel",
+      "--config",
+      configPath,
+      "run",
+    ]);
+    const gone = (() => ({ status: 1, stdout: "" })) as unknown as typeof spawnSync;
+    expect(
+      readProcessArgv(4242, configPath, { platform: "darwin", spawnSyncImpl: gone }),
+    ).toBeUndefined();
+  });
+
+  test("R10 Codex-N3: a linked cloudflared home is resolved once, and the config names the resolved file", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const link = join(env.root, "linked-home");
+      symlinkSync(env.cloudflaredHome, link);
+      const elsewhere = join(env.root, "elsewhere");
+      mkdirSync(elsewhere);
+      const run = seedRunner(t);
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...run,
+        runner: async (cmd) => {
+          // The link is re-pointed after the check, during the DNS step.
+          if (cmd.includes("route")) {
+            rmSync(link);
+            symlinkSync(elsewhere, link);
+          }
+          return run.runner(cmd);
+        },
+        cloudflaredHome: link,
+        alive: () => false,
+        kill: () => {},
+        spawner: { spawn: () => fakeConnector(97002) },
+      });
+      expect(code).toBe(0);
+      const config = readFileSync(env.configPath, "utf8");
+      expect(config).toContain(join(realpathSync(env.cloudflaredHome), `${t.rec.tunnelUuid}.json`));
+      expect(config).not.toContain("linked-home");
+
+      // A linked file is still refused, wherever it points.
+      const creds = join(env.cloudflaredHome, `${t.rec.tunnelUuid}.json`);
+      rmSync(creds);
+      writeFileSync(join(env.cloudflaredHome, "real.json"), "{}");
+      symlinkSync(join(env.cloudflaredHome, "real.json"), creds);
+      expect(
+        await exposeCloudflareUp("vault.example.com", {
+          ...seedRunner(t),
+          alive: () => false,
+          spawner: { spawn: () => fakeConnector(97002) },
+        }),
+      ).toBe(1);
+      expect(t.out()).toContain("must be a regular file");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R10 review: a shared-PID refusal names the bare off only when that would stop the process", async () => {
+    for (const ownerServed of [true, false]) {
+      const env = makeCfEnv();
+      try {
+        const t = seedTunnel(env);
+        const other = {
+          ...t.rec,
+          tunnelName: "other-tun",
+          ...(ownerServed ? {} : { configPath: join(env.configDir, "other.yml") }),
+        };
+        writeCloudflaredState(
+          { version: 2, tunnels: { "custom-tun": t.rec, "other-tun": other } },
+          env.statePath,
+        );
+        let running = true;
+        const seams = {
+          ...t.off,
+          alive: (p: number) => p === 97001 && running,
+          readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+          kill: () => {
+            running = false;
+          },
+          sleep: async () => {},
+        };
+        expect(await exposeCloudflareOff({ ...seams, tunnelName: "custom-tun" })).toBe(1);
+        expect(running).toBe(true);
+        expect(t.out().includes("Stop every tunnel together")).toBe(ownerServed);
+        expect(t.out().includes("stop it yourself")).toBe(!ownerServed);
+        expect(await exposeCloudflareOff(seams)).toBe(ownerServed ? 0 : 1);
+        expect(running).toBe(!ownerServed);
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  /** A transient record and one more that share a PID, a start time and a config file. */
+  function seedShared(env: ReturnType<typeof makeCfEnv>, names: [string, string], managed: string) {
+    const t = seedTunnel(env);
+    const tunnels = Object.fromEntries(
+      names.map((tunnelName) => [
+        tunnelName,
+        { ...t.rec, tunnelName, ...(tunnelName === managed ? { serviceManaged: true } : {}) },
+      ]),
+    );
+    writeCloudflaredState({ version: 2, tunnels }, env.statePath);
+    return t;
+  }
+
+  test("R10 Gemini-N1: a bare off stops a service's connector through its service, never by a signal for another record", async () => {
+    for (const removalFails of [false, true]) {
+      const env = makeCfEnv();
+      try {
+        const t = seedShared(env, ["tun-a", "tun-b"], "tun-b");
+        let running = true;
+        const removed: string[] = [];
+        const code = await exposeCloudflareOff({
+          ...t.off,
+          alive: (p) => p === 97001 && running,
+          readServicePid: ({ tunnelName }) =>
+            tunnelName === "tun-b" && running ? 97001 : undefined,
+          removeService: ({ tunnelName }) => {
+            removed.push(tunnelName);
+            if (tunnelName !== "tun-b") return { removed: false, messages: [] };
+            if (removalFails) return { removed: false, failed: true, messages: [] };
+            running = false;
+            return { removed: true, messages: [] };
+          },
+          kill: () => {
+            throw new Error("must not signal a service's connector");
+          },
+          sleep: async () => {},
+        });
+        expect(code).toBe(removalFails ? 1 : 0);
+        expect(removed).toEqual(removalFails ? ["tun-b"] : ["tun-b", "tun-a"]);
+        expect(existsSync(env.statePath)).toBe(removalFails);
+        if (removalFails) {
+          expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(2);
+          expect(t.out()).toContain('recorded for tunnel "tun-b", which could not be stopped');
+        }
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R10 Gemini-N1: a bare off never signals the connector of a tunnel it just failed to stop", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedShared(env, ["tun-a", "tun-b"], "");
+      const code = await exposeCloudflareOff({
+        ...t.off,
+        alive: (p) => p === 97001,
+        removeService: ({ tunnelName }) => ({
+          removed: false,
+          failed: tunnelName === "tun-a",
+          messages: [],
+        }),
+        kill: () => {
+          throw new Error("must not signal");
+        },
+        sleep: async () => {},
+      });
+      expect(code).toBe(1);
+      expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(2);
+      expect(t.out()).toContain('recorded for tunnel "tun-a", which could not be stopped');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R10 Gemini-N2: up refuses, before DNS, to signal the old shared record's PID while this tunnel's service owns it", async () => {
+    for (const servicePid of [97001, 97005]) {
+      const env = makeCfEnv();
+      try {
+        const t = seedShared(env, ["custom-tun", "parachute"], "custom-tun");
+        const before = readFileSync(env.statePath, "utf8");
+        const run = seedRunner(t);
+        const killed: number[] = [];
+        const code = await exposeCloudflareUp("vault.example.com", {
+          ...run,
+          alive: (p) => p === 97005 || (p === 97001 && killed.length === 0),
+          readServicePid: ({ tunnelName }) =>
+            tunnelName === "custom-tun" ? servicePid : undefined,
+          kill: (p) => {
+            killed.push(p);
+          },
+          installService: () => ({ outcome: "installed" as const, messages: [] }),
+          verifyConnection: async () => true,
+          sleep: async () => {},
+        });
+        if (servicePid === 97001) {
+          expect(code).toBe(1);
+          expect(killed).toEqual([]);
+          expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+          expect(readFileSync(env.statePath, "utf8")).toBe(before);
+          expect(t.out()).toContain("Stop every tunnel together with");
+        } else {
+          // The service moved to another PID, so only the old shared record owns this one.
+          expect(code).toBe(0);
+          expect(killed).toEqual([97001]);
+        }
+      } finally {
+        env.cleanup();
+      }
     }
   });
 });

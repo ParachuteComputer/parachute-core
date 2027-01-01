@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, readdirSync } from "node:fs";
+import { closeSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve as pathResolve, sep } from "node:path";
 import {
   DEFAULT_TUNNEL_NAME,
@@ -36,13 +36,13 @@ import {
   findTunnelRecord,
   isValidConfigPath,
   isValidHostname,
-  isValidStartTime,
   isValidTunnelName,
   isValidTunnelUuid,
   listTunnelRecords,
   readCloudflaredState,
   sameTunnelRecord,
   serializeCloudflaredState,
+  startTimeDigits,
   withCloudflaredStateLock,
   withTunnelRecord,
   withoutTunnelRecord,
@@ -93,7 +93,7 @@ import {
   restartHubDependentViaSupervisor,
 } from "./expose-supervisor.ts";
 
-export { isValidHostname, isValidTunnelName };
+export { isValidHostname, isValidTunnelName, startTimeDigits };
 
 const AUTH_DOC_URL =
   "https://github.com/ParachuteComputer/parachute-vault/blob/main/docs/auth-model.md";
@@ -399,6 +399,30 @@ function parseMacPsArgv(cmdline: string, configPath: string): string[] {
   return out;
 }
 
+/**
+ * The live argv of one process, for `matchesCloudflaredArgv`. macOS `ps` joins
+ * the arguments with spaces, so `configPath` is used to keep a path that has
+ * spaces in one piece. Never printed: arguments may hold credentials.
+ */
+export function readProcessArgv(
+  pid: number,
+  configPath: string,
+  opts: { platform?: NodeJS.Platform; spawnSyncImpl?: typeof spawnSync } = {},
+): string[] | undefined {
+  const platform = opts.platform ?? process.platform;
+  if (platform === "linux") return readLinuxProcCmdline(pid);
+  if (platform !== "darwin") return undefined;
+  // `-ww`: without it ps may cut the line to the terminal's width.
+  const res = (opts.spawnSyncImpl ?? spawnSync)("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 2000,
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+  });
+  if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
+  const argv = parseMacPsArgv(res.stdout, configPath);
+  return argv.length > 0 ? argv : undefined;
+}
+
 function defaultListProcPids(): number[] {
   const pids: number[] = [];
   for (const entry of readdirSync("/proc")) {
@@ -695,6 +719,13 @@ export interface ExposeCloudflareOpts {
    */
   readCommand?: (pid: number) => string | undefined;
   /**
+   * Live argv of a process (defaults to `readProcessArgv`). Checked before any
+   * SIGTERM: the process must be a cloudflared connector for the recorded tunnel.
+   * A test that injects a fake `kill` but not this has made-up PIDs with no argv,
+   * so there the check passes. Code that signals real processes never sets `kill`.
+   */
+  readArgv?: (pid: number, configPath: string) => string[] | undefined;
+  /**
    * Explicit operator authorization to signal an unrecorded orphan cloudflared
    * connector with this exact PID, only when its live start time can be read
    * and still matches under the state lock immediately before signalling.
@@ -832,6 +863,7 @@ interface Resolved {
   readServicePid: (args: { tunnelName: string }) => ServicePid;
   readStartTime: ReadStartTimeFn;
   readCommand: (pid: number) => string | undefined;
+  readArgv: (pid: number, configPath: string) => string[] | undefined;
   forcePid: number | undefined;
   resolveHost: ResolveHostFn;
   verifyConnection: VerifyConnectionFn;
@@ -935,6 +967,11 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
         : () => undefined),
     readStartTime: (pid) => startTimeDigits((opts.readStartTime ?? readProcessStartTime)(pid)),
     readCommand: opts.readCommand ?? readProcessName,
+    readArgv:
+      opts.readArgv ??
+      (opts.kill === undefined
+        ? readProcessArgv
+        : (_pid, configPath) => ["cloudflared", "tunnel", "--config", configPath, "run"]),
     forcePid: opts.forcePid,
     resolveHost:
       opts.resolveHost ??
@@ -1095,32 +1132,24 @@ function isValidPid(pid: ServicePid): pid is number {
   return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff;
 }
 
-const PS_LSTART_RE =
-  /^[A-Z][a-z]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +(\d{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/;
-
 /**
- * A start time as digits, or undefined for anything else. Linux already gives
- * digits. macOS `ps -o lstart=` gives `Thu Dec 31 20:26:08 2026` in UTC, which
- * becomes Unix seconds, so saved state holds one format.
- */
-export function startTimeDigits(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  if (isValidStartTime(raw)) return raw;
-  const m = PS_LSTART_RE.exec(raw);
-  if (!m) return undefined;
-  const ms = Date.parse(`${m[2]} ${m[1]} ${m[4]} ${m[3]} UTC`);
-  return Number.isFinite(ms) && ms >= 0 ? String(ms / 1000) : undefined;
-}
-
-/**
- * The credentials file named by a tunnel's UUID, directly inside `cloudflaredHome`.
+ * Resolve the credentials file named by a tunnel's UUID. `cloudflaredHome` may
+ * itself be a link (a dotfiles setup), so it is resolved first; the file must
+ * then be a regular file directly inside the resolved directory. The resolved
+ * path is what goes in the config, so re-pointing the link later changes nothing.
  * `unsafe` covers a symlink, a directory and anything that can't be checked.
  */
-function checkCredentialsFile(path: string): "ok" | "missing" | "unsafe" {
+function checkCredentialsFile(
+  uuid: string,
+  cloudflaredHome: string,
+): { kind: "ok"; path: string } | { kind: "missing" } | { kind: "unsafe" } {
   try {
-    return lstatSync(path).isFile() ? "ok" : "unsafe";
+    const path = credentialsPath(uuid, realpathSync(cloudflaredHome));
+    return lstatSync(path).isFile() && realpathSync(path) === path
+      ? { kind: "ok", path }
+      : { kind: "unsafe" };
   } catch (err) {
-    return errnoCode(err) === "ENOENT" ? "missing" : "unsafe";
+    return { kind: errnoCode(err) === "ENOENT" ? "missing" : "unsafe" };
   }
 }
 
@@ -1141,20 +1170,22 @@ function checkTunnel(
     };
   }
   const credsFile = credentialsPath(tunnel.id, r.cloudflaredHome);
-  const creds = checkCredentialsFile(credsFile);
-  if (creds === "unsafe") {
+  const creds = checkCredentialsFile(tunnel.id, r.cloudflaredHome);
+  if (creds.kind === "unsafe") {
     return {
       ok: false,
       message: `✗ Refusing to use tunnel "${r.tunnelName}": ${credsFile} must be a regular file, and it is a link, a directory or something that can't be checked. Put the real credentials file there, then re-run this command.`,
     };
   }
-  if (creds === "missing" && justCreated) {
+  if (creds.kind === "missing" && justCreated) {
     return {
       ok: false,
       message: `✗ cloudflared created tunnel "${r.tunnelName}" but didn't write its credentials to ${credsFile}, so the connector couldn't sign in. If cloudflared wrote ${tunnel.id}.json somewhere else, move it there, then re-run this command.`,
     };
   }
-  return { ok: true, credsFile, credsExist: creds === "ok" };
+  return creds.kind === "ok"
+    ? { ok: true, credsFile: creds.path, credsExist: true }
+    : { ok: true, credsFile, credsExist: false };
 }
 
 /**
@@ -1225,6 +1256,7 @@ type RecordCheck =
   | { kind: "stale"; pid: number; liveStartTime: string; message: string }
   | { kind: "verified"; pid: number; startTime: string }
   | { kind: "refused-no-start-time"; pid: number; message: string }
+  | { kind: "not-our-connector"; pid: number; message: string }
   | {
       kind: "service-managed";
       servicePid: number | undefined;
@@ -1250,6 +1282,23 @@ function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord)
 /** The PID may have been reused, so never tell anyone to stop it without checking what it is. */
 const UNPROVEN_PID_ADVICE =
   "If it is cloudflared, stop it yourself; if another program has taken the PID, restart that program so it gets a new one. Then re-run this command.";
+
+type TunnelIdentity = Pick<CloudflaredTunnelRecord, "tunnelUuid" | "tunnelName" | "configPath">;
+
+/** True when the process is a `cloudflared tunnel run` for one of these tunnels. */
+function isConnectorFor(r: Resolved, pid: number, tunnels: readonly TunnelIdentity[]): boolean {
+  return tunnels.some((t) => {
+    const argv = r.readArgv(pid, t.configPath);
+    return (
+      argv !== undefined && matchesCloudflaredArgv(argv, t.tunnelUuid, t.configPath, t.tunnelName)
+    );
+  });
+}
+
+function formatNotOurConnector(r: Resolved, pid: number, tunnels: readonly TunnelIdentity[]) {
+  const names = tunnels.map((t) => `"${t.tunnelName}"`).join(" or ");
+  return `Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its command line isn't a cloudflared connector for tunnel ${names}. ${UNPROVEN_PID_ADVICE}`;
+}
 
 function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {
   const liveness = probeAlive(r, record.pid);
@@ -1291,13 +1340,28 @@ function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): Reco
       message: formatRefuseStartTimeMismatch(record.pid, safeCommand(r, record.pid)),
     };
   }
+  if (!isConnectorFor(r, record.pid, [record])) {
+    // It may have exited since the first probe, which also empties its argv.
+    if (probeAlive(r, record.pid) === "dead") return { kind: "dead" };
+    return {
+      kind: "not-our-connector",
+      pid: record.pid,
+      message: formatNotOurConnector(r, record.pid, [record]),
+    };
+  }
   return { kind: "verified", pid: record.pid, startTime: record.startTime };
 }
 
-function formatSharedPid(pid: number, tunnelName: string, owner: CloudflaredTunnelRecord): string {
-  // A bare `off` refuses a live PID whose record has no start time, so don't send anyone there.
+function formatSharedPid(
+  r: Resolved,
+  pid: number,
+  tunnelName: string,
+  owner: CloudflaredTunnelRecord,
+): string {
+  // A bare `off` refuses a live PID whose record has no start time or names a
+  // tunnel the process doesn't serve, so don't send anyone there.
   const wayOut =
-    owner.startTime === undefined && !owner.serviceManaged
+    !owner.serviceManaged && (owner.startTime === undefined || !isConnectorFor(r, pid, [owner]))
       ? UNPROVEN_PID_ADVICE
       : "Stop every tunnel together with `parachute expose public --cloudflare off`.";
   return `Refusing to signal PID ${pid} (tunnel "${tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}". ${wayOut}`;
@@ -1313,6 +1377,8 @@ async function stopVerifiedProcess(
   pid: number,
   expectedStartTime: string,
   opts: {
+    /** The process's command line must be a connector for one of these. */
+    tunnels: readonly TunnelIdentity[];
     signalledPids?: Set<number>;
     /**
      * When stopping a recorded connector, pass its record so we confirm under
@@ -1327,7 +1393,7 @@ async function stopVerifiedProcess(
      * PID is known stale.
      */
     ignoreExactRecords?: readonly (CloudflaredTunnelRecord | undefined)[];
-  } = {},
+  },
 ): Promise<StopOutcome> {
   const liveness = probeAlive(r, pid);
   if (liveness === "dead") return { status: "stopped", signalled: false };
@@ -1397,9 +1463,18 @@ async function stopVerifiedProcess(
         if (owner) {
           r.log(
             opts.expectedRecord
-              ? `✗ ${formatSharedPid(pid, opts.expectedRecord.tunnelName, owner)}`
+              ? `✗ ${formatSharedPid(r, pid, opts.expectedRecord.tunnelName, owner)}`
               : `✗ Did not signal PID ${pid}: another invocation recorded it for tunnel "${owner.tunnelName}"; keeping that record. Re-run without --force-pid to act on the recorded tunnel.`,
           );
+          ended = { status: "failed" };
+          return;
+        }
+        if (!isConnectorFor(r, pid, opts.tunnels)) {
+          if (probeAlive(r, pid) === "dead") {
+            ended = { status: "stopped", signalled: false };
+            return;
+          }
+          r.log(`✗ ${formatNotOurConnector(r, pid, opts.tunnels)}`);
           ended = { status: "failed" };
           return;
         }
@@ -1714,7 +1789,8 @@ export async function exposeCloudflareUp(
     (priorCheck.kind === "eperm" ||
       priorCheck.kind === "service-unknown" ||
       priorCheck.kind === "unreadable-start-time" ||
-      priorCheck.kind === "refused-no-start-time")
+      priorCheck.kind === "refused-no-start-time" ||
+      priorCheck.kind === "not-our-connector")
   ) {
     blockers.push(priorCheck.message);
   }
@@ -1724,11 +1800,21 @@ export async function exposeCloudflareUp(
     (legacyCheck.kind === "eperm" ||
       legacyCheck.kind === "service-unknown" ||
       legacyCheck.kind === "unreadable-start-time" ||
-      legacyCheck.kind === "refused-no-start-time")
+      legacyCheck.kind === "refused-no-start-time" ||
+      legacyCheck.kind === "not-our-connector")
   ) {
     blockers.push(legacyCheck.message);
   }
-  const stoppedByThisRun = [prior, legacy];
+  // Records that don't block a signal: this run stops them before or with it. The
+  // legacy service is removed before `prior` is signalled, but `prior`'s own
+  // service runs until the install below, so it does block while its manager
+  // reports the PID it has recorded.
+  const stoppedByThisRun = [
+    prior && priorCheck?.kind === "service-managed" && priorCheck.servicePid === prior.pid
+      ? undefined
+      : prior,
+    legacy,
+  ];
   for (const [record, check] of [
     [prior, priorCheck],
     [legacy, legacyCheck],
@@ -1737,7 +1823,7 @@ export async function exposeCloudflareUp(
     const owner = findPidOwnerInState(initialState, record.pid, check.startTime, {
       ignoreExactRecords: stoppedByThisRun,
     });
-    if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner));
+    if (owner) blockers.push(formatSharedPid(r, record.pid, record.tunnelName, owner));
   }
   if (blockers.length > 0) {
     for (const msg of blockers) r.log(msg);
@@ -1849,6 +1935,12 @@ export async function exposeCloudflareUp(
     if (!legacySweep.ok) return 1;
     for (const p of legacySweep.pids) detectedOrphans.add(p);
   }
+
+  // What the sweeps above looked for; `up` may recreate the tunnel under a new UUID.
+  const sweptTunnels: TunnelIdentity[] = [
+    { tunnelUuid: sweepUuid, configPath: r.configPath, tunnelName: r.tunnelName },
+    ...(legacy ? [legacy] : []),
+  ];
 
   const refusedOrphanPids = new Set<number>();
   const orphanTargets = new Map<number, string>();
@@ -2078,6 +2170,7 @@ export async function exposeCloudflareUp(
   ];
   for (const [orphanPid, expectedStart] of orphanTargets) {
     const stopRes = await stopVerifiedProcess(r, orphanPid, expectedStart, {
+      tunnels: sweptTunnels,
       signalledPids,
       ignoreExactRecords: knownStaleServiceRecords,
     });
@@ -2124,6 +2217,7 @@ export async function exposeCloudflareUp(
       legacyHandled = true;
     } else if (legacyCheck?.kind === "verified") {
       const stopRes = await stopVerifiedProcess(r, legacy.pid, legacyCheck.startTime, {
+        tunnels: [legacy],
         signalledPids,
         expectedRecord: legacy,
         ignoreExactRecords: stoppedByThisRun,
@@ -2150,6 +2244,7 @@ export async function exposeCloudflareUp(
 
   if (prior && priorCheck?.kind === "verified") {
     const stopRes = await stopVerifiedProcess(r, prior.pid, priorCheck.startTime, {
+      tunnels: [prior],
       signalledPids,
       expectedRecord: prior,
       ignoreExactRecords: stoppedByThisRun,
@@ -2583,8 +2678,8 @@ interface PlannedTeardown {
 async function teardownOne(
   r: Resolved,
   plan: PlannedTeardown,
-  /** Every record this run is stopping. */
-  targets: readonly CloudflaredTunnelRecord[],
+  /** Records this run is stopping, without those it already failed to stop. */
+  stoppable: readonly CloudflaredTunnelRecord[],
 ): Promise<{ removed: boolean; code: number }> {
   const { record, check, orphanTargets, sharedPids } = plan;
   // Remove the reboot-persistent connector service FIRST (when one owns this
@@ -2619,8 +2714,9 @@ async function teardownOne(
     }
   } else if (check.kind === "verified") {
     const stopRes = await stopVerifiedProcess(r, record.pid, check.startTime, {
+      tunnels: [record],
       expectedRecord: record,
-      ignoreExactRecords: targets,
+      ignoreExactRecords: stoppable,
     });
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
@@ -2649,6 +2745,7 @@ async function teardownOne(
   const ignoreServiceRecord = record.serviceManaged ? [record] : undefined;
   for (const [orphanPid, expectedStart] of orphanTargets) {
     const stopRes = await stopVerifiedProcess(r, orphanPid, expectedStart, {
+      tunnels: [record],
       ignoreExactRecords: ignoreServiceRecord,
     });
     if (stopRes.status === "failed") {
@@ -2784,7 +2881,8 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       check.kind === "eperm" ||
       check.kind === "service-unknown" ||
       check.kind === "unreadable-start-time" ||
-      check.kind === "refused-no-start-time"
+      check.kind === "refused-no-start-time" ||
+      check.kind === "not-our-connector"
     ) {
       blockers.push(check.message);
     } else if (check.kind === "stale" && recordSeenAsOrphan) {
@@ -2797,7 +2895,7 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       const owner = findPidOwnerInState(stateBefore, record.pid, check.startTime, {
         ignoreExactRecords: targets,
       });
-      if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner));
+      if (owner) blockers.push(formatSharedPid(r, record.pid, record.tunnelName, owner));
     }
 
     for (const orphanPid of sweepRes.pids) {
@@ -2858,10 +2956,36 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
 
   const stoppedPlans: PlannedTeardown[] = [];
   let failed = false;
-  for (const plan of plans) {
-    const result = await teardownOne(r, plan, targets);
+  // Services first: a connector that a service owns is stopped by its service
+  // manager, never by a signal sent for another record that names the same PID.
+  const ordered = [
+    ...plans.filter((plan) => plan.check.kind === "service-managed"),
+    ...plans.filter((plan) => plan.check.kind !== "service-managed"),
+  ];
+  let stoppable: readonly CloudflaredTunnelRecord[] = targets;
+  for (const plan of ordered) {
+    const { record, check } = plan;
+    // A tunnel that couldn't be stopped keeps its PID, whoever else names it.
+    const owner =
+      check.kind === "verified"
+        ? findPidOwnerInState(stateBefore, record.pid, check.startTime, {
+            ignoreExactRecords: stoppable,
+          })
+        : undefined;
+    if (owner && probeAlive(r, record.pid) !== "dead") {
+      r.log(
+        `✗ Did not signal PID ${record.pid} (tunnel "${record.tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}", which could not be stopped. Fix the error above, then re-run this command.`,
+      );
+      failed = true;
+      stoppable = stoppable.filter((t) => t !== record);
+      continue;
+    }
+    const result = await teardownOne(r, plan, stoppable);
     if (result.removed) stoppedPlans.push(plan);
-    if (result.code !== 0) failed = true;
+    if (result.code !== 0) {
+      failed = true;
+      stoppable = stoppable.filter((t) => t !== record);
+    }
   }
   // A connector left to another tunnel's teardown must be gone before this
   // tunnel's record is dropped.

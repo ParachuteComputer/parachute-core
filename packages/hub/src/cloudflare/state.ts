@@ -35,6 +35,24 @@ export function isValidStartTime(value: string): boolean {
   return value.length <= CLOUDFLARED_STATE_MAX_START_TIME_LENGTH && START_TIME_RE.test(value);
 }
 
+const PS_LSTART_RE =
+  /^[A-Z][a-z]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +(\d{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/;
+
+/**
+ * A start time as digits, or undefined for anything else. Linux already gives
+ * digits. macOS `ps -o lstart=` gives `Thu Dec 31 20:26:08 2026` in UTC, which
+ * becomes Unix seconds, so saved state holds one format. Records saved before that
+ * hold the raw `ps` text, which is converted as it is read.
+ */
+export function startTimeDigits(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (isValidStartTime(raw)) return raw;
+  const m = PS_LSTART_RE.exec(raw);
+  if (!m) return undefined;
+  const ms = Date.parse(`${m[2]} ${m[1]} ${m[4]} ${m[3]} UTC`);
+  return Number.isFinite(ms) && ms >= 0 ? String(ms / 1000) : undefined;
+}
+
 /**
  * RFC 1123 hostname with at least two labels. Cloudflare's own validation
  * decides whether the zone exists.
@@ -172,6 +190,7 @@ function validateRecord(
   raw: unknown,
   recordPath: string,
   filePath: string,
+  legacyStartTimes: boolean,
 ): CloudflaredTunnelRecord {
   if (!raw || typeof raw !== "object") {
     throw new CloudflaredStateError(`${recordPath}: tunnel record must be an object`);
@@ -213,8 +232,12 @@ function validateRecord(
     ),
   };
   if (r.startTime !== undefined) {
+    const startTime =
+      legacyStartTimes && typeof r.startTime === "string"
+        ? (startTimeDigits(r.startTime) ?? r.startTime)
+        : r.startTime;
     record.startTime = requireFormat(
-      r,
+      { startTime },
       "startTime",
       isValidStartTime,
       `a string of at most ${CLOUDFLARED_STATE_MAX_START_TIME_LENGTH} digits`,
@@ -237,7 +260,12 @@ function assertWithinWriteLimit(state: CloudflaredState, path: string): void {
   }
 }
 
-function validate(raw: unknown, path: string): CloudflaredState {
+/** `legacyStartTimes` converts a raw macOS `ps` start time to digits; only reads pass it. */
+function validate(
+  raw: unknown,
+  path: string,
+  opts: { legacyStartTimes: boolean },
+): CloudflaredState {
   if (!raw || typeof raw !== "object") {
     throw new CloudflaredStateError(`${path}: root must be an object`);
   }
@@ -262,7 +290,7 @@ function validate(raw: unknown, path: string): CloudflaredState {
   if (r.version === 1) {
     // v1 — single record at top level. Migrate by wrapping it under its
     // tunnelName. Disk isn't rewritten until the next write.
-    const record = validateRecord(r, path, path);
+    const record = validateRecord(r, path, path, opts.legacyStartTimes);
     const state = withPending({ version: 2, tunnels: { [record.tunnelName]: record } });
     assertWithinWriteLimit(state, path);
     return state;
@@ -278,7 +306,12 @@ function validate(raw: unknown, path: string): CloudflaredState {
   const entries = Object.entries(r.tunnels as Record<string, unknown>);
   const tunnels: Record<string, CloudflaredTunnelRecord> = {};
   for (const [key, val] of entries) {
-    const record = validateRecord(val, `${path}.tunnels.${shortForLog(key)}`, path);
+    const record = validateRecord(
+      val,
+      `${path}.tunnels.${shortForLog(key)}`,
+      path,
+      opts.legacyStartTimes,
+    );
     if (record.tunnelName !== key) {
       throw new CloudflaredStateError(
         `${path}: tunnels.${shortForLog(key)}.tunnelName must equal its key (got "${record.tunnelName}")`,
@@ -384,7 +417,7 @@ export function readCloudflaredState(
       `failed to parse ${path}: ${shortForLog(err instanceof Error ? err.message : String(err))}`,
     );
   }
-  return validate(raw, path);
+  return validate(raw, path, { legacyStartTimes: true });
 }
 
 /** The file's text; validates every field's format and refuses anything over the 256 KiB write limit. */
@@ -396,7 +429,7 @@ export function serializeCloudflaredState(state: CloudflaredState, path: string)
       `refusing to update ${path}: the saved state would be too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES}); repair or remove ${path} after stopping any running connectors`,
     );
   }
-  validate(JSON.parse(content), path);
+  validate(JSON.parse(content), path, { legacyStartTimes: false });
   return content;
 }
 
