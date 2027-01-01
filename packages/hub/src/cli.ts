@@ -9,7 +9,11 @@
 import { MissingDependencyError } from "@openparachute/depcheck";
 import pkg from "../package.json" with { type: "json" };
 import { validateHubOrigin } from "./api-settings-hub-origin.ts";
-import { CloudflaredLockError, CloudflaredStateError } from "./cloudflare/state.ts";
+import {
+  CLOUDFLARED_STATE_PATH,
+  CloudflaredLockError,
+  CloudflaredStateError,
+} from "./cloudflare/state.ts";
 // Command-implementation modules are loaded LAZILY inside their switch arms (see
 // `loadCommand` + each `case`), so a module that throws at eval-time is isolated
 // to its own command instead of aborting the whole CLI at top-level import. The
@@ -1333,10 +1337,12 @@ async function run(argv: string[]): Promise<number> {
         "It may name connectors that are still running and public. If you're stuck, stop them before you delete the file:",
       );
       console.error(
-        "  1. Stop their services. Linux: systemctl --user disable --now 'parachute-cloudflared-<tunnel>.service' (no --user as root). macOS: launchctl bootout gui/$(id -u)/computer.parachute.cloudflared.<tunnel>",
+        process.platform === "darwin"
+          ? "  1. For each ~/Library/LaunchAgents/computer.parachute.cloudflared.*.plist: launchctl bootout gui/$(id -u) <plist>, then delete the plist."
+          : "  1. List their services with: systemctl --user list-unit-files 'parachute-cloudflared-*' (no --user as root). For each: systemctl --user disable --now <unit>",
       );
       console.error("  2. Stop any of their cloudflared processes still running.");
-      console.error("  3. Delete ~/.parachute/cloudflared-state.json.");
+      console.error(`  3. Delete ${CLOUDFLARED_STATE_PATH}, then re-run this command.`);
       return 1;
     }
     if (err instanceof TailscaleError) {

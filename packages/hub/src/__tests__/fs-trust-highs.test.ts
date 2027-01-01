@@ -4859,7 +4859,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(res.exitCode).toBe(1);
       expect(err).toContain("too large");
       expect(err).not.toContain("malformed");
-      expect(err).toContain("disable --now 'parachute-cloudflared-");
+      expect(err).toContain(`Delete ${join(env.configDir, "cloudflared-state.json")}`);
     } finally {
       env.cleanup();
     }
