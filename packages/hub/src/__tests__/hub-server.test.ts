@@ -4878,7 +4878,7 @@ describe("hub-server.ts startup PID/port registration (#148)", () => {
     try {
       const ready = await pollUntil(() => existsSync(pidFile) && existsSync(portFile));
       expect(ready).toBe(true);
-      expect(Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10)).toBe(proc.pid);
+      expect((JSON.parse(readFileSync(pidFile, "utf8")) as { pid: number }).pid).toBe(proc.pid);
       expect(Number.parseInt(readFileSync(portFile, "utf8").trim(), 10)).toBe(port);
       proc.kill("SIGTERM");
       await proc.exited;

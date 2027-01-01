@@ -18,6 +18,7 @@
  */
 
 import { readLastExport } from "./export-stamp.ts";
+import { followFilesNoFollow, sanitizeLogLine } from "./fs-trust.ts";
 import { resolve, join, dirname } from "path";
 import { homedir } from "os";
 import { accessSync, constants as fsConstants, existsSync, lstatSync, realpathSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
@@ -2000,11 +2001,23 @@ async function cmdServe() {
 }
 
 async function cmdLogs() {
-  const proc = Bun.spawn(["tail", "-f", LOG_PATH, ERR_PATH], {
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  await proc.exited;
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    const code = await followFilesNoFollow([LOG_PATH, ERR_PATH], {
+      allowedRoot: VAULT_HOME,
+      lines: 10,
+      signal: controller.signal,
+      write: (line) => console.log(line),
+      onError: (msg) => console.error(msg),
+    });
+    if (code !== 0) process.exit(code);
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
 }
 
 async function cmdRestart() {
@@ -2055,6 +2068,11 @@ async function cmdStop() {
   const probes = await probeVaultPorts();
   const up = probes.filter((p) => p.health.status !== "error");
   if (up.length === 0) {
+    const unverified = probes.find((p) => p.unverifiedPid);
+    if (unverified) {
+      console.error(`Cannot confirm whether vault is stopped: ${unverified.health.error}.`);
+      process.exit(1);
+    }
     const error = probes[0]?.health.error;
     console.log(`Vault is not running (${error ? `error: ${error}` : "not-listening"}).`);
     return;
@@ -2172,18 +2190,6 @@ function renderHealth(h: HealthResult | undefined, origin: string | undefined): 
     case "error":
       return `unreachable — ${h.error ?? "unknown error"}`;
   }
-}
-
-// Strip terminal escape sequences (DCS/OSC/SOS/PM/APC, CSI, and other ESC sequences)
-// before stripping remaining control, format, and line-separator characters.
-// Keep the regexes inside the function so top-level command dispatch cannot hit a TDZ.
-function sanitizeLogLine(line: string): string {
-  return line
-    .replace(
-      /(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)|\x1b[\x20-\x2f]*[\x30-\x7e]/g,
-      "",
-    )
-    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
 }
 
 function printErrLogTail(n: number) {
@@ -2915,6 +2921,14 @@ async function cmdImport(args: string[]) {
   const answering = await probeVaultPorts();
   const running = answering.find((p) => p.health.status !== "error");
   if (!running && answering[0]) {
+    if (answering[0].unverifiedPid) {
+      console.error(
+        `error: ${answering[0].health.error}.\n` +
+          `Stop it (or, if you confirmed it is not this home's vault, remove run/ready.json) before importing.\n` +
+          `The import requires exclusive write access to the SQLite database.`,
+      );
+      process.exit(1);
+    }
     console.error(
       `error: port ${answering[0].port} is in use, and what is there didn't answer (${answering[0].health.error}). It may be this home's vault daemon.\n` +
         `Once it answers, stop it with \`parachute stop\`; if that port is another server's, change what names it (PORT, vault/.env or config.yaml).\n` +

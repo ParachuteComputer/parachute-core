@@ -949,6 +949,16 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
     const home = mkdtempSync(join(tmpdir(), "vault-status-order-"));
     const dead = Bun.spawn({ cmd: ["true"] });
     await dead.exited;
+    const stubDir = join(home, "packages", "vault", "src");
+    mkdirSync(stubDir, { recursive: true });
+    const stubScript = join(stubDir, "server.ts");
+    writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
+    const stubProc = Bun.spawn(["bun", stubScript], {
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
     try {
       mkdirSync(join(home, "vault"), { recursive: true });
       mkdirSync(join(home, "run"), { recursive: true });
@@ -970,10 +980,12 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       );
       const env = { HOME: home, PARACHUTE_HOME: home, PORT: String(freePort()), PARACHUTE_HUB_PORT: String(freePort()) };
 
-      // Live ready.json (including wildcard bind normalized to loopback) wins over services.json and vault/.env.
+      // Live ready.json with matching (pid, startTime) on exact loopback wins over services.json and vault/.env.
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(stubProc.pid);
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ pid: process.pid, vault_listen: `0.0.0.0:${readyServer.port}` }),
+        JSON.stringify({ pid: stubProc.pid, startTime, vault_listen: `127.0.0.1:${readyServer.port}` }),
       );
       const liveRes = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
       expect(liveRes.exitCode).toBe(0);
@@ -990,6 +1002,8 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       expect(staleRes.stdout).not.toContain(`:${readyServer.port}`);
       expect(staleRes.stdout).not.toContain(`:${envServer.port}`);
     } finally {
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
       readyServer.stop(true);
       rowServer.stop(true);
       envServer.stop(true);
@@ -1103,6 +1117,16 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       fetch: () => Response.json(vaultHealthBody),
     });
     const home = mkdtempSync(join(tmpdir(), "vault-status-listen-"));
+    const stubDir = join(home, "packages", "vault", "src");
+    mkdirSync(stubDir, { recursive: true });
+    const stubScript = join(stubDir, "server.ts");
+    writeFileSync(stubScript, "setTimeout(() => {}, 30_000);\n");
+    const stubProc = Bun.spawn(["bun", stubScript], {
+      env: { ...process.env, PARACHUTE_HOME: home },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
     try {
       mkdirSync(join(home, "vault"), { recursive: true });
       mkdirSync(join(home, "run"), { recursive: true });
@@ -1124,9 +1148,11 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       const env = { HOME: home, PARACHUTE_HOME: home, PORT: undefined, PARACHUTE_HUB_PORT: String(freePort()) };
 
       // Loopback http origin with path and query strips path/query and probes /health.
+      const { readProcessStartTime } = await import("./fs-trust.ts");
+      const startTime = readProcessStartTime(stubProc.pid);
       writeFileSync(
         join(home, "run", "ready.json"),
-        JSON.stringify({ pid: process.pid, vault_listen: `http://127.0.0.1:${readyServer.port}/private?x=1` }),
+        JSON.stringify({ pid: stubProc.pid, startTime, vault_listen: `http://127.0.0.1:${readyServer.port}/private?x=1` }),
       );
       const stripped = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
       expect(stripped.exitCode).toBe(0);
@@ -1141,7 +1167,7 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       ]) {
         writeFileSync(
           join(home, "run", "ready.json"),
-          JSON.stringify({ pid: process.pid, vault_listen: badListen }),
+          JSON.stringify({ pid: stubProc.pid, vault_listen: badListen }),
         );
         const fallback = await runSubprocess({ cmd: ["bun", CLI, "status"], env });
         expect(fallback.exitCode).toBe(0);
@@ -1150,6 +1176,8 @@ describe("status follows live ready.json, then services.json, then savedVaultPor
       }
       expect(seen).toEqual(["/health"]);
     } finally {
+      stubProc.kill("SIGKILL");
+      await stubProc.exited;
       readyServer.stop(true);
       rowServer.stop(true);
       rmSync(home, { recursive: true, force: true });

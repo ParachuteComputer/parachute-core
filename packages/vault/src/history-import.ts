@@ -600,7 +600,14 @@ function project(vault: string, repo: string, tip: string, dir: string, opts: { 
 }
 interface Recovery { prior_config: string | null; prior_marker: string | null; backup: string; backup_hash: string; phase: "preparing" | "prepared"; run_id?: string; }
 async function offline(): Promise<void> {
-  if ((await probeVaultPorts()).length > 0) throw new Error("Stop the vault daemon before history import; keep it stopped through retire");
+  const probes = await probeVaultPorts();
+  if (probes.length > 0) {
+    const unverified = probes.find((p) => p.unverifiedPid);
+    if (unverified) {
+      throw new Error(`${unverified.health.error}. Stop the vault daemon before history import; keep it stopped through retire`);
+    }
+    throw new Error("Stop the vault daemon before history import; keep it stopped through retire");
+  }
 }
 function privateBundle(archive: string, expected: string, dir: string): string {
   if (fileHash(archive) !== expected) throw new Error("Archive hash mismatch");

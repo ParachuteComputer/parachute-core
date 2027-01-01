@@ -21,6 +21,7 @@ import type { install } from "./commands/install.ts";
 import type { setup } from "./commands/setup.ts";
 import type { upgrade } from "./commands/upgrade.ts";
 import { ExposeStateError } from "./expose-state.ts";
+import { parseForcePid } from "./fs-trust.ts";
 import {
   doctorHelp,
   exposeHelp,
@@ -961,15 +962,33 @@ async function main(argv: string[]): Promise<number> {
       // below stays the bare `migrate` default — the cutover is destructive-
       // adjacent and must be asked for, not implicit).
       if (rest.includes("--to-supervised")) {
-        const cutoverUnknown = rest.find((a) => a !== "--to-supervised");
-        if (cutoverUnknown !== undefined) {
-          console.error(`parachute migrate: unknown argument "${cutoverUnknown}"`);
-          console.error("usage: parachute migrate --to-supervised");
+        let forcePid: number | undefined;
+        for (let i = 0; i < rest.length; i++) {
+          const a = rest[i]!;
+          if (a === "--to-supervised") continue;
+          if (a === "--force-pid" || a.startsWith("--force-pid=")) {
+            const raw = a === "--force-pid" ? rest[++i] : a.slice("--force-pid=".length);
+            const parsed = raw !== undefined ? parseForcePid(raw) : undefined;
+            if (parsed === undefined) {
+              console.error("parachute migrate: --force-pid requires an integer PID > 1");
+              console.error("usage: parachute migrate --to-supervised [--force-pid <pid>]");
+              return 1;
+            }
+            if (forcePid !== undefined) {
+              console.error("parachute migrate: --force-pid given twice");
+              console.error("usage: parachute migrate --to-supervised [--force-pid <pid>]");
+              return 1;
+            }
+            forcePid = parsed;
+            continue;
+          }
+          console.error(`parachute migrate: unknown argument "${a}"`);
+          console.error("usage: parachute migrate --to-supervised [--force-pid <pid>]");
           return 1;
         }
         const mod = await loadCommand("migrate", () => import("./commands/migrate-cutover.ts"));
         if (!mod) return 1;
-        const result = await mod.cutoverToSupervised();
+        const result = await mod.cutoverToSupervised(forcePid !== undefined ? { forcePid } : {});
         for (const line of result.messages) console.log(line);
         // "already-migrated" / "migrated" are success; every other outcome is a
         // recoverable failure that should exit non-zero so scripts can retry.

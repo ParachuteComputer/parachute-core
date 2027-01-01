@@ -785,7 +785,7 @@ export function migrateHelp(): string {
 
 Usage:
   parachute migrate [--list] [--dry-run] [--yes]
-  parachute migrate --to-supervised
+  parachute migrate --to-supervised [--force-pid <pid>]
   parachute migrate --teardown
 
 What it does (the default archive sweep):
@@ -842,6 +842,7 @@ Flags:
   --dry-run        synonym for --list (kept for back-compat)
   --yes, -y        skip the confirmation prompt; required in non-TTY shells
   --to-supervised  cut over a detached install to the supervised model
+  --force-pid <n>  with --to-supervised, allow signalling PID <n> if no start time is recorded
   --teardown       remove the hub unit (cutover rollback)
 
 Examples:

@@ -96,9 +96,10 @@ function makeFakeCutover(over: Partial<CutoverDeps> = {}): FakeCutover {
       world.alivePids.delete(pid);
     },
     pidOnPort: (port) => world.orphanPorts.get(port),
-    // Default ownership probe: unattributable (returns undefined) — hermetic, no
-    // real `ps` shell-out. Tests that exercise the ownership check override it.
+    // Default command probe: undefined (hermetic, no real `ps` shell-out).
     ownerOfPid: () => undefined,
+    // Fake pids in unit tests aren't in /proc; tests of real start-time checks override this.
+    readStartTime: (pid) => (pid === 5555 ? "st-5555" : undefined),
     portListening: async (port) => world.listening.has(port),
     stopHub: async () => {
       trace.push("stopHub");
@@ -160,7 +161,7 @@ describe("cutoverToSupervised — happy path (§7.1)", () => {
       w.listening.add(1939);
       w.listening.add(1940);
       w.alivePids.add(5555);
-      writePid("vault", 5555, h.configDir);
+      writePid("vault", 5555, h.configDir, "st-5555");
       const baseKill = fc.deps.kill;
       fc.deps.kill = (pid, signal) => {
         baseKill?.(pid, signal);
@@ -200,7 +201,7 @@ describe("cutoverToSupervised — happy path (§7.1)", () => {
       w.listening.add(1939);
       w.listening.add(1940);
       w.alivePids.add(5555);
-      writePid("vault", 5555, h.configDir);
+      writePid("vault", 5555, h.configDir, "st-5555");
       const baseKill = fc.deps.kill;
       fc.deps.kill = (pid, signal) => {
         baseKill?.(pid, signal);
@@ -237,7 +238,7 @@ describe("cutoverToSupervised — happy path (§7.1)", () => {
       w.listening.add(1939);
       w.listening.add(1940);
       w.alivePids.add(5555);
-      writePid("vault", 5555, h.configDir);
+      writePid("vault", 5555, h.configDir, "st-5555");
       const baseKill = fc.deps.kill;
       fc.deps.kill = (pid, signal) => {
         baseKill?.(pid, signal);
@@ -318,12 +319,10 @@ describe("cutoverToSupervised — idempotency + resumability", () => {
 });
 
 describe("cutoverToSupervised — §7.2 orphan sweep", () => {
-  test("a process bound to a module port (stale pidfile) is adopted + killed before start", async () => {
+  test("a process bound to a module port (stale pidfile) is refused without --force-pid and stopped with --force-pid", async () => {
     const h = makeHarness();
     try {
       seedManifest(h.manifestPath, [{ name: "vault", port: 1940 }]);
-      // The orphan IS the stale vault module (its command line is attributable),
-      // so the ownership check (MUST-FIX 2) adopts + kills it.
       const fc = makeFakeCutover({
         ownerOfPid: (pid) =>
           pid === 4242
@@ -331,26 +330,37 @@ describe("cutoverToSupervised — §7.2 orphan sweep", () => {
             : undefined,
       });
       const w = getWorld(fc.deps);
-      // vault's pidfile is gone, but an orphan PID 4242 still holds port 1940.
       w.listening.add(1939);
       w.listening.add(1940);
       w.orphanPorts.set(1940, 4242);
       w.alivePids.add(4242);
-      // When the orphan is killed, free its port (model the OS releasing it).
       const baseKill = fc.deps.kill;
       fc.deps.kill = (pid, signal) => {
         baseKill?.(pid, signal);
         if (pid === 4242) getWorld(fc.deps).listening.delete(1940);
       };
+      const refusedLogs: string[] = [];
+      const refused = await cutoverToSupervised({
+        configDir: h.configDir,
+        manifestPath: h.manifestPath,
+        deps: fc.deps,
+        log: (l) => refusedLogs.push(l),
+        pollMs: 0,
+        timeoutMs: 0,
+      });
+      expect(refused.outcome).toBe("port-stuck");
+      expect(fc.trace).not.toContain("kill 4242 SIGTERM");
+      expect(refusedLogs.join("\n")).toContain("--force-pid 4242");
+
       const result = await cutoverToSupervised({
         configDir: h.configDir,
         manifestPath: h.manifestPath,
+        forcePid: 4242,
         deps: fc.deps,
         log: () => {},
         pollMs: 0,
       });
       expect(result.outcome).toBe("migrated");
-      // The orphan was killed (adopted from lsof, not from a pidfile).
       expect(fc.trace).toContain("kill 4242 SIGTERM");
     } finally {
       h.cleanup();
@@ -657,10 +667,10 @@ describe("MUST-FIX 1: group-aware kill targets the process GROUP (negative pid)"
       writePid("vault", leaderPid, h.configDir);
 
       const fc = makeFakeCutover({
-        // PRODUCTION group-aware kill + alive (the fix under test) — NOT the
-        // harness fakes. Everything else stays stubbed (no real unit / health).
+        // PRODUCTION group-aware kill + alive + readStartTime (real process identity).
         kill: defaultCutoverDeps.kill,
         alive: defaultCutoverDeps.alive,
+        readStartTime: defaultCutoverDeps.readStartTime,
         // The module port reads as HELD while the grandchild is still alive, and
         // FREE the instant the grandchild dies — real-process backed, so only a
         // correct group-kill (which reaps the grandchild) frees it.
@@ -709,13 +719,12 @@ describe("MUST-FIX 1: group-aware kill targets the process GROUP (negative pid)"
 // nuked.
 // ===========================================================================
 
-describe("MUST-FIX 2: orphan-sweep ownership check on module ports", () => {
-  test("an orphan attributable to the module (cmdline mentions it) is adopted + killed", async () => {
+describe("MUST-FIX 2: orphan-sweep requires recorded startTime or explicit --force-pid", () => {
+  test("an unrecorded port orphan is refused without --force-pid and stopped with matching --force-pid", async () => {
     const h = makeHarness();
     try {
       seedManifest(h.manifestPath, [{ name: "vault", port: 1940 }]);
       const fc = makeFakeCutover({
-        // The orphan's command line looks like a parachute vault process.
         ownerOfPid: (pid) =>
           pid === 4242
             ? "bun /home/op/.bun/install/global/@openparachute/vault/server.ts"
@@ -731,15 +740,29 @@ describe("MUST-FIX 2: orphan-sweep ownership check on module ports", () => {
         baseKill?.(pid, signal);
         if (pid === 4242) getWorld(fc.deps).listening.delete(1940);
       };
+      const logs: string[] = [];
+      const refused = await cutoverToSupervised({
+        configDir: h.configDir,
+        manifestPath: h.manifestPath,
+        deps: fc.deps,
+        log: (l) => logs.push(l),
+        pollMs: 0,
+        timeoutMs: 0,
+      });
+      expect(refused.outcome).toBe("port-stuck");
+      expect(fc.trace).not.toContain("kill 4242 SIGTERM");
+      expect(logs.join("\n")).toContain("4242");
+      expect(logs.join("\n")).toContain("--force-pid 4242");
+
       const result = await cutoverToSupervised({
         configDir: h.configDir,
         manifestPath: h.manifestPath,
+        forcePid: 4242,
         deps: fc.deps,
         log: () => {},
         pollMs: 0,
       });
       expect(result.outcome).toBe("migrated");
-      // Attributable → adopted + killed.
       expect(fc.trace).toContain("kill 4242 SIGTERM");
     } finally {
       h.cleanup();
@@ -751,13 +774,11 @@ describe("MUST-FIX 2: orphan-sweep ownership check on module ports", () => {
     try {
       seedManifest(h.manifestPath, [{ name: "vault", port: 1940 }]);
       const fc = makeFakeCutover({
-        // The orphan is an operator's own dev server — nothing parachute-ish.
         ownerOfPid: (pid) => (pid === 7777 ? "node /Users/op/my-app/dev-server.js" : undefined),
       });
       const w = getWorld(fc.deps);
       w.listening.add(1939);
       w.listening.add(1940);
-      // No vault pidfile (so no recorded-pid match) — the squatter is 7777.
       w.orphanPorts.set(1940, 7777);
       w.alivePids.add(7777);
       const log: string[] = [];
@@ -769,18 +790,15 @@ describe("MUST-FIX 2: orphan-sweep ownership check on module ports", () => {
         pollMs: 0,
         timeoutMs: 0,
       });
-      // The cutover refused to nuke the unrelated process → the port stays held →
-      // port-stuck (the operator resolves it).
       expect(result.outcome).toBe("port-stuck");
-      // The squatter was NEVER signalled.
       expect(fc.trace).not.toContain("kill 7777 SIGTERM");
       expect(fc.trace).not.toContain("kill 7777 SIGKILL");
       expect(getWorld(fc.deps).alivePids.has(7777)).toBe(true);
-      // A clear warning names the unrelated process + refuses.
       const out = log.join("\n");
-      expect(out).toContain("held by an unrelated process");
+      expect(out).toContain("no start time is recorded");
       expect(out).toContain("7777");
       expect(out).toContain("dev-server.js");
+      expect(out).toContain("--force-pid 7777");
     } finally {
       h.cleanup();
     }
@@ -853,9 +871,10 @@ describe("MUST-FIX 2: orphan-sweep ownership check on module ports", () => {
       expect(fc.trace).not.toContain("kill 8888 SIGKILL");
       expect(getWorld(fc.deps).alivePids.has(8888)).toBe(true);
       const out = log.join("\n");
-      expect(out).toContain("held by an unrelated process");
+      expect(out).toContain("no start time is recorded");
       expect(out).toContain("8888");
       expect(out).toContain("gitlab-runner");
+      expect(out).toContain("--force-pid 8888");
     } finally {
       h.cleanup();
     }

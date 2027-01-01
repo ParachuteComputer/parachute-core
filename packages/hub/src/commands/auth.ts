@@ -57,7 +57,7 @@ import { GrantError, parseGrantPubkey } from "../grant-access.ts";
 import { listGrantsForUser, revokeGrant } from "../grants.ts";
 import { HUB_SVC } from "../hub-control.ts";
 import {
-  collectSameBoxVaultPorts,
+  collectSameBoxVaultOrigins,
   notifyLocalVaultsOfRevocation,
   signRevocationPushToken,
 } from "../vault-revocation-push.ts";
@@ -1757,14 +1757,14 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
     // P1-7: immediately notify same-box vault(s) so any live WebSocket
     // authenticated by this jti closes at once (<1 s) instead of waiting for
     // the periodic B2 sweep. Best-effort: never fails the CLI revoke.
-    const sameBoxVaultPorts = collectSameBoxVaultPorts({
+    const sameBoxVaultOrigins = collectSameBoxVaultOrigins({
       manifestPath: join(configDir, "services.json"),
       configDir,
     });
-    if (sameBoxVaultPorts.length > 0) {
+    if (sameBoxVaultOrigins.length > 0) {
       await notifyLocalVaultsOfRevocation({
         jtis: [jti],
-        ports: sameBoxVaultPorts,
+        origins: sameBoxVaultOrigins,
         // A push-only pass, not the operator token: with --break-glass the operator token may be the very jti just
         // revoked, and the vault would refuse it.
         getBearer: () => signRevocationPushToken(db, issuer),
@@ -2151,11 +2151,11 @@ async function runEraseUser(args: readonly string[], deps: AuthDeps): Promise<nu
       // This process isn't the hub, so nothing hears emitTokensRevoked: push the jtis to same-box vaults, as
       // `parachute auth revoke-token` does, so a live socket of the person's closes now.
       notifyRevoked: async (jtis) => {
-        const ports = collectSameBoxVaultPorts({ manifestPath, configDir });
-        if (ports.length === 0) return;
+        const origins = collectSameBoxVaultOrigins({ manifestPath, configDir });
+        if (origins.length === 0) return;
         await notifyLocalVaultsOfRevocation({
           jtis,
-          ports,
+          origins,
           getBearer: () => signRevocationPushToken(db, issuer),
         });
       },

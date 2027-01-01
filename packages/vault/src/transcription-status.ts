@@ -13,10 +13,18 @@
  * check.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parsePort, processAlive } from "./config.ts";
+import {
+  fetchLocal,
+  matchesProcessIdentity,
+  parseExactLoopbackOrigin,
+  readProcessStartTime,
+  readRegularFileNoFollow,
+  sanitizeForTerminal,
+  type ReadStartTimeFn,
+} from "./fs-trust.ts";
 import type { TranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
 import { httpBaseUrl, type HttpHealthResult } from "./transcription/providers/http.ts";
@@ -39,6 +47,7 @@ export interface DiscoverVaultUrlOpts {
   homeDir?: string;
   existsImpl?: (path: string) => boolean;
   readFileImpl?: (path: string, encoding: "utf8") => string;
+  readStartTimeImpl?: ReadStartTimeFn;
 }
 
 function isLoopback(origin: string): boolean {
@@ -63,19 +72,7 @@ function normalizeHttpOrigin(raw: string): string | undefined {
 }
 
 function normalizeVaultListen(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  const match = /^(?:http:\/\/)?(\[[^\]]+\]|[A-Za-z0-9.-]+):(\d+)(?:[/?#]|$)/i.exec(trimmed);
-  if (!match) return undefined;
-  const port = parsePort(match[2]);
-  if (!port) return undefined;
-  const candidate = `http://${match[1]}:${port}`;
-  if (!URL.canParse(candidate)) return undefined;
-  const hostname = new URL(candidate).hostname;
-  if (hostname === "0.0.0.0" || hostname === "[::]") {
-    return `http://127.0.0.1:${port}`;
-  }
-  if (!isLoopback(candidate)) return undefined;
-  return `http://${hostname}:${port}`;
+  return parseExactLoopbackOrigin(raw) ?? undefined;
 }
 
 /**
@@ -83,34 +80,51 @@ function normalizeVaultListen(raw: string): string | undefined {
  * `undefined` if no URL/ready file/service manifest entry exists.
  *
  * Precedence:
- *   1. `<home>/run/ready.json` (loopback http `vault_listen` with a port, path/query ignored, while its numeric pid lives)
+ *   1. `<home>/run/ready.json` (exact recorded loopback http `vault_listen` with
+ *      a port, no wildcard inference, while `(pid, startTime)` matches live)
  *   2. `<home>/services.json` (`name === "parachute-vault"`), except in an embedded home
  */
-export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string | undefined {
+interface DiscoveredVaultTarget {
+  url: string;
+  /** True only when `ready.json` or `services.json` matched `(pid, startTime)` on a live process. */
+  pidVerified: boolean;
+}
+
+function discoverRunningVaultTarget(opts: DiscoverVaultUrlOpts = {}): DiscoveredVaultTarget | undefined {
   const env = opts.env ?? process.env;
   const exists = opts.existsImpl ?? existsSync;
-  const readFile = opts.readFileImpl ?? ((p: string, enc: "utf8") => readFileSync(p, enc));
+  const readSafe = (p: string): string | null => {
+    if (opts.readFileImpl) {
+      if (!exists(p)) return null;
+      return opts.readFileImpl(p, "utf8");
+    }
+    if (opts.existsImpl && !exists(p)) return null;
+    return readRegularFileNoFollow(p, { maxBytes: 256 * 1024 });
+  };
+  const readStartTime = opts.readStartTimeImpl ?? readProcessStartTime;
 
   const home = opts.homeDir ?? env.PARACHUTE_HOME ?? join(homedir(), ".parachute");
 
-  // 1. Embedded/unified serve publishes `run/ready.json` with `vault_listen`.
+  // 1. Embedded/unified serve publishes `run/ready.json` with exact `vault_listen` and `{pid, startTime}`.
   const readyPath = join(home, "run", "ready.json");
-  if (exists(readyPath)) {
+  const readyRaw = readSafe(readyPath);
+  if (readyRaw !== null) {
     try {
-      const ready = JSON.parse(readFile(readyPath, "utf8")) as {
+      const ready = JSON.parse(readyRaw) as {
         vault_listen?: unknown;
         pid?: unknown;
+        startTime?: unknown;
       };
-      // A ready.json counts only with a live positive integer pid and a loopback http vault_listen with a port.
       if (
         typeof ready.vault_listen === "string" &&
         typeof ready.pid === "number" &&
-        Number.isInteger(ready.pid) &&
-        ready.pid > 0 &&
-        processAlive(ready.pid)
+        typeof ready.startTime === "string" &&
+        matchesProcessIdentity({ pid: ready.pid, startTime: ready.startTime }, readStartTime)
       ) {
         const url = normalizeVaultListen(ready.vault_listen);
-        if (url) return url;
+        if (url) {
+          return { url, pidVerified: true };
+        }
       }
     } catch {
       // Malformed or racing ready.json — fall through to services.json.
@@ -123,22 +137,30 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
 
   // 2. Standalone vault self-registers in `services.json`.
   const servicesPath = join(home, "services.json");
-  if (exists(servicesPath)) {
+  const servicesRaw = readSafe(servicesPath);
+  if (servicesRaw !== null) {
     try {
-      const manifest = JSON.parse(readFile(servicesPath, "utf8")) as {
-        services?: Array<{ name?: unknown; origin?: unknown; port?: unknown }>;
+      const manifest = JSON.parse(servicesRaw) as {
+        services?: Array<{ name?: unknown; origin?: unknown; port?: unknown; pid?: unknown; startTime?: unknown }>;
       };
       const entry = Array.isArray(manifest.services)
         ? manifest.services.find((s) => s && s.name === "parachute-vault")
         : undefined;
       if (entry) {
+        const pidVerified =
+          typeof entry.pid === "number" &&
+          typeof entry.startTime === "string" &&
+          matchesProcessIdentity({ pid: entry.pid, startTime: entry.startTime }, readStartTime);
         // Only a loopback origin: a row's origin can be anything, and its port is what this home's vault listens on.
         if (typeof entry.origin === "string" && entry.origin.trim()) {
           const url = normalizeHttpOrigin(entry.origin);
-          if (url && isLoopback(url)) return url;
+          if (url && isLoopback(url)) {
+            return { url, pidVerified };
+          }
         }
         if (typeof entry.port === "number" && Number.isInteger(entry.port) && entry.port > 0 && entry.port <= 65535) {
-          return `http://127.0.0.1:${entry.port}`;
+          const url = `http://127.0.0.1:${entry.port}`;
+          return { url, pidVerified };
         }
       }
     } catch {
@@ -147,6 +169,10 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
   }
 
   return undefined;
+}
+
+export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string | undefined {
+  return discoverRunningVaultTarget(opts)?.url;
 }
 
 export interface FetchLiveTranscriptionOpts extends DiscoverVaultUrlOpts {
@@ -164,12 +190,64 @@ const VALID_STATUSES = new Set(["ready", "starting", "engine_broken", "unavailab
  * readiness. Returns `null` when no server is discovered, the server is not
  * running/reachable, or `/health` does not include a `transcription` section.
  */
+function isVaultHealthBody(body: unknown): body is {
+  status: string;
+  embeddings?: { enabled?: unknown };
+  transcription?: {
+    status?: unknown;
+    ready?: unknown;
+    active?: unknown;
+    provider?: unknown;
+    error_code?: unknown;
+    reason?: unknown;
+    fix_command?: unknown;
+    restart_required?: unknown;
+  };
+} {
+  if (!body || typeof body !== "object") return false;
+  const b = body as Record<string, unknown>;
+  const tx = b.transcription as Record<string, unknown> | undefined;
+  const emb = b.embeddings as Record<string, unknown> | undefined;
+  const vaultShaped =
+    b.status === "ok" &&
+    (typeof emb?.enabled === "boolean" ||
+      (typeof tx?.status === "string" && VALID_STATUSES.has(tx.status)));
+  return vaultShaped;
+}
+
+function toLiveHealth(vaultUrl: string, body: unknown): LiveTranscriptionHealth | null {
+  const tx = (body as { transcription?: Record<string, unknown> } | null)?.transcription;
+  if (!tx || typeof tx !== "object" || typeof tx.status !== "string" || !VALID_STATUSES.has(tx.status)) {
+    return null;
+  }
+  return {
+    url: sanitizeForTerminal(vaultUrl),
+    status: tx.status as LiveTranscriptionHealth["status"],
+    ready: tx.ready === true,
+    active: tx.active === true,
+    provider: typeof tx.provider === "string" ? sanitizeForTerminal(tx.provider) : "local",
+    error_code: typeof tx.error_code === "string" ? sanitizeForTerminal(tx.error_code) : null,
+    reason: typeof tx.reason === "string" ? sanitizeForTerminal(tx.reason) : null,
+    fix_command: typeof tx.fix_command === "string" ? sanitizeForTerminal(tx.fix_command) : null,
+    ...(typeof tx.restart_required === "boolean" ? { restart_required: tx.restart_required } : {}),
+  };
+}
+
 export async function fetchLiveTranscriptionStatus(
   opts: FetchLiveTranscriptionOpts = {},
 ): Promise<LiveTranscriptionHealth | null> {
   const env = opts.env ?? process.env;
-  const vaultUrl = opts.vaultUrl ? normalizeHttpOrigin(opts.vaultUrl) : discoverRunningVaultUrl(opts);
+  const discovered = discoverRunningVaultTarget(opts);
+  const vaultUrl = opts.vaultUrl ? normalizeHttpOrigin(opts.vaultUrl) : discovered?.url;
   if (!vaultUrl) return null;
+
+  // Send VAULT_AUTH_TOKEN only to a loopback vault whose ready.json/services.json
+  // pid is live and owned by this home (and matches vaultUrl when overridden).
+  const canSendToken = Boolean(
+    discovered?.pidVerified &&
+      isLoopback(vaultUrl) &&
+      (!opts.vaultUrl || new URL(discovered.url).origin === new URL(vaultUrl).origin),
+  );
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 1_500;
@@ -177,46 +255,47 @@ export async function fetchLiveTranscriptionStatus(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const headers: Record<string, string> = {};
-    // The token never leaves this machine: off loopback the server gives its anonymous view.
-    const authToken = env.VAULT_AUTH_TOKEN?.trim();
-    if (authToken && isLoopback(vaultUrl)) headers["Authorization"] = `Bearer ${authToken}`;
+    // 1. Always probe anonymously first (loopback: fetchLocal enforces loopback + manual redirect + 200 + vault shape).
+    const anonResult = isLoopback(vaultUrl)
+      ? await fetchLocal(`${vaultUrl}/health`, {
+          fetchImpl,
+          signal: controller.signal,
+          validate: isVaultHealthBody,
+        })
+      : null;
 
+    if (anonResult !== null) {
+      if (!anonResult.ok) return null;
+      const authToken = env.VAULT_AUTH_TOKEN?.trim();
+      if (authToken && canSendToken) {
+        // Send the bearer only after verifying both owning pid and vault-shaped anonymous /health.
+        const authed = await fetchLocal(`${vaultUrl}/health`, {
+          fetchImpl,
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: controller.signal,
+          validate: isVaultHealthBody,
+        });
+        if (authed.ok) {
+          const parsed = toLiveHealth(vaultUrl, authed.body);
+          if (parsed) return parsed;
+        }
+      }
+      return toLiveHealth(vaultUrl, anonResult.body);
+    }
+
+    // Off-loopback explicit vaultUrl: never send VAULT_AUTH_TOKEN; keep manual redirect + strict 200.
     const resp = await fetchImpl(`${vaultUrl}/health`, {
       method: "GET",
-      headers,
-      // Never follow a redirect: the token is meant for this loopback server alone.
       redirect: "manual",
       signal: controller.signal,
     });
-    if (!resp.ok) return null;
-    const body = (await resp.json()) as {
-      transcription?: {
-        status?: unknown;
-        ready?: unknown;
-        active?: unknown;
-        provider?: unknown;
-        error_code?: unknown;
-        reason?: unknown;
-        fix_command?: unknown;
-        restart_required?: unknown;
-      };
-    };
-    const tx = body?.transcription;
-    if (!tx || typeof tx !== "object" || typeof tx.status !== "string" || !VALID_STATUSES.has(tx.status)) {
+    if (resp.status !== 200) {
+      await resp.body?.cancel().catch(() => {});
       return null;
     }
-    return {
-      url: vaultUrl,
-      status: tx.status as LiveTranscriptionHealth["status"],
-      ready: tx.ready === true,
-      active: tx.active === true,
-      provider: typeof tx.provider === "string" ? tx.provider : "local",
-      error_code: typeof tx.error_code === "string" ? tx.error_code : null,
-      reason: typeof tx.reason === "string" ? tx.reason : null,
-      fix_command: typeof tx.fix_command === "string" ? tx.fix_command : null,
-      ...(typeof tx.restart_required === "boolean" ? { restart_required: tx.restart_required } : {}),
-    };
+    const body = await resp.json();
+    if (!isVaultHealthBody(body)) return null;
+    return toLiveHealth(vaultUrl, body);
   } catch {
     return null;
   } finally {
@@ -238,72 +317,80 @@ export interface FormatTranscriptionStatusOpts {
 export function formatTranscriptionStatusLines(opts: FormatTranscriptionStatusOpts): string[] {
   const { snap, live, httpUrl, httpHealth } = opts;
   const lines: string[] = [];
-  const active = live?.provider ?? snap.provider;
+  const active = sanitizeForTerminal(live?.provider ?? snap.provider);
+  const liveUrl = live ? sanitizeForTerminal(live.url) : "";
+  const liveReason = live?.reason ? sanitizeForTerminal(live.reason) : null;
+  const liveFix = live?.fix_command ? sanitizeForTerminal(live.fix_command) : null;
+  const snapReason = snap.reason ? sanitizeForTerminal(snap.reason) : null;
+  const snapFix = snap.fix_command ? sanitizeForTerminal(snap.fix_command) : null;
+  const safeHttpUrl = httpUrl ? sanitizeForTerminal(httpUrl) : undefined;
+  const safeHttpBase = httpUrl ? sanitizeForTerminal(httpBaseUrl(httpUrl)) : undefined;
+  const safeHttpError = httpHealth?.error ? sanitizeForTerminal(httpHealth.error) : undefined;
 
   if (live) {
     if (live.status === "engine_broken") {
-      lines.push(`Transcription: BROKEN (${active}, engine_broken) [live server: ${live.url}]`);
-      const reason = live.reason ?? snap.reason;
-      const fix = live.fix_command ?? snap.fix_command;
+      lines.push(`Transcription: BROKEN (${active}, engine_broken) [live server: ${liveUrl}]`);
+      const reason = liveReason ?? snapReason;
+      const fix = liveFix ?? snapFix;
       // Without an admin pass (VAULT_AUTH_TOKEN) the server gives the state, not the reason.
       lines.push(reason ? `  ${reason}` : "  The running server's engine check failed; `parachute logs` has the reason.");
       if (fix) lines.push(`  fix:  ${fix}`);
       if (snap.provider === "local") {
         if (snap.ready) {
           lines.push("  local files:   present on disk (running server latched engine_broken)");
-        } else if (snap.reason && snap.reason !== reason) {
-          lines.push(`  local files:   ${snap.reason}`);
+        } else if (snapReason && snapReason !== reason) {
+          lines.push(`  local files:   ${snapReason}`);
         }
       }
     } else if (live.status === "starting") {
-      lines.push(`Transcription: starting (${active}) [live server: ${live.url}]`);
-      if (live.reason) lines.push(`  ${live.reason}`);
+      lines.push(`Transcription: starting (${active}) [live server: ${liveUrl}]`);
+      if (liveReason) lines.push(`  ${liveReason}`);
     } else if (active === "off") {
-      lines.push(`Transcription: off [live server: ${live.url}]`);
+      lines.push(`Transcription: off [live server: ${liveUrl}]`);
       lines.push("  Enable with `parachute config set transcription.engine local` or `parachute-vault transcription install`.");
       return lines;
     } else if (active === "http") {
       // The running server's word comes first: its URL may be set where this shell can't see it (a service unit).
-      if (live.ready && live.active && !httpUrl) {
-        lines.push(`Transcription: ready (${active}) [live server: ${live.url}, active]`);
-      } else if (!httpUrl) {
-        lines.push(`Transcription: NOT configured (${active}) [live server: ${live.url}]`);
+      if (live.ready && live.active && !safeHttpUrl) {
+        lines.push(`Transcription: ready (${active}) [live server: ${liveUrl}, active]`);
+      } else if (!safeHttpUrl) {
+        lines.push(`Transcription: NOT configured (${active}) [live server: ${liveUrl}]`);
         lines.push("  No transcription URL configured. Set transcription.url or TRANSCRIPTION_URL.");
       } else if (live.ready && live.active) {
         if (!httpHealth || httpHealth.ok) {
-          lines.push(`Transcription: ready (${active} → ${httpUrl}) [live server: ${live.url}, active]`);
+          lines.push(`Transcription: ready (${active} → ${safeHttpUrl}) [live server: ${liveUrl}, active]`);
         } else if (httpHealth.status === 401 || httpHealth.status === 403) {
-          lines.push(`Transcription: refused (${active} → ${httpUrl}) [live server: ${live.url}]`);
-          lines.push(`  GET ${httpBaseUrl(httpUrl)}/health answered HTTP ${httpHealth.status}: check TRANSCRIPTION_TOKEN.`);
+          lines.push(`Transcription: refused (${active} → ${safeHttpUrl}) [live server: ${liveUrl}]`);
+          lines.push(`  GET ${safeHttpBase}/health answered HTTP ${httpHealth.status}: check TRANSCRIPTION_TOKEN.`);
         } else if (httpHealth.status !== undefined && httpHealth.status < 500) {
-          lines.push(`Transcription: reachable (${active} → ${httpUrl}) [live server: ${live.url}, active]`);
-          lines.push(`  GET ${httpBaseUrl(httpUrl)}/health answered HTTP ${httpHealth.status}; transcription goes to /v1/audio/transcriptions.`);
+          lines.push(`Transcription: reachable (${active} → ${safeHttpUrl}) [live server: ${liveUrl}, active]`);
+          lines.push(`  GET ${safeHttpBase}/health answered HTTP ${httpHealth.status}; transcription goes to /v1/audio/transcriptions.`);
         } else {
-          lines.push(`Transcription: ${httpHealth.status !== undefined ? "unhealthy" : "unreachable"} (${active} → ${httpUrl}) [live server: ${live.url}]`);
-          if (httpHealth.error) lines.push(`  GET ${httpBaseUrl(httpUrl)}/health failed: ${httpHealth.error}`);
+          lines.push(`Transcription: ${httpHealth.status !== undefined ? "unhealthy" : "unreachable"} (${active} → ${safeHttpUrl}) [live server: ${liveUrl}]`);
+          if (safeHttpError) lines.push(`  GET ${safeHttpBase}/health failed: ${safeHttpError}`);
         }
       } else {
-        lines.push(`Transcription: NOT running (${active} → ${httpUrl}) [live server: ${live.url}]`);
-        const reason = live.reason ?? snap.reason;
-        const fix = live.fix_command ?? snap.fix_command;
+        lines.push(`Transcription: NOT running (${active} → ${safeHttpUrl}) [live server: ${liveUrl}]`);
+        const reason = liveReason ?? snapReason;
+        const fix = liveFix ?? snapFix;
         if (reason) lines.push(`  ${reason}`);
         if (fix) lines.push(`  fix:  ${fix}`);
       }
       lines.push(`\nModels for local (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`);
       return lines;
     } else if (live.ready && live.active) {
-      lines.push(`Transcription: ready (${active}) [live server: ${live.url}, active]`);
+      lines.push(`Transcription: ready (${active}) [live server: ${liveUrl}, active]`);
     } else {
-      lines.push(`Transcription: NOT running (${active}) [live server: ${live.url}]`);
+      lines.push(`Transcription: NOT running (${active}) [live server: ${liveUrl}]`);
       const reason =
-        live.reason ??
-        snap.reason ??
+        liveReason ??
+        snapReason ??
         (snap.ready && !live.active
           ? "Local files are present on disk, but the running server has no active transcription worker. Restart Parachute to apply."
           : null);
       const fix =
-        live.fix_command ??
-        snap.fix_command ??
+        liveFix ??
+        snapFix ??
         (snap.ready && !live.active ? "parachute restart" : null);
       if (reason) lines.push(`  ${reason}`);
       if (fix) lines.push(`  fix:  ${fix}`);
@@ -311,20 +398,20 @@ export function formatTranscriptionStatusLines(opts: FormatTranscriptionStatusOp
   } else {
     // No running server reachable — local file / HTTP endpoint check.
     if (active === "http") {
-      if (!httpUrl) {
+      if (!safeHttpUrl) {
         lines.push(`Transcription: NOT configured (${active})`);
         lines.push("  No transcription URL configured. Set transcription.url or TRANSCRIPTION_URL.");
       } else if (httpHealth?.ok) {
-        lines.push(`Transcription: ready (${active} → ${httpUrl})`);
+        lines.push(`Transcription: ready (${active} → ${safeHttpUrl})`);
       } else if (httpHealth?.status === 401 || httpHealth?.status === 403) {
-        lines.push(`Transcription: refused (${active} → ${httpUrl})`);
-        lines.push(`  GET ${httpBaseUrl(httpUrl)}/health answered HTTP ${httpHealth.status}: check TRANSCRIPTION_TOKEN.`);
+        lines.push(`Transcription: refused (${active} → ${safeHttpUrl})`);
+        lines.push(`  GET ${safeHttpBase}/health answered HTTP ${httpHealth.status}: check TRANSCRIPTION_TOKEN.`);
       } else if (httpHealth?.status !== undefined && httpHealth.status < 500) {
-        lines.push(`Transcription: reachable (${active} → ${httpUrl})`);
-        lines.push(`  GET ${httpBaseUrl(httpUrl)}/health answered HTTP ${httpHealth.status}; transcription goes to /v1/audio/transcriptions.`);
+        lines.push(`Transcription: reachable (${active} → ${safeHttpUrl})`);
+        lines.push(`  GET ${safeHttpBase}/health answered HTTP ${httpHealth.status}; transcription goes to /v1/audio/transcriptions.`);
       } else {
-        lines.push(`Transcription: ${httpHealth?.status !== undefined ? "unhealthy" : "unreachable"} (${active} → ${httpUrl})`);
-        if (httpHealth?.error) lines.push(`  GET ${httpBaseUrl(httpUrl)}/health failed: ${httpHealth.error}`);
+        lines.push(`Transcription: ${httpHealth?.status !== undefined ? "unhealthy" : "unreachable"} (${active} → ${safeHttpUrl})`);
+        if (safeHttpError) lines.push(`  GET ${safeHttpBase}/health failed: ${safeHttpError}`);
       }
       lines.push(`\nModels for local (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`);
       return lines;
@@ -340,12 +427,12 @@ export function formatTranscriptionStatusLines(opts: FormatTranscriptionStatusOp
       lines.push(`Transcription: ready (${active})`);
     } else if (snap.status === "engine_broken") {
       lines.push(`Transcription: BROKEN (${active}, engine_broken)`);
-      if (snap.reason) lines.push(`  ${snap.reason}`);
-      if (snap.fix_command) lines.push(`  fix:  ${snap.fix_command}`);
+      if (snapReason) lines.push(`  ${snapReason}`);
+      if (snapFix) lines.push(`  fix:  ${snapFix}`);
     } else {
       lines.push(`Transcription: NOT running (${active})`);
-      if (snap.reason) lines.push(`  ${snap.reason}`);
-      if (snap.fix_command) lines.push(`  fix:  ${snap.fix_command}`);
+      if (snapReason) lines.push(`  ${snapReason}`);
+      if (snapFix) lines.push(`  fix:  ${snapFix}`);
     }
   }
 

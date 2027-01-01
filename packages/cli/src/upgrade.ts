@@ -47,6 +47,7 @@ import { chmodSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdir
 import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import core from "../../../package.json" with { type: "json" };
+import { readRegularFileNoFollow, sanitizeForTerminal } from "@openparachute/hub/src/fs-trust.ts";
 import { USAGE_LOG, readUsage } from "./front.ts";
 import { databases, readDatabase, schemaOf } from "./home.ts";
 import { bundleRoot, hasVersion, installedPrefix } from "./install.ts";
@@ -549,11 +550,62 @@ function sources(env: NodeJS.ProcessEnv = process.env): { registry: string; rele
   return out;
 }
 
+const TRUSTED_RELEASE_REDIRECT_HOSTS = new Set([
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com",
+]);
+
+/**
+ * Fetch a release artifact using `redirect: "manual"`, following redirects only
+ * when they stay on the initial origin or move to HTTPS on an allowlisted
+ * GitHub release asset host, and requiring HTTP `200` strictly.
+ */
+export async function fetchReleaseAsset(url: string, timeoutMs: number): Promise<Response> {
+  const origin = new URL(url);
+  let current = url;
+  const maxHops = 5;
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const res = await fetch(current, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 200) return res;
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!location || hop === maxHops) {
+        throw new Error(`${url} redirected unexpectedly (HTTP ${res.status})`);
+      }
+      const next = new URL(location, current);
+      const sameOrigin = next.origin === origin.origin;
+      const trustedHost =
+        next.protocol === "https:" && TRUSTED_RELEASE_REDIRECT_HOSTS.has(next.hostname.toLowerCase());
+      if (!sameOrigin && !trustedHost) {
+        throw new Error(`${url} redirected to untrusted origin ${next.origin}`);
+      }
+      current = next.toString();
+      continue;
+    }
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`${url} answered HTTP ${res.status}`);
+  }
+  throw new Error(`${url} exceeded redirect limit`);
+}
+
 /** The versions the registry's dist-tags name for this package: {latest: "0.8.0", beta: "0.9.0-pre.1", …}. */
-async function distTags(registry: string): Promise<Record<string, string>> {
+export async function distTags(registry: string): Promise<Record<string, string>> {
   const url = `${registry}/${core.name.replace("/", "%2f")}`;
-  const res = await fetch(url, { headers: { accept: "application/vnd.npm.install-v1+json" }, signal: AbortSignal.timeout(20_000) });
-  if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
+  const res = await fetch(url, {
+    headers: { accept: "application/vnd.npm.install-v1+json" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`${url} answered HTTP ${res.status}`);
+  }
   const tags = ((await res.json()) as { "dist-tags"?: Record<string, string> })["dist-tags"];
   if (!tags || typeof tags !== "object") throw new Error(`${url} names no dist-tags`);
   return tags;
@@ -578,8 +630,7 @@ export function pickVersion(tags: Record<string, string>, channel: string, insta
 }
 
 async function download(url: string, to: string): Promise<void> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(15 * 60_000) });
-  if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
+  const res = await fetchReleaseAsset(url, 15 * 60_000);
   await Bun.write(to, res);
 }
 
@@ -595,7 +646,7 @@ function sha256File(path: string): Promise<string> {
  * store and run its own `install --prefix <base>`. Nothing in `base` changes until that install switches the links;
  * a failed download or a wrong sum leaves it as it was.
  */
-async function installBundle(base: string, version: string, releases: string, say: (s: string) => void): Promise<void> {
+export async function installBundle(base: string, version: string, releases: string, say: (s: string) => void): Promise<void> {
   const store = join(base, ".store");
   for (const n of readdirSync(store)) if (n.startsWith(FETCH_PREFIX)) rmSync(join(store, n), { recursive: true, force: true }); // an interrupted fetch
   const name = `parachute-core-${version}-${process.platform}-${process.arch}`;
@@ -603,8 +654,9 @@ async function installBundle(base: string, version: string, releases: string, sa
   try {
     const from = `${releases}/v${version}`;
     say(`  downloading ${name}.tar.gz from ${from}`);
-    const sums = await fetch(`${from}/SHA256SUMS`, { signal: AbortSignal.timeout(60_000) });
-    if (!sums.ok) throw new Error(`${from}/SHA256SUMS answered HTTP ${sums.status}: release ${version} has no bundle for download yet`);
+    const sums = await fetchReleaseAsset(`${from}/SHA256SUMS`, 60_000).catch((err) => {
+      throw new Error(`${err instanceof Error ? err.message : String(err)}: release ${version} has no bundle for download yet`);
+    });
     const want = (await sums.text()).split("\n").map((l) => l.trim().split(/\s+/)).find((p) => p[1]?.replace(/^\*/, "") === `${name}.tar.gz`)?.[0];
     if (!want || !/^[0-9a-f]{64}$/.test(want)) throw new Error(`the release's SHA256SUMS has no line for ${name}.tar.gz (no bundle for this platform)`);
     const tgz = join(dir, `${name}.tar.gz`);
@@ -613,16 +665,17 @@ async function installBundle(base: string, version: string, releases: string, sa
     if (got !== want) throw new Error(`the download's sha256 is ${got.slice(0, 16)}…, and SHA256SUMS says ${want.slice(0, 16)}…: not installed`);
     say(`  sha256 matches SHA256SUMS (${want.slice(0, 16)}…)`);
     const tar = Bun.spawnSync(["tar", "xzf", tgz, "-C", dir], { stdout: "ignore", stderr: "pipe" });
-    if (tar.exitCode !== 0) throw new Error(`unpacking failed: ${tar.stderr.toString().trim().split("\n").pop()}`);
+    if (tar.exitCode !== 0) throw new Error(`unpacking failed: ${sanitizeForTerminal(tar.stderr.toString().trim().split("\n").pop() ?? "")}`);
     const root = join(dir, name);
     let inside = "";
     try {
-      inside = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+      const pkgRaw = readRegularFileNoFollow(join(root, "package.json"), { allowedRoot: dir });
+      if (pkgRaw !== null) inside = JSON.parse(pkgRaw).version;
     } catch {}
     if (inside !== version || !existsSync(join(root, "bin", "parachute"))) throw new Error(`the bundle isn't ${core.name} ${version} (it says ${inside || "nothing"}): not installed`);
     // The new release installs itself: its own copy into the store, its own switch of the links, the old copy kept.
     const run = Bun.spawnSync([join(root, "bin", "parachute"), "install", "--prefix", base], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-    for (const line of `${run.stdout}${run.stderr}`.trim().split("\n").filter(Boolean)) say(`  ${line}`);
+    for (const line of `${run.stdout}${run.stderr}`.trim().split("\n").filter(Boolean)) say(`  ${sanitizeForTerminal(line)}`);
     if (run.exitCode !== 0) throw new Error(`${version}'s own install exited ${run.exitCode}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

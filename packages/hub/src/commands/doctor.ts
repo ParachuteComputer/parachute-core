@@ -61,6 +61,7 @@ import { CHANNEL_GRANT_VIA_PREFIX } from "../channel-reconciler.ts";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { unfencedOldUnits } from "../core-host.ts";
 import { type ExposeState, readExposeState } from "../expose-state.ts";
+import { readOperatorTokenFileNoFollow } from "../fs-trust.ts";
 import { HUB_SVC, hubPort, recordedHubPort } from "../hub-control.ts";
 import { GRANT_ATTRIBUTION_MIGRATION, hubDbPath } from "../hub-db.ts";
 import {
@@ -1049,18 +1050,25 @@ function checkOperatorToken(
   probeRevokedAt: (dbPath: string, jti: string) => string | null = defaultProbeRevokedAt,
 ): CheckResult {
   const path = operatorTokenPath(configDir);
-  let token: string;
-  try {
-    token = readFileSync(path, "utf8").trim();
-  } catch {
+  const res = readOperatorTokenFileNoFollow(path);
+  if (!res.ok) {
+    if (res.code === "ENOENT") {
+      return {
+        name: "operator-token",
+        title: "operator.token valid + issuer matches",
+        status: "pass",
+        detail:
+          "no operator.token yet — fine for a box that hasn't created its first admin (run `parachute user password` when ready)",
+      };
+    }
     return {
       name: "operator-token",
       title: "operator.token valid + issuer matches",
-      status: "pass",
-      detail:
-        "no operator.token yet — fine for a box that hasn't created its first admin (run `parachute user password` when ready)",
+      status: "fail",
+      detail: `refusing to read operator.token at ${path} (${res.code})`,
     };
   }
+  const token = res.content.trim();
   if (token.length === 0) {
     return {
       name: "operator-token",

@@ -10,8 +10,9 @@
  * The route also answers only on loopback (request-layer.ts), so the credential never travels off the box.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { readRegularFileNoFollowResult } from "./fs-trust.ts";
 
 export const PUSH_LOOPBACK_KEY_FILE = "push-loopback.key";
 const LABEL = "parachute-push-loopback-v1\0";
@@ -22,9 +23,14 @@ export function pushLoopbackKeyPath(configDir: string): string {
 
 /** The home's loopback secret: read it, or make it (exclusive create, so two first starts agree on one). */
 export function ensurePushLoopbackSecret(path: string): Buffer {
-  const read = () => {
-    const s = readFileSync(path, "utf8").trim();
-    const b = Buffer.from(s, "base64url");
+  const read = (): Buffer => {
+    const res = readRegularFileNoFollowResult(path, { maxBytes: 4096 });
+    if (!res.ok) {
+      const err = new Error(res.message) as NodeJS.ErrnoException;
+      err.code = res.code;
+      throw err;
+    }
+    const b = Buffer.from(res.content.trim(), "base64url");
     if (b.length !== 32) throw new Error(`${path} is not a push loopback key`);
     return b;
   };

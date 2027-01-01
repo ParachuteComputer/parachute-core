@@ -28,6 +28,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { resolveHubPort } from "./config.ts";
+import { readOperatorTokenFileNoFollow } from "./fs-trust.ts";
 
 /**
  * Strip every vault MCP entry from ~/.claude.json (user-scope + every
@@ -209,8 +210,9 @@ export function readOperatorToken(env: NodeJS.ProcessEnv = process.env): string 
   try {
     const root = env.PARACHUTE_HOME ?? resolve(homedir(), ".parachute");
     const path = resolve(root, "operator.token");
-    if (!existsSync(path)) return null;
-    const raw = readFileSync(path, "utf-8").trim();
+    const res = readOperatorTokenFileNoFollow(path);
+    if (!res.ok) return null;
+    const raw = res.content.trim();
     return raw.length > 0 ? raw : null;
   } catch {
     return null;
