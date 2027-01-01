@@ -291,8 +291,9 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
 
 /**
  * What the service manager says about a connector: its main PID, `undefined`
- * when it is not running (or there is no service manager), or `"unknown"` when
- * the manager could not be asked. `"unknown"` must never be read as stopped.
+ * when it is not running (or this platform has no service manager we use), or
+ * `"unknown"` when the manager could not be asked, its tool is missing, or its
+ * answer isn't clear. `"unknown"` must never be read as stopped.
  */
 export type ServicePid = number | "unknown" | undefined;
 
@@ -311,6 +312,10 @@ function runServiceQuery(cmd: readonly string[]): ServiceCommandResult {
   };
 }
 
+function pidOrUnknown(pid: number): number | "unknown" {
+  return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : "unknown";
+}
+
 /** Read the live main PID owned by the installed connector service (read-only). */
 export function readConnectorServicePid(opts: {
   tunnelName: string;
@@ -320,7 +325,7 @@ export function readConnectorServicePid(opts: {
   const deps = opts.deps ?? { ...defaultServiceDeps, run: runServiceQuery };
   try {
     if (deps.platform === "linux") {
-      if (deps.which("systemctl") === null) return undefined;
+      if (deps.which("systemctl") === null) return "unknown";
       const root = (deps.getuid() ?? 1000) === 0;
       const scope = root ? [] : ["--user"];
       // Exits 0 with MainPID=0 for a stopped or missing unit, so a non-zero
@@ -338,10 +343,10 @@ export function readConnectorServicePid(opts: {
       const trimmed = res.stdout.trim();
       if (!/^\d+$/.test(trimmed)) return "unknown";
       const pid = Number(trimmed);
-      return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+      return pid === 0 ? undefined : pidOrUnknown(pid);
     }
     if (deps.platform === "darwin") {
-      if (deps.which("launchctl") === null) return undefined;
+      if (deps.which("launchctl") === null) return "unknown";
       const uid = deps.getuid() ?? 0;
       const res = deps.run(["launchctl", "print", `gui/${uid}/${launchdLabel(opts.tunnelName)}`]);
       if (res.code !== 0) {
@@ -351,9 +356,10 @@ export function readConnectorServicePid(opts: {
           : "unknown";
       }
       const match = /^\s*pid\s*=\s*(\d+)\s*$/m.exec(res.stdout);
-      if (!match) return undefined;
-      const pid = Number(match[1]);
-      return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+      if (match) return pidOrUnknown(Number(match[1]));
+      // A loaded job that isn't running has a state ("not running", "spawn scheduled") and no PID.
+      const state = /^\s*state\s*=\s*(\S.*?)\s*$/m.exec(res.stdout)?.[1];
+      return state !== undefined && state !== "running" ? undefined : "unknown";
     }
   } catch {
     return "unknown";

@@ -1203,7 +1203,7 @@ interface SeenService {
  * `startTime`, or none saved; a different one means the PID was reused), and a
  * service-managed record also owns the PID its service manager reports now,
  * which changes when the service restarts. If the manager can't be asked, it
- * owns any connector running its tunnel.
+ * owns any process not proven to run something else.
  */
 function findPidOwner(
   r: Resolved,
@@ -1238,7 +1238,8 @@ function findPidOwner(
         ? "unknown"
         : r.readServicePid({ tunnelName: rec.tunnelName });
       managerUnreachable = live === "unknown";
-      if (live === pid || (live === "unknown" && isConnectorFor(r, pid, [rec]))) return rec;
+      if (live === pid || (live === "unknown" && matchConnector(r, pid, [rec]) !== "no"))
+        return rec;
     }
     if (
       rec.pid === pid &&
@@ -1305,7 +1306,7 @@ function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord)
     return {
       kind: "service-unknown",
       pid: record.pid,
-      message: `Could not ask the service manager about the connector for tunnel "${record.tunnelName}", so it may still be running. Re-run from a normal login session where systemctl/launchctl works.`,
+      message: `Could not ask the service manager about the connector for tunnel "${record.tunnelName}", so it may still be running. Re-run where systemctl/launchctl is installed and works, such as a normal login session.`,
     };
   }
   const servicePid = isValidPid(rawPid) ? rawPid : undefined;
@@ -1321,19 +1322,36 @@ const UNPROVEN_PID_ADVICE =
 
 type TunnelIdentity = Pick<CloudflaredTunnelRecord, "tunnelUuid" | "tunnelName" | "configPath">;
 
-/** True when the process is a `cloudflared tunnel run` for one of these tunnels. */
-function isConnectorFor(r: Resolved, pid: number, tunnels: readonly TunnelIdentity[]): boolean {
-  return tunnels.some((t) => {
+/**
+ * Whether the process is a `cloudflared tunnel run` for one of these tunnels.
+ * `"unknown"` when its command line can't be read: that proves nothing either way.
+ */
+function matchConnector(
+  r: Resolved,
+  pid: number,
+  tunnels: readonly TunnelIdentity[],
+): "yes" | "no" | "unknown" {
+  let unread = false;
+  for (const t of tunnels) {
     const argv = r.readArgv(pid, t.configPath);
-    return (
-      argv !== undefined && matchesCloudflaredArgv(argv, t.tunnelUuid, t.configPath, t.tunnelName)
-    );
-  });
+    if (argv === undefined) unread = true;
+    else if (matchesCloudflaredArgv(argv, t.tunnelUuid, t.configPath, t.tunnelName)) return "yes";
+  }
+  return unread ? "unknown" : "no";
 }
 
-function formatNotOurConnector(r: Resolved, pid: number, tunnels: readonly TunnelIdentity[]) {
+function formatNotOurConnector(
+  r: Resolved,
+  pid: number,
+  tunnels: readonly TunnelIdentity[],
+  match: "no" | "unknown",
+) {
   const names = tunnels.map((t) => `"${t.tunnelName}"`).join(" or ");
-  return `Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its command line isn't a cloudflared connector for tunnel ${names}. ${UNPROVEN_PID_ADVICE}`;
+  const why =
+    match === "unknown"
+      ? `its command line could not be read, so it can't be proven to be a cloudflared connector for tunnel ${names}`
+      : `its command line isn't a cloudflared connector for tunnel ${names}`;
+  return `Refusing to signal PID ${pid} (${safeCommand(r, pid)}): ${why}. ${UNPROVEN_PID_ADVICE}`;
 }
 
 function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {
@@ -1376,13 +1394,14 @@ function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): Reco
       message: formatRefuseStartTimeMismatch(record.pid, safeCommand(r, record.pid)),
     };
   }
-  if (!isConnectorFor(r, record.pid, [record])) {
+  const match = matchConnector(r, record.pid, [record]);
+  if (match !== "yes") {
     // It may have exited since the first probe, which also empties its argv.
     if (probeAlive(r, record.pid) === "dead") return { kind: "dead" };
     return {
       kind: "not-our-connector",
       pid: record.pid,
-      message: formatNotOurConnector(r, record.pid, [record]),
+      message: formatNotOurConnector(r, record.pid, [record], match),
     };
   }
   return { kind: "verified", pid: record.pid, startTime: record.startTime };
@@ -1397,7 +1416,8 @@ function formatSharedPid(
   // A bare `off` refuses a live PID whose record has no start time or names a
   // tunnel the process doesn't serve, so don't send anyone there.
   const wayOut =
-    !owner.serviceManaged && (owner.startTime === undefined || !isConnectorFor(r, pid, [owner]))
+    !owner.serviceManaged &&
+    (owner.startTime === undefined || matchConnector(r, pid, [owner]) !== "yes")
       ? UNPROVEN_PID_ADVICE
       : "Stop every tunnel together with `parachute expose public --cloudflare off`.";
   return `Refusing to signal PID ${pid} (tunnel "${tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}". ${wayOut}`;
@@ -1444,12 +1464,29 @@ async function stopVerifiedProcess(
     return { status: "failed" };
   }
 
-  // Re-check liveness, startTime, and saved state under the state lock
-  // immediately before SIGTERM, then release the lock before waiting for
-  // cloudflared to drain.
+  // Re-check liveness, startTime, and saved state under the state lock, and the
+  // command line and startTime again immediately before SIGTERM, then release
+  // the lock before waiting for cloudflared to drain.
   const fsOpts = stateFsOpts(r);
   let sent = false;
   let ended: StopOutcome | undefined;
+  /** False, with `ended` set, unless the PID still has the expected start time. */
+  const startTimeStillMatches = (): boolean => {
+    const liveStart = r.readStartTime(pid);
+    if (typeof liveStart !== "string" || liveStart.length === 0) {
+      r.log(
+        `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its start time could not be read. ${UNPROVEN_PID_ADVICE}`,
+      );
+      ended = { status: "failed" };
+      return false;
+    }
+    if (liveStart !== expectedStartTime) {
+      r.log(formatRefuseStartTimeMismatch(pid, safeCommand(r, pid)));
+      ended = { status: "stale", liveStartTime: liveStart };
+      return false;
+    }
+    return true;
+  };
   try {
     await withCloudflaredStateLock(
       r.statePath,
@@ -1466,19 +1503,7 @@ async function stopVerifiedProcess(
           ended = { status: "failed" };
           return;
         }
-        const liveStart = r.readStartTime(pid);
-        if (typeof liveStart !== "string" || liveStart.length === 0) {
-          r.log(
-            `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its start time could not be read. ${UNPROVEN_PID_ADVICE}`,
-          );
-          ended = { status: "failed" };
-          return;
-        }
-        if (liveStart !== expectedStartTime) {
-          r.log(formatRefuseStartTimeMismatch(pid, safeCommand(r, pid)));
-          ended = { status: "stale", liveStartTime: liveStart };
-          return;
-        }
+        if (!startTimeStillMatches()) return;
         const latestState = readCloudflaredState(r.statePath, fsOpts);
         if (opts.expectedRecord) {
           const current = findTunnelRecord(latestState, opts.expectedRecord.tunnelName);
@@ -1492,7 +1517,7 @@ async function stopVerifiedProcess(
             return;
           }
         }
-        const owner = findPidOwner(r, latestState, pid, liveStart, {
+        const owner = findPidOwner(r, latestState, pid, expectedStartTime, {
           ignoreTunnelName: opts.expectedRecord?.tunnelName,
           ignoreExactRecords: opts.ignoreExactRecords,
         });
@@ -1505,16 +1530,20 @@ async function stopVerifiedProcess(
           ended = { status: "failed" };
           return;
         }
-        if (!isConnectorFor(r, pid, opts.tunnels)) {
-          if (probeAlive(r, pid) === "dead") {
-            ended = { status: "stopped", signalled: false };
-            return;
-          }
-          r.log(`✗ ${formatNotOurConnector(r, pid, opts.tunnels)}`);
+        // The service queries above can take seconds, long enough for the PID to be
+        // reused. The start time is read last, so it vouches for the command line too.
+        lock.assertHeld();
+        const match = matchConnector(r, pid, opts.tunnels);
+        if (probeAlive(r, pid) === "dead") {
+          ended = { status: "stopped", signalled: false };
+          return;
+        }
+        if (!startTimeStillMatches()) return;
+        if (match !== "yes") {
+          r.log(`✗ ${formatNotOurConnector(r, pid, opts.tunnels, match)}`);
           ended = { status: "failed" };
           return;
         }
-        lock.assertHeld();
         sent = true;
         try {
           r.kill(pid, "SIGTERM");
