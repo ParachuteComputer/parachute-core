@@ -312,6 +312,15 @@ function runServiceQuery(cmd: readonly string[]): ServiceCommandResult {
   };
 }
 
+/** What `launchctl print` calls a loaded job that has no process. Any other state is "unknown". */
+const LAUNCHD_STOPPED_STATES: ReadonlySet<string> = new Set([
+  "not running",
+  "waiting",
+  "spawn scheduled",
+  "spawn failed",
+  "exited",
+]);
+
 function pidOrUnknown(pid: number): number | "unknown" {
   return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : "unknown";
 }
@@ -357,9 +366,8 @@ export function readConnectorServicePid(opts: {
       }
       const match = /^\s*pid\s*=\s*(\d+)\s*$/m.exec(res.stdout);
       if (match) return pidOrUnknown(Number(match[1]));
-      // A loaded job that isn't running has a state ("not running", "spawn scheduled") and no PID.
       const state = /^\s*state\s*=\s*(\S.*?)\s*$/m.exec(res.stdout)?.[1];
-      return state !== undefined && state !== "running" ? undefined : "unknown";
+      return state !== undefined && LAUNCHD_STOPPED_STATES.has(state) ? undefined : "unknown";
     }
   } catch {
     return "unknown";

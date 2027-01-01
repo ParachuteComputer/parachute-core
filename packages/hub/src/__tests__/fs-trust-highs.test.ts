@@ -6791,6 +6791,27 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
     }
   });
 
+  test("R12: off refuses a service-managed tunnel when the service manager is missing, and says how to get out", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env, { serviceManaged: true });
+      const before = readFileSync(env.statePath, "utf8");
+      const code = await exposeCloudflareOff({
+        ...t.off,
+        alive: () => false,
+        readServicePid: () => "unknown",
+        removeService: () => {
+          throw new Error("must not touch the service");
+        },
+      });
+      expect(code).toBe(1);
+      expect(t.out()).toContain(`then remove the tunnel from ${env.statePath}`);
+      expect(readFileSync(env.statePath, "utf8")).toBe(before);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   test("R12 Codex-N2: launchctl output that doesn't say whether the job runs is unknown, never stopped", () => {
     const ask = (platform: NodeJS.Platform, stdout: string) =>
       readConnectorServicePid({
@@ -6812,6 +6833,7 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
       ["darwin", "\tstate = not running\n", undefined],
       ["darwin", "\tstate = spawn scheduled\n", undefined],
       ["darwin", "\tstate = running\n", "unknown"],
+      ["darwin", "\tstate = SIGTERMed\n", "unknown"],
       ["darwin", "", "unknown"],
       ["darwin", "\tstate = running\n\tpid = 99999999999\n", "unknown"],
       ["linux", "0\n", undefined],
