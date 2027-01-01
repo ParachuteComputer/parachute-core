@@ -78,6 +78,11 @@ export class CloudflaredStateError extends Error {
   override name = "CloudflaredStateError";
 }
 
+/** The state lock could not be taken. The state file itself is fine. */
+export class CloudflaredLockError extends Error {
+  override name = "CloudflaredLockError";
+}
+
 function requireString(r: Record<string, unknown>, key: string, path: string): string {
   const v = r[key];
   if (typeof v !== "string" || v.length === 0) {
@@ -184,13 +189,20 @@ export async function withCloudflaredStateLock<T>(
   fn: () => T | Promise<T>,
   opts: CloudflaredStateLockOpts = {},
 ): Promise<T> {
-  const lockPath = `${path}.lock`;
+  let entered = false;
   try {
-    return await withExclusiveLockNoFollow(lockPath, fn, opts);
-  } catch (err) {
-    throw new CloudflaredStateError(
-      `refusing to lock ${path}: ${err instanceof Error ? err.message : String(err)}`,
+    return await withExclusiveLockNoFollow(
+      `${path}.lock`,
+      () => {
+        entered = true;
+        return fn();
+      },
+      opts,
     );
+  } catch (err) {
+    // An error from `fn` is not a lock problem; let it through unchanged.
+    if (entered) throw err;
+    throw new CloudflaredLockError(err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -262,7 +274,12 @@ export function clearCloudflaredState(
   path: string = CLOUDFLARED_STATE_PATH,
   opts: CloudflaredStateFsOpts = {},
 ): void {
-  unlinkNoFollow(path, { allowedRoot: opts.allowedRoot ?? dirname(path) });
+  if (
+    !unlinkNoFollow(path, { allowedRoot: opts.allowedRoot ?? dirname(path) }) &&
+    !isMissingRegularPath(path)
+  ) {
+    throw new CloudflaredStateError(`could not remove ${path}`);
+  }
 }
 
 /** Look up a tunnel record by name. */

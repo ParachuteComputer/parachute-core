@@ -9,7 +9,7 @@
 import { MissingDependencyError } from "@openparachute/depcheck";
 import pkg from "../package.json" with { type: "json" };
 import { validateHubOrigin } from "./api-settings-hub-origin.ts";
-import { CloudflaredStateError } from "./cloudflare/state.ts";
+import { CloudflaredLockError, CloudflaredStateError } from "./cloudflare/state.ts";
 // Command-implementation modules are loaded LAZILY inside their switch arms (see
 // `loadCommand` + each `case`), so a module that throws at eval-time is isolated
 // to its own command instead of aborting the whole CLI at top-level import. The
@@ -769,6 +769,7 @@ async function main(argv: string[]): Promise<number> {
       };
       const cfForwardOpts = {
         supervisor: {},
+        ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
         ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
       };
 
@@ -1067,19 +1068,26 @@ async function main(argv: string[]): Promise<number> {
       let parentPid: number | undefined;
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i]!;
-        const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+        const [flag, inline] =
+          arg.startsWith("--") && arg.includes("=")
+            ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
+            : [arg, undefined];
         const value = inline ?? rest[i + 1];
         if (flag === "--listen") {
           listen = mod.parseListen(value);
           if (!listen) {
-            console.error(`parachute serve: --listen needs <host>:<port>, got ${JSON.stringify(value ?? "")}`);
+            console.error(
+              `parachute serve: --listen needs <host>:<port>, got ${JSON.stringify(value ?? "")}`,
+            );
             console.error(usage);
             return 2;
           }
         } else if (flag === "--parent-pid") {
           parentPid = /^\d+$/.test(value ?? "") ? Number(value) : undefined;
           if (!parentPid) {
-            console.error(`parachute serve: --parent-pid needs a process id, got ${JSON.stringify(value ?? "")}`);
+            console.error(
+              `parachute serve: --parent-pid needs a process id, got ${JSON.stringify(value ?? "")}`,
+            );
             console.error(usage);
             return 2;
           }
@@ -1096,7 +1104,9 @@ async function main(argv: string[]): Promise<number> {
       // Container supervisor (tini, Render, Docker) reaps us once the event
       // loop drains.
       const { stop: stopServer } = await mod.serve(
-        listen ? { port: listen.port, ...(listen.host !== undefined ? { hostname: listen.host } : {}) } : {},
+        listen
+          ? { port: listen.port, ...(listen.host !== undefined ? { hostname: listen.host } : {}) }
+          : {},
       );
       await new Promise<void>((resolve) => {
         let stopping = false;
@@ -1248,11 +1258,7 @@ function damerauDistance(a: string, b: string): number {
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let best = Math.min(
-        d[i - 1]![j]! + 1,
-        d[i]![j - 1]! + 1,
-        d[i - 1]![j - 1]! + cost,
-      );
+      let best = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + cost);
       if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
         best = Math.min(best, d[i - 2]![j - 2]! + 1);
       }
@@ -1311,6 +1317,10 @@ async function run(argv: string[]): Promise<number> {
     if (err instanceof ExposeStateError) {
       console.error(`expose-state.json is malformed: ${err.message}`);
       console.error("If you're stuck, delete ~/.parachute/expose-state.json and re-run.");
+      return 1;
+    }
+    if (err instanceof CloudflaredLockError) {
+      console.error(`Could not lock the Cloudflare state: ${err.message}`);
       return 1;
     }
     if (err instanceof CloudflaredStateError) {

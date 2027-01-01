@@ -290,19 +290,26 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
 }
 
 /**
- * Read the live main PID owned by the installed connector service (read-only).
- * Returns `undefined` when unavailable, not running, or invalid (`<= 1`).
+ * What the service manager says about a connector: its main PID, `undefined`
+ * when it is not running (or there is no service manager), or `"unknown"` when
+ * the manager could not be asked. `"unknown"` must never be read as stopped.
  */
+export type ServicePid = number | "unknown" | undefined;
+
+/** Read the live main PID owned by the installed connector service (read-only). */
 export function readConnectorServicePid(opts: {
   tunnelName: string;
   deps?: ConnectorServiceDeps;
-}): number | undefined {
+}): ServicePid {
   if (!isValidTunnelName(opts.tunnelName)) return undefined;
   const deps = opts.deps ?? defaultServiceDeps;
   try {
     if (deps.platform === "linux") {
+      if (deps.which("systemctl") === null) return undefined;
       const root = (deps.getuid() ?? 1000) === 0;
       const scope = root ? [] : ["--user"];
+      // Exits 0 with MainPID=0 for a stopped or missing unit, so a non-zero
+      // exit means the manager itself was unreachable.
       const res = deps.run([
         "systemctl",
         ...scope,
@@ -312,23 +319,29 @@ export function readConnectorServicePid(opts: {
         "--value",
         systemdUnitName(opts.tunnelName),
       ]);
-      if (res.code !== 0 || typeof res.stdout !== "string") return undefined;
+      if (res.code !== 0 || typeof res.stdout !== "string") return "unknown";
       const trimmed = res.stdout.trim();
-      if (!/^\d+$/.test(trimmed)) return undefined;
+      if (!/^\d+$/.test(trimmed)) return "unknown";
       const pid = Number(trimmed);
       return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : undefined;
     }
     if (deps.platform === "darwin") {
+      if (deps.which("launchctl") === null) return undefined;
       const uid = deps.getuid() ?? 0;
       const res = deps.run(["launchctl", "print", `gui/${uid}/${launchdLabel(opts.tunnelName)}`]);
-      if (res.code !== 0 || typeof res.stdout !== "string") return undefined;
+      if (res.code !== 0) {
+        // 113 / "Could not find service": the job is not loaded.
+        return res.code === 113 || /could not find service/i.test(`${res.stderr}${res.stdout}`)
+          ? undefined
+          : "unknown";
+      }
       const match = /^\s*pid\s*=\s*(\d+)\s*$/m.exec(res.stdout);
       if (!match) return undefined;
       const pid = Number(match[1]);
       return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : undefined;
     }
   } catch {
-    return undefined;
+    return "unknown";
   }
   return undefined;
 }

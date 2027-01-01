@@ -7,13 +7,14 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
+  readSync,
   realpathSync,
   writeSync,
 } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
-import { readProcessStartTime, writeFileAtomicNoFollow } from "../fs-trust.ts";
+import { parsePidRecord, readProcessStartTime, writeFileAtomicNoFollow } from "../fs-trust.ts";
 
 interface CloudflareDirOps {
   openat: (dirfd: number, name: string, flags: number, mode?: number) => number;
@@ -340,11 +341,54 @@ export function openAppendNoFollowWithDirs(
   }
 }
 
+/** True only when the lock names a `(pid, startTime)` that is provably not running. */
+function lockHolderIsGone(fd: number): boolean {
+  const buf = Buffer.alloc(512);
+  const holder = parsePidRecord(buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0)));
+  if (holder?.startTime === undefined) return false;
+  const live = readProcessStartTime(holder.pid);
+  if (live !== undefined) return live !== holder.startTime;
+  try {
+    process.kill(holder.pid, 0);
+    return false;
+  } catch (err) {
+    return errCode(err) === "ESRCH";
+  }
+}
+
+function unlinkIfSameInode(
+  parent: { dirFd: number; baseName: string; ops: CloudflareDirOps },
+  ino: number,
+): void {
+  const { oNofollow, oRdonly, oNonblock } = requireDirOps();
+  let fd: number | undefined;
+  try {
+    const opened = parent.ops.openat(
+      parent.dirFd,
+      parent.baseName,
+      oRdonly | oNofollow | oNonblock,
+    );
+    if (opened < 0) return;
+    fd = opened;
+    if (fstatSync(fd).ino === ino) parent.ops.unlinkat(parent.dirFd, parent.baseName, 0);
+  } catch {
+    // Best-effort lock cleanup.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 /**
  * Run `fn` while holding an exclusive lockfile created via
  * `openat(dirFd, baseName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`
  * inside a parent directory opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
- * Never unlinks a lockfile whose inode does not match the one acquired.
+ * A lock whose recorded `(pid, startTime)` is no longer running was left by a
+ * crash and is reclaimed. Never unlinks a lockfile whose inode does not match
+ * the one acquired or judged stale.
  */
 export async function withExclusiveLockNoFollow<T>(
   lockPath: string,
@@ -411,8 +455,11 @@ export async function withExclusiveLockNoFollow<T>(
         throw makeErrnoError(probeCode, `refusing to use lock ${lockPath} (${probeCode})`);
       }
       let isRegular = false;
+      let staleIno: number | undefined;
       try {
-        isRegular = fstatSync(probeFd).isFile();
+        const st = fstatSync(probeFd);
+        isRegular = st.isFile();
+        if (isRegular && lockHolderIsGone(probeFd)) staleIno = st.ino;
       } finally {
         try {
           closeSync(probeFd);
@@ -421,38 +468,22 @@ export async function withExclusiveLockNoFollow<T>(
       if (!isRegular) {
         throw makeErrnoError("ENOTFILE", `refusing to use non-regular lock ${lockPath}`);
       }
+      if (staleIno !== undefined) {
+        unlinkIfSameInode(parent, staleIno);
+        continue;
+      }
       if (Date.now() >= deadline) {
-        throw makeErrnoError("EAGAIN", `timed out waiting for lock ${lockPath}`);
+        throw makeErrnoError(
+          "EAGAIN",
+          `timed out waiting for ${lockPath}. If no other parachute expose is running, delete that .lock file and re-run.`,
+        );
       }
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
 
     return await fn();
   } finally {
-    if (acquiredIno !== undefined) {
-      let checkFd: number | undefined;
-      try {
-        const opened = parent.ops.openat(
-          parent.dirFd,
-          parent.baseName,
-          oRdonly | oNofollow | oNonblock,
-        );
-        if (opened >= 0) {
-          checkFd = opened;
-          if (fstatSync(checkFd).ino === acquiredIno) {
-            parent.ops.unlinkat(parent.dirFd, parent.baseName, 0);
-          }
-        }
-      } catch {
-        // Best-effort lock cleanup.
-      } finally {
-        if (checkFd !== undefined) {
-          try {
-            closeSync(checkFd);
-          } catch {}
-        }
-      }
-    }
+    if (acquiredIno !== undefined) unlinkIfSameInode(parent, acquiredIno);
     try {
       closeSync(parent.dirFd);
     } catch {}

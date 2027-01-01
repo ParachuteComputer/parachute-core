@@ -55,9 +55,9 @@ export interface ExposePublicOffAutoOpts {
    */
   tailscaleOffOpts?: ExposeOpts;
   /**
-   * Forwarded to the cloudflare teardown. Tests use it the same way. The
-   * wrapper sets `tunnelName` per record when iterating; callers don't need
-   * to provide it.
+   * Forwarded to the cloudflare teardown. Tests use it the same way. With
+   * `tunnelName` set, only that tunnel is torn down; otherwise the wrapper
+   * sets it per record when iterating.
    */
   cloudflareOffOpts?: ExposeCloudflareOpts;
 
@@ -162,6 +162,11 @@ export async function runExposePublicOffAutoDetect(
   opts: ExposePublicOffAutoOpts = {},
 ): Promise<number> {
   const r = resolve(opts);
+
+  // `--tunnel-name` names one Cloudflare tunnel, so tear down only that one.
+  if (r.cloudflareOffOpts.tunnelName !== undefined) {
+    return await r.exposeCloudflareOffImpl(r.cloudflareOffOpts);
+  }
 
   const tsStatePath = r.tailscaleOffOpts.statePath ?? EXPOSE_STATE_PATH;
   const cfStatePath = r.cloudflareOffOpts.statePath ?? CLOUDFLARED_STATE_PATH;
