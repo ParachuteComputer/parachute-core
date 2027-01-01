@@ -5,9 +5,11 @@ import {
   fchmodSync,
   constants as fsConstants,
   fstatSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   realpathSync,
+  writeSync,
 } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
@@ -303,6 +305,74 @@ export function assertRegularOrMissingNoFollow(
         closeSync(dirFd);
       } catch {}
     }
+  }
+}
+
+/**
+ * Overwrite an existing regular file in place without following symlinks in the
+ * leaf or any parent directory below `allowedRoot`. Refuses non-regular files,
+ * multiply-linked files (`nlink !== 1`), and files owned by another uid.
+ *
+ * Only for when `writeFileAtomicNoFollow` can't create its temp file (read-only
+ * parent directory, full disk). The content is padded with spaces to the current
+ * size and written in one call, so the file never grows or shrinks; content that
+ * doesn't fit is refused before anything is written.
+ */
+export function overwriteRegularFileInPlaceNoFollow(
+  path: string,
+  content: string,
+  opts: { allowedRoot?: string } = {},
+): void {
+  const { ops, oNofollow, oNonblock } = requireDirOps();
+  const parent = openParentDirFdNoFollow(path, {
+    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
+    createMissing: false,
+  });
+  let fd: number | undefined;
+  try {
+    const opened = ops.openat(
+      parent.dirFd,
+      parent.baseName,
+      fsConstants.O_WRONLY | oNofollow | oNonblock | O_CLOEXEC,
+    );
+    if (opened < 0) {
+      const code = errnoCodeFromNum(ops.errno(), "EIO");
+      throw makeErrnoError(code, `could not open ${path} for in-place update (${code})`);
+    }
+    fd = opened;
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw makeErrnoError("ENOTFILE", `refusing to overwrite non-regular file ${path}`);
+    }
+    if (st.nlink !== 1) {
+      throw makeErrnoError(
+        "EMLINK",
+        `refusing to overwrite multiply-linked file ${path} (nlink=${st.nlink})`,
+      );
+    }
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (uid !== undefined && st.uid !== uid) {
+      throw makeErrnoError("EACCES", `refusing to overwrite ${path} owned by uid ${st.uid}`);
+    }
+    const text = Buffer.from(content, "utf8");
+    if (text.length > st.size) {
+      throw makeErrnoError("EFBIG", `refusing to grow ${path} in place`);
+    }
+    const buf = Buffer.alloc(st.size, " ");
+    text.copy(buf);
+    if (writeSync(fd, buf, 0, buf.length, 0) !== buf.length) {
+      throw makeErrnoError("EIO", `short write updating ${path}`);
+    }
+    fsyncSync(fd);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+    try {
+      closeSync(parent.dirFd);
+    } catch {}
   }
 }
 

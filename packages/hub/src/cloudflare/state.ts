@@ -6,7 +6,7 @@ import {
   unlinkNoFollow,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
-import { withExclusiveLockNoFollow } from "./config.ts";
+import { overwriteRegularFileInPlaceNoFollow, withExclusiveLockNoFollow } from "./config.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
 export const CLOUDFLARED_STATE_MAX_BYTES = 256 * 1024;
@@ -272,6 +272,19 @@ export function writeCloudflaredState(
     path,
     `${JSON.stringify(state, null, 2)}\n`,
     0o600,
+    opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {},
+  );
+}
+
+/** Compact JSON leaves room for an added field, since the file can't grow. */
+export function overwriteCloudflaredStateInPlace(
+  state: CloudflaredState,
+  path: string = CLOUDFLARED_STATE_PATH,
+  opts: CloudflaredStateFsOpts = {},
+): void {
+  overwriteRegularFileInPlaceNoFollow(
+    path,
+    JSON.stringify(state),
     opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {},
   );
 }

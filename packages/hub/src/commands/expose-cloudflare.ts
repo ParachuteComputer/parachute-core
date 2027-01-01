@@ -35,6 +35,7 @@ import {
   findTunnelRecord,
   isValidTunnelName,
   listTunnelRecords,
+  overwriteCloudflaredStateInPlace,
   readCloudflaredState,
   sameTunnelRecord,
   withCloudflaredStateLock,
@@ -1115,6 +1116,9 @@ const STOP_POLL_MS = 100;
 const STOP_NOTICE_POLL = 20;
 const STOP_NOTICE = "  Waiting for cloudflared to finish open requests (up to 35s)…";
 
+/** Saved when a record's start time can't be read. Matches no real process. */
+const UNKNOWN_START_TIME = "unknown";
+
 type RecordCheck =
   | { kind: "dead" }
   | { kind: "eperm"; pid: number; message: string }
@@ -1200,6 +1204,76 @@ function checkRecordIdentity(
   };
 }
 
+/**
+ * A record with no start time is trusted only because `--force-pid` named its
+ * PID. Before anything is stopped, save the start time into it, or a mark that
+ * matches no process when there is none to read, so a re-run after any later
+ * failure can't signal a process that has reused the PID (Codex R5 N1).
+ *
+ * Returns the records as saved (others unchanged), or undefined after logging
+ * why nothing was done.
+ */
+async function saveMissingStartTimes(
+  r: Resolved,
+  entries: Array<{ record: CloudflaredTunnelRecord; check: RecordCheck }>,
+  lockOpts: { createParent?: boolean } = {},
+): Promise<CloudflaredTunnelRecord[] | undefined> {
+  const records = entries.map((e) => e.record);
+  const untimed = (rec: CloudflaredTunnelRecord) =>
+    !rec.serviceManaged && rec.startTime === undefined;
+  if (!records.some(untimed)) return records;
+  const fsOpts = stateFsOpts(r);
+  return await withCloudflaredStateLock(
+    r.statePath,
+    () => {
+      let state = readCloudflaredState(r.statePath, fsOpts);
+      const saved: CloudflaredTunnelRecord[] = [];
+      for (const { record, check } of entries) {
+        if (!untimed(record)) {
+          saved.push(record);
+          continue;
+        }
+        if (!sameTunnelRecord(findTunnelRecord(state, record.tunnelName), record)) {
+          r.log(
+            `✗ The record for tunnel "${record.tunnelName}" changed while it was being checked. Nothing was stopped. Re-run this command.`,
+          );
+          return undefined;
+        }
+        const startTime =
+          (check.kind === "forced" ? check.liveStartTime : undefined) ?? UNKNOWN_START_TIME;
+        const next = { ...record, startTime };
+        state = withTunnelRecord(state, next);
+        saved.push(next);
+      }
+      if (!state) return records;
+      try {
+        try {
+          writeCloudflaredState(state, r.statePath, fsOpts);
+        } catch {
+          // A read-only directory or a full disk blocks the temp file, not the
+          // state file itself. Every check on the file is made again here.
+          overwriteCloudflaredStateInPlace(state, r.statePath, fsOpts);
+        }
+      } catch (err) {
+        r.log(
+          `✗ Could not update ${r.statePath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        for (const { record, check } of entries) {
+          if (!untimed(record)) continue;
+          r.log(
+            check.kind === "dead"
+              ? `  Nothing was changed. PID ${record.pid} (tunnel "${record.tunnelName}") has already exited: fix the error, then re-run without --force-pid ${record.pid}.`
+              : `  Nothing was stopped: PID ${record.pid} (tunnel "${record.tunnelName}") is still running and may still be public. Fix the error, then re-run.`,
+          );
+        }
+        return undefined;
+      }
+      return saved;
+    },
+    { ...fsOpts, ...lockOpts },
+  );
+}
+
 type StopOutcome =
   | { status: "stopped"; signalled: boolean }
   | { status: "stale"; liveStartTime: string }
@@ -1245,7 +1319,7 @@ async function stopVerifiedProcess(
     // PID. Without a pre-removal start time we cannot prove this live PID is
     // still the process the operator authorized with --force-pid.
     r.log(
-      `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): service was removed and no pre-removal start time could be read, so the PID may have been reused. Verify manually and re-run with --force-pid ${pid} if needed.`,
+      `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): service was removed and no pre-removal start time could be read, so the PID may have been reused. Check what it is, stop it yourself if it is cloudflared, then re-run.`,
     );
     return { status: "failed" };
   }
@@ -1739,6 +1813,15 @@ export async function exposeCloudflareUp(
     return 1;
   }
 
+  // Every refusal is behind us; nothing has been created, routed or stopped yet.
+  const toStop = [
+    ...(prior && priorCheck ? [{ record: prior, check: priorCheck }] : []),
+    ...(legacy && legacyCheck ? [{ record: legacy, check: legacyCheck }] : []),
+  ];
+  const savedRecords = await saveMissingStartTimes(r, toStop);
+  if (!savedRecords) return 1;
+  const savedLegacy = legacy ? savedRecords.at(-1) : undefined;
+
   if (!tunnel) {
     r.log(`Creating Cloudflare tunnel "${r.tunnelName}"…`);
     try {
@@ -2174,7 +2257,6 @@ export async function exposeCloudflareUp(
   // Update expose-state.json under the same lock so concurrent `off` never
   // observes the new tunnel record without its shared expose record.
   let recorded = false;
-  let lostLock: unknown;
   try {
     await withCloudflaredStateLock(
       r.statePath,
@@ -2182,8 +2264,8 @@ export async function exposeCloudflareUp(
         let latestState = readCloudflaredState(r.statePath, fsOpts);
         if (
           legacyHandled &&
-          legacy &&
-          sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)
+          savedLegacy &&
+          sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), savedLegacy)
         ) {
           latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
         }
@@ -2198,11 +2280,14 @@ export async function exposeCloudflareUp(
       r.log(
         `✗ The connector (pid ${pid}) is running, but its state could not be saved, so \`off\` may not find it. Fix the error below, then re-run ${upHint(pid)}.`,
       );
-      throw err;
+    } else {
+      // The lock was lost while saving, so another `off` or `up` may have changed
+      // the exposure since. Leave vault's origin as it is (Codex R5 N3).
+      r.log(
+        `✗ The connector (pid ${pid}) is running, but another parachute expose may have changed the saved state, so vault's public address was not updated. Once no other expose is running, re-run ${upHint(pid)}.`,
+      );
     }
-    // Saved, but the lock was lost while writing. The hub already advertises the
-    // new origin, so bring vault in line before failing.
-    lostLock = err;
+    throw err;
   }
 
   // Persist the public hub origin into vault's `.env` and restart vault — the
@@ -2257,8 +2342,6 @@ export async function exposeCloudflareUp(
       );
     }
   }
-
-  if (lostLock !== undefined) throw lostLock;
 
   // Post-start connection verification (#593). The connector pid existing is
   // NOT proof it connected — the field repro had a live pid crash-looping on a
@@ -2605,6 +2688,12 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     return 1;
   }
 
+  const savedRecords = await saveMissingStartTimes(r, plans, { createParent: false });
+  if (!savedRecords) return 1;
+  plans.forEach((plan, i) => {
+    plan.record = savedRecords[i] ?? plan.record;
+  });
+
   const removedPlans: PlannedTeardown[] = [];
   let failed = false;
   for (const plan of plans) {
@@ -2619,21 +2708,13 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       r.statePath,
       () => {
         let state: CloudflaredState | undefined = readCloudflaredState(r.statePath, fsOpts);
-        let stopped = state;
         let droppedAny = false;
-        let droppedUntimed = false;
         for (const plan of removedPlans) {
           const current = findTunnelRecord(state, plan.record.tunnelName);
           if (!current) continue;
           if (sameTunnelRecord(current, plan.record)) {
             state = withoutTunnelRecord(state, plan.record.tunnelName);
             droppedAny = true;
-            if (current.startTime === undefined && !current.serviceManaged) {
-              const startTime =
-                (plan.check.kind === "forced" ? plan.check.liveStartTime : undefined) ?? "stopped";
-              stopped = withTunnelRecord(stopped, { ...current, startTime });
-              droppedUntimed = true;
-            }
           } else {
             anyReplaced = true;
             r.log(
@@ -2658,18 +2739,6 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
           // vault's origin now. Leave both, or its teardown finds nothing.
           const exposeFsOpts = pathFsOpts(r, r.exposeStatePath);
           if (!tailscaleOwnsExposeState(r.exposeStatePath, exposeFsOpts)) {
-            // If a step below fails and a record with no start time stays, a
-            // re-run with --force-pid must not signal whatever process has that
-            // PID by then, so save which one stopped. Cleanup goes on without it.
-            if (droppedUntimed && stopped) {
-              try {
-                writeCloudflaredState(stopped, r.statePath, fsOpts);
-              } catch (err) {
-                r.log(
-                  `⚠ Could not update ${r.statePath}: ${err instanceof Error ? err.message : String(err)}`,
-                );
-              }
-            }
             const gone =
               unlinkNoFollow(r.exposeStatePath, {
                 allowedRoot: exposeFsOpts.allowedRoot ?? dirname(r.exposeStatePath),
