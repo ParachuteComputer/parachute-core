@@ -46,6 +46,7 @@ import {
   findConnectorPids,
   matchesCloudflaredArgv,
   readProcessName,
+  startTimeDigits,
 } from "../commands/expose-cloudflare.ts";
 import { exposePublicInteractive } from "../commands/expose-interactive.ts";
 import { exposePublicAutoPick } from "../commands/expose-public-auto.ts";
@@ -908,6 +909,11 @@ function makeCfRecord(overrides: Partial<CloudflaredTunnelRecord> = {}): Cloudfl
   };
 }
 
+/** What a spawner returns for a fake PID. */
+function fakeConnector(pid: number) {
+  return { pid, stop: async () => {} };
+}
+
 function makeCfRunner(results: Array<{ code: number; stdout: string; stderr: string }>) {
   const calls: string[][] = [];
   let i = 0;
@@ -954,7 +960,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 99999;
+            return fakeConnector(99999);
           },
         },
         alive: (p) => p === 41001 || p === 41002,
@@ -967,7 +973,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           installed++;
           return { outcome: "fallback", messages: [] };
         },
-        readStartTime: () => "st-live",
+        readStartTime: () => "900001",
         readCommand: (p) => `proc-${p}`,
         log: (l) => logsOut.push(l),
         manifestPath: env.manifestPath,
@@ -1022,11 +1028,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 99999;
+            return fakeConnector(99999);
           },
         },
         alive: (p) => p === 55111,
-        readStartTime: (p) => `st-${p}`,
+        readStartTime: (p) => String(p),
         kill: () => killed++,
         connectorPids: () => [55111],
         installService: () => {
@@ -1064,9 +1070,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
       const legacy = makeCfRecord({
         pid: 62001,
-        startTime: "st-old",
+        startTime: "900002",
         tunnelName: "parachute",
-        tunnelUuid: "legacy-uuid",
+        tunnelUuid: "0000aaaa-0000-0000-0000-000000000002",
       });
       writeCloudflaredState({ version: 2, tunnels: { parachute: legacy } }, env.statePath);
       const { runner, calls } = makeCfRunner([
@@ -1077,11 +1083,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const logsOut: string[] = [];
       const code = await exposeCloudflareUp("vault.example.com", {
         runner,
-        spawner: { spawn: () => 99999 },
+        spawner: { spawn: () => fakeConnector(99999) },
         alive: (p) => p === 62001,
         kill: (p) => killed.push(p),
         connectorPids: () => [62001],
-        readStartTime: () => "st-reused",
+        readStartTime: () => "900003",
         readCommand: () => "cloudflared tunnel run",
         forcePid: 62001,
         log: (l) => logsOut.push(l),
@@ -1104,7 +1110,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       // Same check for `prior`.
       const prior = makeCfRecord({
         pid: 62002,
-        startTime: "st-old",
+        startTime: "900002",
         tunnelName: "custom-tun",
         tunnelUuid: uuid,
         configPath: env.configPath,
@@ -1116,11 +1122,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       ]);
       const code2 = await exposeCloudflareUp("vault.example.com", {
         runner: r2.runner,
-        spawner: { spawn: () => 99999 },
+        spawner: { spawn: () => fakeConnector(99999) },
         alive: (p) => p === 62002,
         kill: (p) => killed.push(p),
         connectorPids: () => [62002],
-        readStartTime: () => "st-reused",
+        readStartTime: () => "900003",
         forcePid: 62002,
         log: () => {},
         manifestPath: env.manifestPath,
@@ -1194,7 +1200,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       // ESRCH on SIGTERM counts as success; EPERM fails and keeps state.
       const verified = makeCfRecord({
         pid: 73002,
-        startTime: "st-73002",
+        startTime: "73002",
         tunnelName: "custom-tun",
         configPath: env.configPath,
       });
@@ -1204,7 +1210,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 73002,
-        readStartTime: () => "st-73002",
+        readStartTime: () => "73002",
         kill: () => {
           const e = new Error("Operation not permitted") as NodeJS.ErrnoException;
           e.code = "EPERM";
@@ -1222,7 +1228,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 73002,
-        readStartTime: () => "st-73002",
+        readStartTime: () => "73002",
         kill: () => {
           const e = new Error("No such process") as NodeJS.ErrnoException;
           e.code = "ESRCH";
@@ -1258,7 +1264,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 88001;
+            return fakeConnector(88001);
           },
         },
         alive: () => false,
@@ -1271,7 +1277,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           messages: [],
         }),
         readServicePid: () => undefined,
-        readStartTime: () => "st-svc",
+        readStartTime: () => "900004",
         resolveHost: async () => ["104.16.0.1"],
         sleep: async () => {},
         log: (l) => logsA.push(l),
@@ -1292,7 +1298,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       // Case B (Claude N2): just-signalled prior PID 94444 exits on SIGTERM, then reappears via readServicePid -> rejected by signalledPids, no spawn, exit 1.
       const prior = makeCfRecord({
         pid: 94444,
-        startTime: "st-94444",
+        startTime: "94444",
         tunnelName: "custom-tun",
         tunnelUuid: uuid,
         configPath: env.configPath,
@@ -1310,7 +1316,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 88002;
+            return fakeConnector(88002);
           },
         },
         alive: (p) => p === 94444 && !priorStopped,
@@ -1329,7 +1335,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           };
         },
         readServicePid: () => 94444,
-        readStartTime: () => "st-94444",
+        readStartTime: () => "94444",
         resolveHost: async () => ["104.16.0.1"],
         sleep: async () => {},
         log: () => {},
@@ -1350,7 +1356,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       // Case C (Claude N1): prior was stale (50000 had st-old, now st-live); readServicePid still returns (50000, st-live) -> refused.
       const stalePrior = makeCfRecord({
         pid: 50000,
-        startTime: "st-old",
+        startTime: "900002",
         tunnelName: "custom-tun",
         tunnelUuid: uuid,
         configPath: env.configPath,
@@ -1366,7 +1372,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 88003;
+            return fakeConnector(88003);
           },
         },
         alive: (p) => p === 50000,
@@ -1381,7 +1387,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           messages: [],
         }),
         readServicePid: () => 50000,
-        readStartTime: () => "st-live",
+        readStartTime: () => "900001",
         resolveHost: async () => ["104.16.0.1"],
         sleep: async () => {},
         log: () => {},
@@ -1518,9 +1524,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     const env = makeCfEnv();
     try {
       const uuid = "55555555-6666-7777-8888-999999999999";
+      writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}"); // written by `tunnel create`
       const concurrent = makeCfRecord({
         pid: 77001,
-        startTime: "st-conc",
+        startTime: "900005",
         tunnelName: "other-tun",
         hostname: "other.example.com",
       });
@@ -1532,11 +1539,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       ]);
       const code = await exposeCloudflareUp("vault.example.com", {
         runner,
-        spawner: { spawn: () => 77002 },
+        spawner: { spawn: () => fakeConnector(77002) },
         alive: () => false,
         kill: () => {},
         connectorPids: () => [],
-        readStartTime: () => "st-77002",
+        readStartTime: () => "77002",
         resolveHost: async () => {
           // Simulate a concurrent `up` for another tunnel finishing before we write state.
           writeCloudflaredState(
@@ -1559,7 +1566,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(code).toBe(0);
       const st = readCloudflaredState(env.statePath);
       expect(findTunnelRecord(st, "other-tun")).toEqual(concurrent);
-      expect(findTunnelRecord(st, "custom-tun")?.startTime).toBe("st-77002");
+      expect(findTunnelRecord(st, "custom-tun")?.startTime).toBe("77002");
     } finally {
       env.cleanup();
     }
@@ -1570,7 +1577,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     try {
       const rec = makeCfRecord({
         pid: 51000,
-        startTime: "st-old",
+        startTime: "900002",
         tunnelName: "custom-tun",
         configPath: env.configPath,
       });
@@ -1581,7 +1588,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 51000,
-        readStartTime: () => "st-new",
+        readStartTime: () => "900006",
         connectorPids: () => [51000],
         forcePid: 51000,
         kill: (p) => killed.push(p),
@@ -1598,7 +1605,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 51000,
-        readStartTime: () => "st-new",
+        readStartTime: () => "900006",
         connectorPids: () => [],
         kill: (p) => killed.push(p),
         removeService: () => ({ removed: false, messages: [] }),
@@ -1619,7 +1626,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
       const prior = makeCfRecord({
         pid: 81001,
-        startTime: "st-81001",
+        startTime: "81001",
         tunnelName: "custom-tun",
         tunnelUuid: uuid,
         configPath: env.configPath,
@@ -1633,9 +1640,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const killed: number[] = [];
       const code = await exposeCloudflareUp("vault.example.com", {
         runner,
-        spawner: { spawn: () => 81099 },
+        spawner: { spawn: () => fakeConnector(81099) },
         alive: (p) => p === 81001 || p === 81002,
-        readStartTime: (p) => (p === 81001 ? "st-81001" : "st-81002"),
+        readStartTime: (p) => (p === 81001 ? "81001" : "81002"),
         connectorPids: () => [81002],
         forcePid: 81002,
         kill: (p) => {
@@ -1902,7 +1909,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       // Prior record from before reboot: old PID 74001 has no startTime (or reused PID).
       const prior = makeCfRecord({
         pid: 74001,
-        startTime: "st-before-reboot",
+        startTime: "900007",
         tunnelName: "custom-tun",
         tunnelUuid: uuid,
         configPath: env.configPath,
@@ -1927,7 +1934,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           },
         },
         alive: (p) => p === 74001 || p === 74002,
-        readStartTime: (p) => (p === 74001 ? "st-unrelated-after-reboot" : "st-74002"),
+        readStartTime: (p) => (p === 74001 ? "900008" : "74002"),
         kill: (p) => killed.push(p),
         connectorPids: () => [74002],
         readServicePid: () => 74002,
@@ -1958,7 +1965,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(killed).toEqual([]);
       expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.pid).toBe(74002);
       expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.startTime).toBe(
-        "st-74002",
+        "74002",
       );
 
       // Off after reboot: service manager stops 74002 cleanly; never sends raw signal.
@@ -1969,7 +1976,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === servicePid || p === 74001,
-        readStartTime: (p) => (p === 74002 ? "st-74002" : "st-unrelated-after-reboot"),
+        readStartTime: (p) => (p === 74002 ? "74002" : "900008"),
         kill: (p) => killed.push(p),
         connectorPids: () => (servicePid ? [servicePid] : []),
         readServicePid: () => servicePid,
@@ -2000,7 +2007,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 74002,
-        readStartTime: () => "st-74002",
+        readStartTime: () => "74002",
         kill: (p) => killed.push(p),
         connectorPids: () => [74002],
         readServicePid: () => 74002,
@@ -2019,7 +2026,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 74002 || p === 74099,
-        readStartTime: (p) => `st-${p}`,
+        readStartTime: (p) => String(p),
         readCommand: () => "cloudflared",
         kill: (p) => killed.push(p),
         connectorPids: () => [74002, 74099],
@@ -2037,7 +2044,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const legacySvc = makeCfRecord({
         pid: 74001,
         tunnelName: "parachute",
-        tunnelUuid: "legacy-svc-uuid",
+        tunnelUuid: "0000aaaa-0000-0000-0000-000000000005",
         configPath: join(env.configDir, "cloudflared", "parachute", "config.yml"),
         serviceManaged: true,
       });
@@ -2051,9 +2058,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       ]);
       const legCode = await exposeCloudflareUp("vault.example.com", {
         runner: rLeg.runner,
-        spawner: { spawn: () => 74100 },
+        spawner: { spawn: () => fakeConnector(74100) },
         alive: (p) => p === legacyPid,
-        readStartTime: (p) => `st-${p}`,
+        readStartTime: (p) => String(p),
         kill: (p) => killed.push(p),
         connectorPids: () => (legacyPid ? [legacyPid] : []),
         readServicePid: ({ tunnelName }) => (tunnelName === "parachute" ? legacyPid : undefined),
@@ -2103,7 +2110,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(() =>
         writeConfig(
           {
-            tunnelUuid: "u",
+            tunnelUuid: "0000aaaa-0000-0000-0000-000000000006",
             credentialsFile: "/tmp/c.json",
             hostname: "vault.example.com",
             servicePort: 1939,
@@ -2122,7 +2129,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       ]);
       const upLinkCfg = await exposeCloudflareUp("vault.example.com", {
         runner: r1.runner,
-        spawner: { spawn: () => 88101 },
+        spawner: { spawn: () => fakeConnector(88101) },
         alive: () => false,
         kill: () => {},
         connectorPids: () => [],
@@ -2147,7 +2154,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(() =>
         writeConfig(
           {
-            tunnelUuid: "u",
+            tunnelUuid: "0000aaaa-0000-0000-0000-000000000006",
             credentialsFile: "/tmp/c.json",
             hostname: "vault.example.com",
             servicePort: 1939,
@@ -2166,7 +2173,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       ]);
       const upLinkDir = await exposeCloudflareUp("vault.example.com", {
         runner: r2.runner,
-        spawner: { spawn: () => 88102 },
+        spawner: { spawn: () => fakeConnector(88102) },
         alive: () => false,
         kill: () => {},
         connectorPids: () => [],
@@ -2197,7 +2204,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
       const rec = makeCfRecord({
         pid: 91001,
-        startTime: "st-91001",
+        startTime: "91001",
         tunnelName: "custom-tun",
         tunnelUuid: uuid,
         configPath: env.configPath,
@@ -2224,7 +2231,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 91001,
-        readStartTime: () => "st-91001",
+        readStartTime: () => "91001",
         kill: () => {},
         connectorPids: () => [],
         removeService: () => ({ removed: false, messages: [] }),
@@ -2251,11 +2258,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 91002;
+            return fakeConnector(91002);
           },
         },
         alive: (p) => p === 91001,
-        readStartTime: () => "st-91001",
+        readStartTime: () => "91001",
         kill: () => {},
         connectorPids: () => [],
         installService: () => {
@@ -2290,14 +2297,14 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     try {
       const oldRec = makeCfRecord({
         pid: 92001,
-        startTime: "st-old",
+        startTime: "900002",
         tunnelName: "custom-tun",
         startedAt: "2026-12-31T00:00:00.000Z",
         configPath: env.configPath,
       });
       const newRec = makeCfRecord({
         pid: 92099,
-        startTime: "st-new",
+        startTime: "900006",
         tunnelName: "custom-tun",
         startedAt: "2026-12-31T00:01:00.000Z",
         configPath: env.configPath,
@@ -2323,7 +2330,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 92001 && oldAlive,
-        readStartTime: (p) => (p === 92001 ? "st-old" : "st-new"),
+        readStartTime: (p) => (p === 92001 ? "900002" : "900006"),
         kill: () => {
           oldAlive = false;
         },
@@ -2401,7 +2408,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 93001,
-        readStartTime: () => "st-live",
+        readStartTime: () => "900001",
         readCommand: () => `/usr/local/bin/cloudflared tunnel --token ${secret} run`,
         connectorPids: () => [93001],
         removeService: () => ({ removed: false, messages: [] }),
@@ -2436,7 +2443,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 94001;
+            return fakeConnector(94001);
           },
         },
         alive: () => false,
@@ -2567,7 +2574,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(() =>
         writeConfig(
           {
-            tunnelUuid: "u",
+            tunnelUuid: "0000aaaa-0000-0000-0000-000000000006",
             credentialsFile: "/tmp/c.json",
             hostname: "vault.example.com",
             servicePort: 1939,
@@ -2610,11 +2617,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 95099;
+            return fakeConnector(95099);
           },
         },
         alive: (p) => p === 95002,
-        readStartTime: () => "st-95002",
+        readStartTime: () => "95002",
         readServicePid: () => 95002,
         connectorPids: () => [95002],
         installService: () => ({ outcome: "fallback", messages: ["systemctl failed"] }),
@@ -2695,7 +2702,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const secret = "SECRET_FLAG_VAL_12345";
       const rec = makeCfRecord({
         pid: 96001,
-        startTime: "st-96001",
+        startTime: "96001",
         tunnelName: "custom-tun",
         configPath: env.configPath,
       });
@@ -2706,7 +2713,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 96099,
-        readStartTime: () => "st-live",
+        readStartTime: () => "900001",
         readCommand: () => `--token ${secret}`,
         connectorPids: () => [96099],
         removeService: () => ({ removed: false, messages: [] }),
@@ -2737,7 +2744,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeStatePath: env.exposeStatePath,
         configDir: env.configDir,
         alive: (p) => p === 96001,
-        readStartTime: () => "st-96001",
+        readStartTime: () => "96001",
         kill: () => {
           rmSync(env.statePath, { force: true });
           const err = new Error("Operation not permitted") as NodeJS.ErrnoException;
@@ -2763,7 +2770,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const rfLogs: string[] = [];
       const rfCode = await exposeCloudflareUp("vault.example.com", {
         runner,
-        spawner: { spawn: () => 96100 },
+        spawner: { spawn: () => fakeConnector(96100) },
         alive: () => false,
         kill: () => {},
         connectorPids: () => [],
@@ -2804,7 +2811,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
     const rec = makeCfRecord({
       pid: 97001,
-      startTime: "st-97001",
+      startTime: "97001",
       tunnelName: "custom-tun",
       tunnelUuid: uuid,
       configPath: env.configPath,
@@ -2821,7 +2828,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       statePath: env.statePath,
       exposeStatePath: env.exposeStatePath,
       configDir: env.configDir,
-      readStartTime: (p: number) => `st-${p}`,
+      readStartTime: (p: number) => String(p),
       connectorPids: () => [] as number[],
       removeService: () => ({ removed: false, messages: [] as string[] }),
       log: (l: string) => logs.push(l),
@@ -2876,7 +2883,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 97002;
+            return fakeConnector(97002);
           },
         },
       });
@@ -3014,7 +3021,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             order.push("spawn");
-            return 97003;
+            return fakeConnector(97003);
           },
         },
         sleep: async () => {
@@ -3370,7 +3377,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 97009;
+            return fakeConnector(97009);
           },
         },
         sleep: async () => {},
@@ -3401,7 +3408,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned2++;
-            return 97010;
+            return fakeConnector(97010);
           },
         },
         sleep: async () => {
@@ -3430,7 +3437,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned3++;
-            return 97013;
+            return fakeConnector(97013);
           },
         },
         sleep: async () => {},
@@ -3494,7 +3501,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 97011;
+            return fakeConnector(97011);
           },
         },
         sleep: async () => {},
@@ -3690,9 +3697,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         const t = seedTunnel(env);
         const legacy = makeCfRecord({
           pid: 97020,
-          startTime: "st-97020",
+          startTime: "97020",
           tunnelName: "parachute",
-          tunnelUuid: "legacy-uuid",
+          tunnelUuid: "0000aaaa-0000-0000-0000-000000000002",
           configPath: join(env.configDir, "legacy.yml"),
           hostname: "vault.example.com",
           ...(serviceManaged ? { serviceManaged } : {}),
@@ -3707,14 +3714,15 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           kill: (p) => live.delete(p),
           readServicePid: (a) =>
             a.tunnelName === "parachute" && live.has(97020) ? 97020 : undefined,
-          connectorPids: (uuid) => (uuid === "legacy-uuid" ? [...live] : []),
+          connectorPids: (uuid) =>
+            uuid === "0000aaaa-0000-0000-0000-000000000002" ? [...live] : [],
           removeService: (a) => {
             removed.push(a.tunnelName);
             live.delete(97020);
             return { removed: true, messages: [] };
           },
           installService: () => ({ outcome: "fallback", messages: [] }),
-          spawner: { spawn: () => 97022 },
+          spawner: { spawn: () => fakeConnector(97022) },
           sleep: async () => {},
           ...(forcePid !== undefined ? { forcePid } : {}),
         });
@@ -3756,7 +3764,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         spawner: {
           spawn: () => {
             spawned++;
-            return 97031;
+            return fakeConnector(97031);
           },
         },
         sleep: async () => {
@@ -3912,7 +3920,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         ...t.up,
         alive: () => false,
         installService: () => ({ outcome: "fallback" as const, messages: [] }),
-        spawner: { spawn: () => 97022 },
+        spawner: { spawn: () => fakeConnector(97022) },
         sleep: async () => {},
         supervisor: {
           driveModuleOp: async () => ({ status: 200, body: {} }),
@@ -4000,7 +4008,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           ...t.off,
           forcePid: 97001,
           alive: () => alive,
-          readStartTime: () => (readable ? "st-connector" : undefined),
+          readStartTime: () => (readable ? "900009" : undefined),
           kill: (p: number) => {
             killed.push(p);
           },
@@ -4030,7 +4038,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         ...t.off,
         forcePid: 97001,
         alive: () => reused,
-        readStartTime: () => (reused ? "st-unrelated" : undefined),
+        readStartTime: () => (reused ? "900010" : undefined),
         kill: () => {
           throw new Error("must not signal a reused PID");
         },
@@ -4053,7 +4061,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
       const second = makeCfRecord({
         pid: 97002,
-        startTime: "st-97002",
+        startTime: "97002",
         tunnelName: "other-tun",
         configPath: join(env.configDir, "other.yml"),
       });
@@ -4091,13 +4099,13 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("R4 review: up refuses when the prior PID is reused by a legacy-tunnel connector while stopping", async () => {
     const env = makeCfEnv();
     try {
-      const t = seedTunnel(env, { pid: 97031, startTime: "st-old" });
+      const t = seedTunnel(env, { pid: 97031, startTime: "900002" });
       const prior = findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")!;
       const legacy = makeCfRecord({
         pid: 97030,
-        startTime: "st-97030",
+        startTime: "97030",
         tunnelName: "parachute",
-        tunnelUuid: "legacy-uuid",
+        tunnelUuid: "0000aaaa-0000-0000-0000-000000000002",
         configPath: join(env.configDir, "legacy.yml"),
         hostname: "vault.example.com",
       });
@@ -4107,7 +4115,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const code = await exposeCloudflareUp("vault.example.com", {
         ...t.up,
         alive: (p) => p === 97031,
-        readStartTime: () => (routed ? "st-reused" : "st-old"),
+        readStartTime: () => (routed ? "900003" : "900002"),
         resolveHost: async () => {
           routed = true;
           return ["104.16.0.1"];
@@ -4115,7 +4123,8 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         kill: () => {
           throw new Error("must not signal a reused PID");
         },
-        connectorPids: (uuid) => (routed && uuid === "legacy-uuid" ? [97031] : []),
+        connectorPids: (uuid) =>
+          routed && uuid === "0000aaaa-0000-0000-0000-000000000002" ? [97031] : [],
         installService: () => {
           throw new Error("must not install");
         },
@@ -4196,9 +4205,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const t = seedTunnel(env);
       const legacy = makeCfRecord({
         pid: 97020,
-        startTime: "st-97020",
+        startTime: "97020",
         tunnelName: "parachute",
-        tunnelUuid: "legacy-uuid",
+        tunnelUuid: "0000aaaa-0000-0000-0000-000000000002",
         configPath: join(env.configDir, "legacy.yml"),
         hostname: "vault.example.com",
       });
@@ -4211,19 +4220,19 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         forcePid: 97021,
         alive: (p) => p === 97021,
         readStartTime: (p) => {
-          if (p !== 97021) return `st-${p}`;
-          // First read in preflight sees "st-old"; stop-phase check sees reused PID "st-reused".
-          return ++startReads === 1 ? "st-old" : "st-reused";
+          if (p !== 97021) return String(p);
+          // First read in preflight sees "900002"; stop-phase check sees reused PID "900003".
+          return ++startReads === 1 ? "900002" : "900003";
         },
         kill: () => {
           throw new Error("must not signal a reused PID");
         },
-        connectorPids: (uuid) => (uuid === "legacy-uuid" ? [97021] : []),
+        connectorPids: (uuid) => (uuid === "0000aaaa-0000-0000-0000-000000000002" ? [97021] : []),
         installService: () => ({ outcome: "fallback", messages: [] }),
         spawner: {
           spawn: () => {
             spawned++;
-            return 97022;
+            return fakeConnector(97022);
           },
         },
         sleep: async () => {},
@@ -4279,7 +4288,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             ...t.up,
             alive: () => false,
             installService: () => ({ outcome: "fallback" as const, messages: [] }),
-            spawner: { spawn: () => 97022 },
+            spawner: { spawn: () => fakeConnector(97022) },
             sleep: async () => {},
             now: () => droppedInside,
             supervisor: {
@@ -4340,7 +4349,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         JSON.stringify({
           version: 2,
           tunnels: {},
-          pendingHostname: "b".repeat(300 * 1024),
+          pendingHostname: "b".repeat(1024 * 1024),
         }).replace(
           "{}",
           JSON.stringify({ "custom-tun": makeCfRecord({ tunnelName: "custom-tun" }) }),
@@ -4387,7 +4396,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             }
             return !drained;
           },
-          readStartTime: () => "st-97001",
+          readStartTime: () => "97001",
           kill: () => {
             killed = true;
             lockAtKill = withCloudflaredStateLock(env.statePath, () => "acquired", {
@@ -4477,7 +4486,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           statePath,
           forcePid: 97001,
           alive: () => reused,
-          readStartTime: () => (reused ? "st-unrelated" : undefined),
+          readStartTime: () => (reused ? "900010" : undefined),
           kill: (p: number) => {
             killed.push(p);
           },
@@ -4515,7 +4524,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
 
     // Case B: live untimed record refuses on both off and up with --force-pid,
     // whether live start time is readable or unreadable, leaving state untouched.
-    for (const liveStart of ["st-live", undefined] as const) {
+    for (const liveStart of ["900001", undefined] as const) {
       for (const verb of ["off", "up"] as const) {
         const env = makeCfEnv();
         try {
@@ -4567,7 +4576,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         const seams = {
           forcePid: 97050,
           alive: (p: number) => p === 97050,
-          readStartTime: (p: number) => (p === 97050 ? undefined : `st-${p}`),
+          readStartTime: (p: number) => (p === 97050 ? undefined : String(p)),
           connectorPids: () => [97050],
           kill: (p: number) => {
             killed.push(p);
@@ -4597,7 +4606,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       try {
         const t = seedTunnel(env);
         const killed: number[] = [];
-        let currentStart = "st-orphan";
+        let currentStart = "900011";
         let contenderHeld = false;
         const holdLockDuringStop = () => {
           if (contenderDone) return;
@@ -4608,7 +4617,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
               await new Promise<void>((resolve) => {
                 releaseTimer = setTimeout(() => {
                   // Simulate original process exiting and another process reusing PID 97050 during lock wait.
-                  currentStart = "st-replacement";
+                  currentStart = "900012";
                   resolve();
                 }, 40);
               });
@@ -4624,7 +4633,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             if (++livenessCalls === 2) holdLockDuringStop();
             return true;
           },
-          readStartTime: (p: number) => (p === 97050 ? currentStart : `st-${p}`),
+          readStartTime: (p: number) => (p === 97050 ? currentStart : String(p)),
           connectorPids: () => [97050],
           kill: (p: number) => {
             killed.push(p);
@@ -4659,7 +4668,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         const seams = {
           forcePid: 97050,
           alive: (p: number) => p === 97050 && !drained,
-          readStartTime: (p: number) => `st-${p}`,
+          readStartTime: (p: number) => String(p),
           connectorPids: () => (drained ? [] : [97050]),
           kill: (p: number) => {
             killed.push(p);
@@ -4687,7 +4696,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
                 ...seedRunner(t),
                 ...seams,
                 installService: () => ({ outcome: "fallback" as const, messages: [] }),
-                spawner: { spawn: () => 97099 },
+                spawner: { spawn: () => fakeConnector(97099) },
               });
         expect(code).toBe(0);
         expect(killed).toEqual([97050]);
@@ -4718,7 +4727,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           ...seedRunner(t),
           alive: () => false,
           installService: () => ({ outcome: "fallback" as const, messages: [] }),
-          spawner: { spawn: () => 97099 },
+          spawner: { spawn: () => fakeConnector(97099) },
           sleep: async () => {},
         }),
       ).toBe(0);
@@ -4728,7 +4737,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       // before calling removeService or modifying any files.
       const bigA = makeCfRecord({
         pid: 97101,
-        startTime: "st-97101",
+        startTime: "97101",
         tunnelName: "tun-a",
         hostname: "a".repeat(270 * 1024),
         configPath: join(env.configDir, "a.yml"),
@@ -4736,7 +4745,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       });
       const smallB = makeCfRecord({
         pid: 97102,
-        startTime: "st-97102",
+        startTime: "97102",
         tunnelName: "tun-b",
         hostname: "b.example.com",
         configPath: join(env.configDir, "b.yml"),
@@ -4800,74 +4809,66 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     try {
       const base = makeCfRecord({ tunnelName: "custom-tun", configPath: env.configPath });
 
-      // Part A: every written/read string field is bounded (hostname/pendingHostname <= 253,
-      // tunnelUuid <= 128, startedAt <= 64, startTime <= 128, configPath <= 4096, no control chars).
+      // Part A: every written/read string field has one strict format (R9), which bounds it.
+      const longHost = `${"a".repeat(61)}.`.repeat(4) + "b".repeat(5);
+      expect(longHost.length).toBe(253);
       const maxValid = {
         version: 2 as const,
         tunnels: {
           "custom-tun": {
             ...base,
-            hostname: `${"a".repeat(249)}.com`,
-            tunnelUuid: "u".repeat(128),
-            startedAt: "2".repeat(64),
-            startTime: "1".repeat(128),
+            hostname: longHost,
+            tunnelUuid: "01234567-89ab-cdef-0123-456789abcdef",
+            startedAt: "2026-12-31T23:59:59.999Z",
+            startTime: "9".repeat(20),
             configPath: `/${"p".repeat(4095)}`,
           },
         },
-        pendingHostname: `${"b".repeat(249)}.com`,
+        pendingHostname: longHost,
       };
       writeCloudflaredState(maxValid, env.statePath);
       expect(readCloudflaredState(env.statePath)).toEqual(maxValid);
 
-      const badStates: Array<{ label: string; state: Record<string, unknown> }> = [
-        {
-          label: "hostname 254",
-          state: {
-            version: 2,
-            tunnels: { "custom-tun": { ...base, hostname: "h".repeat(254) } },
-          },
-        },
-        {
-          label: "pendingHostname 254",
-          state: { version: 2, tunnels: { "custom-tun": base }, pendingHostname: "p".repeat(254) },
-        },
-        {
-          label: "tunnelUuid 129",
-          state: {
-            version: 2,
-            tunnels: { "custom-tun": { ...base, tunnelUuid: "u".repeat(129) } },
-          },
-        },
-        {
-          label: "startedAt 65",
-          state: {
-            version: 2,
-            tunnels: { "custom-tun": { ...base, startedAt: "2".repeat(65) } },
-          },
-        },
-        {
-          label: "startTime 129",
-          state: {
-            version: 2,
-            tunnels: { "custom-tun": { ...base, startTime: "1".repeat(129) } },
-          },
-        },
-        {
-          label: "configPath 4097",
-          state: {
-            version: 2,
-            tunnels: { "custom-tun": { ...base, configPath: `/${"p".repeat(4096)}` } },
-          },
-        },
-        {
-          label: "pendingHostname control char",
-          state: {
-            version: 2,
-            tunnels: { "custom-tun": base },
-            pendingHostname: "bad\nhost.example.com",
-          },
-        },
-      ];
+      const bad: Record<string, string[]> = {
+        // A 254-character hostname made of valid labels, then bad characters and shapes.
+        hostname: [
+          `${longHost}b`,
+          "vault",
+          "-a.example.com",
+          "a..example.com",
+          "a_b.example.com",
+          'a".example.com',
+          "a\\.example.com",
+          "a\n.example.com",
+          "\u009b2J.example.com",
+        ],
+        tunnelUuid: [
+          "../other",
+          "01234567-89AB-CDEF-0123-456789ABCDEF",
+          "0123456789abcdef0123456789abcdef",
+          "01234567-89ab-cdef-0123-456789abcdef0",
+          "01234567-89ab-cdef-0123-456789abcdef\n",
+          '"'.repeat(36),
+        ],
+        startedAt: ["yesterday", "2026-12-31", "2026-12-31T23:59:59.999Z\n"],
+        startTime: ["9".repeat(21), "", "12a", "-1", "1.5", "Thu Dec 31 20:26:08 2026", '"1"'],
+        configPath: [`/${"p".repeat(4096)}`, "/a\n/b", "/a\u009b2J"],
+      };
+      const badStates = Object.entries(bad).flatMap(([key, values]) =>
+        values.map((value) => ({
+          label: `${key} ${JSON.stringify(value).slice(0, 60)}`,
+          state: { version: 2, tunnels: { "custom-tun": { ...base, [key]: value } } } as Record<
+            string,
+            unknown
+          >,
+        })),
+      );
+      for (const value of bad.hostname!) {
+        badStates.push({
+          label: `pendingHostname ${JSON.stringify(value).slice(0, 60)}`,
+          state: { version: 2, tunnels: { "custom-tun": base }, pendingHostname: value },
+        });
+      }
       for (const { label, state } of badStates) {
         expect(() => writeCloudflaredState(state as never, env.statePath), label).toThrow(
           CloudflaredStateError,
@@ -4997,7 +4998,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(
         uuidCalls.some((c) => c.includes("delete") || c.includes("create") || c.includes("route")),
       ).toBe(false);
-      expect(tUuid.out()).toContain("tunnel ID is invalid or exceeds 128 bytes");
+      expect(tUuid.out()).toContain("a tunnel ID that isn't a lowercase UUID");
 
       // Part C (Codex N1 exact repro): up on a hand-made file with 300 KiB pendingHostname refuses
       // at the start before DNS, services, signals, or spawn, and names repair/remove.
@@ -5014,7 +5015,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeCloudflareUp("vault.example.com", {
           ...upRun,
           alive: () => true,
-          readStartTime: () => "st-97001",
+          readStartTime: () => "97001",
           kill: () => {
             upMutated = true;
           },
@@ -5029,7 +5030,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           spawner: {
             spawn: () => {
               upMutated = true;
-              return 97099;
+              return fakeConnector(97099);
             },
           },
           sleep: async () => {},
@@ -5066,7 +5067,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         exposeCloudflareOff({
           ...tOff.off,
           alive: (p) => p === 97001,
-          readStartTime: () => "st-97001",
+          readStartTime: () => "97001",
           kill: (p) => {
             offKilled.push(p);
           },
@@ -5096,7 +5097,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       let contenderDone: Promise<void> | undefined;
       let releaseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const t = seedTunnel(env, { pid: 97001, startTime: "st-97001" });
+        const t = seedTunnel(env, { pid: 97001, startTime: "97001" });
         const vaultEnvPath = join(env.configDir, "vault", ".env");
         mkdirSync(dirname(vaultEnvPath), { recursive: true });
         writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
@@ -5115,7 +5116,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         );
         const concurrentRecord = makeCfRecord({
           pid: 97050,
-          startTime: "st-97050",
+          startTime: "97050",
           tunnelName: "custom-tun",
           configPath: env.configPath,
           startedAt: "2027-01-01T00:01:00.000Z",
@@ -5150,7 +5151,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             if (++probes === 2) holdLockAndRecord();
             return true;
           },
-          readStartTime: (p) => `st-${p}`,
+          readStartTime: (p) => String(p),
           connectorPids: () => [97050],
           kill: (p) => {
             killed.push(p);
@@ -5172,7 +5173,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         const code2 = await exposeCloudflareOff({
           ...t.off,
           alive: (p) => p === 97050 && running,
-          readStartTime: (p) => `st-${p}`,
+          readStartTime: (p) => String(p),
           connectorPids: () => (running ? [97050] : []),
           kill: (p) => {
             killed.push(p);
@@ -5198,10 +5199,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       let contenderDone: Promise<void> | undefined;
       let releaseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const t = seedTunnel(env, { pid: 97001, startTime: "st-97001" });
+        const t = seedTunnel(env, { pid: 97001, startTime: "97001" });
         const otherRecord = makeCfRecord({
           pid: 97050,
-          startTime: "st-97050",
+          startTime: "97050",
           tunnelName: "other-tun",
           hostname: "other.example.com",
           configPath: join(env.configDir, "other.yml"),
@@ -5241,7 +5242,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             if (++probes === 2) holdLockAndRecord();
             return true;
           },
-          readStartTime: (p) => `st-${p}`,
+          readStartTime: (p) => String(p),
           connectorPids: () => [97050],
           kill: (p) => {
             killed.push(p);
@@ -5250,7 +5251,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           spawner: {
             spawn: () => {
               spawned++;
-              return 97099;
+              return fakeConnector(97099);
             },
           },
           sleep: async () => {},
@@ -5277,7 +5278,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       let contenderDone: Promise<void> | undefined;
       let releaseTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const t = seedTunnel(env, { pid: 97001, startTime: "st-97001" });
+        const t = seedTunnel(env, { pid: 97001, startTime: "97001" });
         const replaced = {
           ...t.rec,
           serviceManaged: true as const,
@@ -5312,7 +5313,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             if (++probes === 2) holdLockAndReplace();
             return true;
           },
-          readStartTime: () => "st-97001",
+          readStartTime: () => "97001",
           kill: (p) => {
             killed.push(p);
           },
@@ -5336,10 +5337,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     {
       const env = makeCfEnv();
       try {
-        const t = seedTunnel(env, { pid: 97001, startTime: "st-97001" });
+        const t = seedTunnel(env, { pid: 97001, startTime: "97001" });
         const otherRecord = makeCfRecord({
           pid: 97050,
-          startTime: "st-97050",
+          startTime: "97050",
           tunnelName: "other-tun",
           hostname: "other.example.com",
           configPath: join(env.configDir, "other.yml"),
@@ -5354,7 +5355,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           ...run,
           forcePid: 97050,
           alive: (p) => p === 97050,
-          readStartTime: (p) => `st-${p}`,
+          readStartTime: (p) => String(p),
           connectorPids: () => [97050],
           kill: (p) => {
             killed.push(p);
@@ -5374,11 +5375,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("R8 review: off for all tunnels never skips a connector because another tunnel's service record names its PID", async () => {
     // tun-a's unrecorded connector runs as PID 97050. tun-b's service record names
     // the same PID, but its service manager reports nothing running.
-    for (const savedStart of ["st-97050", "st-before-reuse"]) {
+    for (const savedStart of ["97050", "900013"]) {
       const env = makeCfEnv();
       try {
         const t = seedTunnel(env);
-        const a = makeCfRecord({ pid: 97001, startTime: "st-97001", tunnelName: "tun-a" });
+        const a = makeCfRecord({ pid: 97001, startTime: "97001", tunnelName: "tun-a" });
         const b = makeCfRecord({
           pid: 97050,
           startTime: savedStart,
@@ -5404,7 +5405,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         // A different saved start time means tun-b's PID was reused, so tun-b
         // doesn't own it and --force-pid is offered for tun-a.
         expect(t.out()).toContain(
-          savedStart === "st-97050"
+          savedStart === "97050"
             ? 'recorded for tunnel "tun-b"'
             : "--tunnel-name tun-a --force-pid 97050",
         );
@@ -5428,11 +5429,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         // Both records use one config file, so each sweep finds both connectors.
         const a = makeCfRecord({
           pid: 97001,
-          startTime: "st-97001",
+          startTime: "97001",
           tunnelName: "tun-a",
           ...(service ? { serviceManaged: true as const } : {}),
         });
-        const b = makeCfRecord({ pid: 97050, startTime: "st-97050", tunnelName: "tun-b" });
+        const b = makeCfRecord({ pid: 97050, startTime: "97050", tunnelName: "tun-b" });
         writeCloudflaredState({ version: 2, tunnels: { "tun-a": a, "tun-b": b } }, env.statePath);
         const running = new Set([97001, 97050]);
         const killed = new Set<number>();
@@ -5440,7 +5441,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           ...t.off,
           alive: (p: number) => running.has(p),
           // `reused`: a new connector takes tun-b's PID as soon as the old one exits.
-          readStartTime: (p: number) => (killed.has(p) ? "st-new" : `st-${p}`),
+          readStartTime: (p: number) => (killed.has(p) ? "900006" : String(p)),
           connectorPids: () => [...running],
           readServicePid: () => (service && running.has(97001) ? 97001 : undefined),
           removeService: ({ tunnelName }: { tunnelName: string }) => {
@@ -5476,62 +5477,389 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R8 Claude-N2: transient spawn retries startTime read before saving and warns with PID if still unreadable", async () => {
-    // Case A: transient failure on first 2 attempts recovers on attempt 3 -> startTime saved, no warning.
-    {
+  test("R9 Codex-N3: an unreadable start time is never retried; the new connector is stopped through its handle and up fails", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const before = readFileSync(env.statePath, "utf8");
+      let reads = 0;
+      let stops = 0;
+      const signals: number[] = [];
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...seedRunner(t),
+        alive: (p) => p === 97088,
+        // By the second read another process would have the PID.
+        readStartTime: (p) => (p === 97088 && ++reads > 1 ? "900010" : undefined),
+        kill: (p) => {
+          signals.push(p);
+        },
+        installService: () => ({ outcome: "fallback" as const, messages: [] }),
+        spawner: {
+          spawn: () => ({
+            pid: 97088,
+            stop: async () => {
+              stops++;
+            },
+          }),
+        },
+        sleep: async () => {
+          throw new Error("must not wait");
+        },
+      });
+      expect(code).toBe(1);
+      expect(reads).toBe(1);
+      expect(stops).toBe(1);
+      expect(signals).toEqual([]);
+      expect(readFileSync(env.statePath, "utf8")).toBe(before);
+      expect(existsSync(env.exposeStatePath)).toBe(false);
+      expect(t.out()).toContain("Could not read the start time");
+      expect(t.out()).toContain("not being served from this machine");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R9 Codex-N3: the real spawner's stop() ends the process it started", async () => {
+    const env = makeCfEnv();
+    try {
+      const child = defaultCloudflaredSpawner.spawn(["sleep", "300"], env.logPath, {
+        allowedRoot: env.configDir,
+      });
+      expect(defaultProbeAlive(child.pid)).toBe("alive");
+      expect(readProcessStartTime(child.pid)).toBeDefined();
+      await child.stop();
+      expect(defaultProbeAlive(child.pid)).toBe("dead");
+      await child.stop(); // already gone: nothing to signal
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R9 Codex-N1: a tunnel ID that isn't a canonical UUID never reaches a path", async () => {
+    for (const id of [
+      "../other",
+      "EEEEEEEE-0000-1111-2222-333333333333",
+      "eeeeeeee000011112222333333333333",
+      "eeeeeeee-0000-1111-2222-333333333333/../../other",
+    ]) {
       const env = makeCfEnv();
       try {
         const t = seedTunnel(env);
-        let reads = 0;
+        // An unrelated JSON file that the joined path would reach.
+        writeFileSync(join(env.root, "other.json"), "{}");
+        const { runner, calls } = makeCfRunner([
+          { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+          { code: 0, stdout: JSON.stringify([{ id, name: "custom-tun" }]), stderr: "" },
+        ]);
         const code = await exposeCloudflareUp("vault.example.com", {
-          ...seedRunner(t),
-          alive: (p) => p === 97088,
-          readStartTime: (p) => {
-            if (p !== 97088) return undefined;
-            return ++reads < 3 ? undefined : "st-97088";
+          ...t.up,
+          runner,
+          alive: () => false,
+          spawner: {
+            spawn: () => {
+              throw new Error("must not spawn");
+            },
           },
-          installService: () => ({ outcome: "fallback" as const, messages: [] }),
-          spawner: { spawn: () => 97088 },
-          sleep: async () => {},
         });
-        expect(code).toBe(0);
-        expect(reads).toBe(3);
-        expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.startTime).toBe(
-          "st-97088",
-        );
-        expect(t.out()).not.toContain("Could not read the start time");
+        expect(code, id).toBe(1);
+        expect(calls).toHaveLength(2);
+        expect(existsSync(env.configPath)).toBe(false);
+        expect(t.out()).toContain("isn't a lowercase UUID");
       } finally {
         env.cleanup();
       }
     }
+  });
 
-    // Case B: persistent unreadable startTime retries 5 times and logs a clear warning naming the PID.
-    {
-      const env = makeCfEnv();
-      try {
-        const t = seedTunnel(env);
-        let reads = 0;
-        const code = await exposeCloudflareUp("vault.example.com", {
-          ...seedRunner(t),
-          alive: (p) => p === 97089,
-          readStartTime: (p) => {
-            if (p === 97089) reads++;
-            return undefined;
-          },
-          installService: () => ({ outcome: "fallback" as const, messages: [] }),
-          spawner: { spawn: () => 97089 },
+  test("R9 Codex-N1: the credentials file must be a regular file, for a reused and a newly created tunnel", async () => {
+    const uuid = "eeeeeeee-0000-1111-2222-333333333333";
+    for (const created of [false, true]) {
+      for (const kind of ["symlink", "dangling", "directory", "missing"] as const) {
+        if (kind === "missing" && !created) continue; // recreated instead (#593)
+        const env = makeCfEnv();
+        try {
+          const t = seedTunnel(env);
+          const creds = join(env.cloudflaredHome, `${uuid}.json`);
+          rmSync(creds);
+          const elsewhere = join(env.root, "elsewhere.json");
+          if (kind !== "dangling") writeFileSync(elsewhere, "{}");
+          if (kind === "directory") mkdirSync(creds);
+          else if (kind !== "missing") symlinkSync(elsewhere, creds);
+          const { runner, calls } = makeCfRunner([
+            { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+            {
+              code: 0,
+              stdout: JSON.stringify(created ? [] : [{ id: uuid, name: "custom-tun" }]),
+              stderr: "",
+            },
+            ...(created
+              ? [{ code: 0, stdout: `Created tunnel custom-tun with id ${uuid}\n`, stderr: "" }]
+              : []),
+          ]);
+          const code = await exposeCloudflareUp("vault.example.com", {
+            ...t.up,
+            runner,
+            alive: () => false,
+          });
+          expect(code, `${kind} created=${created}`).toBe(1);
+          // Refused before a delete, a DNS route or a config write.
+          expect(calls).toHaveLength(created ? 3 : 2);
+          expect(existsSync(env.configPath)).toBe(false);
+          expect(t.out()).toContain(
+            kind === "missing" ? "didn't write its credentials" : "must be a regular file",
+          );
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+  });
+
+  test("R9 Codex-N2: a recorded connector isn't signalled once another tunnel's record owns its PID", async () => {
+    for (const verb of ["off", "up"] as const) {
+      for (const when of ["before the run", "under the lock"] as const) {
+        for (const otherStart of ["97001", undefined, "900002"]) {
+          const env = makeCfEnv();
+          try {
+            const t = seedTunnel(env);
+            const other = makeCfRecord({
+              pid: 97001,
+              startTime: otherStart,
+              tunnelName: "other-tun",
+              hostname: "other.example.com",
+              configPath: join(env.configDir, "other.yml"),
+            });
+            const both = {
+              version: 2 as const,
+              tunnels: { "custom-tun": t.rec, "other-tun": other },
+            };
+            if (when === "before the run") writeCloudflaredState(both, env.statePath);
+            let running = true;
+            let probes = 0;
+            const killed: number[] = [];
+            const removed: string[] = [];
+            const run = seedRunner(t);
+            const seams = {
+              alive: (p: number) => {
+                if (p !== 97001 || !running) return false;
+                // The first probe is the preflight; the other `up` saves after it.
+                if (++probes === 2 && when === "under the lock") {
+                  writeCloudflaredState(both, env.statePath);
+                }
+                return true;
+              },
+              kill: (p: number) => {
+                killed.push(p);
+                running = false;
+              },
+              removeService: ({ tunnelName }: { tunnelName: string }) => {
+                removed.push(tunnelName);
+                return { removed: false, messages: [] as string[] };
+              },
+              sleep: async () => {},
+            };
+            const code =
+              verb === "off"
+                ? await exposeCloudflareOff({ ...t.off, ...seams, tunnelName: "custom-tun" })
+                : await exposeCloudflareUp("vault.example.com", {
+                    ...run,
+                    ...seams,
+                    spawner: { spawn: () => fakeConnector(97002) },
+                  });
+            const label = `${verb}, ${when}, other start ${otherStart}`;
+            if (otherStart === "900002") {
+              // That record's process is gone and its PID was reused: it owns nothing.
+              expect(code, label).toBe(0);
+              expect(killed, label).toEqual([97001]);
+              continue;
+            }
+            expect(code, label).toBe(1);
+            expect(killed, label).toEqual([]);
+            expect(t.out(), label).toContain('also recorded for tunnel "other-tun"');
+            expect(readCloudflaredState(env.statePath), label).toEqual(both);
+            if (when === "before the run") {
+              expect(removed, label).toEqual([]);
+              expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+            }
+
+            // The refusal names `off` for every tunnel, which does stop it, unless
+            // the other record can't be proven.
+            if (otherStart === undefined) continue;
+            expect(
+              await exposeCloudflareOff({ ...t.off, ...seams, tunnelName: undefined }),
+              label,
+            ).toBe(0);
+            expect(killed, label).toEqual([97001]);
+            expect(existsSync(env.statePath), label).toBe(false);
+          } finally {
+            env.cleanup();
+          }
+        }
+      }
+    }
+  });
+
+  test("R9 Codex-N2: up stops a connector that only its own two records share", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      // `up` is replacing both the tunnel's record and the old shared one.
+      const legacy = makeCfRecord({ pid: 97001, startTime: "97001", tunnelName: "parachute" });
+      writeCloudflaredState(
+        { version: 2, tunnels: { "custom-tun": t.rec, parachute: legacy } },
+        env.statePath,
+      );
+      const killed: number[] = [];
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...seedRunner(t),
+        alive: (p) => p === 97001 && killed.length === 0,
+        kill: (p) => {
+          killed.push(p);
+        },
+        spawner: { spawn: () => fakeConnector(97002) },
+        sleep: async () => {},
+      });
+      expect(code).toBe(0);
+      expect(killed).toEqual([97001]);
+      expect(Object.keys(readCloudflaredState(env.statePath)!.tunnels)).toEqual(["custom-tun"]);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R9 Codex-N4: the size check covers the longest values up can save, to the byte", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const longest = {
+        ...t.rec,
+        pid: 0x7fffffff,
+        startTime: "9".repeat(20),
+        startedAt: "2026-12-31T00:00:00.000Z",
+        serviceManaged: true as const,
+      };
+      const tunnels: Record<string, CloudflaredTunnelRecord> = {};
+      const size = (withOwn: boolean) =>
+        Buffer.byteLength(
+          `${JSON.stringify({ version: 2, tunnels: withOwn ? { ...tunnels, "custom-tun": longest } : tunnels }, null, 2)}\n`,
+        );
+      const LIMIT = 256 * 1024;
+      const big = (name: string, n: number) =>
+        makeCfRecord({ tunnelName: name, configPath: `/${"p".repeat(n)}` });
+      for (let i = 0; size(true) < LIMIT - 5000; i++) tunnels[`tun-${i}`] = big(`tun-${i}`, 4095);
+      tunnels.filler = big("filler", 0);
+      tunnels.filler = big("filler", LIMIT - size(true));
+      expect(size(true)).toBe(LIMIT);
+
+      for (const extra of [0, 1]) {
+        tunnels.filler.configPath += "p".repeat(extra);
+        writeCloudflaredState({ version: 2, tunnels }, env.statePath);
+        const run = seedRunner(t);
+        const up = exposeCloudflareUp("vault.example.com", {
+          ...run,
+          now: () => new Date("2026-12-31T00:00:00.000Z"),
+          alive: (p) => p === 0x7fffffff,
+          readStartTime: () => "9".repeat(20),
+          installService: () => ({ outcome: "installed" as const, messages: [] }),
+          readServicePid: () => 0x7fffffff,
+          verifyConnection: async () => true,
           sleep: async () => {},
         });
-        expect(code).toBe(0);
-        expect(reads).toBe(5);
-        const rec = findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun");
-        expect(rec?.pid).toBe(97089);
-        expect(rec?.startTime).toBeUndefined();
-        expect(t.out()).toContain("Could not read the start time");
-        expect(t.out()).toContain("pid 97089");
-      } finally {
-        env.cleanup();
+        if (extra === 0) {
+          expect(await up).toBe(0);
+          expect(readFileSync(env.statePath).length).toBe(LIMIT);
+        } else {
+          await expect(up).rejects.toThrow(/too large/);
+          expect(run.calls.some((c) => c.includes("list"))).toBe(false);
+        }
       }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R9 Codex-N4: a macOS start time is saved and compared as digits", async () => {
+    expect(startTimeDigits("Thu Dec 31 20:26:08 2026")).toBe(
+      String(Date.UTC(2026, 11, 31, 20, 26, 8) / 1000),
+    );
+    expect(startTimeDigits("Fri Jan  1 00:00:00 2027")).toBe(String(Date.UTC(2027, 0, 1) / 1000));
+    expect(startTimeDigits("123456")).toBe("123456");
+    for (const bad of [undefined, "", "unknown", "1e5", "jeu. 31 déc. 20:26:08 2026", "1\n"]) {
+      expect(startTimeDigits(bad)).toBeUndefined();
+    }
+
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const lstart = "Thu Dec 31 20:26:08 2026";
+      let running = false;
+      const seams = {
+        alive: (p: number) => p === 97002 && running,
+        readStartTime: () => lstart,
+        kill: () => {
+          running = false;
+        },
+        sleep: async () => {},
+      };
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...seedRunner(t),
+        ...seams,
+        spawner: {
+          spawn: () => {
+            running = true;
+            return fakeConnector(97002);
+          },
+        },
+      });
+      expect(code).toBe(0);
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.startTime).toBe(
+        startTimeDigits(lstart),
+      );
+      expect(await exposeCloudflareOff({ ...t.off, ...seams })).toBe(0);
+      expect(running).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R9 Claude-N1: text from the state file is cut short and cleaned in every error", () => {
+    const env = makeCfEnv();
+    try {
+      const evil = "\x1b]0;x\x07\x1b[2J\u009b2J\u202e";
+      const base = makeCfRecord();
+      const files: Record<string, string> = {
+        version: JSON.stringify({ version: `${evil}${"v".repeat(500_000)}` }),
+        "version object": JSON.stringify({ version: { toString: evil } }),
+        "no version": "{}",
+        "not JSON": `${evil}${"x".repeat(500_000)}`,
+        "bare word": `{"version": ${"x".repeat(500_000)}\u009b2J}`,
+      };
+      for (const key of ["hostname", "tunnelUuid", "startTime", "startedAt", "configPath"]) {
+        files[key] = JSON.stringify({
+          version: 2,
+          tunnels: { "custom-tun": { ...base, [key]: `${evil}${"y".repeat(500_000)}` } },
+        });
+      }
+      files.key = JSON.stringify({ version: 2, tunnels: { [evil]: base } });
+      files.tunnelName = JSON.stringify({
+        version: 2,
+        tunnels: { "custom-tun": { ...base, tunnelName: `${evil}${"z".repeat(500_000)}` } },
+      });
+      for (const [label, text] of Object.entries(files)) {
+        writeFileSync(env.statePath, text);
+        let message = "";
+        try {
+          readCloudflaredState(env.statePath);
+        } catch (err) {
+          expect(err, label).toBeInstanceOf(CloudflaredStateError);
+          message = (err as Error).message;
+        }
+        expect(message, label).toContain(env.statePath);
+        expect(message, label).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+        expect(message.length, label).toBeLessThan(600);
+      }
+    } finally {
+      env.cleanup();
     }
   });
 });

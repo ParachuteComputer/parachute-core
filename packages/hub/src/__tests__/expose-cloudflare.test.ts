@@ -14,7 +14,7 @@ import {
   type CloudflaredSpawner,
   defaultVerifyConnection,
   exposeCloudflareOff,
-  exposeCloudflareUp,
+  exposeCloudflareUp as exposeCloudflareUpReal,
 } from "../commands/expose-cloudflare.ts";
 import type { ExposeSupervisorOpts } from "../commands/expose-supervisor.ts";
 import { readEnvFileValues } from "../env-file.ts";
@@ -27,6 +27,26 @@ import type { CommandResult, Runner } from "../tailscale/run.ts";
 // Default seeded hub port used by tests with `skipHub: true`. The cloudflared
 // path reads `<configDir>/hub/run/hub.port` instead of spawning a real hub.
 const TEST_HUB_PORT = 1939;
+
+/**
+ * `up` with the two things its fakes leave out: a start time for fake PIDs, which
+ * no real process backs, and the credentials file `cloudflared tunnel create` writes.
+ */
+const exposeCloudflareUp: typeof exposeCloudflareUpReal = (hostname, opts = {}) => {
+  const { runner, cloudflaredHome } = opts;
+  return exposeCloudflareUpReal(hostname, {
+    readStartTime: (pid) => String(pid),
+    ...opts,
+    ...(runner && {
+      runner: async (cmd) => {
+        const out = await runner(cmd);
+        const id = cmd[2] === "create" && / with id (\S+)/.exec(out.stdout)?.[1];
+        if (id && cloudflaredHome) writeFileSync(join(cloudflaredHome, `${id}.json`), "{}");
+        return out;
+      },
+    }),
+  });
+};
 
 interface TestEnv {
   configDir: string;
@@ -113,7 +133,7 @@ function fakeSpawner(pid: number): { spawner: CloudflaredSpawner; seen: string[]
       // Touch the log file so tests that probe existsSync(logPath) can assert it.
       require("node:fs").mkdirSync(require("node:path").dirname(logFile), { recursive: true });
       writeFileSync(logFile, "");
-      return pid;
+      return { pid, stop: async () => {} };
     },
   };
   return { spawner, seen };
@@ -195,6 +215,7 @@ describe("exposeCloudflareUp", () => {
         tunnels: {
           [derived]: {
             pid: 42000,
+            startTime: "42000",
             tunnelUuid: uuid,
             tunnelName: derived,
             hostname: "vault.example.com",
@@ -622,8 +643,8 @@ describe("exposeCloudflareUp", () => {
       seedCreds(env, "cccccccc-0000-0000-0000-000000000003");
       const priorRecord: CloudflaredTunnelRecord = {
         pid: 99999,
-        startTime: "st-99999",
-        tunnelUuid: "old-tunnel-uuid",
+        startTime: "99999",
+        tunnelUuid: "0000aaaa-0000-0000-0000-000000000001",
         tunnelName: "parachute",
         hostname: "vault.example.com",
         startedAt: "2026-04-21T00:00:00.000Z",
@@ -649,7 +670,7 @@ describe("exposeCloudflareUp", () => {
         runner,
         spawner,
         alive: (pid) => pid === 99999 && !killed.some((k) => k.pid === pid),
-        readStartTime: (pid) => (pid === 99999 ? "st-99999" : undefined),
+        readStartTime: (pid) => String(pid),
         kill: (pid, sig) => killed.push({ pid, sig }),
         log: () => {},
         manifestPath: env.manifestPath,
@@ -686,7 +707,7 @@ describe("exposeCloudflareUp", () => {
       seedCreds(env, uuid); // healthy local creds → plain reuse, no recreate (#593)
       const priorRecord: CloudflaredTunnelRecord = {
         pid: 99999,
-        startTime: "st-99999",
+        startTime: "99999",
         tunnelUuid: uuid,
         tunnelName: "parachute",
         hostname: "vault.example.com",
@@ -705,7 +726,7 @@ describe("exposeCloudflareUp", () => {
         runner: refusedRunner.runner,
         spawner: refusedSpawner.spawner,
         alive: () => true,
-        readStartTime: (pid) => `st-${pid}`,
+        readStartTime: (pid) => String(pid),
         kill: (pid) => refusedKilled.push(pid),
         connectorPids: () => [88888, 77777],
         resolveHost: async () => ["104.16.0.1"],
@@ -736,7 +757,7 @@ describe("exposeCloudflareUp", () => {
         runner,
         spawner,
         alive: (pid) => (pid === 99999 || pid === 88888) && !killed.includes(pid),
-        readStartTime: (pid) => `st-${pid}`,
+        readStartTime: (pid) => String(pid),
         kill: (pid) => killed.push(pid),
         connectorPids: () => [88888],
         forcePid: 88888,
@@ -1039,8 +1060,8 @@ describe("exposeCloudflareUp", () => {
         // A box that was exposed under the old shared "parachute" tunnel.
         const legacy: CloudflaredTunnelRecord = {
           pid: 70001,
-          startTime: "st-70001",
-          tunnelUuid: "legacy-uuid",
+          startTime: "70001",
+          tunnelUuid: "0000aaaa-0000-0000-0000-000000000002",
           tunnelName: "parachute",
           hostname: "our.parachute.computer",
           startedAt: "2026-05-01T00:00:00.000Z",
@@ -1068,7 +1089,7 @@ describe("exposeCloudflareUp", () => {
           spawner,
           // The legacy connector (70001) is alive until SIGTERM; the new spawn is 70100.
           alive: (pid) => pid === 70001 && !killed.includes(pid),
-          readStartTime: (pid) => (pid === 70001 ? "st-70001" : undefined),
+          readStartTime: (pid) => String(pid),
           kill: (pid) => killed.push(pid),
           connectorPids: () => [],
           resolveHost: async () => ["104.16.0.1"],
@@ -1146,7 +1167,7 @@ describe("exposeCloudflareUp", () => {
         // A leftover shared-tunnel record whose connector is no longer running.
         const deadLegacy: CloudflaredTunnelRecord = {
           pid: 72001,
-          tunnelUuid: "dead-legacy-uuid",
+          tunnelUuid: "0000aaaa-0000-0000-0000-000000000003",
           tunnelName: "parachute",
           hostname: "our.parachute.computer",
           startedAt: "2026-05-01T00:00:00.000Z",
@@ -1211,7 +1232,7 @@ describe("exposeCloudflareUp", () => {
         seedCreds(env, uuid); // healthy local creds → plain reuse, no recreate (#593)
         const legacy: CloudflaredTunnelRecord = {
           pid: 71001,
-          startTime: "st-71001",
+          startTime: "71001",
           tunnelUuid: uuid,
           tunnelName: "parachute",
           hostname: "our.parachute.computer",
@@ -1233,7 +1254,7 @@ describe("exposeCloudflareUp", () => {
           runner,
           spawner,
           alive: (pid) => !killedLegacy.has(pid),
-          readStartTime: (pid) => (pid === 71001 ? "st-71001" : undefined),
+          readStartTime: (pid) => String(pid),
           kill: (pid) => killedLegacy.add(pid),
           sleep: async () => {},
           connectorPids: () => [],
@@ -1695,7 +1716,7 @@ describe("exposeCloudflareOff", () => {
           tunnels: {
             parachute: {
               pid: 55555,
-              startTime: "st-55555",
+              startTime: "55555",
               tunnelUuid: "dddddddd-0000-0000-0000-000000000004",
               tunnelName: "parachute",
               hostname: "vault.example.com",
@@ -1737,7 +1758,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: (pid) => !killed.includes(pid),
-        readStartTime: (pid) => (pid === 55555 ? "st-55555" : undefined),
+        readStartTime: (pid) => String(pid),
         kill: (pid) => killed.push(pid),
         log: (l) => logs.push(l),
       });
@@ -1902,7 +1923,7 @@ describe("exposeCloudflareOff", () => {
           tunnels: {
             parachute: {
               pid: 55555,
-              startTime: "st-55555",
+              startTime: "55555",
               tunnelUuid: uuid,
               tunnelName: "parachute",
               hostname: "vault.example.com",
@@ -1918,7 +1939,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: () => true,
-        readStartTime: (pid) => `st-${pid}`,
+        readStartTime: (pid) => String(pid),
         kill: (pid) => killed.push(pid),
         connectorPids: () => [55555, 66666],
         log: () => {},
@@ -1931,7 +1952,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: (pid) => !killed.includes(pid),
-        readStartTime: (pid) => `st-${pid}`,
+        readStartTime: (pid) => String(pid),
         kill: (pid) => killed.push(pid),
         // pgrep finds the tracked pid (skipped — already signalled) plus an
         // untracked orphan 66666 authorized explicitly with --force-pid.
@@ -1953,8 +1974,8 @@ describe("exposeCloudflareOff", () => {
     try {
       const recordA: CloudflaredTunnelRecord = {
         pid: 60001,
-        startTime: "st-60001",
-        tunnelUuid: "aaaa-uuid",
+        startTime: "60001",
+        tunnelUuid: "aaaa0000-0000-0000-0000-000000000000",
         tunnelName: "alpha",
         hostname: "alpha.example.com",
         startedAt: "2026-04-23T10:00:00.000Z",
@@ -1962,8 +1983,8 @@ describe("exposeCloudflareOff", () => {
       };
       const recordB: CloudflaredTunnelRecord = {
         pid: 60002,
-        startTime: "st-60002",
-        tunnelUuid: "bbbb-uuid",
+        startTime: "60002",
+        tunnelUuid: "bbbb0000-0000-0000-0000-000000000000",
         tunnelName: "beta",
         hostname: "beta.example.com",
         startedAt: "2026-04-23T11:00:00.000Z",
@@ -1979,7 +2000,7 @@ describe("exposeCloudflareOff", () => {
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
         alive: (pid) => !killed.includes(pid),
-        readStartTime: (pid) => `st-${pid}`,
+        readStartTime: (pid) => String(pid),
         kill: (pid) => killed.push(pid),
         log: () => {},
         tunnelName: "alpha",
@@ -2002,7 +2023,7 @@ describe("exposeCloudflareOff", () => {
     try {
       const recordA: CloudflaredTunnelRecord = {
         pid: 60001,
-        tunnelUuid: "aaaa-uuid",
+        tunnelUuid: "aaaa0000-0000-0000-0000-000000000000",
         tunnelName: "alpha",
         hostname: "alpha.example.com",
         startedAt: "2026-04-23T10:00:00.000Z",
@@ -2052,8 +2073,8 @@ describe("exposeCloudflareOff", () => {
       try {
         const record: CloudflaredTunnelRecord = {
           pid: 80001,
-          startTime: "st-80001",
-          tunnelUuid: "derived-uuid",
+          startTime: "80001",
+          tunnelUuid: "0000aaaa-0000-0000-0000-000000000004",
           tunnelName: "parachute-our-parachute-computer",
           hostname: "our.parachute.computer",
           startedAt: "2026-05-20T10:00:00.000Z",
@@ -2069,7 +2090,7 @@ describe("exposeCloudflareOff", () => {
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
           alive: (pid) => !killed.includes(pid),
-          readStartTime: (pid) => `st-${pid}`,
+          readStartTime: (pid) => String(pid),
           kill: (pid) => killed.push(pid),
           log: () => {},
           // No tunnelName — resolved from state.
@@ -2087,8 +2108,8 @@ describe("exposeCloudflareOff", () => {
       try {
         const recordA: CloudflaredTunnelRecord = {
           pid: 81001,
-          startTime: "st-81001",
-          tunnelUuid: "aaaa-uuid",
+          startTime: "81001",
+          tunnelUuid: "aaaa0000-0000-0000-0000-000000000000",
           tunnelName: "parachute-alpha-example-com",
           hostname: "alpha.example.com",
           startedAt: "2026-05-20T10:00:00.000Z",
@@ -2096,8 +2117,8 @@ describe("exposeCloudflareOff", () => {
         };
         const recordB: CloudflaredTunnelRecord = {
           pid: 81002,
-          startTime: "st-81002",
-          tunnelUuid: "bbbb-uuid",
+          startTime: "81002",
+          tunnelUuid: "bbbb0000-0000-0000-0000-000000000000",
           tunnelName: "parachute-beta-example-com",
           hostname: "beta.example.com",
           startedAt: "2026-05-20T11:00:00.000Z",
@@ -2114,7 +2135,7 @@ describe("exposeCloudflareOff", () => {
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
           alive: (pid) => !killed.includes(pid),
-          readStartTime: (pid) => `st-${pid}`,
+          readStartTime: (pid) => String(pid),
           kill: (pid) => killed.push(pid),
           log: (l) => logs.push(l),
           // No tunnelName — bare `off` means "stop all public Cloudflare exposure".
@@ -2182,7 +2203,7 @@ describe("reboot-persistent connector service wiring", () => {
         kill: () => {},
         connectorPids: () => [],
         readServicePid: () => 93333,
-        readStartTime: (pid) => (pid === 93333 ? "st-93333" : undefined),
+        readStartTime: (pid) => String(pid),
         installService,
         log: (l) => logs.push(l),
         manifestPath: env.manifestPath,
@@ -2210,7 +2231,7 @@ describe("reboot-persistent connector service wiring", () => {
       expect(rec?.serviceManaged).toBe(true);
       // Recorded pid and startTime come from the installed service.
       expect(rec?.pid).toBe(93333);
-      expect(rec?.startTime).toBe("st-93333");
+      expect(rec?.startTime).toBe("93333");
 
       const joined = logs.join("\n");
       expect(joined).toContain("Installed launchd LaunchAgent");
@@ -2330,7 +2351,7 @@ describe("reboot-persistent connector service wiring", () => {
           kill: () => {},
           connectorPids: () => [],
           readServicePid: () => 94000 + installCount.n,
-          readStartTime: (pid) => `st-${pid}`,
+          readStartTime: (pid) => String(pid),
           installService,
           sleep: async () => {},
           log: () => {},
@@ -2364,7 +2385,7 @@ describe("reboot-persistent connector service wiring", () => {
       // Seed a service-managed tunnel record.
       const record: CloudflaredTunnelRecord = {
         pid: 95000,
-        startTime: "st-95000",
+        startTime: "95000",
         tunnelUuid: "bbbbbbbb-0000-0000-0000-000000000001",
         tunnelName: DERIVED,
         hostname: "vault.example.com",
@@ -2389,7 +2410,7 @@ describe("reboot-persistent connector service wiring", () => {
         exposeStatePath: env.exposeStatePath,
         alive: (pid) => pid === servicePid,
         readServicePid: () => servicePid,
-        readStartTime: (pid) => (pid === 95000 ? "st-95000" : undefined),
+        readStartTime: (pid) => String(pid),
         kill: (pid) => killed.push(pid),
         connectorPids: () => [],
         removeService,

@@ -14,13 +14,35 @@ export const CLOUDFLARED_STATE_MAX_READ_BYTES = 1024 * 1024;
 export const CLOUDFLARED_STATE_MAX_WRITE_BYTES = 256 * 1024;
 export const CLOUDFLARED_STATE_MAX_TUNNEL_NAME_LENGTH = 64;
 export const CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH = 253;
-export const CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH = 128;
-export const CLOUDFLARED_STATE_MAX_STARTED_AT_LENGTH = 64;
-export const CLOUDFLARED_STATE_MAX_START_TIME_LENGTH = 128;
+/** Linux start times are 64-bit tick counts, so at most 20 digits. */
+export const CLOUDFLARED_STATE_MAX_START_TIME_LENGTH = 20;
 export const CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH = 4096;
 
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejecting ASCII control characters in state strings
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+/** C0 and C1 control characters, and the Unicode line separators. */
+const CONTROL_CHAR_RE = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const TUNNEL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const START_TIME_RE = /^[0-9]+$/;
+const STARTED_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const HOSTNAME_LABEL_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+/** A tunnel ID as cloudflared prints it: a lowercase hex UUID. Safe as a file name. */
+export function isValidTunnelUuid(id: string): boolean {
+  return TUNNEL_UUID_RE.test(id);
+}
+
+/** A process start time: digits only. */
+export function isValidStartTime(value: string): boolean {
+  return value.length <= CLOUDFLARED_STATE_MAX_START_TIME_LENGTH && START_TIME_RE.test(value);
+}
+
+/**
+ * RFC 1123 hostname with at least two labels. Cloudflare's own validation
+ * decides whether the zone exists.
+ */
+export function isValidHostname(h: string): boolean {
+  if (h.length === 0 || h.length > CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH) return false;
+  return h.includes(".") && h.split(".").every((label) => HOSTNAME_LABEL_RE.test(label));
+}
 
 /**
  * Tunnel-name validation. Conservative shape matching Cloudflare tunnel
@@ -33,15 +55,17 @@ export function isValidTunnelName(name: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name);
 }
 
-/** A name from the file, safe and short enough to print. */
-function shortForLog(name: string): string {
-  return sanitizeLogLine(name.slice(0, CLOUDFLARED_STATE_MAX_TUNNEL_NAME_LENGTH));
+/** Text from the file, safe and short enough to print. */
+function shortForLog(text: string): string {
+  return sanitizeLogLine(text.slice(0, CLOUDFLARED_STATE_MAX_TUNNEL_NAME_LENGTH));
 }
 
-/** True when `value` is a non-empty single-line string within `maxBytes` UTF-8 bytes. */
-export function isValidStateString(value: string, maxBytes: number): boolean {
+/** A non-empty single-line path within the byte limit. */
+export function isValidConfigPath(path: string): boolean {
   return (
-    value.length > 0 && !CONTROL_CHAR_RE.test(value) && Buffer.byteLength(value, "utf8") <= maxBytes
+    path.length > 0 &&
+    !CONTROL_CHAR_RE.test(path) &&
+    Buffer.byteLength(path, "utf8") <= CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH
   );
 }
 
@@ -53,8 +77,9 @@ export function isValidStateString(value: string, maxBytes: number): boolean {
 export interface CloudflaredTunnelRecord {
   pid: number;
   /**
-   * Process start-time token captured from `/proc/<pid>/stat` (Linux) or
-   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS) when Parachute learned this PID.
+   * Process start time, digits only, captured when Parachute learned this PID:
+   * clock ticks since boot from `/proc/<pid>/stat` (Linux), or Unix seconds from
+   * `LC_ALL=C TZ=UTC ps -o lstart=` (macOS).
    * Optional so legacy state files keep validating; while a PID is alive,
    * missing `startTime` fails closed on teardown/re-expose (stop the process
    * yourself, then run `off` again).
@@ -115,27 +140,25 @@ function requireString(r: Record<string, unknown>, key: string, path: string): s
   return v;
 }
 
-function requireBoundedString(
+/** Read a string field that must have the given format. The value itself is never printed. */
+function requireFormat(
   r: Record<string, unknown>,
   key: string,
-  maxBytes: number,
+  valid: (value: string) => boolean,
+  expected: string,
   recordPath: string,
   filePath: string,
 ): string {
   const v = requireString(r, key, recordPath);
-  if (CONTROL_CHAR_RE.test(v)) {
+  if (!valid(v)) {
     throw new CloudflaredStateError(
-      `${recordPath}: ${key} must be a single-line string without control characters; repair or remove ${filePath} after stopping any running connectors`,
-    );
-  }
-  const bytes = Buffer.byteLength(v, "utf8");
-  if (bytes > maxBytes) {
-    throw new CloudflaredStateError(
-      `${recordPath}: ${key} is too large (${bytes} bytes, limit ${maxBytes}); repair or remove ${filePath} after stopping any running connectors`,
+      `${recordPath}: ${key} must be ${expected}; repair or remove ${filePath} after stopping any running connectors`,
     );
   }
   return v;
 }
+
+const HOSTNAME_FORMAT = `a hostname of letters, digits, hyphens and dots (limit ${CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH})`;
 
 function requirePositiveInt(r: Record<string, unknown>, key: string, path: string): number {
   const v = r[key];
@@ -162,53 +185,42 @@ function validateRecord(
   }
   const record: CloudflaredTunnelRecord = {
     pid: requirePositiveInt(r, "pid", recordPath),
-    tunnelUuid: requireBoundedString(
+    tunnelUuid: requireFormat(
       r,
       "tunnelUuid",
-      CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH,
+      isValidTunnelUuid,
+      "a lowercase UUID",
       recordPath,
       filePath,
     ),
     tunnelName,
-    hostname: requireBoundedString(
-      r,
-      "hostname",
-      CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH,
-      recordPath,
-      filePath,
-    ),
-    startedAt: requireBoundedString(
+    hostname: requireFormat(r, "hostname", isValidHostname, HOSTNAME_FORMAT, recordPath, filePath),
+    startedAt: requireFormat(
       r,
       "startedAt",
-      CLOUDFLARED_STATE_MAX_STARTED_AT_LENGTH,
+      (v) => STARTED_AT_RE.test(v),
+      "an ISO 8601 UTC time",
       recordPath,
       filePath,
     ),
-    configPath: requireBoundedString(
+    configPath: requireFormat(
       r,
       "configPath",
-      CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH,
+      isValidConfigPath,
+      `a single-line path (limit ${CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH} bytes)`,
       recordPath,
       filePath,
     ),
   };
   if (r.startTime !== undefined) {
-    if (
-      typeof r.startTime !== "string" ||
-      r.startTime.length === 0 ||
-      CONTROL_CHAR_RE.test(r.startTime)
-    ) {
-      throw new CloudflaredStateError(
-        `${recordPath}: startTime must be a non-empty single-line string`,
-      );
-    }
-    const bytes = Buffer.byteLength(r.startTime, "utf8");
-    if (bytes > CLOUDFLARED_STATE_MAX_START_TIME_LENGTH) {
-      throw new CloudflaredStateError(
-        `${recordPath}: startTime is too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_START_TIME_LENGTH}); repair or remove ${filePath} after stopping any running connectors`,
-      );
-    }
-    record.startTime = r.startTime;
+    record.startTime = requireFormat(
+      r,
+      "startTime",
+      isValidStartTime,
+      `a string of at most ${CLOUDFLARED_STATE_MAX_START_TIME_LENGTH} digits`,
+      recordPath,
+      filePath,
+    );
   }
   // Optional — present from 0.6.2 onward. A non-boolean (or absent) value
   // reads as unmanaged so legacy state files keep validating.
@@ -232,21 +244,17 @@ function validate(raw: unknown, path: string): CloudflaredState {
   const r = raw as Record<string, unknown>;
   // hub#567: an optional top-level `pendingHostname` (a typed-but-not-yet-routed
   // hostname). Non-string / empty values read as absent so older state files
-  // keep validating; oversized or control-char strings are refused up front.
+  // keep validating; any other string that isn't a hostname is refused up front.
   let pendingHostname: string | undefined;
   if (typeof r.pendingHostname === "string" && r.pendingHostname.length > 0) {
-    if (CONTROL_CHAR_RE.test(r.pendingHostname)) {
-      throw new CloudflaredStateError(
-        `${path}: pendingHostname must be a single-line string without control characters; repair or remove ${path} after stopping any running connectors`,
-      );
-    }
-    const bytes = Buffer.byteLength(r.pendingHostname, "utf8");
-    if (bytes > CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH) {
-      throw new CloudflaredStateError(
-        `${path}: pendingHostname is too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH}); repair or remove ${path} after stopping any running connectors`,
-      );
-    }
-    pendingHostname = r.pendingHostname;
+    pendingHostname = requireFormat(
+      r,
+      "pendingHostname",
+      isValidHostname,
+      HOSTNAME_FORMAT,
+      path,
+      path,
+    );
   }
   const withPending = (state: CloudflaredState): CloudflaredState =>
     pendingHostname ? { ...state, pendingHostname } : state;
@@ -260,7 +268,9 @@ function validate(raw: unknown, path: string): CloudflaredState {
     return state;
   }
   if (r.version !== 2) {
-    throw new CloudflaredStateError(`${path}: unsupported version ${String(r.version)}`);
+    throw new CloudflaredStateError(
+      `${path}: unsupported version ${shortForLog(JSON.stringify(r.version) ?? "(none)")}`,
+    );
   }
   if (!r.tunnels || typeof r.tunnels !== "object") {
     throw new CloudflaredStateError(`${path}: tunnels must be an object`);
@@ -369,14 +379,15 @@ export function readCloudflaredState(
   try {
     raw = JSON.parse(res.content);
   } catch (err) {
+    // A parse error can quote the file's text.
     throw new CloudflaredStateError(
-      `failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      `failed to parse ${path}: ${shortForLog(err instanceof Error ? err.message : String(err))}`,
     );
   }
   return validate(raw, path);
 }
 
-/** The file's text; validates every field bound and refuses anything over the 256 KiB write limit. */
+/** The file's text; validates every field's format and refuses anything over the 256 KiB write limit. */
 export function serializeCloudflaredState(state: CloudflaredState, path: string): string {
   const content = `${JSON.stringify(state, null, 2)}\n`;
   const bytes = Buffer.byteLength(content, "utf8");

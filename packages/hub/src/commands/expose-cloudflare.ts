@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, readdirSync } from "node:fs";
+import { closeSync, lstatSync, readdirSync } from "node:fs";
 import { basename, dirname, resolve as pathResolve, sep } from "node:path";
 import {
   DEFAULT_TUNNEL_NAME,
@@ -28,16 +28,17 @@ import {
 } from "../cloudflare/detect.ts";
 import {
   CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH,
-  CLOUDFLARED_STATE_MAX_STARTED_AT_LENGTH,
   CLOUDFLARED_STATE_MAX_START_TIME_LENGTH,
-  CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH,
   CLOUDFLARED_STATE_PATH,
   type CloudflaredState,
   type CloudflaredTunnelRecord,
   clearCloudflaredState,
   findTunnelRecord,
-  isValidStateString,
+  isValidConfigPath,
+  isValidHostname,
+  isValidStartTime,
   isValidTunnelName,
+  isValidTunnelUuid,
   listTunnelRecords,
   readCloudflaredState,
   sameTunnelRecord,
@@ -92,23 +93,10 @@ import {
   restartHubDependentViaSupervisor,
 } from "./expose-supervisor.ts";
 
-export { isValidTunnelName };
+export { isValidHostname, isValidTunnelName };
 
 const AUTH_DOC_URL =
   "https://github.com/ParachuteComputer/parachute-vault/blob/main/docs/auth-model.md";
-
-/**
- * Hostname validation — permissive by design. We reject the obviously broken
- * shapes (empty, missing dot, label containing `/` or whitespace) and let
- * Cloudflare's own validation catch the rest. Pre-checking against every
- * RFC 1123 corner would be overkill for a CLI flag that the user just typed.
- */
-export function isValidHostname(h: string): boolean {
-  if (h.length === 0 || h.length > 253) return false;
-  if (!h.includes(".")) return false;
-  const labelRe = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
-  return h.split(".").every((label) => labelRe.test(label));
-}
 
 /**
  * Best-effort "is this module registered in services.json?" check, used only
@@ -126,8 +114,18 @@ function serviceInstalled(manifestPath: string, name: string): boolean {
   }
 }
 
+/** A connector this process just started, held by its child-process handle. */
+export interface SpawnedConnector {
+  pid: number;
+  /**
+   * Kill it through the handle, never by PID number, and wait for it to exit.
+   * Uses SIGKILL: a connector this new has no open requests to drain.
+   */
+  stop(): Promise<void>;
+}
+
 export interface CloudflaredSpawner {
-  spawn(cmd: readonly string[], logFile: string, opts?: { allowedRoot?: string }): number;
+  spawn(cmd: readonly string[], logFile: string, opts?: { allowedRoot?: string }): SpawnedConnector;
 }
 
 export const defaultCloudflaredSpawner: CloudflaredSpawner = {
@@ -141,7 +139,15 @@ export const defaultCloudflaredSpawner: CloudflaredSpawner = {
         env: process.env,
       });
       proc.unref();
-      return proc.pid;
+      return {
+        pid: proc.pid,
+        async stop() {
+          // Unref'd above; without this the CLI could exit before the child does.
+          proc.ref();
+          proc.kill("SIGKILL");
+          await proc.exited;
+        },
+      };
     } finally {
       try {
         closeSync(fd);
@@ -927,7 +933,7 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
                 : {}),
             })
         : () => undefined),
-    readStartTime: opts.readStartTime ?? readProcessStartTime,
+    readStartTime: (pid) => startTimeDigits((opts.readStartTime ?? readProcessStartTime)(pid)),
     readCommand: opts.readCommand ?? readProcessName,
     forcePid: opts.forcePid,
     resolveHost:
@@ -1089,10 +1095,66 @@ function isValidPid(pid: ServicePid): pid is number {
   return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff;
 }
 
-function isValidStartTime(value: string | undefined): value is string {
-  return (
-    typeof value === "string" && isValidStateString(value, CLOUDFLARED_STATE_MAX_START_TIME_LENGTH)
-  );
+const PS_LSTART_RE =
+  /^[A-Z][a-z]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +(\d{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/;
+
+/**
+ * A start time as digits, or undefined for anything else. Linux already gives
+ * digits. macOS `ps -o lstart=` gives `Thu Dec 31 20:26:08 2026` in UTC, which
+ * becomes Unix seconds, so saved state holds one format.
+ */
+export function startTimeDigits(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (isValidStartTime(raw)) return raw;
+  const m = PS_LSTART_RE.exec(raw);
+  if (!m) return undefined;
+  const ms = Date.parse(`${m[2]} ${m[1]} ${m[4]} ${m[3]} UTC`);
+  return Number.isFinite(ms) && ms >= 0 ? String(ms / 1000) : undefined;
+}
+
+/**
+ * The credentials file named by a tunnel's UUID, directly inside `cloudflaredHome`.
+ * `unsafe` covers a symlink, a directory and anything that can't be checked.
+ */
+function checkCredentialsFile(path: string): "ok" | "missing" | "unsafe" {
+  try {
+    return lstatSync(path).isFile() ? "ok" : "unsafe";
+  } catch (err) {
+    return errnoCode(err) === "ENOENT" ? "missing" : "unsafe";
+  }
+}
+
+/**
+ * Refuse a tunnel whose ID isn't a canonical UUID, before the ID is used in a
+ * path, a config file or saved state, or whose credentials file isn't a regular
+ * file. Returns the refusal, or the file's path and whether it exists.
+ */
+function checkTunnel(
+  r: Resolved,
+  tunnel: Tunnel,
+  justCreated = false,
+): { ok: true; credsFile: string; credsExist: boolean } | { ok: false; message: string } {
+  if (!isValidTunnelUuid(tunnel.id)) {
+    return {
+      ok: false,
+      message: `✗ Refusing to use tunnel "${r.tunnelName}": cloudflared reported a tunnel ID that isn't a lowercase UUID.`,
+    };
+  }
+  const credsFile = credentialsPath(tunnel.id, r.cloudflaredHome);
+  const creds = checkCredentialsFile(credsFile);
+  if (creds === "unsafe") {
+    return {
+      ok: false,
+      message: `✗ Refusing to use tunnel "${r.tunnelName}": ${credsFile} must be a regular file, not a link or a directory. Replace it with the real credentials file, then re-run this command.`,
+    };
+  }
+  if (creds === "missing" && justCreated) {
+    return {
+      ok: false,
+      message: `✗ cloudflared created tunnel "${r.tunnelName}" but didn't write its credentials to ${credsFile}, so the connector couldn't sign in. Check that cloudflared uses ${r.cloudflaredHome}, then re-run this command.`,
+    };
+  }
+  return { ok: true, credsFile, credsExist: creds === "ok" };
 }
 
 /**
@@ -1232,6 +1294,10 @@ function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): Reco
   return { kind: "verified", pid: record.pid, startTime: record.startTime };
 }
 
+function formatSharedPid(pid: number, tunnelName: string, otherName: string): string {
+  return `Refusing to signal PID ${pid} (tunnel "${tunnelName}"): it is also recorded for tunnel "${otherName}". Stop every tunnel together with \`parachute expose public --cloudflare off\`.`;
+}
+
 type StopOutcome =
   | { status: "stopped"; signalled: boolean }
   | { status: "stale"; liveStartTime: string }
@@ -1246,11 +1312,15 @@ async function stopVerifiedProcess(
     /**
      * When stopping a recorded connector, pass its record so we confirm under
      * the lock that it wasn't replaced concurrently. Omit when stopping an
-     * unrecorded orphan (--force-pid): under the lock we confirm no tunnel
-     * record now owns this PID.
+     * unrecorded orphan (--force-pid). Either way we confirm under the lock
+     * that no other tunnel's record owns this PID.
      */
     expectedRecord?: CloudflaredTunnelRecord;
-    /** Pre-checked service-managed records whose recorded PID is known stale. */
+    /**
+     * Records that don't block the signal while they are still saved unchanged:
+     * those this run is itself stopping, and service-managed ones whose recorded
+     * PID is known stale.
+     */
     ignoreExactRecords?: readonly (CloudflaredTunnelRecord | undefined)[];
   } = {},
 ): Promise<StopOutcome> {
@@ -1314,17 +1384,19 @@ async function stopVerifiedProcess(
             ended = { status: "failed" };
             return;
           }
-        } else {
-          const owner = findPidOwnerInState(latestState, pid, liveStart, {
-            ignoreExactRecords: opts.ignoreExactRecords,
-          });
-          if (owner) {
-            r.log(
-              `✗ Did not signal PID ${pid}: another invocation recorded it for tunnel "${owner.tunnelName}"; keeping that record. Re-run without --force-pid to act on the recorded tunnel.`,
-            );
-            ended = { status: "failed" };
-            return;
-          }
+        }
+        const owner = findPidOwnerInState(latestState, pid, liveStart, {
+          ignoreTunnelName: opts.expectedRecord?.tunnelName,
+          ignoreExactRecords: opts.ignoreExactRecords,
+        });
+        if (owner) {
+          r.log(
+            opts.expectedRecord
+              ? `✗ ${formatSharedPid(pid, opts.expectedRecord.tunnelName, owner.tunnelName)}`
+              : `✗ Did not signal PID ${pid}: another invocation recorded it for tunnel "${owner.tunnelName}"; keeping that record. Re-run without --force-pid to act on the recorded tunnel.`,
+          );
+          ended = { status: "failed" };
+          return;
         }
         lock.assertHeld();
         sent = true;
@@ -1541,7 +1613,7 @@ export async function exposeCloudflareUp(
     return 1;
   }
 
-  if (!isValidStateString(r.configPath, CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH)) {
+  if (!isValidConfigPath(r.configPath)) {
     r.log(
       `parachute expose public --cloudflare: config path is invalid or too large (limit ${CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH} bytes).`,
     );
@@ -1597,15 +1669,16 @@ export async function exposeCloudflareUp(
       : undefined;
 
   // Refuse now, not after the connector is running, if this run's record
-  // wouldn't fit in the file. What isn't known yet gets its longest value.
+  // wouldn't fit in the file. What isn't known yet gets its longest value; those
+  // formats allow no character that JSON escapes, so the size is exact.
   serializeCloudflaredState(
     withTunnelRecord(initialState, {
       pid: 0x7fffffff,
       startTime: "0".repeat(CLOUDFLARED_STATE_MAX_START_TIME_LENGTH),
-      tunnelUuid: "0".repeat(CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH),
+      tunnelUuid: "00000000-0000-0000-0000-000000000000",
       tunnelName: r.tunnelName,
       hostname,
-      startedAt: "0".repeat(CLOUDFLARED_STATE_MAX_STARTED_AT_LENGTH),
+      startedAt: new Date(0).toISOString(),
       configPath: r.configPath,
       serviceManaged: true,
     }),
@@ -1649,6 +1722,17 @@ export async function exposeCloudflareUp(
       legacyCheck.kind === "refused-no-start-time")
   ) {
     blockers.push(legacyCheck.message);
+  }
+  const stoppedByThisRun = [prior, legacy];
+  for (const [record, check] of [
+    [prior, priorCheck],
+    [legacy, legacyCheck],
+  ] as const) {
+    if (!record || check?.kind !== "verified") continue;
+    const owner = findPidOwnerInState(initialState, record.pid, check.startTime, {
+      ignoreExactRecords: stoppedByThisRun,
+    });
+    if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner.tunnelName));
   }
   if (blockers.length > 0) {
     for (const msg of blockers) r.log(msg);
@@ -1735,10 +1819,9 @@ export async function exposeCloudflareUp(
   } catch (err) {
     return reportCloudflaredError(err, r.log);
   }
-  if (tunnel && !isValidStateString(tunnel.id, CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH)) {
-    r.log(
-      `✗ Refusing to use tunnel "${r.tunnelName}": tunnel ID is invalid or exceeds ${CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH} bytes.`,
-    );
+  let tunnelCheck = tunnel && checkTunnel(r, tunnel);
+  if (tunnelCheck && !tunnelCheck.ok) {
+    r.log(tunnelCheck.message);
     return 1;
   }
 
@@ -1804,7 +1887,7 @@ export async function exposeCloudflareUp(
       continue;
     }
     const st = r.readStartTime(orphanPid);
-    if (!isValidStartTime(st)) {
+    if (st === undefined) {
       refusedOrphanPids.add(orphanPid);
       orphanBlockers.push({
         kind: "refused",
@@ -1856,10 +1939,9 @@ export async function exposeCloudflareUp(
     } catch (err) {
       return reportCloudflaredError(err, r.log);
     }
-    if (!isValidStateString(tunnel.id, CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH)) {
-      r.log(
-        `✗ Refusing to use tunnel "${r.tunnelName}": tunnel ID is invalid or exceeds ${CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH} bytes.`,
-      );
+    tunnelCheck = checkTunnel(r, tunnel, true);
+    if (!tunnelCheck.ok) {
+      r.log(tunnelCheck.message);
       return 1;
     }
     r.log(`✓ Created tunnel ${tunnel.id}`);
@@ -1881,14 +1963,15 @@ export async function exposeCloudflareUp(
     // new tunnel gets a new UUID; `routeDns` below uses `--overwrite-dns`, so the
     // hostname's CNAME is repointed at the new UUID even though it pointed at the
     // old one. The field case confirmed `tunnel delete` + re-run heals cleanly.
-    const existingCreds = credentialsPath(tunnel.id, r.cloudflaredHome);
-    if (existsSync(existingCreds)) {
+    if (tunnelCheck?.credsExist) {
       r.log(`✓ Reusing existing tunnel "${r.tunnelName}" (${tunnel.id})`);
     } else {
       r.log(
         `⚠ Tunnel "${r.tunnelName}" (${tunnel.id}) exists in Cloudflare, but its local credentials`,
       );
-      r.log(`  file is missing (${existingCreds}) — the connector can't authenticate from this`);
+      r.log(
+        `  file is missing (${tunnelCheck?.credsFile}) — the connector can't authenticate from this`,
+      );
       r.log("  machine. Recreating the tunnel so a fresh credentials file is written…");
       try {
         await deleteTunnel(r.runner, r.tunnelName);
@@ -1909,10 +1992,9 @@ export async function exposeCloudflareUp(
       } catch (err) {
         return reportCloudflaredError(err, r.log);
       }
-      if (!isValidStateString(tunnel.id, CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH)) {
-        r.log(
-          `✗ Refusing to use tunnel "${r.tunnelName}": tunnel ID is invalid or exceeds ${CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH} bytes.`,
-        );
+      tunnelCheck = checkTunnel(r, tunnel, true);
+      if (!tunnelCheck.ok) {
+        r.log(tunnelCheck.message);
         return 1;
       }
       r.log(`✓ Recreated tunnel ${tunnel.id} (fresh credentials written).`);
@@ -1951,11 +2033,10 @@ export async function exposeCloudflareUp(
   // built-in timeout in `resolveHost`.
   await diagnoseDns(hostname, r);
 
-  const credsFile = credentialsPath(tunnel.id, r.cloudflaredHome);
   writeConfig(
     {
       tunnelUuid: tunnel.id,
-      credentialsFile: credsFile,
+      credentialsFile: tunnelCheck.credsFile,
       hostname,
       // Route into the hub, not vault directly. The hub dispatches
       // discovery / admin / OAuth / per-vault proxy / generic /<svc>/*
@@ -2040,6 +2121,7 @@ export async function exposeCloudflareUp(
       const stopRes = await stopVerifiedProcess(r, legacy.pid, legacyCheck.startTime, {
         signalledPids,
         expectedRecord: legacy,
+        ignoreExactRecords: stoppedByThisRun,
       });
       if (stopRes.status === "failed") return 1;
       if (stopRes.status === "stale") {
@@ -2065,6 +2147,7 @@ export async function exposeCloudflareUp(
     const stopRes = await stopVerifiedProcess(r, prior.pid, priorCheck.startTime, {
       signalledPids,
       expectedRecord: prior,
+      ignoreExactRecords: stoppedByThisRun,
     });
     if (stopRes.status === "failed") return 1;
     if (stopRes.status === "stale") {
@@ -2093,7 +2176,7 @@ export async function exposeCloudflareUp(
   for (const line of installResult.messages) r.log(line);
 
   let pid: number;
-  let startTime: string | undefined;
+  let startTime: string;
   let serviceManaged = false;
   if (installResult.outcome === "installed") {
     if (installResult.restartFailed) {
@@ -2126,7 +2209,7 @@ export async function exposeCloudflareUp(
         probeAlive(r, candidate) !== "dead"
       ) {
         const candidateStart = r.readStartTime(candidate);
-        if (isValidStartTime(candidateStart) && staleIdentities.get(candidate) !== candidateStart) {
+        if (candidateStart !== undefined && staleIdentities.get(candidate) !== candidateStart) {
           verifiedPid = candidate;
           verifiedStart = candidateStart;
           break;
@@ -2231,34 +2314,31 @@ export async function exposeCloudflareUp(
     }
     // Fallback: no boot service. Spawn the transient connector (won't survive
     // a reboot — warned below).
-    pid = r.spawner.spawn(
+    const connector = r.spawner.spawn(
       ["cloudflared", "tunnel", "--config", r.configPath, "run"],
       r.logPath,
       pathFsOpts(r, r.logPath),
     );
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const spawnedStart = r.readStartTime(pid);
-      if (isValidStartTime(spawnedStart)) {
-        startTime = spawnedStart;
-        break;
-      }
-      if (probeAlive(r, pid) === "dead") break;
-      if (attempt < 4) await r.sleep(100);
-    }
-    if (startTime === undefined && probeAlive(r, pid) === "dead") {
+    pid = connector.pid;
+    // Read once, in the same tick as the spawn: until this process reaps the
+    // child, its PID can't be reused. A later retry could read another process.
+    const spawnedStart = r.readStartTime(pid);
+    if (spawnedStart === undefined) {
       r.log(
-        `⚠ The new cloudflared connector (pid ${pid}) exited right after it started. See ${r.logPath}.`,
+        `✗ Could not read the start time of the new cloudflared connector (pid ${pid}), so a later \`off\` could not prove it is ours. Stopping it.`,
       );
-    } else if (startTime === undefined) {
+      await connector.stop();
       r.log(
-        `⚠ Could not read the start time of the new cloudflared connector (pid ${pid}); saving without one. Future \`off\` or re-expose commands will ask you to stop PID ${pid} yourself before clearing state.`,
+        `  Stopped it. ${hostname} is not being served from this machine. See ${r.logPath}, then re-run this command.`,
       );
+      return 1;
     }
+    startTime = spawnedStart;
   }
 
   const record: CloudflaredTunnelRecord = {
     pid,
-    ...(startTime !== undefined ? { startTime } : {}),
+    startTime,
     tunnelUuid: tunnel.id,
     tunnelName: r.tunnelName,
     hostname,
@@ -2498,6 +2578,8 @@ interface PlannedTeardown {
 async function teardownOne(
   r: Resolved,
   plan: PlannedTeardown,
+  /** Every record this run is stopping. */
+  targets: readonly CloudflaredTunnelRecord[],
 ): Promise<{ removed: boolean; code: number }> {
   const { record, check, orphanTargets, sharedPids } = plan;
   // Remove the reboot-persistent connector service FIRST (when one owns this
@@ -2533,6 +2615,7 @@ async function teardownOne(
   } else if (check.kind === "verified") {
     const stopRes = await stopVerifiedProcess(r, record.pid, check.startTime, {
       expectedRecord: record,
+      ignoreExactRecords: targets,
     });
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
@@ -2705,6 +2788,11 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       blockers.push(
         `${check.message} Process still matches this tunnel's command line; stop it manually before tearing down.`,
       );
+    } else if (check.kind === "verified") {
+      const owner = findPidOwnerInState(stateBefore, record.pid, check.startTime, {
+        ignoreExactRecords: targets,
+      });
+      if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner.tunnelName));
     }
 
     for (const orphanPid of sweepRes.pids) {
@@ -2719,7 +2807,7 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         continue;
       }
       const st = r.readStartTime(orphanPid);
-      if (!isValidStartTime(st)) {
+      if (st === undefined) {
         blockers.push(
           `Refusing to signal orphan cloudflared PID ${orphanPid} (${safeCommand(r, orphanPid)}): its start time could not be read. Stop it yourself, then re-run this command.`,
         );
@@ -2766,7 +2854,7 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
   const stoppedPlans: PlannedTeardown[] = [];
   let failed = false;
   for (const plan of plans) {
-    const result = await teardownOne(r, plan);
+    const result = await teardownOne(r, plan, targets);
     if (result.removed) stoppedPlans.push(plan);
     if (result.code !== 0) failed = true;
   }
