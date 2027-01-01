@@ -3972,6 +3972,37 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
+  test("R4 review: re-running a failed off --force-pid never signals a new process that got the same PID", async () => {
+    for (const readable of [true, false]) {
+      const env = makeCfEnv();
+      try {
+        const t = seedTunnel(env, { startTime: undefined });
+        mkdirSync(env.exposeStatePath);
+        const killed: number[] = [];
+        let live: string | undefined = readable ? "st-connector" : undefined;
+        const off = {
+          ...t.off,
+          forcePid: 97001,
+          alive: () => killed.length === 0 || live === "st-unrelated",
+          readStartTime: () => live,
+          kill: (p: number) => {
+            killed.push(p);
+          },
+          sleep: async () => {},
+        };
+        expect(await exposeCloudflareOff(off)).toBe(1);
+        expect(killed).toEqual([97001]);
+        rmSync(env.exposeStatePath, { recursive: true });
+        live = "st-unrelated";
+        expect(await exposeCloudflareOff(off)).toBe(0);
+        expect(killed).toEqual([97001]);
+        expect(existsSync(env.statePath)).toBe(false);
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
   test("R4 review: up refuses when the prior PID is reused by a legacy-tunnel connector while stopping", async () => {
     const env = makeCfEnv();
     try {

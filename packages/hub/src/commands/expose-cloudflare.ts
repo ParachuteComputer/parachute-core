@@ -2619,13 +2619,20 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       r.statePath,
       () => {
         let state: CloudflaredState | undefined = readCloudflaredState(r.statePath, fsOpts);
+        let stopped = state;
         let droppedAny = false;
+        let droppedForced = false;
         for (const plan of removedPlans) {
           const current = findTunnelRecord(state, plan.record.tunnelName);
           if (!current) continue;
           if (sameTunnelRecord(current, plan.record)) {
             state = withoutTunnelRecord(state, plan.record.tunnelName);
             droppedAny = true;
+            if (plan.check.kind === "forced") {
+              const startTime = plan.check.liveStartTime ?? "stopped";
+              stopped = withTunnelRecord(stopped, { ...current, startTime });
+              droppedForced = true;
+            }
           } else {
             anyReplaced = true;
             r.log(
@@ -2650,6 +2657,10 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
           // vault's origin now. Leave both, or its teardown finds nothing.
           const exposeFsOpts = pathFsOpts(r, r.exposeStatePath);
           if (!tailscaleOwnsExposeState(r.exposeStatePath, exposeFsOpts)) {
+            // A forced record has no start time. If a step below fails and the
+            // record stays, a re-run with the same --force-pid must not signal
+            // whatever process has that PID by then, so save which one we stopped.
+            if (droppedForced && stopped) writeCloudflaredState(stopped, r.statePath, fsOpts);
             const gone =
               unlinkNoFollow(r.exposeStatePath, {
                 allowedRoot: exposeFsOpts.allowedRoot ?? dirname(r.exposeStatePath),

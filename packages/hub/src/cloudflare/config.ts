@@ -494,7 +494,7 @@ export async function withExclusiveLockNoFollow<T>(
         releaseLockFd();
         throw makeErrnoError(
           "EMLINK",
-          `refusing to use multiply-linked lock ${lockPath} (nlink=${st.nlink})`,
+          `refusing to use multiply-linked lock ${lockPath} (nlink=${st.nlink}). If no parachute expose is running, delete it and re-run.`,
         );
       }
       const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
