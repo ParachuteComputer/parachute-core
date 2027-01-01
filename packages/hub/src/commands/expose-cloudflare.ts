@@ -1145,13 +1145,13 @@ function checkTunnel(
   if (creds === "unsafe") {
     return {
       ok: false,
-      message: `✗ Refusing to use tunnel "${r.tunnelName}": ${credsFile} must be a regular file, not a link or a directory. Replace it with the real credentials file, then re-run this command.`,
+      message: `✗ Refusing to use tunnel "${r.tunnelName}": ${credsFile} must be a regular file, and it is a link, a directory or something that can't be checked. Put the real credentials file there, then re-run this command.`,
     };
   }
   if (creds === "missing" && justCreated) {
     return {
       ok: false,
-      message: `✗ cloudflared created tunnel "${r.tunnelName}" but didn't write its credentials to ${credsFile}, so the connector couldn't sign in. Check that cloudflared uses ${r.cloudflaredHome}, then re-run this command.`,
+      message: `✗ cloudflared created tunnel "${r.tunnelName}" but didn't write its credentials to ${credsFile}, so the connector couldn't sign in. If cloudflared wrote ${tunnel.id}.json somewhere else, move it there, then re-run this command.`,
     };
   }
   return { ok: true, credsFile, credsExist: creds === "ok" };
@@ -1294,8 +1294,13 @@ function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): Reco
   return { kind: "verified", pid: record.pid, startTime: record.startTime };
 }
 
-function formatSharedPid(pid: number, tunnelName: string, otherName: string): string {
-  return `Refusing to signal PID ${pid} (tunnel "${tunnelName}"): it is also recorded for tunnel "${otherName}". Stop every tunnel together with \`parachute expose public --cloudflare off\`.`;
+function formatSharedPid(pid: number, tunnelName: string, owner: CloudflaredTunnelRecord): string {
+  // A bare `off` refuses a live PID whose record has no start time, so don't send anyone there.
+  const wayOut =
+    owner.startTime === undefined && !owner.serviceManaged
+      ? UNPROVEN_PID_ADVICE
+      : "Stop every tunnel together with `parachute expose public --cloudflare off`.";
+  return `Refusing to signal PID ${pid} (tunnel "${tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}". ${wayOut}`;
 }
 
 type StopOutcome =
@@ -1392,7 +1397,7 @@ async function stopVerifiedProcess(
         if (owner) {
           r.log(
             opts.expectedRecord
-              ? `✗ ${formatSharedPid(pid, opts.expectedRecord.tunnelName, owner.tunnelName)}`
+              ? `✗ ${formatSharedPid(pid, opts.expectedRecord.tunnelName, owner)}`
               : `✗ Did not signal PID ${pid}: another invocation recorded it for tunnel "${owner.tunnelName}"; keeping that record. Re-run without --force-pid to act on the recorded tunnel.`,
           );
           ended = { status: "failed" };
@@ -1732,7 +1737,7 @@ export async function exposeCloudflareUp(
     const owner = findPidOwnerInState(initialState, record.pid, check.startTime, {
       ignoreExactRecords: stoppedByThisRun,
     });
-    if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner.tunnelName));
+    if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner));
   }
   if (blockers.length > 0) {
     for (const msg of blockers) r.log(msg);
@@ -2792,7 +2797,7 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       const owner = findPidOwnerInState(stateBefore, record.pid, check.startTime, {
         ignoreExactRecords: targets,
       });
-      if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner.tunnelName));
+      if (owner) blockers.push(formatSharedPid(record.pid, record.tunnelName, owner));
     }
 
     for (const orphanPid of sweepRes.pids) {

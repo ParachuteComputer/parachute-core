@@ -5683,8 +5683,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             }
 
             // The refusal names `off` for every tunnel, which does stop it, unless
-            // the other record can't be proven.
-            if (otherStart === undefined) continue;
+            // the other record can't be proven; then it says to stop it by hand.
+            const byHand = otherStart === undefined;
+            expect(t.out().includes("stop it yourself"), label).toBe(byHand);
+            expect(t.out().includes("Stop every tunnel together"), label).toBe(!byHand);
+            if (byHand) continue;
             expect(
               await exposeCloudflareOff({ ...t.off, ...seams, tunnelName: undefined }),
               label,
