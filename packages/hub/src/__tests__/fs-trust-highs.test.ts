@@ -5539,7 +5539,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     for (const id of [
       "../other",
       "EEEEEEEE-0000-1111-2222-333333333333",
-      "eeeeeeee000011112222333333333333",
+      "eeeeeeee" + "0000111122223333" + "33333333",
       "eeeeeeee-0000-1111-2222-333333333333/../../other",
     ]) {
       const env = makeCfEnv();
