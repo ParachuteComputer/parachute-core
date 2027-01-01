@@ -1330,7 +1330,7 @@ async function run(argv: string[]): Promise<number> {
     if (err instanceof CloudflaredStateError) {
       console.error(`Could not use cloudflared-state.json: ${err.message}`);
       console.error(
-        "It may name connectors that are still running and public. If you're stuck, stop every cloudflared process first, then delete ~/.parachute/cloudflared-state.json and re-run.",
+        "It may name connectors that are still running and public. If you're stuck: disable Parachute's connector services (systemctl or launchctl, names containing \"cloudflared\"), stop any of its cloudflared processes still running, then delete ~/.parachute/cloudflared-state.json.",
       );
       return 1;
     }

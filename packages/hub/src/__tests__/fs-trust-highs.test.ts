@@ -4859,7 +4859,35 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(res.exitCode).toBe(1);
       expect(err).toContain("too large");
       expect(err).not.toContain("malformed");
-      expect(err).toContain("stop every cloudflared process first");
+      expect(err).toContain("disable Parachute's connector services");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R6 review: up --force-pid works for an unreadable PID on a tunnel named parachute", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const rec = { ...t.rec, tunnelName: "parachute", startTime: undefined };
+      writeCloudflaredState({ version: 2, tunnels: { parachute: rec } }, env.statePath);
+      const killed: number[] = [];
+      expect(
+        await exposeCloudflareUp("vault.example.com", {
+          ...seedRunner({ ...t, rec }),
+          tunnelName: "parachute",
+          forcePid: 97001,
+          alive: () => killed.length === 0,
+          readStartTime: () => undefined,
+          installService: () => ({ outcome: "fallback" as const, messages: [] }),
+          spawner: { spawn: () => 97099 },
+          kill: (p: number) => {
+            killed.push(p);
+          },
+          sleep: async () => {},
+        }),
+      ).toBe(0);
+      expect(killed).toEqual([97001]);
     } finally {
       env.cleanup();
     }
