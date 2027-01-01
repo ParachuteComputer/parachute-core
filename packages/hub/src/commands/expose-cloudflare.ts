@@ -1116,8 +1116,10 @@ const STOP_POLL_MS = 100;
 const STOP_NOTICE_POLL = 20;
 const STOP_NOTICE = "  Waiting for cloudflared to finish open requests (up to 35s)…";
 
-/** Saved when a record's start time can't be read. Matches no real process. */
+/** Saved for a live PID whose start time can't be read: proves nothing while that PID is alive. */
 const UNKNOWN_START_TIME = "unknown";
+/** Saved for a PID that had already exited, so a live one is another process. */
+const EXITED_START_TIME = "exited";
 
 type RecordCheck =
   | { kind: "dead" }
@@ -1173,11 +1175,15 @@ function checkRecordIdentity(
   }
   const liveStart = r.readStartTime(record.pid);
   if (record.startTime !== undefined) {
-    if (typeof liveStart !== "string" || liveStart.length === 0) {
+    if (
+      typeof liveStart !== "string" ||
+      liveStart.length === 0 ||
+      record.startTime === UNKNOWN_START_TIME
+    ) {
       return {
         kind: "unreadable-start-time",
         pid: record.pid,
-        message: `Refusing to signal PID ${record.pid} (${safeCommand(r, record.pid)}): live start time could not be read to verify recorded identity. Stop it yourself, then re-run.`,
+        message: `Refusing to signal PID ${record.pid} (${safeCommand(r, record.pid)}): its start time could not be read, so it can't be checked against the record. Check what it is, stop it yourself if it is cloudflared, then re-run.`,
       };
     }
     if (liveStart !== record.startTime) {
@@ -1240,7 +1246,7 @@ async function saveMissingStartTimes(
           return undefined;
         }
         const startTime =
-          (check.kind === "forced" ? check.liveStartTime : undefined) ?? UNKNOWN_START_TIME;
+          check.kind === "forced" ? (check.liveStartTime ?? UNKNOWN_START_TIME) : EXITED_START_TIME;
         const next = { ...record, startTime };
         state = withTunnelRecord(state, next);
         saved.push(next);
@@ -1249,7 +1255,8 @@ async function saveMissingStartTimes(
       try {
         try {
           writeCloudflaredState(state, r.statePath, fsOpts);
-        } catch {
+        } catch (err) {
+          r.log(`⚠ ${err instanceof Error ? err.message : String(err)}`);
           // A read-only directory or a full disk blocks the temp file, not the
           // state file itself. Every check on the file is made again here.
           overwriteCloudflaredStateInPlace(state, r.statePath, fsOpts);
@@ -1262,7 +1269,7 @@ async function saveMissingStartTimes(
           if (!untimed(record)) continue;
           r.log(
             check.kind === "dead"
-              ? `  Nothing was changed. PID ${record.pid} (tunnel "${record.tunnelName}") has already exited: fix the error, then re-run without --force-pid ${record.pid}.`
+              ? `  Nothing was cleared. PID ${record.pid} (tunnel "${record.tunnelName}") has already exited: fix the error, then re-run without --force-pid ${record.pid}.`
               : `  Nothing was stopped: PID ${record.pid} (tunnel "${record.tunnelName}") is still running and may still be public. Fix the error, then re-run.`,
           );
         }
@@ -2284,7 +2291,7 @@ export async function exposeCloudflareUp(
       // The lock was lost while saving, so another `off` or `up` may have changed
       // the exposure since. Leave vault's origin as it is (Codex R5 N3).
       r.log(
-        `✗ The connector (pid ${pid}) is running, but another parachute expose may have changed the saved state, so vault's public address was not updated. Once no other expose is running, re-run ${upHint(pid)}.`,
+        `✗ The connector (pid ${pid}) is running, but another parachute expose may have changed the saved state, so nothing was changed in vault. Once no other expose is running, re-run ${upHint(pid)}.`,
       );
     }
     throw err;

@@ -4008,9 +4008,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         expect(killed).toEqual([97001]);
         rmSync(env.exposeStatePath, { recursive: true });
         live = "st-unrelated";
-        expect(await exposeCloudflareOff(off)).toBe(0);
+        // With no start time saved, nothing proves the live PID isn't the connector.
+        expect(await exposeCloudflareOff(off)).toBe(readable ? 0 : 1);
         expect(killed).toEqual([97001]);
-        expect(existsSync(env.statePath)).toBe(false);
+        expect(existsSync(env.statePath)).toBe(!readable);
       } finally {
         env.cleanup();
       }
@@ -4495,7 +4496,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
             },
           }),
         ).rejects.toThrow("while held");
-        expect(t.out()).toContain("vault's public address was not updated");
+        expect(t.out()).toContain("nothing was changed in vault");
 
         expect(readFileSync(vaultEnvPath, "utf8")).toBe(otherVaultEnv);
         expect(restartCalls).toBe(0);
