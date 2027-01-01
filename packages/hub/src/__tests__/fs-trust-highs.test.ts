@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { writeConfig } from "../cloudflare/config.ts";
 import {
+  type ConnectorServiceDeps,
   installConnectorService,
   readConnectorServicePid,
   removeConnectorService,
@@ -41,11 +42,7 @@ import { exposePublicAutoPick } from "../commands/expose-public-auto.ts";
 import { init } from "../commands/init.ts";
 import { logs } from "../commands/lifecycle.ts";
 import { cutoverToSupervised } from "../commands/migrate-cutover.ts";
-import {
-  followFilesNoFollow,
-  readProcessStartTime,
-  writeFileAtomicNoFollow,
-} from "../fs-trust.ts";
+import { followFilesNoFollow, readProcessStartTime, writeFileAtomicNoFollow } from "../fs-trust.ts";
 import { stopHub, writeHubPort } from "../hub-control.ts";
 import { readOperatorTokenFile, readOperatorTokenJti } from "../operator-token.ts";
 import {
@@ -206,7 +203,13 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       writeManifest(
         {
           services: [
-            { name: "parachute-vault", port: 29400, paths: ["/vault"], health: "/health", version: "0.9.1" },
+            {
+              name: "parachute-vault",
+              port: 29400,
+              paths: ["/vault"],
+              health: "/health",
+              version: "0.9.1",
+            },
           ],
         },
         manifestPath,
@@ -361,7 +364,10 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     try {
       mkdirSync(join(h.dir, "run"), { recursive: true });
       const outside = join(h.dir, "outside-ready.json");
-      writeFileSync(outside, JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: "127.0.0.1:29401" }));
+      writeFileSync(
+        outside,
+        JSON.stringify({ pid: process.pid, startTime: selfStart, vault_listen: "127.0.0.1:29401" }),
+      );
       symlinkSync(outside, join(h.dir, "run", "ready.json"));
       expect(collectSameBoxVaultOrigins({ configDir: h.dir })).toEqual([]);
 
@@ -458,7 +464,13 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
       writeManifest(
         {
           services: [
-            { name: "parachute-vault", port: 29404, paths: ["/vault"], health: "/health", version: "0.9.1" },
+            {
+              name: "parachute-vault",
+              port: 29404,
+              paths: ["/vault"],
+              health: "/health",
+              version: "0.9.1",
+            },
           ],
         },
         manifestPath,
@@ -544,7 +556,11 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
           manifestPath,
           alive: () => false,
           ensureHub: async () => ({ pid: 0, port, started: false }),
-          ensureHubVersion: async () => ({ outcome: "match", installedVersion: "test", messages: [] }),
+          ensureHubVersion: async () => ({
+            outcome: "match",
+            installedVersion: "test",
+            messages: [],
+          }),
           installVaultModuleImpl: async () => 0,
           installAppModuleImpl: async () => 0,
           readExposeStateFn: () => ({
@@ -609,7 +625,9 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     const h = makeDir();
     try {
       const outside = join(h.dir, "outside.token");
-      const payload = Buffer.from(JSON.stringify({ iss: "http://127.0.0.1:1939", jti: "jti-123" })).toString("base64url");
+      const payload = Buffer.from(
+        JSON.stringify({ iss: "http://127.0.0.1:1939", jti: "jti-123" }),
+      ).toString("base64url");
       const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
       writeFileSync(outside, `${header}.${payload}.\n`);
       chmodSync(outside, 0o600);
@@ -765,9 +783,9 @@ describe("AUDIT-fs-trust High findings (hub)", () => {
     const h = makeDir("pcli-r3-cn4-");
     try {
       const hubLog = ensureLogPath("hub", h.dir);
-      const padding = "[other] " + "x".repeat(120) + "\n";
+      const padding = `[other] ${"x".repeat(120)}\n`;
       const repeats = Math.ceil((4.2 * 1024 * 1024) / padding.length);
-      writeFileSync(hubLog, "[vault] early line\n" + padding.repeat(repeats));
+      writeFileSync(hubLog, `[vault] early line\n${padding.repeat(repeats)}`);
       const lines: string[] = [];
       const code = await logs("vault", {
         configDir: h.dir,
@@ -1113,7 +1131,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("#5 R7 Codex-N2 & Rule 3: forced legacy record with unreadable pre-removal startTime never signals a live PID after removeService returns removed:true; ESRCH/dead succeeds", async () => {
     const env = makeCfEnv();
     try {
-      const rec = makeCfRecord({ pid: 73001, tunnelName: "custom-tun", configPath: env.configPath });
+      const rec = makeCfRecord({
+        pid: 73001,
+        tunnelName: "custom-tun",
+        configPath: env.configPath,
+      });
       writeCloudflaredState({ version: 2, tunnels: { "custom-tun": rec } }, env.statePath);
       const killed: number[] = [];
       const logsOut: string[] = [];
@@ -1669,22 +1691,52 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("Rule 6: orphan sweep uses pgrep -af on Linux, ps with LC_ALL=C TZ=UTC on macOS, exact argv matching, and surfaces EPERM", () => {
     const cfg = "/tmp/my dir/config.yml";
     const uuid = "12345678-1234-1234-1234-1234567890ab";
-    expect(matchesCloudflaredArgv(["/usr/local/bin/cloudflared", "tunnel", "--config", cfg, "run"], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", `--config=${cfg}`, "run"], uuid, cfg)).toBe(true);
+    expect(
+      matchesCloudflaredArgv(
+        ["/usr/local/bin/cloudflared", "tunnel", "--config", cfg, "run"],
+        uuid,
+        cfg,
+      ),
+    ).toBe(true);
+    expect(
+      matchesCloudflaredArgv(["cloudflared", "tunnel", `--config=${cfg}`, "run"], uuid, cfg),
+    ).toBe(true);
     expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "run", uuid], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", `${cfg}.bak`, "run"], uuid, cfg)).toBe(false);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "run", `${uuid}-extra`], uuid, cfg)).toBe(false);
-    expect(matchesCloudflaredArgv(["bash", "-c", `cloudflared tunnel --config "${cfg}" run`], uuid, cfg)).toBe(false);
+    expect(
+      matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", `${cfg}.bak`, "run"], uuid, cfg),
+    ).toBe(false);
+    expect(
+      matchesCloudflaredArgv(["cloudflared", "tunnel", "run", `${uuid}-extra`], uuid, cfg),
+    ).toBe(false);
+    expect(
+      matchesCloudflaredArgv(["bash", "-c", `cloudflared tunnel --config "${cfg}" run`], uuid, cfg),
+    ).toBe(false);
     expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "info", uuid], uuid, cfg)).toBe(false);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", "/other/config.yml", "run", uuid], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", cfg, "--config", "/other/config.yml", "run"], uuid, cfg)).toBe(false);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "tunnel", "--config", "/other/config.yml", "run", uuid],
+        uuid,
+        cfg,
+      ),
+    ).toBe(true);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "tunnel", "--config", cfg, "--config", "/other/config.yml", "run"],
+        uuid,
+        cfg,
+      ),
+    ).toBe(false);
 
     const linuxCalls: Array<{ cmd: string; args: string[] }> = [];
     const linuxPids = findConnectorPids(uuid, cfg, {
       platform: "linux",
       spawnSyncImpl: ((cmd: string, args: string[]) => {
         linuxCalls.push({ cmd, args });
-        return { status: 0, stdout: "2222 /usr/local/bin/cloudflared\n3333 /usr/local/bin/cloudflared\n", stderr: "" };
+        return {
+          status: 0,
+          stdout: "2222 /usr/local/bin/cloudflared\n3333 /usr/local/bin/cloudflared\n",
+          stderr: "",
+        };
       }) as unknown as typeof import("node:child_process").spawnSync,
       readCmdline: (pid) =>
         pid === 2222
@@ -1747,7 +1799,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
               ? {
                   code: 0,
                   stdout: JSON.stringify({
-                    Self: { DNSName: "box.ts.net.", CapMap: { "https://tailscale.com/cap/funnel": ["*"] } },
+                    Self: {
+                      DNSName: "box.ts.net.",
+                      CapMap: { "https://tailscale.com/cap/funnel": ["*"] },
+                    },
                   }),
                   stderr: "",
                 }
@@ -1796,7 +1851,14 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         ]);
         return { code, stdout, stderr };
       };
-      const offSkip = await run(["expose", "public", "off", "--skip-provider-check", "--force-pid", "4242"]);
+      const offSkip = await run([
+        "expose",
+        "public",
+        "off",
+        "--skip-provider-check",
+        "--force-pid",
+        "4242",
+      ]);
       expect(offSkip.code).toBe(0);
       expect(offSkip.stderr).not.toContain("only applies to Cloudflare");
 
@@ -1857,7 +1919,12 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         readServicePid: () => 74002,
         installService: () => {
           installCalls++;
-          return { outcome: "installed", kind: "systemd-user", servicePath: "/tmp/x.service", messages: [] };
+          return {
+            outcome: "installed",
+            kind: "systemd-user",
+            servicePath: "/tmp/x.service",
+            messages: [],
+          };
         },
         resolveHost: async () => ["104.16.0.1"],
         sleep: async () => {},
@@ -1876,7 +1943,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(installCalls).toBe(1);
       expect(killed).toEqual([]);
       expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.pid).toBe(74002);
-      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.startTime).toBe("st-74002");
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")?.startTime).toBe(
+        "st-74002",
+      );
 
       // Off after reboot: service manager stops 74002 cleanly; never sends raw signal.
       let servicePid: number | undefined = 74002;
@@ -2019,7 +2088,12 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       symlinkSync(victim, env.configPath);
       expect(() =>
         writeConfig(
-          { tunnelUuid: "u", credentialsFile: "/tmp/c.json", hostname: "vault.example.com", servicePort: 1939 },
+          {
+            tunnelUuid: "u",
+            credentialsFile: "/tmp/c.json",
+            hostname: "vault.example.com",
+            servicePort: 1939,
+          },
           env.configPath,
         ),
       ).toThrow();
@@ -2058,7 +2132,12 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       symlinkSync(outside, tunDir);
       expect(() =>
         writeConfig(
-          { tunnelUuid: "u", credentialsFile: "/tmp/c.json", hostname: "vault.example.com", servicePort: 1939 },
+          {
+            tunnelUuid: "u",
+            credentialsFile: "/tmp/c.json",
+            hostname: "vault.example.com",
+            servicePort: 1939,
+          },
           env.configPath,
         ),
       ).toThrow();
@@ -2274,10 +2353,13 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("R2 Codex-N7: refusal diagnostics never print argv credentials", async () => {
     const env = makeCfEnv();
     const secret = "SUPER_SECRET_TOKEN_XYZ_987654";
-    const proc = Bun.spawn([process.execPath, "-e", "setTimeout(()=>{}, 30000)", "--token", secret], {
-      stdout: "ignore",
-      stderr: "ignore",
-    });
+    const proc = Bun.spawn(
+      [process.execPath, "-e", "setTimeout(()=>{}, 30000)", "--token", secret],
+      {
+        stdout: "ignore",
+        stderr: "ignore",
+      },
+    );
     try {
       const rec = makeCfRecord({
         pid: proc.pid,
@@ -2382,13 +2464,47 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("R2 Claude-N3: matchesCloudflaredArgv handles global flags before tunnel and explicit UUID alongside --config", () => {
     const cfg = "/tmp/my dir/config.yml";
     const uuid = "12345678-1234-1234-1234-1234567890ab";
-    expect(matchesCloudflaredArgv(["cloudflared", "--no-autoupdate", "tunnel", "run", uuid], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "--loglevel", "info", "tunnel", "--config", cfg, "run"], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "--config", cfg, "tunnel", "run"], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", "/other.yml", "run", uuid], uuid, cfg)).toBe(true);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", "/other.yml", "run", "other-uuid"], uuid, cfg)).toBe(false);
-    expect(matchesCloudflaredArgv(["cloudflared", "tunnel", "--config", cfg, "run", "other-uuid"], uuid, cfg)).toBe(false);
-    expect(matchesCloudflaredArgv(["cloudflared", "--no-autoupdate", "proxy-dns", "run", uuid], uuid, cfg)).toBe(false);
+    expect(
+      matchesCloudflaredArgv(["cloudflared", "--no-autoupdate", "tunnel", "run", uuid], uuid, cfg),
+    ).toBe(true);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "--loglevel", "info", "tunnel", "--config", cfg, "run"],
+        uuid,
+        cfg,
+      ),
+    ).toBe(true);
+    expect(
+      matchesCloudflaredArgv(["cloudflared", "--config", cfg, "tunnel", "run"], uuid, cfg),
+    ).toBe(true);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "tunnel", "--config", "/other.yml", "run", uuid],
+        uuid,
+        cfg,
+      ),
+    ).toBe(true);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "tunnel", "--config", "/other.yml", "run", "other-uuid"],
+        uuid,
+        cfg,
+      ),
+    ).toBe(false);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "tunnel", "--config", cfg, "run", "other-uuid"],
+        uuid,
+        cfg,
+      ),
+    ).toBe(false);
+    expect(
+      matchesCloudflaredArgv(
+        ["cloudflared", "--no-autoupdate", "proxy-dns", "run", uuid],
+        uuid,
+        cfg,
+      ),
+    ).toBe(false);
   });
 
   test("R2 Claude-N4: missing pgrep (ENOENT) on Linux falls back to /proc scan, and mentions procps when /proc fails", () => {
@@ -2397,7 +2513,12 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     const enoent = Object.assign(new Error("spawn pgrep ENOENT"), { code: "ENOENT" });
     const pids = findConnectorPids(uuid, cfg, {
       platform: "linux",
-      spawnSyncImpl: (() => ({ error: enoent, status: null, stdout: "", stderr: "" })) as unknown as typeof import("node:child_process").spawnSync,
+      spawnSyncImpl: (() => ({
+        error: enoent,
+        status: null,
+        stdout: "",
+        stderr: "",
+      })) as unknown as typeof import("node:child_process").spawnSync,
       listProcPids: () => [2222, 3333],
       readCmdline: (pid) =>
         pid === 2222
@@ -2406,16 +2527,21 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     } as Parameters<typeof findConnectorPids>[2]);
     expect(pids).toEqual([2222]);
 
-      expect(() =>
-        findConnectorPids(uuid, cfg, {
-          platform: "linux",
-          spawnSyncImpl: (() => ({ error: enoent, status: null, stdout: "", stderr: "" })) as unknown as typeof import("node:child_process").spawnSync,
-          listProcPids: () => {
-            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-          },
-        }),
-      ).toThrow(/procps/i);
-    });
+    expect(() =>
+      findConnectorPids(uuid, cfg, {
+        platform: "linux",
+        spawnSyncImpl: (() => ({
+          error: enoent,
+          status: null,
+          stdout: "",
+          stderr: "",
+        })) as unknown as typeof import("node:child_process").spawnSync,
+        listProcPids: () => {
+          throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        },
+      }),
+    ).toThrow(/procps/i);
+  });
 
   test("R2 extra: grandparent symlink refused for config/log with allowedRoot, fallback refused when prior service still running, and state lock serializes & refuses symlinks", async () => {
     const env = makeCfEnv();
@@ -2426,7 +2552,12 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       symlinkSync(outside, cfDir);
       expect(() =>
         writeConfig(
-          { tunnelUuid: "u", credentialsFile: "/tmp/c.json", hostname: "vault.example.com", servicePort: 1939 },
+          {
+            tunnelUuid: "u",
+            credentialsFile: "/tmp/c.json",
+            hostname: "vault.example.com",
+            servicePort: 1939,
+          },
           env.configPath,
           { allowedRoot: env.configDir },
         ),
@@ -2650,7 +2781,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   });
 
   // One transient or service-managed tunnel, with the seams each test below varies.
-  function seedTunnel(env: ReturnType<typeof makeCfEnv>, over: Partial<CloudflaredTunnelRecord> = {}) {
+  function seedTunnel(
+    env: ReturnType<typeof makeCfEnv>,
+    over: Partial<CloudflaredTunnelRecord> = {},
+  ) {
     const uuid = "eeeeeeee-0000-1111-2222-333333333333";
     writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
     const rec = makeCfRecord({
@@ -2839,6 +2973,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         ...t.up,
         alive: (p) => p === servicePid,
         readServicePid: () => servicePid,
+        connectorServiceDeps: { platform: "darwin" } as ConnectorServiceDeps,
         installService: () => {
           draining = true;
           return { outcome: "fallback", messages: [] };
@@ -2879,7 +3014,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       );
       // No readable holder: refused, naming the file to delete.
       writeFileSync(lock, "");
-      await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(lock);
+      await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(
+        lock,
+      );
       expect(existsSync(lock)).toBe(true);
 
       // `up` and `off` hit an unusable lock before they change anything.
@@ -2959,61 +3096,80 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   test("R2 review: off leaves expose-state.json alone when a Tailscale exposure owns it", async () => {
     const env = makeCfEnv();
     try {
-      for (const [layer, funnel] of [["public", true], ["tailnet", false]] as const) {
-      const t = seedTunnel(env);
-      const shared = JSON.stringify({
-        version: 1,
-        layer,
-        mode: "path",
-        canonicalFqdn: "box.example.ts.net",
-        port: 1939,
-        funnel,
-        entries: [{ kind: "proxy", mount: "/", target: "http://127.0.0.1:1939", service: "hub" }],
-        hubOrigin: "https://box.example.ts.net",
-      });
-      writeFileSync(env.exposeStatePath, shared);
-      expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(0);
-      expect(existsSync(env.statePath)).toBe(false);
-      expect(readFileSync(env.exposeStatePath, "utf8")).toBe(shared);
+      for (const [layer, funnel] of [
+        ["public", true],
+        ["tailnet", false],
+      ] as const) {
+        const t = seedTunnel(env);
+        const shared = JSON.stringify({
+          version: 1,
+          layer,
+          mode: "path",
+          canonicalFqdn: "box.example.ts.net",
+          port: 1939,
+          funnel,
+          entries: [{ kind: "proxy", mount: "/", target: "http://127.0.0.1:1939", service: "hub" }],
+          hubOrigin: "https://box.example.ts.net",
+        });
+        writeFileSync(env.exposeStatePath, shared);
+        expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(0);
+        expect(existsSync(env.statePath)).toBe(false);
+        expect(readFileSync(env.exposeStatePath, "utf8")).toBe(shared);
       }
     } finally {
       env.cleanup();
     }
   });
 
-  test("R2 review: service removal survives a missing systemctl and stops a service whose unit file is gone", () => {
-    const calls: string[][] = [];
-    const deps = {
-      platform: "linux" as NodeJS.Platform,
-      getuid: () => 1000,
-      homeDir: () => "/home/op",
-      userName: () => "op",
-      which: (b: string): string | null => `/usr/bin/${b}`,
-      run: (cmd: readonly string[]) => {
-        calls.push([...cmd]);
-        return { code: 0, stdout: cmd.includes("show") ? "4242\n" : "", stderr: "" };
-      },
-      writeFile: () => {},
-      removeFile: () => {},
-      readFile: () => undefined,
-      exists: () => false,
-    };
-    expect(removeConnectorService({ tunnelName: "custom-tun", deps }).removed).toBe(true);
-    expect(calls.at(-1)).toEqual(["systemctl", "--user", "stop", "parachute-cloudflared-custom-tun.service"]);
-
-    const missing = removeConnectorService({
-      tunnelName: "custom-tun",
-      deps: {
-        ...deps,
-        which: () => null,
-        exists: () => true,
-        run: () => {
-          throw new Error("Executable not found in $PATH: systemctl");
+  test("R2 review: service removal works without systemctl, and stops a loaded service whose unit file is gone", () => {
+    const unit = "parachute-cloudflared-custom-tun.service";
+    const remove = (over: {
+      which?: null;
+      exists?: boolean;
+      state?: string;
+      stopCode?: number;
+    }) => {
+      const calls: string[][] = [];
+      const deleted: string[] = [];
+      const res = removeConnectorService({
+        tunnelName: "custom-tun",
+        deps: {
+          platform: "linux",
+          getuid: () => 1000,
+          homeDir: () => "/home/op",
+          userName: () => "op",
+          which: (b) => (over.which === null ? null : `/usr/bin/${b}`),
+          run: (cmd) => {
+            if (over.which === null) throw new Error("Executable not found in $PATH");
+            calls.push([...cmd]);
+            return cmd.includes("stop")
+              ? { code: over.stopCode ?? 0, stdout: "", stderr: over.stopCode ? "bus error" : "" }
+              : { code: 0, stdout: `${over.state ?? "inactive"}\n`, stderr: "" };
+          },
+          writeFile: () => {},
+          removeFile: (p) => deleted.push(p),
+          readFile: () => undefined,
+          exists: () => over.exists ?? false,
         },
-      },
-    });
-    expect(missing.removed).toBe(false);
-    expect(missing.messages.join("\n")).toContain("parachute-cloudflared-custom-tun.service");
+      });
+      return { ...res, calls, deleted };
+    };
+    // "activating" is a crash-looping unit between restarts: no PID, still coming back.
+    const looping = remove({ state: "activating" });
+    expect(looping.removed).toBe(true);
+    expect(looping.calls.at(-1)).toEqual(["systemctl", "--user", "stop", unit]);
+
+    const refused = remove({ state: "active", stopCode: 1 });
+    expect(refused.removed).toBe(false);
+    expect(refused.messages.join()).toContain("bus error");
+
+    const idle = remove({});
+    expect(idle.removed).toBe(false);
+    expect(idle.calls.some((c) => c.includes("stop"))).toBe(false);
+
+    const noTool = remove({ which: null, exists: true });
+    expect(noTool.removed).toBe(true);
+    expect(noTool.deleted.join()).toContain(unit);
   });
 
   test("R2 review: `expose public off --tunnel-name A` leaves tunnel B up", async () => {
@@ -3027,10 +3183,25 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           tunnelName: name,
           configPath: join(h.dir, "cloudflared", name, "config.yml"),
         });
-      writeCloudflaredState({ version: 2, tunnels: { "tun-a": mk("tun-a"), "tun-b": mk("tun-b") } }, statePath);
+      writeCloudflaredState(
+        { version: 2, tunnels: { "tun-a": mk("tun-a"), "tun-b": mk("tun-b") } },
+        statePath,
+      );
       const proc = Bun.spawn(
-        [process.execPath, resolve(import.meta.dir, "..", "cli.ts"), "expose", "public", "off", "--tunnel-name", "tun-a"],
-        { stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: h.dir, PARACHUTE_HOME: h.dir } },
+        [
+          process.execPath,
+          resolve(import.meta.dir, "..", "cli.ts"),
+          "expose",
+          "public",
+          "off",
+          "--tunnel-name",
+          "tun-a",
+        ],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, HOME: h.dir, PARACHUTE_HOME: h.dir },
+        },
       );
       expect(await proc.exited).toBe(0);
       expect(Object.keys(readCloudflaredState(statePath)?.tunnels ?? {})).toEqual(["tun-b"]);

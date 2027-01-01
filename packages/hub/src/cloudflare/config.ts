@@ -359,7 +359,7 @@ function lockHolderIsGone(fd: number): boolean {
 function unlinkIfSameInode(
   parent: { dirFd: number; baseName: string; ops: CloudflareDirOps },
   ino: number,
-): void {
+): boolean {
   const { oNofollow, oRdonly, oNonblock } = requireDirOps();
   let fd: number | undefined;
   try {
@@ -368,11 +368,11 @@ function unlinkIfSameInode(
       parent.baseName,
       oRdonly | oNofollow | oNonblock,
     );
-    if (opened < 0) return;
+    if (opened < 0) return false;
     fd = opened;
-    if (fstatSync(fd).ino === ino) parent.ops.unlinkat(parent.dirFd, parent.baseName, 0);
+    return fstatSync(fd).ino === ino && parent.ops.unlinkat(parent.dirFd, parent.baseName, 0) === 0;
   } catch {
-    // Best-effort lock cleanup.
+    return false;
   } finally {
     if (fd !== undefined) {
       try {
@@ -461,8 +461,7 @@ export async function withExclusiveLockNoFollow<T>(
         isRegular = st.isFile();
         if (isRegular && lockHolderIsGone(probeFd)) {
           // While probeFd is open the inode number can't be reused by a new lock.
-          unlinkIfSameInode(parent, st.ino);
-          reclaimed = true;
+          reclaimed = unlinkIfSameInode(parent, st.ino);
         }
       } finally {
         try {

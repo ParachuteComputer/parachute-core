@@ -758,6 +758,7 @@ export interface ExposeCloudflareOpts {
 interface Resolved {
   runner: Runner;
   spawner: CloudflaredSpawner;
+  platform: NodeJS.Platform;
   hasCustomAlive: boolean;
   alive: AliveFn;
   kill: KillFn;
@@ -818,6 +819,7 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
   return {
     runner: opts.runner ?? defaultRunner,
     spawner: opts.spawner ?? defaultCloudflaredSpawner,
+    platform: opts.connectorServiceDeps?.platform ?? process.platform,
     hasCustomAlive: opts.alive !== undefined,
     alive: opts.alive ?? ((pid) => defaultProbeAlive(pid) !== "dead"),
     kill: opts.kill ?? defaultKill,
@@ -1960,10 +1962,14 @@ export async function exposeCloudflareUp(
     startTime = verifiedStart;
   } else {
     if (priorCheck?.kind === "service-managed") {
-      // Ask again: the failed install may have stopped the old service already,
-      // or it may still be draining.
+      // Ask again: on macOS a failed install has already told the old service to
+      // stop, so wait out its drain. On Linux it was left running.
       let servicePid = r.readServicePid({ tunnelName: r.tunnelName });
-      for (let i = 0; typeof servicePid === "number" && i < STOP_WAIT_POLLS; i++) {
+      for (
+        let i = 0;
+        r.platform === "darwin" && typeof servicePid === "number" && i < STOP_WAIT_POLLS;
+        i++
+      ) {
         if (i === STOP_NOTICE_POLL) r.log(STOP_NOTICE);
         await r.sleep(STOP_POLL_MS);
         servicePid = r.readServicePid({ tunnelName: r.tunnelName });

@@ -434,10 +434,13 @@ describe("removeConnectorService", () => {
   });
 
   test("no-op (no throw) when no service file exists", () => {
-    const f = fakeDeps({ platform: "darwin" });
+    const f = fakeDeps({
+      platform: "darwin",
+      runResults: [{ code: 113, stdout: "", stderr: "Could not find service" }],
+    });
     const result = removeConnectorService({ tunnelName: TUNNEL, deps: f.deps });
     expect(result.removed).toBe(false);
-    // Only the read-only "is it still running?" question; nothing is stopped.
+    // Only the read-only "is it still loaded?" question; nothing is stopped.
     expect(f.calls.map((c) => c.slice(0, 2))).toEqual([["launchctl", "print"]]);
   });
 });
