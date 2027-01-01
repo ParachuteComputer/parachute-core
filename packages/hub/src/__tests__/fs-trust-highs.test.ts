@@ -4792,6 +4792,79 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
+  test("R6 review: up signals no unproven orphan once another run has recorded a connector for either tunnel", async () => {
+    for (const changed of ["custom-tun", "parachute"]) {
+      const env = makeCfEnv();
+      try {
+        const t = seedTunnel(env);
+        rmSync(env.statePath);
+        const killed: number[] = [];
+        expect(
+          await exposeCloudflareUp("vault.example.com", {
+            ...seedRunner(t),
+            forcePid: 97050,
+            alive: () => true,
+            readStartTime: () => undefined,
+            connectorPids: () => [97050],
+            resolveHost: async () => {
+              writeCloudflaredState(
+                {
+                  version: 2,
+                  tunnels: { [changed]: { ...t.rec, tunnelName: changed, pid: 97050 } },
+                },
+                env.statePath,
+              );
+              return ["104.16.0.1"];
+            },
+            kill: (p: number) => {
+              killed.push(p);
+            },
+            sleep: async () => {},
+          }),
+        ).toBe(1);
+        expect(killed).toEqual([]);
+        expect(t.out()).toContain(`the record for tunnel "${changed}" changed`);
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R6 review: the CLI doesn't call an oversized state file malformed or say to just delete it", () => {
+    const env = makeCfEnv();
+    try {
+      writeFileSync(
+        join(env.configDir, "cloudflared-state.json"),
+        JSON.stringify({
+          version: 2,
+          tunnels: {},
+          pendingHostname: "b".repeat(300 * 1024),
+        }).replace(
+          "{}",
+          JSON.stringify({ "custom-tun": makeCfRecord({ tunnelName: "custom-tun" }) }),
+        ),
+      );
+      const res = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, "..", "cli.ts"),
+          "expose",
+          "public",
+          "off",
+          "--cloudflare",
+        ],
+        { env: { ...process.env, HOME: env.root, PARACHUTE_HOME: env.configDir } },
+      );
+      const err = res.stderr.toString();
+      expect(res.exitCode).toBe(1);
+      expect(err).toContain("too large");
+      expect(err).not.toContain("malformed");
+      expect(err).toContain("stop every cloudflared process first");
+    } finally {
+      env.cleanup();
+    }
+  });
+
   test("R6 review: the state lock is free while a stopped connector drains", async () => {
     const env = makeCfEnv();
     try {

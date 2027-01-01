@@ -1328,8 +1328,10 @@ async function run(argv: string[]): Promise<number> {
       return 1;
     }
     if (err instanceof CloudflaredStateError) {
-      console.error(`cloudflared-state.json is malformed: ${err.message}`);
-      console.error("If you're stuck, delete ~/.parachute/cloudflared-state.json and re-run.");
+      console.error(`Could not use cloudflared-state.json: ${err.message}`);
+      console.error(
+        "It may name connectors that are still running and public. If you're stuck, stop every cloudflared process first, then delete ~/.parachute/cloudflared-state.json and re-run.",
+      );
       return 1;
     }
     if (err instanceof TailscaleError) {
