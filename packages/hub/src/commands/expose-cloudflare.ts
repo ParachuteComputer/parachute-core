@@ -1244,7 +1244,7 @@ async function stopVerifiedProcess(
         const liveStart = r.readStartTime(pid);
         if (typeof liveStart !== "string" || liveStart.length === 0) {
           r.log(
-            `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its start time could not be read. Stop it yourself, then re-run this command.`,
+            `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its start time could not be read. ${UNPROVEN_PID_ADVICE}`,
           );
           ended = { status: "failed" };
           return;
