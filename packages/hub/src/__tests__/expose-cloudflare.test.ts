@@ -648,7 +648,7 @@ describe("exposeCloudflareUp", () => {
       const code = await exposeCloudflareUp("vault.example.com", {
         runner,
         spawner,
-        alive: (pid) => pid === 99999,
+        alive: (pid) => pid === 99999 && !killed.some((k) => k.pid === pid),
         readStartTime: (pid) => (pid === 99999 ? "st-99999" : undefined),
         kill: (pid, sig) => killed.push({ pid, sig }),
         log: () => {},
@@ -735,7 +735,7 @@ describe("exposeCloudflareUp", () => {
       const code = await exposeCloudflareUp("vault.example.com", {
         runner,
         spawner,
-        alive: (pid) => pid === 99999 || pid === 88888,
+        alive: (pid) => (pid === 99999 || pid === 88888) && !killed.includes(pid),
         readStartTime: (pid) => `st-${pid}`,
         kill: (pid) => killed.push(pid),
         connectorPids: () => [88888],
@@ -1066,8 +1066,8 @@ describe("exposeCloudflareUp", () => {
         const code = await exposeCloudflareUp("our.parachute.computer", {
           runner,
           spawner,
-          // The legacy connector (70001) is alive; the new spawn is 70100.
-          alive: (pid) => pid === 70001,
+          // The legacy connector (70001) is alive until SIGTERM; the new spawn is 70100.
+          alive: (pid) => pid === 70001 && !killed.includes(pid),
           readStartTime: (pid) => (pid === 70001 ? "st-70001" : undefined),
           kill: (pid) => killed.push(pid),
           connectorPids: () => [],
@@ -1228,12 +1228,13 @@ describe("exposeCloudflareUp", () => {
         const { spawner } = fakeSpawner(71100);
         const logs: string[] = [];
 
+        const killedLegacy = new Set<number>();
         const code = await exposeCloudflareUp("our.parachute.computer", {
           runner,
           spawner,
-          alive: () => true,
+          alive: (pid) => !killedLegacy.has(pid),
           readStartTime: (pid) => (pid === 71001 ? "st-71001" : undefined),
-          kill: () => {},
+          kill: (pid) => killedLegacy.add(pid),
           sleep: async () => {},
           connectorPids: () => [],
           resolveHost: async () => ["104.16.0.1"],
@@ -1735,7 +1736,7 @@ describe("exposeCloudflareOff", () => {
       const code = await exposeCloudflareOff({
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
-        alive: () => true,
+        alive: (pid) => !killed.includes(pid),
         readStartTime: (pid) => (pid === 55555 ? "st-55555" : undefined),
         kill: (pid) => killed.push(pid),
         log: (l) => logs.push(l),
@@ -1929,7 +1930,7 @@ describe("exposeCloudflareOff", () => {
       const code = await exposeCloudflareOff({
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
-        alive: () => true,
+        alive: (pid) => !killed.includes(pid),
         readStartTime: (pid) => `st-${pid}`,
         kill: (pid) => killed.push(pid),
         // pgrep finds the tracked pid (skipped — already signalled) plus an
@@ -1977,7 +1978,7 @@ describe("exposeCloudflareOff", () => {
       const code = await exposeCloudflareOff({
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
-        alive: () => true,
+        alive: (pid) => !killed.includes(pid),
         readStartTime: (pid) => `st-${pid}`,
         kill: (pid) => killed.push(pid),
         log: () => {},
@@ -2067,7 +2068,7 @@ describe("exposeCloudflareOff", () => {
         const code = await exposeCloudflareOff({
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
-          alive: () => true,
+          alive: (pid) => !killed.includes(pid),
           readStartTime: (pid) => `st-${pid}`,
           kill: (pid) => killed.push(pid),
           log: () => {},
@@ -2112,7 +2113,7 @@ describe("exposeCloudflareOff", () => {
         const code = await exposeCloudflareOff({
           statePath: env.statePath,
           exposeStatePath: env.exposeStatePath,
-          alive: () => true,
+          alive: (pid) => !killed.includes(pid),
           readStartTime: (pid) => `st-${pid}`,
           kill: (pid) => killed.push(pid),
           log: (l) => logs.push(l),
@@ -2374,8 +2375,10 @@ describe("reboot-persistent connector service wiring", () => {
       writeCloudflaredState(withTunnelRecord(undefined, record), env.statePath);
 
       const removeCalls: string[] = [];
+      let servicePid: number | undefined = 95000;
       const removeService = (args: { tunnelName: string }): RemoveResult => {
         removeCalls.push(args.tunnelName);
+        servicePid = undefined;
         return { removed: true, messages: [`Removed launchd LaunchAgent for ${args.tunnelName}.`] };
       };
       const killed: number[] = [];
@@ -2384,7 +2387,8 @@ describe("reboot-persistent connector service wiring", () => {
       const code = await exposeCloudflareOff({
         statePath: env.statePath,
         exposeStatePath: env.exposeStatePath,
-        alive: () => true,
+        alive: (pid) => pid === servicePid,
+        readServicePid: () => servicePid,
         readStartTime: (pid) => (pid === 95000 ? "st-95000" : undefined),
         kill: (pid) => killed.push(pid),
         connectorPids: () => [],
@@ -2393,11 +2397,9 @@ describe("reboot-persistent connector service wiring", () => {
       });
 
       expect(code).toBe(0);
-      // The boot service was removed for the torn-down tunnel...
+      // The boot service was removed through the service manager, never via raw signal.
       expect(removeCalls).toEqual([DERIVED]);
-      // ...AND the connector pid was SIGTERM'd (removal stops the service so it
-      // won't restart it).
-      expect(killed).toContain(95000);
+      expect(killed).toEqual([]);
       expect(existsSync(env.statePath)).toBe(false);
       expect(logs.join("\n")).toContain("Removed launchd LaunchAgent");
     } finally {

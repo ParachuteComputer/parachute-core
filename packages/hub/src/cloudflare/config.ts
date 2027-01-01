@@ -1,6 +1,460 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dlopen, FFIType, ptr, read as ffiRead } from "bun:ffi";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  writeSync,
+} from "node:fs";
+import { constants as osConstants } from "node:os";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
+import { readProcessStartTime, writeFileAtomicNoFollow } from "../fs-trust.ts";
+
+interface CloudflareDirOps {
+  openat: (dirfd: number, name: string, flags: number, mode?: number) => number;
+  mkdirat: (dirfd: number, name: string, mode: number) => number;
+  unlinkat: (dirfd: number, name: string, flags: number) => number;
+  errno: () => number | null;
+}
+
+let cachedDirOps: CloudflareDirOps | null | undefined;
+
+function getDirOps(): CloudflareDirOps | null {
+  if (cachedDirOps !== undefined) return cachedDirOps;
+  const libName =
+    process.platform === "darwin"
+      ? "libSystem.B.dylib"
+      : process.platform === "linux"
+        ? "libc.so.6"
+        : null;
+  if (!libName) {
+    cachedDirOps = null;
+    return null;
+  }
+  const errnoSym = process.platform === "darwin" ? "__error" : "__errno_location";
+  try {
+    const lib = dlopen(libName, {
+      openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.u32], returns: FFIType.i32 },
+      mkdirat: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+      unlinkat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      [errnoSym]: { args: [], returns: FFIType.ptr },
+    });
+    const readErrno = (): number | null => {
+      try {
+        const p = (lib.symbols[errnoSym] as () => ReturnType<typeof ptr>)();
+        return p ? ffiRead.i32(p, 0) : null;
+      } catch {
+        return null;
+      }
+    };
+    cachedDirOps = {
+      openat: (dirfd, name, flags, mode = 0) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.openat(dirfd, ptr(buf), flags, mode);
+      },
+      mkdirat: (dirfd, name, mode) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.mkdirat(dirfd, ptr(buf), mode);
+      },
+      unlinkat: (dirfd, name, flags) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.unlinkat(dirfd, ptr(buf), flags);
+      },
+      errno: readErrno,
+    };
+  } catch {
+    cachedDirOps = null;
+  }
+  return cachedDirOps;
+}
+
+function errnoCodeFromNum(num: number | null, fallback = "EIO"): string {
+  if (num === null) return fallback;
+  const e = osConstants.errno;
+  if (num === e.ENOENT) return "ENOENT";
+  if (num === e.ELOOP) return "ELOOP";
+  if (num === e.ENOTDIR) return "ENOTDIR";
+  if (num === e.EEXIST) return "EEXIST";
+  if (num === e.EACCES) return "EACCES";
+  if (num === e.EPERM) return "EPERM";
+  if (num === e.ENXIO) return "ENXIO";
+  return fallback;
+}
+
+function makeErrnoError(code: string, message: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
+
+function errCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && code.length > 0 ? code : "EIO";
+}
+
+function splitRawAbsolute(p: string): string[] | null {
+  if (!p || p.includes("\0")) return null;
+  const abs = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  return abs.split(sep).filter(Boolean);
+}
+
+function suffixAfterPrefix(parts: string[], prefixParts: string[]): string[] | null {
+  if (parts.length <= prefixParts.length) return null;
+  for (let i = 0; i < prefixParts.length; i++) {
+    if (parts[i] !== prefixParts[i]) return null;
+  }
+  return parts.slice(prefixParts.length);
+}
+
+function relativeSegments(
+  path: string,
+  allowedRoot: string,
+): { root: string; segments: string[] } | null {
+  if (!path || path.includes("\0") || path.endsWith(sep)) return null;
+  if (!allowedRoot || allowedRoot.includes("\0")) return null;
+  const pathParts = splitRawAbsolute(path);
+  const rawRootParts = splitRawAbsolute(allowedRoot);
+  if (!pathParts || pathParts.length === 0 || !rawRootParts) return null;
+
+  const realRoot = realpathSync.native(allowedRoot);
+  const realRootParts = splitRawAbsolute(realRoot);
+  if (!realRootParts) return null;
+
+  let segments =
+    suffixAfterPrefix(pathParts, rawRootParts) ?? suffixAfterPrefix(pathParts, realRootParts);
+  if (!segments) {
+    for (let len = 1; len < pathParts.length; len++) {
+      const seg = pathParts[len - 1]!;
+      if (seg === "." || seg === "..") return null;
+      const prefix = `${sep}${pathParts.slice(0, len).join(sep)}`;
+      if (realpathSync.native(prefix) === realRoot) {
+        segments = pathParts.slice(len);
+        break;
+      }
+    }
+  }
+  if (!segments || segments.length === 0) return null;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.includes("\0")) return null;
+  }
+  return { root: realRoot, segments };
+}
+
+function requireDirOps(): {
+  ops: CloudflareDirOps;
+  oNofollow: number;
+  oDirectory: number;
+  oRdonly: number;
+  oNonblock: number;
+} {
+  const ops = getDirOps();
+  const oNofollow = fsConstants.O_NOFOLLOW;
+  const oDirectory = fsConstants.O_DIRECTORY;
+  if (!ops || !oNofollow || !oDirectory) {
+    throw makeErrnoError("ENOSYS", "O_NOFOLLOW/O_DIRECTORY/openat are unavailable on this platform");
+  }
+  return {
+    ops,
+    oNofollow,
+    oDirectory,
+    oRdonly: fsConstants.O_RDONLY,
+    oNonblock: fsConstants.O_NONBLOCK ?? 0,
+  };
+}
+
+/**
+ * Open the parent directory of `path` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+ * When `allowedRoot` is set, every directory segment below `realpath(allowedRoot)`
+ * is walked via `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` so intermediate
+ * symlinks are also refused. Missing directories are created only when
+ * `createMissing` is true and only on `ENOENT` (never following symlinks).
+ */
+function openParentDirFdNoFollow(
+  path: string,
+  opts: { allowedRoot?: string; createMissing: boolean },
+): { dirFd: number; baseName: string; ops: CloudflareDirOps } {
+  const { ops, oNofollow, oDirectory, oRdonly } = requireDirOps();
+  if (!path || path.includes("\0") || path.endsWith(sep)) {
+    throw makeErrnoError("EINVAL", `invalid target path: ${path}`);
+  }
+  let dirFd: number | undefined;
+  try {
+    if (opts.allowedRoot !== undefined) {
+      if (opts.createMissing && !existsSync(opts.allowedRoot)) {
+        mkdirSync(opts.allowedRoot, { recursive: true, mode: 0o700 });
+      }
+      const target = relativeSegments(path, opts.allowedRoot);
+      if (!target) {
+        throw makeErrnoError("EINVAL", `path ${path} is outside ${opts.allowedRoot}`);
+      }
+      dirFd = openSync(target.root, oRdonly | oDirectory | oNofollow);
+      for (let i = 0; i < target.segments.length - 1; i++) {
+        const seg = target.segments[i]!;
+        let nextFd = ops.openat(dirFd, seg, oRdonly | oDirectory | oNofollow);
+        if (nextFd < 0) {
+          const code = errnoCodeFromNum(ops.errno(), "ELOOP");
+          if (code !== "ENOENT" || !opts.createMissing) {
+            throw makeErrnoError(code, `refusing to traverse ${path} (${code})`);
+          }
+          const mk = ops.mkdirat(dirFd, seg, 0o700);
+          if (mk < 0) {
+            const mkCode = errnoCodeFromNum(ops.errno(), "EIO");
+            if (mkCode !== "EEXIST") {
+              throw makeErrnoError(mkCode, `failed to create directory segment ${seg} for ${path}`);
+            }
+          }
+          nextFd = ops.openat(dirFd, seg, oRdonly | oDirectory | oNofollow);
+          if (nextFd < 0) {
+            const retryCode = errnoCodeFromNum(ops.errno(), "ELOOP");
+            throw makeErrnoError(retryCode, `refusing to traverse ${path} (${retryCode})`);
+          }
+        }
+        const prev = dirFd;
+        dirFd = nextFd;
+        try {
+          closeSync(prev);
+        } catch {}
+      }
+      const opened = dirFd;
+      dirFd = undefined;
+      return { dirFd: opened, baseName: target.segments[target.segments.length - 1]!, ops };
+    }
+
+    const parent = dirname(path);
+    const baseName = basename(path);
+    if (!baseName || baseName === "." || baseName === ".." || baseName.includes("\0")) {
+      throw makeErrnoError("EINVAL", `invalid filename for ${path}`);
+    }
+    try {
+      dirFd = openSync(parent, oRdonly | oDirectory | oNofollow);
+    } catch (err) {
+      if (errCode(err) !== "ENOENT" || !opts.createMissing) throw err;
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      dirFd = openSync(parent, oRdonly | oDirectory | oNofollow);
+    }
+    const opened = dirFd;
+    dirFd = undefined;
+    return { dirFd: opened, baseName, ops };
+  } finally {
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Verify that `path` either does not exist yet (or a parent segment does not
+ * exist yet) or is a regular non-symlink file inside non-symlink parent
+ * directories opened with `O_NOFOLLOW | O_DIRECTORY`. Throws on symlinks,
+ * FIFOs, directories at the leaf, or intermediate symlink directories.
+ */
+export function assertRegularOrMissingNoFollow(
+  path: string,
+  opts: { allowedRoot?: string } = {},
+): void {
+  const { oNofollow, oRdonly, oNonblock } = requireDirOps();
+  let dirFd: number | undefined;
+  let fileFd: number | undefined;
+  try {
+    const parent = openParentDirFdNoFollow(path, { ...opts, createMissing: false });
+    dirFd = parent.dirFd;
+    const opened = parent.ops.openat(dirFd, parent.baseName, oRdonly | oNofollow | oNonblock);
+    if (opened < 0) {
+      const code = errnoCodeFromNum(parent.ops.errno(), "EIO");
+      if (code === "ENOENT") return;
+      throw makeErrnoError(code, `refusing to use ${path} (${code})`);
+    }
+    fileFd = opened;
+    if (!fstatSync(fileFd).isFile()) {
+      throw makeErrnoError("ENOTFILE", `${path} is not a regular file`);
+    }
+  } catch (err) {
+    if (errCode(err) === "ENOENT") return;
+    throw err;
+  } finally {
+    if (fileFd !== undefined) {
+      try {
+        closeSync(fileFd);
+      } catch {}
+    }
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Open a regular file for appending while opening its parent directory (and
+ * every segment below `allowedRoot` when provided) with
+ * `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, and opening the leaf via
+ * `openat(..., O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, mode)`.
+ */
+export function openAppendNoFollowWithDirs(
+  path: string,
+  mode = 0o600,
+  opts: { allowedRoot?: string } = {},
+): number {
+  const { oNofollow, oNonblock } = requireDirOps();
+  const parent = openParentDirFdNoFollow(path, { ...opts, createMissing: true });
+  let fd: number | undefined;
+  try {
+    const opened = parent.ops.openat(
+      parent.dirFd,
+      parent.baseName,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | oNofollow | oNonblock,
+      mode,
+    );
+    if (opened < 0) {
+      const code = errnoCodeFromNum(parent.ops.errno(), "EIO");
+      throw makeErrnoError(code, `refusing to open ${path} for append (${code})`);
+    }
+    fd = opened;
+    if (!fstatSync(fd).isFile()) {
+      throw makeErrnoError("ENOTFILE", `${path} is not a regular file`);
+    }
+    fchmodSync(fd, mode);
+    const out = fd;
+    fd = undefined;
+    return out;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+    try {
+      closeSync(parent.dirFd);
+    } catch {}
+  }
+}
+
+/**
+ * Run `fn` while holding an exclusive lockfile created via
+ * `openat(dirFd, baseName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`
+ * inside a parent directory opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+ * Never unlinks a lockfile whose inode does not match the one acquired.
+ */
+export async function withExclusiveLockNoFollow<T>(
+  lockPath: string,
+  fn: () => T | Promise<T>,
+  opts: {
+    allowedRoot?: string;
+    timeoutMs?: number;
+    pollMs?: number;
+    createParent?: boolean;
+  } = {},
+): Promise<T> {
+  const { oNofollow, oRdonly, oNonblock } = requireDirOps();
+  const timeoutMs = opts.timeoutMs ?? 5_000;
+  const pollMs = opts.pollMs ?? 20;
+  const deadline = Date.now() + timeoutMs;
+  const parent = openParentDirFdNoFollow(lockPath, {
+    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
+    createMissing: opts.createParent ?? true,
+  });
+
+  let acquiredIno: number | undefined;
+  try {
+    while (true) {
+      const fd = parent.ops.openat(
+        parent.dirFd,
+        parent.baseName,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | oNofollow,
+        0o600,
+      );
+      if (fd >= 0) {
+        try {
+          acquiredIno = fstatSync(fd).ino;
+          fchmodSync(fd, 0o600);
+          const payload = Buffer.from(
+            `${JSON.stringify({ pid: process.pid, startTime: readProcessStartTime(process.pid) })}\n`,
+            "utf8",
+          );
+          let off = 0;
+          while (off < payload.length) {
+            off += writeSync(fd, payload, off, payload.length - off);
+          }
+        } finally {
+          try {
+            closeSync(fd);
+          } catch {}
+        }
+        break;
+      }
+      const code = errnoCodeFromNum(parent.ops.errno(), "EIO");
+      if (code !== "EEXIST") {
+        throw makeErrnoError(code, `failed to acquire lock ${lockPath} (${code})`);
+      }
+      // On POSIX, O_CREAT | O_EXCL returns EEXIST (not ELOOP) for an existing
+      // symlink. Probe with O_NOFOLLOW | O_NONBLOCK so symlinks and non-regular
+      // lock entries fail immediately instead of spinning until timeout.
+      const probeFd = parent.ops.openat(
+        parent.dirFd,
+        parent.baseName,
+        oRdonly | oNofollow | oNonblock,
+      );
+      if (probeFd < 0) {
+        const probeCode = errnoCodeFromNum(parent.ops.errno(), "EIO");
+        if (probeCode === "ENOENT") continue;
+        throw makeErrnoError(probeCode, `refusing to use lock ${lockPath} (${probeCode})`);
+      }
+      let isRegular = false;
+      try {
+        isRegular = fstatSync(probeFd).isFile();
+      } finally {
+        try {
+          closeSync(probeFd);
+        } catch {}
+      }
+      if (!isRegular) {
+        throw makeErrnoError("ENOTFILE", `refusing to use non-regular lock ${lockPath}`);
+      }
+      if (Date.now() >= deadline) {
+        throw makeErrnoError("EAGAIN", `timed out waiting for lock ${lockPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+
+    return await fn();
+  } finally {
+    if (acquiredIno !== undefined) {
+      let checkFd: number | undefined;
+      try {
+        const opened = parent.ops.openat(
+          parent.dirFd,
+          parent.baseName,
+          oRdonly | oNofollow | oNonblock,
+        );
+        if (opened >= 0) {
+          checkFd = opened;
+          if (fstatSync(checkFd).ino === acquiredIno) {
+            parent.ops.unlinkat(parent.dirFd, parent.baseName, 0);
+          }
+        }
+      } catch {
+        // Best-effort lock cleanup.
+      } finally {
+        if (checkFd !== undefined) {
+          try {
+            closeSync(checkFd);
+          } catch {}
+        }
+      }
+    }
+    try {
+      closeSync(parent.dirFd);
+    } catch {}
+  }
+}
 
 /**
  * The legacy shared tunnel name. Pre-#491, every machine defaulted its
@@ -142,8 +596,12 @@ ingress:
 `;
 }
 
-export function writeConfig(opts: TunnelConfigOpts, configPath: string): string {
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, renderConfig(opts));
+export function writeConfig(
+  opts: TunnelConfigOpts,
+  configPath: string,
+  fsOpts: { allowedRoot?: string } = {},
+): string {
+  assertRegularOrMissingNoFollow(configPath, fsOpts);
+  writeFileAtomicNoFollow(configPath, renderConfig(opts), 0o644, fsOpts);
   return configPath;
 }

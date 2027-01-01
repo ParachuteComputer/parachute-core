@@ -6,6 +6,7 @@ import {
   unlinkNoFollow,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
+import { withExclusiveLockNoFollow } from "./config.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
 export const CLOUDFLARED_STATE_MAX_BYTES = 256 * 1024;
@@ -170,6 +171,44 @@ function validate(raw: unknown, path: string): CloudflaredState {
 
 export interface CloudflaredStateFsOpts {
   allowedRoot?: string;
+}
+
+export interface CloudflaredStateLockOpts extends CloudflaredStateFsOpts {
+  timeoutMs?: number;
+  pollMs?: number;
+  createParent?: boolean;
+}
+
+export async function withCloudflaredStateLock<T>(
+  path: string = CLOUDFLARED_STATE_PATH,
+  fn: () => T | Promise<T>,
+  opts: CloudflaredStateLockOpts = {},
+): Promise<T> {
+  const lockPath = `${path}.lock`;
+  try {
+    return await withExclusiveLockNoFollow(lockPath, fn, opts);
+  } catch (err) {
+    throw new CloudflaredStateError(
+      `refusing to lock ${path}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+export function sameTunnelRecord(
+  a: CloudflaredTunnelRecord | undefined,
+  b: CloudflaredTunnelRecord,
+): boolean {
+  return (
+    a !== undefined &&
+    a.pid === b.pid &&
+    a.startTime === b.startTime &&
+    a.tunnelUuid === b.tunnelUuid &&
+    a.tunnelName === b.tunnelName &&
+    a.hostname === b.hostname &&
+    a.startedAt === b.startedAt &&
+    a.configPath === b.configPath &&
+    Boolean(a.serviceManaged) === Boolean(b.serviceManaged)
+  );
 }
 
 function isMissingRegularPath(path: string): boolean {

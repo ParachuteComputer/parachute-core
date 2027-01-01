@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync } from "node:fs";
-import { basename, dirname, resolve as pathResolve, sep } from "node:path";
+import { closeSync, existsSync, readdirSync } from "node:fs";
+import { basename, resolve as pathResolve, sep } from "node:path";
 import {
   DEFAULT_TUNNEL_NAME,
+  assertRegularOrMissingNoFollow,
   cloudflaredPathsFor,
   deriveTunnelName,
+  openAppendNoFollowWithDirs,
   writeConfig,
 } from "../cloudflare/config.ts";
 import {
@@ -30,6 +32,8 @@ import {
   isValidTunnelName,
   listTunnelRecords,
   readCloudflaredState,
+  sameTunnelRecord,
+  withCloudflaredStateLock,
   withTunnelRecord,
   withoutTunnelRecord,
   writeCloudflaredState,
@@ -55,8 +59,6 @@ import {
   type ReadStartTimeFn,
   formatRefuseNoStartTime,
   formatRefuseStartTimeMismatch,
-  openAppendRegularNoFollow,
-  readProcessCommand,
   readProcessStartTime,
   readRegularFileNoFollow,
   sanitizeLogLine,
@@ -113,13 +115,12 @@ function serviceInstalled(manifestPath: string, name: string): boolean {
 }
 
 export interface CloudflaredSpawner {
-  spawn(cmd: readonly string[], logFile: string): number;
+  spawn(cmd: readonly string[], logFile: string, opts?: { allowedRoot?: string }): number;
 }
 
 export const defaultCloudflaredSpawner: CloudflaredSpawner = {
-  spawn(cmd, logFile) {
-    mkdirSync(dirname(logFile), { recursive: true });
-    const fd = openAppendRegularNoFollow(logFile, 0o600);
+  spawn(cmd, logFile, opts) {
+    const fd = openAppendNoFollowWithDirs(logFile, 0o600, opts);
     // Inherit env so cloudflared sees HOME (where it reads ~/.cloudflared/),
     // PATH, etc. Bun.spawn defaults to empty env — see api-modules-ops.ts.
     try {
@@ -205,9 +206,11 @@ const CLOUDFLARED_VALUE_FLAGS = new Set([
 ]);
 
 /**
- * Exact argv matcher for a running `cloudflared tunnel ... run` connector
- * serving `configPath` (when `--config` is present) or `tunnelUuid` (when no
- * `--config` flag is given). Never uses substring matching.
+ * Exact argv matcher for a running `cloudflared ... tunnel ... run` connector
+ * serving `tunnelUuid` (when an explicit tunnel positional argument follows
+ * `run`, even alongside `--config`) or `configPath` (when no positional tunnel
+ * argument is given). Skips leading global flags before `tunnel`. Never uses
+ * substring matching.
  */
 export function matchesCloudflaredArgv(
   argv: readonly string[],
@@ -216,14 +219,14 @@ export function matchesCloudflaredArgv(
 ): boolean {
   if (argv.length < 3) return false;
   if (basename(argv[0]!) !== "cloudflared") return false;
-  if (argv[1] !== "tunnel") return false;
 
+  let seenTunnel = false;
   let seenRun = false;
   const configValues: string[] = [];
   const positionalsAfterRun: string[] = [];
   let endOfFlags = false;
 
-  for (let i = 2; i < argv.length; i++) {
+  for (let i = 1; i < argv.length; i++) {
     const tok = argv[i]!;
     if (!endOfFlags && tok === "--") {
       endOfFlags = true;
@@ -245,6 +248,16 @@ export function matchesCloudflaredArgv(
       }
       continue;
     }
+    if (!endOfFlags && tok.startsWith("-") && tok.length > 1) {
+      continue;
+    }
+    if (!seenTunnel) {
+      if (tok === "tunnel") {
+        seenTunnel = true;
+        continue;
+      }
+      return false;
+    }
     if (!seenRun) {
       if (tok === "run") {
         seenRun = true;
@@ -256,12 +269,15 @@ export function matchesCloudflaredArgv(
     positionalsAfterRun.push(tok);
   }
 
-  if (!seenRun) return false;
+  if (!seenTunnel || !seenRun) return false;
+  if (positionalsAfterRun.length > 0) {
+    return tunnelUuid.length > 0 && positionalsAfterRun[0] === tunnelUuid;
+  }
   if (configValues.length > 1) return false;
   if (configValues.length === 1) {
     return configPath.length > 0 && configValues[0] === configPath;
   }
-  return tunnelUuid.length > 0 && positionalsAfterRun.includes(tunnelUuid);
+  return false;
 }
 
 function readLinuxProcCmdline(pid: number): string[] | undefined {
@@ -305,13 +321,6 @@ function parseMacPsArgv(cmdline: string, configPath: string): string[] {
     }
   }
 
-  const exeMatch = /^(\S.*\/cloudflared)(?=\s+tunnel(?:\s|$))/.exec(work);
-  if (exeMatch) {
-    const sentinel = makeSentinel(nextIdx++);
-    replacements.set(sentinel, [exeMatch[1]!]);
-    work = `${sentinel}${work.slice(exeMatch[1]!.length)}`;
-  }
-
   const out: string[] = [];
   for (const tok of work.split(/\s+/).filter(Boolean)) {
     const expanded = replacements.get(tok);
@@ -321,11 +330,20 @@ function parseMacPsArgv(cmdline: string, configPath: string): string[] {
   return out;
 }
 
+function defaultListProcPids(): number[] {
+  const pids: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (/^\d+$/.test(entry)) pids.push(Number(entry));
+  }
+  return pids;
+}
+
 /**
  * Find the PIDs of every running `cloudflared` connector serving THIS tunnel
  * using exact argv matching (never substring matching).
- *   - Linux: `pgrep -af cloudflared` + NUL-split `/proc/<pid>/cmdline`
- *   - macOS: `LC_ALL=C TZ=UTC ps -axo pid=,command=`
+ *   - Linux: `pgrep -af cloudflared` + NUL-split `/proc/<pid>/cmdline` (falls
+ *     back to direct `/proc` scan when `pgrep` returns `ENOENT`)
+ *   - macOS: `LC_ALL=C TZ=UTC ps -axo pid=,command=` (exact `argv[0]`)
  */
 export type ConnectorPidsFn = (tunnelUuid: string, configPath: string) => number[];
 
@@ -340,6 +358,7 @@ export function findConnectorPids(
     platform?: NodeJS.Platform;
     spawnSyncImpl?: typeof spawnSync;
     readCmdline?: (pid: number) => string[] | undefined;
+    listProcPids?: () => number[];
     env?: NodeJS.ProcessEnv;
     selfPid?: number;
   } = {},
@@ -355,6 +374,27 @@ export function findConnectorPids(
       timeout: 2000,
     });
     if (result.error) {
+      if (errnoCode(result.error) === "ENOENT") {
+        const listProcPids = deps.listProcPids ?? defaultListProcPids;
+        let procPids: number[];
+        try {
+          procPids = listProcPids();
+        } catch (procErr) {
+          throw new CloudflaredSweepError(
+            `pgrep is not installed (install procps) and /proc scan failed: ${procErr instanceof Error ? procErr.message : String(procErr)}`,
+          );
+        }
+        const pids: number[] = [];
+        for (const pid of procPids) {
+          if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === selfPid) continue;
+          const argv = readCmdline(pid);
+          if (!argv) continue;
+          if (matchesCloudflaredArgv(argv, tunnelUuid, configPath)) {
+            pids.push(pid);
+          }
+        }
+        return pids;
+      }
       throw new CloudflaredSweepError(`pgrep failed: ${result.error.message}`);
     }
     if (result.status === 1) return [];
@@ -572,7 +612,9 @@ export interface ExposeCloudflareOpts {
    */
   readStartTime?: ReadStartTimeFn;
   /**
-   * Best-effort command reader for refusal messages (defaults to `readProcessCommand`).
+   * Best-effort process-name reader for refusal messages (defaults to
+   * `readProcessName`; arguments are never printed because they may hold
+   * credentials).
    */
   readCommand?: (pid: number) => string | undefined;
   /**
@@ -811,7 +853,7 @@ function resolve(opts: ExposeCloudflareOpts, tunnelNameDefault: string): Resolve
             })
         : () => undefined),
     readStartTime: opts.readStartTime ?? readProcessStartTime,
-    readCommand: opts.readCommand ?? readProcessCommand,
+    readCommand: opts.readCommand ?? readProcessName,
     forcePid: opts.forcePid,
     resolveHost:
       opts.resolveHost ??
@@ -914,10 +956,54 @@ async function diagnoseDns(hostname: string, r: Resolved): Promise<void> {
   }
 }
 
-function stateFsOpts(r: Resolved): { allowedRoot?: string } {
-  const absState = pathResolve(r.statePath);
+function pathFsOpts(r: Resolved, targetPath: string): { allowedRoot?: string } {
+  const absTarget = pathResolve(targetPath);
   const absConfig = pathResolve(r.configDir);
-  return absState.startsWith(`${absConfig}${sep}`) ? { allowedRoot: r.configDir } : {};
+  return absTarget.startsWith(`${absConfig}${sep}`) ? { allowedRoot: r.configDir } : {};
+}
+
+function stateFsOpts(r: Resolved): { allowedRoot?: string } {
+  return pathFsOpts(r, r.statePath);
+}
+
+/**
+ * Read only the executable/process name (never argv, which may hold secrets)
+ * for human refusal diagnostics.
+ */
+export function readProcessName(
+  pid: number,
+  opts: { platform?: NodeJS.Platform; spawnSyncImpl?: typeof spawnSync; env?: NodeJS.ProcessEnv } = {},
+): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
+  const platform = opts.platform ?? process.platform;
+  if (platform === "linux") {
+    const comm = readRegularFileNoFollow(`/proc/${pid}/comm`, { maxBytes: 256 });
+    if (comm === null) return undefined;
+    const text = sanitizeLogLine(comm.trim());
+    return text.length > 0 ? text.slice(0, 80) : undefined;
+  }
+  if (platform === "darwin") {
+    try {
+      const runSpawn = opts.spawnSyncImpl ?? spawnSync;
+      const baseEnv = opts.env ?? process.env;
+      const res = runSpawn("ps", ["-o", "comm=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 2000,
+        env: { ...baseEnv, LC_ALL: "C", TZ: "UTC" },
+      });
+      if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
+      const line = res.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .find((s) => s.length > 0);
+      if (!line) return undefined;
+      const name = sanitizeLogLine(basename(line));
+      return name.length > 0 ? name.slice(0, 80) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 function isValidPid(pid: number | undefined): pid is number {
@@ -931,9 +1017,25 @@ function probeAlive(r: Resolved, pid: number): AliveProbeResult {
 }
 
 function safeCommand(r: Resolved, pid: number): string {
-  const cmd = r.readCommand(pid);
-  return cmd && cmd.length > 0 ? sanitizeLogLine(cmd) : "command unavailable";
+  const raw = r.readCommand(pid);
+  if (!raw) return "command unavailable";
+  const cleaned = sanitizeLogLine(raw).trim();
+  if (!cleaned) return "command unavailable";
+  const firstToken = cleaned.split(/\s+/)[0] ?? "";
+  if (
+    !firstToken ||
+    firstToken.includes("=") ||
+    firstToken.includes("://") ||
+    firstToken.includes("@")
+  ) {
+    return "command unavailable";
+  }
+  const name = basename(firstToken).slice(0, 80);
+  return name.length > 0 ? name : "command unavailable";
 }
+
+const STOP_WAIT_POLLS = 50;
+const STOP_POLL_MS = 100;
 
 type RecordCheck =
   | { kind: "dead" }
@@ -942,7 +1044,21 @@ type RecordCheck =
   | { kind: "stale"; pid: number; liveStartTime: string; message: string }
   | { kind: "verified"; pid: number; startTime: string }
   | { kind: "forced"; pid: number; liveStartTime: string | undefined }
-  | { kind: "refused-no-start-time"; pid: number; message: string };
+  | { kind: "refused-no-start-time"; pid: number; message: string }
+  | {
+      kind: "service-managed";
+      servicePid: number | undefined;
+      serviceStartTime: string | undefined;
+    };
+
+function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {
+  const rawPid = r.readServicePid({ tunnelName: record.tunnelName });
+  const servicePid = isValidPid(rawPid) ? rawPid : undefined;
+  const rawStart = servicePid !== undefined ? r.readStartTime(servicePid) : undefined;
+  const serviceStartTime =
+    typeof rawStart === "string" && rawStart.length > 0 ? rawStart : undefined;
+  return { kind: "service-managed", servicePid, serviceStartTime };
+}
 
 function checkRecordIdentity(
   r: Resolved,
@@ -1010,7 +1126,6 @@ async function stopVerifiedProcess(
   opts: {
     removedService: boolean;
     authorizedBy: "identity" | "force";
-    waitForExit?: boolean;
     signalledPids?: Set<number>;
   },
 ): Promise<StopOutcome> {
@@ -1060,25 +1175,93 @@ async function stopVerifiedProcess(
   }
 
   opts.signalledPids?.add(pid);
-  if (opts.waitForExit) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (probeAlive(r, pid) === "dead") break;
-      await r.sleep(100);
+  for (let attempt = 0; attempt < STOP_WAIT_POLLS; attempt++) {
+    const status = probeAlive(r, pid);
+    if (status === "dead") return { status: "stopped", signalled: true };
+    if (status === "eperm") {
+      r.log(
+        `✗ cloudflared (pid ${pid}) could not be verified stopped (EPERM) after SIGTERM; keeping state.`,
+      );
+      return { status: "failed" };
+    }
+    if (expectedStartTime !== undefined) {
+      const liveStart = r.readStartTime(pid);
+      if (typeof liveStart === "string" && liveStart.length > 0 && liveStart !== expectedStartTime) {
+        r.log(formatRefuseStartTimeMismatch(pid, safeCommand(r, pid)));
+        return { status: "stale", liveStartTime: liveStart };
+      }
+    }
+    if (attempt < STOP_WAIT_POLLS - 1) await r.sleep(STOP_POLL_MS);
+  }
+  const finalStatus = probeAlive(r, pid);
+  if (finalStatus === "dead") return { status: "stopped", signalled: true };
+  if (finalStatus === "eperm") {
+    r.log(
+      `✗ cloudflared (pid ${pid}) could not be verified stopped (EPERM) after SIGTERM; keeping state.`,
+    );
+    return { status: "failed" };
+  }
+  if (expectedStartTime !== undefined) {
+    const finalStart = r.readStartTime(pid);
+    if (typeof finalStart === "string" && finalStart.length > 0 && finalStart !== expectedStartTime) {
+      r.log(formatRefuseStartTimeMismatch(pid, safeCommand(r, pid)));
+      return { status: "stale", liveStartTime: finalStart };
     }
   }
-  return { status: "stopped", signalled: true };
+  r.log(
+    `✗ cloudflared (pid ${pid}) is still running after SIGTERM (${Math.round((STOP_WAIT_POLLS * STOP_POLL_MS) / 1000)}s). Keeping state — verify its process name and stop it manually before retrying.`,
+  );
+  return { status: "failed" };
 }
 
-function sameLegacyIdentity(
-  a: CloudflaredTunnelRecord | undefined,
-  b: CloudflaredTunnelRecord,
-): boolean {
-  return (
-    a !== undefined &&
-    a.pid === b.pid &&
-    a.startTime === b.startTime &&
-    a.tunnelUuid === b.tunnelUuid
+async function verifyServiceStopped(
+  r: Resolved,
+  record: CloudflaredTunnelRecord,
+  beforeServicePid: number | undefined,
+  beforeServiceStart: string | undefined,
+): Promise<{ status: "stopped" } | { status: "failed" }> {
+  const afterServicePid = r.readServicePid({ tunnelName: record.tunnelName });
+  if (isValidPid(afterServicePid)) {
+    r.log(
+      `✗ Connector service for tunnel "${record.tunnelName}" is still running (pid ${afterServicePid}) after service removal; keeping state.`,
+    );
+    return { status: "failed" };
+  }
+  if (beforeServicePid === undefined) {
+    return { status: "stopped" };
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const status = probeAlive(r, beforeServicePid);
+    if (status === "dead") return { status: "stopped" };
+    if (status === "eperm") {
+      r.log(
+        `✗ Connector service process (pid ${beforeServicePid}) for tunnel "${record.tunnelName}" could not be verified stopped (EPERM); keeping state.`,
+      );
+      return { status: "failed" };
+    }
+    if (beforeServiceStart !== undefined) {
+      const liveStart = r.readStartTime(beforeServicePid);
+      if (
+        typeof liveStart === "string" &&
+        liveStart.length > 0 &&
+        liveStart !== beforeServiceStart
+      ) {
+        const recheck = safeConnectorPids(r, record.tunnelUuid, record.configPath);
+        if (!recheck.ok || recheck.pids.includes(beforeServicePid)) {
+          r.log(
+            `✗ Refusing to clear state for tunnel "${record.tunnelName}": PID ${beforeServicePid} changed start time after service removal and may still serve this tunnel.`,
+          );
+          return { status: "failed" };
+        }
+        return { status: "stopped" };
+      }
+    }
+    if (attempt < 4) await r.sleep(100);
+  }
+  r.log(
+    `✗ Connector service process (pid ${beforeServicePid}) for tunnel "${record.tunnelName}" is still running after service removal; keeping state.`,
   );
+  return { status: "failed" };
 }
 
 function safeConnectorPids(
@@ -1150,9 +1333,23 @@ export async function exposeCloudflareUp(
     return 1;
   }
 
+  // Rule 1 (Check, then act): verify config/log paths are not symlinks or
+  // non-regular files (and parent directories below configDir are not symlinks)
+  // before touching hub units, tunnels, DNS, services, or state.
+  try {
+    assertRegularOrMissingNoFollow(r.configPath, pathFsOpts(r, r.configPath));
+    assertRegularOrMissingNoFollow(r.logPath, pathFsOpts(r, r.logPath));
+  } catch (err) {
+    r.log(
+      `✗ Refusing to use Cloudflare config/log paths: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+
   // Rule 1 (Check, then act): inspect prior and legacy state records BEFORE
   // touching the hub unit, tunnel list/create/delete, DNS, config, services,
-  // or state files.
+  // or state files. Service-managed records derive identity from the service
+  // manager rather than their last recorded PID.
   const fsOpts = stateFsOpts(r);
   const initialState = readCloudflaredState(r.statePath, fsOpts);
   const prior = findTunnelRecord(initialState, r.tunnelName);
@@ -1166,8 +1363,16 @@ export async function exposeCloudflareUp(
   const offHint = (name: string, pid: number) =>
     `with \`parachute expose public --cloudflare off --tunnel-name ${name} --force-pid ${pid}\``;
 
-  const priorCheck = prior ? checkRecordIdentity(r, prior, upHint(prior.pid)) : undefined;
-  const legacyCheck = legacy ? checkRecordIdentity(r, legacy, upHint(legacy.pid)) : undefined;
+  const priorCheck = prior
+    ? prior.serviceManaged
+      ? checkServiceManagedRecord(r, prior)
+      : checkRecordIdentity(r, prior, upHint(prior.pid))
+    : undefined;
+  const legacyCheck = legacy
+    ? legacy.serviceManaged
+      ? checkServiceManagedRecord(r, legacy)
+      : checkRecordIdentity(r, legacy, upHint(legacy.pid))
+    : undefined;
 
   const blockers: Array<{ kind: string; name: string; pid: number; message: string }> = [];
   if (
@@ -1217,15 +1422,16 @@ export async function exposeCloudflareUp(
     return 1;
   }
 
-  // Recorded PIDs checked above (especially stale startTime mismatches) must
-  // NEVER be re-admitted by the orphan sweep so --force-pid cannot bypass them.
+  // Recorded transient PIDs checked above (especially stale startTime mismatches)
+  // must NEVER be re-admitted by the orphan sweep so --force-pid cannot bypass them.
+  // Service-managed records trust only the live PID reported by the service manager.
   const excludedFromOrphanSweep = new Set<number>();
   const staleIdentities = new Map<number, string>();
-  if (prior) {
+  if (prior && priorCheck?.kind !== "service-managed") {
     excludedFromOrphanSweep.add(prior.pid);
     if (priorCheck?.kind === "stale") staleIdentities.set(prior.pid, priorCheck.liveStartTime);
   }
-  if (legacy) {
+  if (legacy && legacyCheck?.kind !== "service-managed") {
     excludedFromOrphanSweep.add(legacy.pid);
     if (legacyCheck?.kind === "stale") staleIdentities.set(legacy.pid, legacyCheck.liveStartTime);
   }
@@ -1316,14 +1522,20 @@ export async function exposeCloudflareUp(
   const orphanBlockers: Array<{ kind: "refused" | "stale" | "eperm"; pid: number; message: string }> = [];
 
   for (const orphanPid of detectedOrphans) {
-    if (prior && orphanPid === prior.pid) {
+    if (priorCheck?.kind === "service-managed" && priorCheck.servicePid === orphanPid) {
+      continue;
+    }
+    if (legacyCheck?.kind === "service-managed" && legacyCheck.servicePid === orphanPid) {
+      continue;
+    }
+    if (prior && priorCheck?.kind !== "service-managed" && orphanPid === prior.pid) {
       if (priorCheck?.kind === "stale") {
         refusedOrphanPids.add(orphanPid);
         orphanBlockers.push({ kind: "stale", pid: orphanPid, message: priorCheck.message });
       }
       continue;
     }
-    if (legacy && orphanPid === legacy.pid) {
+    if (legacy && legacyCheck?.kind !== "service-managed" && orphanPid === legacy.pid) {
       if (legacyCheck?.kind === "stale") {
         refusedOrphanPids.add(orphanPid);
         orphanBlockers.push({ kind: "stale", pid: orphanPid, message: legacyCheck.message });
@@ -1472,6 +1684,7 @@ export async function exposeCloudflareUp(
       servicePort: hubPort,
     },
     r.configPath,
+    pathFsOpts(r, r.configPath),
   );
   r.log(`✓ Wrote ${r.configPath}`);
 
@@ -1486,7 +1699,6 @@ export async function exposeCloudflareUp(
     const stopRes = await stopVerifiedProcess(r, orphanPid, expectedStart, {
       removedService: false,
       authorizedBy: "force",
-      waitForExit: true,
       signalledPids,
     });
     if (stopRes.status === "failed") return 1;
@@ -1505,18 +1717,32 @@ export async function exposeCloudflareUp(
 
   let legacyHandled = false;
   if (legacy) {
-    // Remove any boot service for the legacy shared tunnel before killing its
+    // Remove any boot service for the legacy shared tunnel before stopping its
     // connector, so a service doesn't restart the connector we're migrating
-    // away from.
+    // away from. Service-managed connectors are stopped strictly through the
+    // service manager (never by raw signal).
     const legacyRemoval = r.removeService({ tunnelName: DEFAULT_TUNNEL_NAME });
     for (const line of legacyRemoval.messages) r.log(line);
-    if (legacyCheck?.kind === "verified" || legacyCheck?.kind === "forced") {
+    if (legacyCheck?.kind === "service-managed") {
+      const stopRes = await verifyServiceStopped(
+        r,
+        legacy,
+        legacyCheck.servicePid,
+        legacyCheck.serviceStartTime,
+      );
+      if (stopRes.status === "failed") return 1;
+      if (legacyCheck.servicePid !== undefined || legacyRemoval.removed) {
+        r.log(
+          `Stopped legacy shared-tunnel connector service (migrated ${hostname} to dedicated tunnel ${r.tunnelName}).`,
+        );
+      }
+      legacyHandled = true;
+    } else if (legacyCheck?.kind === "verified" || legacyCheck?.kind === "forced") {
       const expectedStart =
         legacyCheck.kind === "verified" ? legacyCheck.startTime : legacyCheck.liveStartTime;
       const stopRes = await stopVerifiedProcess(r, legacy.pid, expectedStart, {
         removedService: legacyRemoval.removed,
         authorizedBy: legacyCheck.kind === "verified" ? "identity" : "force",
-        waitForExit: true,
         signalledPids,
       });
       if (stopRes.status === "failed") return 1;
@@ -1546,7 +1772,6 @@ export async function exposeCloudflareUp(
     const stopRes = await stopVerifiedProcess(r, prior.pid, expectedStart, {
       removedService: false,
       authorizedBy: priorCheck.kind === "verified" ? "identity" : "force",
-      waitForExit: true,
       signalledPids,
     });
     if (stopRes.status === "failed") return 1;
@@ -1584,6 +1809,11 @@ export async function exposeCloudflareUp(
       r.log(
         `✗ The connector service for "${r.tunnelName}" is installed, but restarting it failed. Check ${r.logPath} and retry.`,
       );
+      if (!prior?.serviceManaged) {
+        r.log(
+          `  To remove the unit if unwanted: parachute expose public --cloudflare off --tunnel-name ${r.tunnelName}`,
+        );
+      }
       return 1;
     }
     serviceManaged = true;
@@ -1614,6 +1844,18 @@ export async function exposeCloudflareUp(
       r.log(
         `✗ The connector service for "${r.tunnelName}" was installed, but its running PID and start time could not be verified.`,
       );
+      if (!prior?.serviceManaged) {
+        const rollback = r.removeService({ tunnelName: r.tunnelName });
+        for (const line of rollback.messages) r.log(line);
+        const lingering = r.readServicePid({ tunnelName: r.tunnelName });
+        if (isValidPid(lingering)) {
+          r.log(
+            `⚠ Rolled back install, but the service still reports PID ${lingering}; stop it via your service manager.`,
+          );
+        } else if (rollback.removed) {
+          r.log("  Rolled back the newly enabled connector service.");
+        }
+      }
       r.log("  Did not start a duplicate transient connector while the service is enabled.");
       r.log(`  Check the service status and logs (${r.logPath}) before retrying.`);
       return 1;
@@ -1621,9 +1863,19 @@ export async function exposeCloudflareUp(
     pid = verifiedPid;
     startTime = verifiedStart;
   } else {
+    if (priorCheck?.kind === "service-managed" && priorCheck.servicePid !== undefined) {
+      r.log(
+        `✗ Could not refresh the connector service, and the existing service is still running (pid ${priorCheck.servicePid}). Did not start a duplicate transient connector.`,
+      );
+      return 1;
+    }
     // Fallback: no boot service. Spawn the transient connector (won't survive
     // a reboot — warned below).
-    pid = r.spawner.spawn(["cloudflared", "tunnel", "--config", r.configPath, "run"], r.logPath);
+    pid = r.spawner.spawn(
+      ["cloudflared", "tunnel", "--config", r.configPath, "run"],
+      r.logPath,
+      pathFsOpts(r, r.logPath),
+    );
     const spawnedStart = r.readStartTime(pid);
     if (typeof spawnedStart === "string" && spawnedStart.length > 0) {
       startTime = spawnedStart;
@@ -1642,13 +1894,23 @@ export async function exposeCloudflareUp(
     // common (transient-fallback) case; absent reads as unmanaged.
     ...(serviceManaged ? { serviceManaged: true } : {}),
   };
-  // Re-read the latest state immediately before writing so concurrent `up`
-  // calls for different tunnels never clobber one another (Codex N4).
-  let latestState = readCloudflaredState(r.statePath, fsOpts);
-  if (legacyHandled && legacy && sameLegacyIdentity(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)) {
-    latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
-  }
-  writeCloudflaredState(withTunnelRecord(latestState, record), r.statePath, fsOpts);
+  // Re-read the latest state under lock immediately before writing so
+  // concurrent `up`/`off` calls never clobber one another (Codex N4 / R2 N5).
+  await withCloudflaredStateLock(
+    r.statePath,
+    () => {
+      let latestState = readCloudflaredState(r.statePath, fsOpts);
+      if (
+        legacyHandled &&
+        legacy &&
+        sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)
+      ) {
+        latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
+      }
+      writeCloudflaredState(withTunnelRecord(latestState, record), r.statePath, fsOpts);
+    },
+    fsOpts,
+  );
 
   // Persist the shared cross-provider expose record. Without this, the
   // Tailscale path was the only one writing expose-state.json — so after a
@@ -1852,7 +2114,22 @@ async function teardownOne(
   const removal = r.removeService({ tunnelName: record.tunnelName });
   for (const line of removal.messages) r.log(line);
 
-  if (check.kind === "verified" || check.kind === "forced") {
+  if (check.kind === "service-managed") {
+    const stopRes = await verifyServiceStopped(
+      r,
+      record,
+      check.servicePid,
+      check.serviceStartTime,
+    );
+    if (stopRes.status === "failed") {
+      return { removed: false, code: 1 };
+    }
+    if (check.servicePid !== undefined || removal.removed) {
+      r.log(`✓ Stopped connector service for tunnel "${record.tunnelName}".`);
+    } else {
+      r.log(`No running connector service for tunnel "${record.tunnelName}"; clearing stale state.`);
+    }
+  } else if (check.kind === "verified" || check.kind === "forced") {
     const expectedStart = check.kind === "verified" ? check.startTime : check.liveStartTime;
     const stopRes = await stopVerifiedProcess(r, record.pid, expectedStart, {
       removedService: removal.removed,
@@ -1985,11 +2262,14 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
   for (const record of targets) {
     const offHint = (pid: number) =>
       `with \`parachute expose public --cloudflare off --tunnel-name ${record.tunnelName} --force-pid ${pid}\``;
-    const check = checkRecordIdentity(r, record, offHint(record.pid));
+    const check = record.serviceManaged
+      ? checkServiceManagedRecord(r, record)
+      : checkRecordIdentity(r, record, offHint(record.pid));
     const sweepRes = safeConnectorPids(r, record.tunnelUuid, record.configPath);
     if (!sweepRes.ok) return 1;
     const orphanTargets = new Map<number, string | undefined>();
-    const recordSeenAsOrphan = sweepRes.pids.includes(record.pid);
+    const recordSeenAsOrphan =
+      check.kind !== "service-managed" && sweepRes.pids.includes(record.pid);
 
     if (
       check.kind === "eperm" ||
@@ -2006,7 +2286,8 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     }
 
     for (const orphanPid of sweepRes.pids) {
-      if (orphanPid === record.pid) continue;
+      if (check.kind === "service-managed" && check.servicePid === orphanPid) continue;
+      if (check.kind !== "service-managed" && orphanPid === record.pid) continue;
       const liveness = probeAlive(r, orphanPid);
       if (liveness === "dead") continue;
       if (liveness === "eperm") {
@@ -2031,53 +2312,66 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     return 1;
   }
 
-  const removedNames: string[] = [];
+  const removedPlans: PlannedTeardown[] = [];
   let failed = false;
   for (const plan of plans) {
     const result = await teardownOne(r, plan);
-    if (result.removed) removedNames.push(plan.record.tunnelName);
+    if (result.removed) removedPlans.push(plan);
     if (result.code !== 0) failed = true;
   }
 
-  let state: CloudflaredState | undefined = readCloudflaredState(r.statePath, fsOpts);
-  for (const name of removedNames) {
-    state = withoutTunnelRecord(state, name);
-  }
-  if (state) {
-    writeCloudflaredState(state, r.statePath, fsOpts);
-  } else {
-    clearCloudflaredState(r.statePath, fsOpts);
-  }
-  // Clear the shared expose-state.json when no Cloudflare tunnels remain, so
-  // downstream consumers stop resolving the now-dead public URL (mirrors the
-  // up-path write above + the Tailscale off-path's expose-state teardown). When
-  // other tunnels survive we leave it — a later off for the last one clears it.
-  //
-  // TODO(multi-tunnel) #588: with TWO CF tunnels up, tearing down the
-  // last-written-up one (whose hostname is what's in vault's `.env`) while the
-  // other survives leaves `.env` carrying the dead tunnel's origin while the
-  // surviving tunnel serves a different one → stale-iss on the next vault
-  // restart. Retention is still the only SAFE choice here: a single
-  // `PARACHUTE_HUB_ORIGIN` field can't represent "which surviving tunnel wins,"
-  // and clearing it would break the survivor's iss check. Properly fixing it
-  // needs re-resolving the effective origin from the survivor (or multi-origin
-  // issuer acceptance vault-side) — larger than the #503 single-tunnel fix, and
-  // multi-CF-tunnel-on-one-box is rare. See #588.
-  if (!state) {
-    clearExposeState(r.exposeStatePath);
-    // Drop the persisted PARACHUTE_HUB_ORIGIN from vault's `.env` (#503). With
-    // the last Cloudflare tunnel gone, the hub is loopback-only and mints
-    // loopback-`iss` tokens; a stale public origin left in `vault/.env` would
-    // pin a public expected issuer and 401 every request on the next vault
-    // daemon restart ("not signed in to the hub" — the inverse of the bug
-    // selfHealVaultHubOrigin closed). This mirrors exactly what the Tailscale
-    // off-path does (`exposeOff` in expose.ts) — the Cloudflare path had been
-    // the asymmetric gap. expose-state's own `hubOrigin` is cleared above via
-    // clearExposeState, so hub's per-request `resolveIssuer`/`exposeIssuerOrigin`
-    // (which read expose-state) also stop minting the public iss after teardown.
-    // No restart needed for the gap this closes — the next vault restart picks
-    // up the cleared `.env` — but tell the operator so an already-running vault
-    // doesn't keep validating against the now-dead public origin.
+  let anyReplaced = false;
+  let clearedAll = false;
+  await withCloudflaredStateLock(
+    r.statePath,
+    () => {
+      let state: CloudflaredState | undefined = readCloudflaredState(r.statePath, fsOpts);
+      let droppedAny = false;
+      for (const plan of removedPlans) {
+        const current = findTunnelRecord(state, plan.record.tunnelName);
+        if (!current) continue;
+        if (sameTunnelRecord(current, plan.record)) {
+          state = withoutTunnelRecord(state, plan.record.tunnelName);
+          droppedAny = true;
+        } else {
+          anyReplaced = true;
+          r.log(
+            `⚠ Tunnel "${plan.record.tunnelName}" was replaced concurrently during teardown; preserved the new state record.`,
+          );
+        }
+      }
+      if (droppedAny) {
+        if (state) {
+          writeCloudflaredState(state, r.statePath, fsOpts);
+        } else {
+          clearCloudflaredState(r.statePath, fsOpts);
+        }
+      }
+      // Clear the shared expose-state.json only when no Cloudflare tunnels
+      // remain and no record was replaced concurrently, under the same lock so
+      // a concurrent `up` never loses its expose-state.json.
+      if (!state && !anyReplaced) {
+        clearedAll = true;
+        clearExposeState(r.exposeStatePath);
+      }
+    },
+    { ...fsOpts, createParent: false },
+  );
+  if (anyReplaced) failed = true;
+  // Drop the persisted PARACHUTE_HUB_ORIGIN from vault's `.env` (#503). With
+  // the last Cloudflare tunnel gone, the hub is loopback-only and mints
+  // loopback-`iss` tokens; a stale public origin left in `vault/.env` would
+  // pin a public expected issuer and 401 every request on the next vault
+  // daemon restart ("not signed in to the hub" — the inverse of the bug
+  // selfHealVaultHubOrigin closed). This mirrors exactly what the Tailscale
+  // off-path does (`exposeOff` in expose.ts) — the Cloudflare path had been
+  // the asymmetric gap. expose-state's own `hubOrigin` is cleared above via
+  // clearExposeState, so hub's per-request `resolveIssuer`/`exposeIssuerOrigin`
+  // (which read expose-state) also stop minting the public iss after teardown.
+  // No restart needed for the gap this closes — the next vault restart picks
+  // up the cleared `.env` — but tell the operator so an already-running vault
+  // doesn't keep validating against the now-dead public origin.
+  if (clearedAll) {
     if (clearVaultHubOrigin(r.configDir, r.log)) {
       r.log("  Restart vault to apply the loopback issuer now: `parachute restart vault`.");
     }
