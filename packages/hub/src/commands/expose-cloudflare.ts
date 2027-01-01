@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve as pathResolve, sep } from "node:path";
 import {
+  CONTROL_CHAR_RE,
   DEFAULT_TUNNEL_NAME,
   assertRegularOrMissingNoFollow,
   cloudflaredPathsFor,
@@ -1145,6 +1146,7 @@ function checkCredentialsFile(
 ): { kind: "ok"; path: string } | { kind: "missing" } | { kind: "unsafe" } {
   try {
     const path = credentialsPath(uuid, realpathSync(cloudflaredHome));
+    if (CONTROL_CHAR_RE.test(path)) return { kind: "unsafe" };
     return lstatSync(path).isFile() && realpathSync(path) === path
       ? { kind: "ok", path }
       : { kind: "unsafe" };
@@ -1188,31 +1190,60 @@ function checkTunnel(
     : { ok: true, credsFile, credsExist: false };
 }
 
+/** A service-managed connector as its service manager reported it earlier in this run. */
+interface SeenService {
+  record: CloudflaredTunnelRecord;
+  pid: number | undefined;
+  startTime: string | undefined;
+}
+
 /**
- * Find any tunnel record in `state` that may own `(pid, liveStart)`: a matching
- * `startTime`, or none saved. A different `startTime` means the PID was reused.
- * Optionally ignores one tunnel name or exact pre-checked service records.
+ * Find any tunnel record in `state` that may own `(pid, liveStart)`. Every check
+ * before a SIGTERM goes through here. A record owns the PID it saved (same
+ * `startTime`, or none saved; a different one means the PID was reused), and a
+ * service-managed record also owns the PID its service manager reports now,
+ * which changes when the service restarts. If the manager can't be asked, it
+ * owns any connector running its tunnel.
  */
-function findPidOwnerInState(
+function findPidOwner(
+  r: Resolved,
   state: CloudflaredState | undefined,
   pid: number,
   liveStart: string,
   opts: {
     ignoreTunnelName?: string;
+    /** Records whose saved PID doesn't count. The PID their service runs now still does. */
     ignoreExactRecords?: readonly (CloudflaredTunnelRecord | undefined)[];
+    /** Records whose service this run stops, and proves stopped, before it signals anything. */
+    servicesStoppedFirst?: readonly (CloudflaredTunnelRecord | undefined)[];
+    /** Services this run failed to stop: what they ran may still be draining. */
+    failedServices?: readonly SeenService[];
   } = {},
 ): CloudflaredTunnelRecord | undefined {
+  const isIn = (
+    rec: CloudflaredTunnelRecord,
+    list: readonly (CloudflaredTunnelRecord | undefined)[] | undefined,
+  ) => list?.some((other) => other && sameTunnelRecord(rec, other)) ?? false;
+  const failed = opts.failedServices?.find(
+    (s) => s.pid === pid && (s.startTime === undefined || s.startTime === liveStart),
+  );
+  if (failed) return failed.record;
+  let savedOwner: CloudflaredTunnelRecord | undefined;
   for (const rec of listTunnelRecords(state)) {
     if (opts.ignoreTunnelName !== undefined && rec.tunnelName === opts.ignoreTunnelName) continue;
-    if (opts.ignoreExactRecords?.some((ignored) => ignored && sameTunnelRecord(rec, ignored))) {
-      continue;
+    if (rec.serviceManaged && !isIn(rec, opts.servicesStoppedFirst)) {
+      const live = r.readServicePid({ tunnelName: rec.tunnelName });
+      if (live === pid || (live === "unknown" && isConnectorFor(r, pid, [rec]))) return rec;
     }
-    if (rec.pid !== pid) continue;
-    if (rec.startTime === undefined || rec.startTime === liveStart) {
-      return rec;
+    if (
+      rec.pid === pid &&
+      (rec.startTime === undefined || rec.startTime === liveStart) &&
+      !isIn(rec, opts.ignoreExactRecords)
+    ) {
+      savedOwner ??= rec;
     }
   }
-  return undefined;
+  return savedOwner;
 }
 
 function probeAlive(r: Resolved, pid: number): AliveProbeResult {
@@ -1388,9 +1419,9 @@ async function stopVerifiedProcess(
      */
     expectedRecord?: CloudflaredTunnelRecord;
     /**
-     * Records that don't block the signal while they are still saved unchanged:
-     * those this run is itself stopping, and service-managed ones whose recorded
-     * PID is known stale.
+     * Records whose saved PID doesn't block the signal while they are still saved
+     * unchanged: those this run is itself stopping, and service-managed ones whose
+     * recorded PID is known stale. The PID a service runs now always blocks it.
      */
     ignoreExactRecords?: readonly (CloudflaredTunnelRecord | undefined)[];
   },
@@ -1456,7 +1487,7 @@ async function stopVerifiedProcess(
             return;
           }
         }
-        const owner = findPidOwnerInState(latestState, pid, liveStart, {
+        const owner = findPidOwner(r, latestState, pid, liveStart, {
           ignoreTunnelName: opts.expectedRecord?.tunnelName,
           ignoreExactRecords: opts.ignoreExactRecords,
         });
@@ -1723,6 +1754,24 @@ export async function exposeCloudflareUp(
     return 1;
   }
 
+  // The config names the credentials file by its resolved path, so refuse a path
+  // YAML would change before creating a tunnel whose credentials land there.
+  let resolvedHome: string;
+  try {
+    resolvedHome = realpathSync(r.cloudflaredHome);
+  } catch (err) {
+    r.log(
+      `✗ Could not resolve the cloudflared folder: ${sanitizeLogLine(err instanceof Error ? err.message : String(err))}`,
+    );
+    return 1;
+  }
+  if (CONTROL_CHAR_RE.test(resolvedHome)) {
+    r.log(
+      `✗ Refusing to use the cloudflared folder ${sanitizeLogLine(r.cloudflaredHome)}: its real path has a control character, such as a line break, in it. Rename that folder, then re-run this command.`,
+    );
+    return 1;
+  }
+
   // Rule 1 (Check, then act): verify config/log paths are not symlinks or
   // non-regular files (and parent directories below configDir are not symlinks)
   // before touching hub units, tunnels, DNS, services, or state.
@@ -1805,23 +1854,18 @@ export async function exposeCloudflareUp(
   ) {
     blockers.push(legacyCheck.message);
   }
-  // Records that don't block a signal: this run stops them before or with it. The
-  // legacy service is removed before `prior` is signalled, but `prior`'s own
-  // service runs until the install below, so it does block while its manager
-  // reports the PID it has recorded.
-  const stoppedByThisRun = [
-    prior && priorCheck?.kind === "service-managed" && priorCheck.servicePid === prior.pid
-      ? undefined
-      : prior,
-    legacy,
-  ];
+  // Records whose saved PID doesn't block a signal: this run stops them before or
+  // with it. The legacy service is removed before `prior` is signalled, but
+  // `prior`'s own service runs until the install below, so its live PID does block.
+  const stoppedByThisRun = [prior, legacy];
   for (const [record, check] of [
     [prior, priorCheck],
     [legacy, legacyCheck],
   ] as const) {
     if (!record || check?.kind !== "verified") continue;
-    const owner = findPidOwnerInState(initialState, record.pid, check.startTime, {
+    const owner = findPidOwner(r, initialState, record.pid, check.startTime, {
       ignoreExactRecords: stoppedByThisRun,
+      servicesStoppedFirst: [legacy],
     });
     if (owner) blockers.push(formatSharedPid(r, record.pid, record.tunnelName, owner));
   }
@@ -1992,7 +2036,7 @@ export async function exposeCloudflareUp(
         message: `Refusing to signal orphan cloudflared PID ${orphanPid} (${safeCommand(r, orphanPid)}): its start time could not be read. Stop it yourself, then re-run this command.`,
       });
     } else {
-      const recordedOwner = findPidOwnerInState(initialState, orphanPid, st, {
+      const recordedOwner = findPidOwner(r, initialState, orphanPid, st, {
         ignoreExactRecords: [
           prior?.serviceManaged ? prior : undefined,
           legacy?.serviceManaged ? legacy : undefined,
@@ -2892,8 +2936,9 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         `${check.message} Process still matches this tunnel's command line; stop it manually before tearing down.`,
       );
     } else if (check.kind === "verified") {
-      const owner = findPidOwnerInState(stateBefore, record.pid, check.startTime, {
+      const owner = findPidOwner(r, stateBefore, record.pid, check.startTime, {
         ignoreExactRecords: targets,
+        servicesStoppedFirst: targets,
       });
       if (owner) blockers.push(formatSharedPid(r, record.pid, record.tunnelName, owner));
     }
@@ -2915,7 +2960,7 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
           `Refusing to signal orphan cloudflared PID ${orphanPid} (${safeCommand(r, orphanPid)}): its start time could not be read. Stop it yourself, then re-run this command.`,
         );
       } else {
-        const recordedOwner = findPidOwnerInState(stateBefore, orphanPid, st, {
+        const recordedOwner = findPidOwner(r, stateBefore, orphanPid, st, {
           ignoreTunnelName: record.tunnelName,
         });
         if (recordedOwner) {
@@ -2963,18 +3008,22 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     ...plans.filter((plan) => plan.check.kind !== "service-managed"),
   ];
   let stoppable: readonly CloudflaredTunnelRecord[] = targets;
+  const failedServices: SeenService[] = [];
   for (const plan of ordered) {
     const { record, check } = plan;
     // A tunnel that couldn't be stopped keeps its PID, whoever else names it.
     const owner =
       check.kind === "verified"
-        ? findPidOwnerInState(stateBefore, record.pid, check.startTime, {
+        ? findPidOwner(r, stateBefore, record.pid, check.startTime, {
             ignoreExactRecords: stoppable,
+            failedServices,
           })
         : undefined;
     if (owner && probeAlive(r, record.pid) !== "dead") {
       r.log(
-        `✗ Did not signal PID ${record.pid} (tunnel "${record.tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}", which could not be stopped. Fix the error above, then re-run this command.`,
+        targets.includes(owner)
+          ? `✗ Did not signal PID ${record.pid} (tunnel "${record.tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}", which could not be stopped. Fix the error above, then re-run this command.`
+          : `✗ ${formatSharedPid(r, record.pid, record.tunnelName, owner)}`,
       );
       failed = true;
       stoppable = stoppable.filter((t) => t !== record);
@@ -2984,6 +3033,9 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     if (result.removed) stoppedPlans.push(plan);
     if (result.code !== 0) {
       failed = true;
+      if (check.kind === "service-managed") {
+        failedServices.push({ record, pid: check.servicePid, startTime: check.serviceStartTime });
+      }
       stoppable = stoppable.filter((t) => t !== record);
     }
   }

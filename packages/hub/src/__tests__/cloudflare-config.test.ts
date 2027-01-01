@@ -32,6 +32,21 @@ describe("cloudflare config", () => {
     expect(yaml).toContain('credentials-file: "/Users/John Doe/.cloudflared/uuid.json"');
   });
 
+  test("R11 Codex-N3: renderConfig refuses a credentials path with a control character", () => {
+    for (const char of ["\n", "\r", "\t", "\0", "\x7f", "\x85", "\u2028", "\u2029"]) {
+      expect(
+        () =>
+          renderConfig({
+            tunnelUuid: "uuid",
+            credentialsFile: `/Users/x/a${char}b/uuid.json`,
+            hostname: "vault.example.com",
+            servicePort: 1940,
+          }),
+        JSON.stringify(char),
+      ).toThrow(/control character/);
+    }
+  });
+
   test("writeConfig creates the parent directory and writes to the given path", () => {
     const dir = mkdtempSync(join(tmpdir(), "pcli-cfg-"));
     const path = join(dir, "nested", "subdir", "config.yml");

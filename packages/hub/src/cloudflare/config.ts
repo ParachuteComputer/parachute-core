@@ -666,6 +666,9 @@ export function cloudflaredPathsFor(
   };
 }
 
+/** C0 and C1 control characters, and the Unicode line separators. */
+export const CONTROL_CHAR_RE = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+
 export interface TunnelConfigOpts {
   tunnelUuid: string;
   /** Absolute path to the per-tunnel credentials JSON (`~/.cloudflared/<uuid>.json`). */
@@ -689,9 +692,13 @@ export interface TunnelConfigOpts {
  * Double-quote `credentials-file` so a `$HOME` with a space (e.g. macOS
  * "John Doe") doesn't break YAML parsing. Tunnel UUIDs and `http://localhost`
  * URLs don't need quoting by the YAML spec, so only this one path gets it.
- * Backslashes and double-quotes inside the path are escaped.
+ * Backslashes and double-quotes inside the path are escaped. YAML would fold a
+ * line break into a space, naming another file, so control characters are refused.
  */
 function yamlQuote(s: string): string {
+  if (CONTROL_CHAR_RE.test(s)) {
+    throw new Error("refusing to write a path with a control character to the cloudflared config");
+  }
   return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 

@@ -7,7 +7,7 @@ import {
   unlinkNoFollow,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
-import { withExclusiveLockNoFollow } from "./config.ts";
+import { CONTROL_CHAR_RE, withExclusiveLockNoFollow } from "./config.ts";
 
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
 export const CLOUDFLARED_STATE_MAX_READ_BYTES = 1024 * 1024;
@@ -18,8 +18,6 @@ export const CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH = 253;
 export const CLOUDFLARED_STATE_MAX_START_TIME_LENGTH = 20;
 export const CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH = 4096;
 
-/** C0 and C1 control characters, and the Unicode line separators. */
-const CONTROL_CHAR_RE = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const TUNNEL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const START_TIME_RE = /^[0-9]+$/;
 const STARTED_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
