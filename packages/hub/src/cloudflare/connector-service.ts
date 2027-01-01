@@ -296,13 +296,28 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
  */
 export type ServicePid = number | "unknown" | undefined;
 
+/**
+ * Less than the 5 s other commands wait for the state lock: `up` and `off` ask for
+ * the PID while they hold it. A query that runs out of time reads as "unknown".
+ */
+const SERVICE_QUERY_TIMEOUT_MS = 4000;
+
+function runServiceQuery(cmd: readonly string[]): ServiceCommandResult {
+  const proc = Bun.spawnSync([...cmd], { env: process.env, timeout: SERVICE_QUERY_TIMEOUT_MS });
+  return {
+    code: proc.exitCode ?? 1,
+    stdout: proc.stdout?.toString() ?? "",
+    stderr: proc.stderr?.toString() ?? "",
+  };
+}
+
 /** Read the live main PID owned by the installed connector service (read-only). */
 export function readConnectorServicePid(opts: {
   tunnelName: string;
   deps?: ConnectorServiceDeps;
 }): ServicePid {
   if (!isValidTunnelName(opts.tunnelName)) return undefined;
-  const deps = opts.deps ?? defaultServiceDeps;
+  const deps = opts.deps ?? { ...defaultServiceDeps, run: runServiceQuery };
   try {
     if (deps.platform === "linux") {
       if (deps.which("systemctl") === null) return undefined;

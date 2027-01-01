@@ -6478,7 +6478,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   });
 
   test("R11 Codex-N3: a cloudflared home that resolves to a path with a control character is refused before anything changes", async () => {
-    for (const char of ["\n", "\r", "\t", "\x7f", "\x85", " "]) {
+    for (const char of ["\n", "\r", "\t", "\x7f", "\x85", "\u2028"]) {
       for (const tunnel of ["ready", "without credentials", "not created yet"] as const) {
         const env = makeCfEnv();
         try {
@@ -6547,6 +6547,31 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       });
       expect(code).toBe(1);
       expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R11 review: a stuck service manager reads as unknown before other commands give up on the state lock", () => {
+    const env = makeCfEnv();
+    try {
+      const bin = join(env.root, "bin");
+      mkdirSync(bin);
+      for (const tool of ["systemctl", "launchctl"]) {
+        writeFileSync(join(bin, tool), "#!/bin/sh\nexec sleep 20\n", { mode: 0o755 });
+      }
+      const mod = resolve(import.meta.dir, "../cloudflare/connector-service.ts");
+      const code = `import { readConnectorServicePid } from ${JSON.stringify(mod)};
+const t = performance.now();
+const pid = readConnectorServicePid({ tunnelName: "custom-tun" });
+console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
+      const res = spawnSync(process.execPath, ["-e", code], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      const out = JSON.parse(res.stdout);
+      expect(out.pid).toBe("unknown");
+      expect(out.ms).toBeLessThan(5000);
     } finally {
       env.cleanup();
     }
