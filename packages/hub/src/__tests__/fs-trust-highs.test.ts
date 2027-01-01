@@ -4003,6 +4003,48 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
+  test("R4 review: off on a record with no start time: an exited connector's PID isn't signalled on re-run, and a failed state write doesn't stop the cleanup", async () => {
+    const env = makeCfEnv();
+    const stateDir = join(env.configDir, "state");
+    try {
+      const t = seedTunnel(env, { startTime: undefined });
+      let reused = false;
+      const off = {
+        ...t.off,
+        forcePid: 97001,
+        alive: () => reused,
+        kill: () => {
+          throw new Error("must not signal a reused PID");
+        },
+        sleep: async () => {},
+      };
+      mkdirSync(env.exposeStatePath);
+      expect(await exposeCloudflareOff(off)).toBe(1);
+      rmSync(env.exposeStatePath, { recursive: true });
+      reused = true;
+      expect(await exposeCloudflareOff(off)).toBe(0);
+
+      if (process.getuid?.() === 0) return;
+      reused = false;
+      const vaultEnvPath = join(env.configDir, "vault", ".env");
+      mkdirSync(dirname(vaultEnvPath), { recursive: true });
+      writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
+      seedTunnel(env, { startTime: undefined });
+      mkdirSync(stateDir);
+      const statePath = join(stateDir, "cloudflared-state.json");
+      writeFileSync(statePath, readFileSync(env.statePath));
+      writeFileSync(`${statePath}.lock`, "");
+      writeFileSync(env.exposeStatePath, "{}");
+      chmodSync(stateDir, 0o500);
+      await expect(exposeCloudflareOff({ ...off, statePath })).rejects.toThrow("could not remove");
+      expect(existsSync(env.exposeStatePath)).toBe(false);
+      expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+    } finally {
+      if (existsSync(stateDir)) chmodSync(stateDir, 0o700);
+      env.cleanup();
+    }
+  });
+
   test("R4 review: up refuses when the prior PID is reused by a legacy-tunnel connector while stopping", async () => {
     const env = makeCfEnv();
     try {
