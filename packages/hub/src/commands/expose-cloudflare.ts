@@ -1854,6 +1854,15 @@ export async function exposeCloudflareUp(
   //   2. Remove/stop the legacy shared `"parachute"` tunnel (if migrating away).
   //   3. Stop the verified/forced `prior` connector for this tunnel.
   const signalledPids = new Set<number>();
+  // A PID that changed hands mid-run may now serve the new tunnel or the legacy
+  // one, whichever record it came from, so look for it under both.
+  const mayStillServe = (pid: number): boolean =>
+    [
+      safeConnectorPids(r, tunnel.id, r.configPath, r.tunnelName),
+      ...(legacy
+        ? [safeConnectorPids(r, legacy.tunnelUuid, legacy.configPath, legacy.tunnelName)]
+        : []),
+    ].some((found) => !found.ok || found.pids.includes(pid));
 
   for (const [orphanPid, expectedStart] of orphanTargets) {
     const stopRes = await stopVerifiedProcess(r, orphanPid, expectedStart, {
@@ -1863,8 +1872,7 @@ export async function exposeCloudflareUp(
     });
     if (stopRes.status === "failed") return 1;
     if (stopRes.status === "stale") {
-      const recheck = safeConnectorPids(r, tunnel.id, r.configPath, r.tunnelName);
-      if (!recheck.ok || recheck.pids.includes(orphanPid)) {
+      if (mayStillServe(orphanPid)) {
         r.log(
           `Refusing to continue: orphan PID ${orphanPid} changed start time and may still serve this tunnel.`,
         );
@@ -1914,15 +1922,9 @@ export async function exposeCloudflareUp(
       if (stopRes.status === "failed") return 1;
       if (stopRes.status === "stale") {
         staleIdentities.set(legacy.pid, stopRes.liveStartTime);
-        const recheck = safeConnectorPids(
-          r,
-          legacy.tunnelUuid,
-          legacy.configPath,
-          legacy.tunnelName,
-        );
-        if (!recheck.ok || recheck.pids.includes(legacy.pid)) {
+        if (mayStillServe(legacy.pid)) {
           r.log(
-            `Refusing to drop legacy record "${DEFAULT_TUNNEL_NAME}": PID ${legacy.pid} changed start time during service removal and may still serve that tunnel.`,
+            `Refusing to drop legacy record "${DEFAULT_TUNNEL_NAME}": PID ${legacy.pid} changed start time during service removal and may still serve a tunnel.`,
           );
           return 1;
         }
@@ -1948,8 +1950,7 @@ export async function exposeCloudflareUp(
     if (stopRes.status === "failed") return 1;
     if (stopRes.status === "stale") {
       staleIdentities.set(prior.pid, stopRes.liveStartTime);
-      const recheck = safeConnectorPids(r, tunnel.id, r.configPath, r.tunnelName);
-      if (!recheck.ok || recheck.pids.includes(prior.pid)) {
+      if (mayStillServe(prior.pid)) {
         r.log(
           `Refusing to continue: prior PID ${prior.pid} changed start time and may still serve this tunnel.`,
         );
@@ -2172,22 +2173,37 @@ export async function exposeCloudflareUp(
   // concurrent `up`/`off` calls never clobber one another (Codex N4 / R2 N5).
   // Update expose-state.json under the same lock so concurrent `off` never
   // observes the new tunnel record without its shared expose record.
-  await withCloudflaredStateLock(
-    r.statePath,
-    () => {
-      let latestState = readCloudflaredState(r.statePath, fsOpts);
-      if (
-        legacyHandled &&
-        legacy &&
-        sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)
-      ) {
-        latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
-      }
-      writeCloudflaredState(withTunnelRecord(latestState, record), r.statePath, fsOpts);
-      writeExposeState(exposeState, r.exposeStatePath);
-    },
-    fsOpts,
-  );
+  let recorded = false;
+  let lostLock: unknown;
+  try {
+    await withCloudflaredStateLock(
+      r.statePath,
+      () => {
+        let latestState = readCloudflaredState(r.statePath, fsOpts);
+        if (
+          legacyHandled &&
+          legacy &&
+          sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)
+        ) {
+          latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
+        }
+        writeCloudflaredState(withTunnelRecord(latestState, record), r.statePath, fsOpts);
+        writeExposeState(exposeState, r.exposeStatePath);
+        recorded = true;
+      },
+      fsOpts,
+    );
+  } catch (err) {
+    if (!recorded) {
+      r.log(
+        `✗ The connector (pid ${pid}) is running, but its state could not be saved, so \`off\` may not find it. Fix the error below, then re-run ${upHint(pid)}.`,
+      );
+      throw err;
+    }
+    // Saved, but the lock was lost while writing. The hub already advertises the
+    // new origin, so bring vault in line before failing.
+    lostLock = err;
+  }
 
   // Persist the public hub origin into vault's `.env` and restart vault — the
   // durable half of the OAuth issuer-mismatch fix on Cloudflare deploys.
@@ -2241,6 +2257,8 @@ export async function exposeCloudflareUp(
       );
     }
   }
+
+  if (lostLock !== undefined) throw lostLock;
 
   // Post-start connection verification (#593). The connector pid existing is
   // NOT proof it connected — the field repro had a live pid crash-looping on a
@@ -2596,7 +2614,6 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
   }
 
   let anyReplaced = false;
-  let clearedAll = false;
   if (removedPlans.length > 0) {
     await withCloudflaredStateLock(
       r.statePath,
@@ -2616,13 +2633,6 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
             );
           }
         }
-        if (droppedAny) {
-          if (state) {
-            writeCloudflaredState(state, r.statePath, fsOpts);
-          } else {
-            clearCloudflaredState(r.statePath, fsOpts);
-          }
-        }
         // Clear the shared expose-state.json only when no Cloudflare tunnels
         // remain, no record was replaced concurrently, and no teardown failed,
         // under the same lock so a concurrent `up` never loses its expose-state.json.
@@ -2631,12 +2641,15 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         // last-written-up one while the other survives leaves vault/.env carrying
         // the dead tunnel's origin; retention remains the only safe choice here.
         // A saved pendingHostname keeps the state file alive with no tunnels in it.
+        //
+        // The tunnel records are dropped last: if deleting this file or clearing
+        // vault's origin fails, re-running `off` still finds them and finishes.
+        let clearedExpose = false;
         if (listTunnelRecords(state).length === 0 && !anyReplaced && !failed) {
           // A Tailscale exposure brought up later owns expose-state.json and the
           // vault's origin now. Leave both, or its teardown finds nothing.
           const exposeFsOpts = pathFsOpts(r, r.exposeStatePath);
           if (!tailscaleOwnsExposeState(r.exposeStatePath, exposeFsOpts)) {
-            clearedAll = true;
             const gone =
               unlinkNoFollow(r.exposeStatePath, {
                 allowedRoot: exposeFsOpts.allowedRoot ?? dirname(r.exposeStatePath),
@@ -2644,9 +2657,38 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
             if (!gone) {
               failed = true;
               r.log(
-                `✗ Could not delete ${r.exposeStatePath}; the hub may keep using the old public address. Delete it by hand.`,
+                `✗ Could not delete ${r.exposeStatePath}; the hub may keep using the old public address. Delete it by hand, then re-run this command.`,
               );
+              return;
             }
+            clearedExpose = true;
+          }
+        }
+        // Drop the persisted PARACHUTE_HUB_ORIGIN from vault's `.env` (#503). With
+        // the last Cloudflare tunnel gone, the hub is loopback-only and mints
+        // loopback-`iss` tokens; a stale public origin left in `vault/.env` would
+        // pin a public expected issuer and 401 every request on the next vault
+        // daemon restart ("not signed in to the hub" — the inverse of the bug
+        // selfHealVaultHubOrigin closed). This mirrors exactly what the Tailscale
+        // off-path does (`exposeOff` in expose.ts) — the Cloudflare path had been
+        // the asymmetric gap. expose-state's own `hubOrigin` is cleared above,
+        // so hub's per-request `resolveIssuer`/`exposeIssuerOrigin`
+        // (which read expose-state) also stop minting the public iss after teardown.
+        // No restart needed for the gap this closes — the next vault restart picks
+        // up the cleared `.env` — but tell the operator so an already-running vault
+        // doesn't keep validating against the now-dead public origin.
+        //
+        // Only once expose-state.json is gone, and still under the lock: a
+        // concurrent `up` writes its origin after its own locked write, so this
+        // never erases it, and a lost-lock error can't leave the origin behind.
+        if (clearedExpose && clearVaultHubOrigin(r.configDir, r.log)) {
+          r.log("  Restart vault to apply the loopback issuer now: `parachute restart vault`.");
+        }
+        if (droppedAny) {
+          if (state) {
+            writeCloudflaredState(state, r.statePath, fsOpts);
+          } else {
+            clearCloudflaredState(r.statePath, fsOpts);
           }
         }
       },
@@ -2654,24 +2696,6 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
     );
   }
   if (anyReplaced) failed = true;
-  // Drop the persisted PARACHUTE_HUB_ORIGIN from vault's `.env` (#503). With
-  // the last Cloudflare tunnel gone, the hub is loopback-only and mints
-  // loopback-`iss` tokens; a stale public origin left in `vault/.env` would
-  // pin a public expected issuer and 401 every request on the next vault
-  // daemon restart ("not signed in to the hub" — the inverse of the bug
-  // selfHealVaultHubOrigin closed). This mirrors exactly what the Tailscale
-  // off-path does (`exposeOff` in expose.ts) — the Cloudflare path had been
-  // the asymmetric gap. expose-state's own `hubOrigin` is cleared above,
-  // so hub's per-request `resolveIssuer`/`exposeIssuerOrigin`
-  // (which read expose-state) also stop minting the public iss after teardown.
-  // No restart needed for the gap this closes — the next vault restart picks
-  // up the cleared `.env` — but tell the operator so an already-running vault
-  // doesn't keep validating against the now-dead public origin.
-  if (clearedAll) {
-    if (clearVaultHubOrigin(r.configDir, r.log)) {
-      r.log("  Restart vault to apply the loopback issuer now: `parachute restart vault`.");
-    }
-  }
   return failed ? 1 : 0;
 }
 

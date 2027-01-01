@@ -189,19 +189,25 @@ export async function withCloudflaredStateLock<T>(
   fn: () => T | Promise<T>,
   opts: CloudflaredStateLockOpts = {},
 ): Promise<T> {
-  let entered = false;
+  let fnThrew = false;
+  let fnErr: unknown;
   try {
     return await withExclusiveLockNoFollow(
       `${path}.lock`,
-      () => {
-        entered = true;
-        return fn();
+      async () => {
+        try {
+          return await fn();
+        } catch (err) {
+          fnThrew = true;
+          fnErr = err;
+          throw err;
+        }
       },
       opts,
     );
   } catch (err) {
     // An error from `fn` is not a lock problem; let it through unchanged.
-    if (entered) throw err;
+    if (fnThrew && err === fnErr) throw err;
     throw new CloudflaredLockError(err instanceof Error ? err.message : String(err));
   }
 }

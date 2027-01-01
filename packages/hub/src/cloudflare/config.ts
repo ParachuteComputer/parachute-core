@@ -90,6 +90,10 @@ function errnoCodeFromNum(num: number | null, fallback = "EIO"): string {
   if (num === e.EAGAIN) return "EAGAIN";
   if (num === e.EWOULDBLOCK) return "EWOULDBLOCK";
   if (num === e.EINTR) return "EINTR";
+  if (num === e.ENOSPC) return "ENOSPC";
+  if (num === e.EROFS) return "EROFS";
+  if (num === e.EMFILE) return "EMFILE";
+  if (num === e.ENFILE) return "ENFILE";
   return fallback;
 }
 
@@ -347,16 +351,57 @@ export function openAppendNoFollowWithDirs(
   }
 }
 
+type LockInodeCheck =
+  | { ok: true }
+  | { ok: false; reason: "missing"; code: "ENOENT" }
+  | { ok: false; reason: "replaced"; code: "ESTALE" }
+  | { ok: false; reason: "invalid"; code: string };
+
+function verifyLockInode(
+  ops: CloudflareDirOps,
+  dirFd: number,
+  baseName: string,
+  expected: { dev: number; ino: number },
+  flags: number,
+): LockInodeCheck {
+  const checkFd = ops.openat(dirFd, baseName, flags);
+  if (checkFd < 0) {
+    const code = errnoCodeFromNum(ops.errno(), "EIO");
+    return code === "ENOENT"
+      ? { ok: false, reason: "missing", code: "ENOENT" }
+      : { ok: false, reason: "invalid", code };
+  }
+  try {
+    const checkSt = fstatSync(checkFd);
+    if (!checkSt.isFile()) return { ok: false, reason: "invalid", code: "ENOTFILE" };
+    if (checkSt.ino !== expected.ino || checkSt.dev !== expected.dev) {
+      return { ok: false, reason: "replaced", code: "ESTALE" };
+    }
+    if (checkSt.nlink === 0) return { ok: false, reason: "missing", code: "ENOENT" };
+    if (checkSt.nlink > 1) return { ok: false, reason: "invalid", code: "EMLINK" };
+    return { ok: true };
+  } finally {
+    try {
+      closeSync(checkFd);
+    } catch {}
+  }
+}
+
 /**
- * Run `fn` while holding an exclusive `flock(2)` on a regular lockfile opened
- * via `openat(dirFd, baseName, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)`
- * inside a parent directory opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+ * Run `fn` while holding an exclusive `flock(2)` on a regular lockfile inside a
+ * parent directory opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+ *
+ * New lockfiles are created with `O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0o600`
+ * (and mode-repaired via `fchmodSync` only when we just created them). Existing
+ * lockfiles are opened without `O_CREAT` and never chmodded; any non-regular,
+ * multiply-linked (`nlink !== 1`), or foreign-owned lockfile is refused.
  *
  * The `.lock` file is intentionally left in place when unlocked: `flock` lives
  * on the inode and is released automatically by the kernel on exit or crash,
- * avoiding stale-lock reclaim and unlink races. After acquiring `flock`, we
- * verify the locked descriptor still matches the current regular file at
- * `baseName` so an external unlink/replace cannot split holders across inodes.
+ * avoiding stale-lock reclaim and unlink races. Both right after acquiring
+ * `flock` and again before releasing it, we verify the path still names the
+ * same regular inode so an external unlink or replacement aborts the critical
+ * section instead of allowing concurrent holders across inodes.
  */
 export async function withExclusiveLockNoFollow<T>(
   lockPath: string,
@@ -395,21 +440,44 @@ export async function withExclusiveLockNoFollow<T>(
     } catch {}
   };
 
+  const checkFlags = oRdonly | oNofollow | oNonblock | O_CLOEXEC;
+
   try {
+    let lockedStat: { dev: number; ino: number };
     while (true) {
-      const fd = ops.openat(
+      let created = false;
+      let fd = ops.openat(
         parent.dirFd,
         parent.baseName,
-        fsConstants.O_RDWR | fsConstants.O_CREAT | oNofollow | oNonblock | O_CLOEXEC,
+        fsConstants.O_RDWR |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          oNofollow |
+          oNonblock |
+          O_CLOEXEC,
         0o600,
       );
-      if (fd < 0) {
-        const code = errnoCodeFromNum(ops.errno(), "EIO");
-        const hint =
-          code === "EACCES"
-            ? ". Another user, such as root, may have created it. If no parachute expose is running, delete it and re-run."
-            : "";
-        throw makeErrnoError(code, `refusing to use lock ${lockPath} (${code})${hint}`);
+      if (fd >= 0) {
+        created = true;
+      } else {
+        const createCode = errnoCodeFromNum(ops.errno(), "EIO");
+        if (createCode !== "EEXIST") {
+          throw makeErrnoError(createCode, `could not create lock ${lockPath} (${createCode})`);
+        }
+        fd = ops.openat(
+          parent.dirFd,
+          parent.baseName,
+          fsConstants.O_RDWR | oNofollow | oNonblock | O_CLOEXEC,
+        );
+        if (fd < 0) {
+          const openCode = errnoCodeFromNum(ops.errno(), "EIO");
+          if (openCode === "ENOENT" && Date.now() < deadline) continue;
+          const hint =
+            openCode === "EACCES"
+              ? ". Another user, such as root, may have created it. If no parachute expose is running, delete it and re-run."
+              : "";
+          throw makeErrnoError(openCode, `refusing to use lock ${lockPath} (${openCode})${hint}`);
+        }
       }
       lockFd = fd;
       const st = fstatSync(fd);
@@ -417,9 +485,30 @@ export async function withExclusiveLockNoFollow<T>(
         releaseLockFd();
         throw makeErrnoError("ENOTFILE", `refusing to use non-regular lock ${lockPath}`);
       }
-      // Right after O_CREAT: on macOS arm64 `openat` doesn't get `mode` (see
-      // fs-trust.ts), and this file stays, so a bad mode would lock us out.
-      if ((st.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+      if (st.nlink === 0) {
+        releaseLockFd();
+        if (Date.now() < deadline) continue;
+        throw makeErrnoError("ENOENT", `refusing to use unlinked lock ${lockPath} (ENOENT)`);
+      }
+      if (st.nlink > 1) {
+        releaseLockFd();
+        throw makeErrnoError(
+          "EMLINK",
+          `refusing to use multiply-linked lock ${lockPath} (nlink=${st.nlink})`,
+        );
+      }
+      const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      if (uid !== undefined && st.uid !== uid) {
+        releaseLockFd();
+        throw makeErrnoError(
+          "EACCES",
+          `refusing to use lock ${lockPath} owned by uid ${st.uid}. Another user, such as root, may have created it. If no parachute expose is running, delete it and re-run.`,
+        );
+      }
+      // Only repair permissions on a lock file we just created via O_CREAT|O_EXCL:
+      // on macOS arm64 `openat` doesn't get `mode` (see fs-trust.ts), and a
+      // restrictive umask could otherwise lock us out. Never chmod an existing file.
+      if (created && (st.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
       if (ops.flock(fd, LOCK_EX | LOCK_NB) !== 0) {
         const code = errnoCodeFromNum(ops.errno(), "EIO");
         releaseLockFd();
@@ -436,34 +525,37 @@ export async function withExclusiveLockNoFollow<T>(
         continue;
       }
       locked = true;
-      const checkFd = ops.openat(parent.dirFd, parent.baseName, oRdonly | oNofollow | oNonblock);
-      if (checkFd < 0) {
-        const checkCode = errnoCodeFromNum(ops.errno(), "EIO");
+      const beforeCheck = verifyLockInode(ops, parent.dirFd, parent.baseName, st, checkFlags);
+      if (!beforeCheck.ok) {
         releaseLockFd();
-        if (checkCode === "ENOENT" && Date.now() < deadline) continue;
-        throw makeErrnoError(checkCode, `refusing to use lock ${lockPath} (${checkCode})`);
-      }
-      let sameFile = false;
-      try {
-        const checkSt = fstatSync(checkFd);
-        sameFile = checkSt.isFile() && checkSt.ino === st.ino && checkSt.dev === st.dev;
-      } finally {
-        try {
-          closeSync(checkFd);
-        } catch {}
-      }
-      if (!sameFile) {
-        releaseLockFd();
-        if (Date.now() < deadline) continue;
+        if (beforeCheck.reason === "missing" || beforeCheck.reason === "replaced") {
+          if (Date.now() < deadline) continue;
+          if (beforeCheck.reason === "replaced") {
+            throw makeErrnoError(
+              "EAGAIN",
+              `timed out waiting for ${lockPath}. Another parachute expose command may be holding the lock.`,
+            );
+          }
+        }
         throw makeErrnoError(
-          "EAGAIN",
-          `timed out waiting for ${lockPath}. Another parachute expose command may be holding the lock.`,
+          beforeCheck.code,
+          `refusing to use lock ${lockPath} (${beforeCheck.code})`,
         );
       }
+      lockedStat = { dev: st.dev, ino: st.ino };
       break;
     }
 
-    return await fn();
+    const result = await fn();
+    const afterCheck = verifyLockInode(ops, parent.dirFd, parent.baseName, lockedStat, checkFlags);
+    if (!afterCheck.ok) {
+      const what = { missing: "removed", replaced: "replaced", invalid: "changed" };
+      throw makeErrnoError(
+        afterCheck.code,
+        `lock ${lockPath} was ${what[afterCheck.reason]} while held (${afterCheck.code}), so another parachute expose may have run at the same time. Check the exposure, then re-run.`,
+      );
+    }
+    return result;
   } finally {
     releaseLockFd();
     try {

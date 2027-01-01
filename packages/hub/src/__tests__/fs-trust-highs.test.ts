@@ -5,6 +5,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -17,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { writeConfig } from "../cloudflare/config.ts";
 import {
   type ConnectorServiceDeps,
@@ -30,6 +31,7 @@ import {
   CloudflaredStateError,
   type CloudflaredTunnelRecord,
   findTunnelRecord,
+  listTunnelRecords,
   readCloudflaredState,
   withCloudflaredStateLock,
   writeCloudflaredState,
@@ -3758,6 +3760,362 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       mkdirSync(env.exposeStatePath);
       expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(1);
       expect(t.out()).toContain(`Could not delete ${env.exposeStatePath}`);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 Codex-N1: state lock creates with O_CREAT|O_EXCL at 0600, never chmods an existing lock, and refuses hard-linked, non-regular, or foreign-owned locks", async () => {
+    const env = makeCfEnv();
+    const lock = `${env.statePath}.lock`;
+    const opts = { allowedRoot: env.configDir, timeoutMs: 80, pollMs: 5 };
+    try {
+      // Case A: hard link at lock path to an unrelated executable must be refused without changing its mode.
+      const victim = join(env.root, "victim-exe");
+      writeFileSync(victim, "#!/bin/sh\necho hi\n");
+      chmodSync(victim, 0o755);
+      linkSync(victim, lock);
+      await expect(withCloudflaredStateLock(env.statePath, () => "nope", opts)).rejects.toThrow(
+        CloudflaredLockError,
+      );
+      expect(statSync(victim).mode & 0o777).toBe(0o755);
+      rmSync(lock);
+
+      // Case B: existing single-link regular file owned by us is not chmodded.
+      writeFileSync(lock, "");
+      chmodSync(lock, 0o644);
+      expect(await withCloudflaredStateLock(env.statePath, () => "existing", opts)).toBe(
+        "existing",
+      );
+      expect(statSync(lock).mode & 0o777).toBe(0o644);
+      rmSync(lock);
+
+      // Case C: newly created lock is created with mode 0600.
+      expect(await withCloudflaredStateLock(env.statePath, () => "created", opts)).toBe("created");
+      expect(statSync(lock).mode & 0o777).toBe(0o600);
+      rmSync(lock);
+
+      // Case D: non-regular FIFO at lock path is refused without hanging.
+      const mk = spawnSync("mkfifo", [lock]);
+      if (mk.status === 0) {
+        await expect(withCloudflaredStateLock(env.statePath, () => "nope", opts)).rejects.toThrow(
+          CloudflaredLockError,
+        );
+        rmSync(lock);
+      }
+
+      // Case E: existing lock not owned by our uid is refused, not repaired.
+      writeFileSync(lock, "");
+      chmodSync(lock, 0o644);
+      const origGetuid = process.getuid;
+      if (typeof origGetuid === "function") {
+        const fakeUid = origGetuid() + 1;
+        Object.defineProperty(process, "getuid", { value: () => fakeUid, configurable: true });
+        try {
+          await expect(withCloudflaredStateLock(env.statePath, () => "nope", opts)).rejects.toThrow(
+            CloudflaredLockError,
+          );
+        } finally {
+          Object.defineProperty(process, "getuid", { value: origGetuid, configurable: true });
+        }
+        expect(statSync(lock).mode & 0o777).toBe(0o644);
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 Codex-N2: state lock aborts with an error if the lock path is unlinked or replaced while held", async () => {
+    const env = makeCfEnv();
+    const lock = `${env.statePath}.lock`;
+    const opts = { allowedRoot: env.configDir, timeoutMs: 80, pollMs: 5 };
+    try {
+      // Case A: unlinked during fn().
+      await expect(
+        withCloudflaredStateLock(
+          env.statePath,
+          () => {
+            rmSync(lock);
+            return "done";
+          },
+          opts,
+        ),
+      ).rejects.toThrow(CloudflaredLockError);
+
+      // Case B: unlinked and replaced with a new inode during fn().
+      await expect(
+        withCloudflaredStateLock(
+          env.statePath,
+          () => {
+            rmSync(lock);
+            writeFileSync(lock, "");
+            return "done";
+          },
+          opts,
+        ),
+      ).rejects.toThrow(CloudflaredLockError);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 N2/N3: off clears the vault origin under the state lock, so losing the lock there fails the command", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const vaultEnvPath = join(env.configDir, "vault", ".env");
+      mkdirSync(dirname(vaultEnvPath), { recursive: true });
+      writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
+      await expect(
+        exposeCloudflareOff({
+          ...t.off,
+          alive: () => false,
+          log: (l) => {
+            if (l.includes("cleared PARACHUTE_HUB_ORIGIN")) rmSync(`${env.statePath}.lock`);
+          },
+        }),
+      ).rejects.toThrow("while held");
+      expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 review: up that loses the state lock while saving still updates vault's origin; up that can't take it names the running connector", async () => {
+    // `now()` runs just before the locked write; its value is serialized inside it.
+    const env = makeCfEnv();
+    const lock = `${env.statePath}.lock`;
+    try {
+      const vaultEnvPath = join(env.configDir, "vault", ".env");
+      mkdirSync(dirname(vaultEnvPath), { recursive: true });
+      const at = "2027-01-01T00:00:00.000Z";
+      const upOpts = (t: ReturnType<typeof seedTunnel>) => ({
+        ...t.up,
+        alive: () => false,
+        installService: () => ({ outcome: "fallback" as const, messages: [] }),
+        spawner: { spawn: () => 97022 },
+        sleep: async () => {},
+        supervisor: {
+          driveModuleOp: async () => ({ status: 200, body: {} }),
+          openDb: () => ({ close() {} }) as unknown as import("bun:sqlite").Database,
+          selfHealOperatorTokenIssuer: async () => ({ kind: "fresh" as const }),
+          ensureHubVersion: async () => ({
+            outcome: "match" as const,
+            installedVersion: "test",
+            messages: [],
+          }),
+        },
+      });
+
+      const t1 = seedTunnel(env);
+      writeFileSync(
+        env.manifestPath,
+        JSON.stringify({
+          services: [
+            {
+              name: "parachute-vault",
+              port: 1940,
+              paths: ["/vault/default"],
+              health: "/health",
+              version: "0.0.0",
+            },
+          ],
+        }),
+      );
+      const droppedInside = {
+        toISOString: () => ({
+          toJSON: () => {
+            rmSync(lock, { force: true });
+            return at;
+          },
+        }),
+      } as unknown as Date;
+      await expect(
+        exposeCloudflareUp("vault.example.com", { ...upOpts(t1), now: () => droppedInside }),
+      ).rejects.toThrow("while held");
+      expect(readFileSync(vaultEnvPath, "utf8")).toContain(
+        "PARACHUTE_HUB_ORIGIN=https://vault.example.com",
+      );
+
+      const t2 = seedTunnel(env);
+      const refused = () => {
+        rmSync(lock, { force: true });
+        writeFileSync(join(env.root, "other"), "");
+        linkSync(join(env.root, "other"), lock);
+        return new Date(at);
+      };
+      await expect(
+        exposeCloudflareUp("vault.example.com", { ...upOpts(t2), now: refused }),
+      ).rejects.toThrow(CloudflaredLockError);
+      expect(t2.out()).toContain("The connector (pid 97022) is running");
+      expect(t2.out()).toContain("--force-pid 97022");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 review: off keeps the tunnel record when vault's origin can't be cleared, so a re-run finishes", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const vaultEnvPath = join(env.configDir, "vault", ".env");
+      mkdirSync(vaultEnvPath, { recursive: true });
+      await expect(exposeCloudflareOff({ ...t.off, alive: () => false })).rejects.toThrow();
+      expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(1);
+      rmSync(vaultEnvPath, { recursive: true });
+      writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
+      expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(0);
+      expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(0);
+      expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 review: up refuses when the prior PID is reused by a legacy-tunnel connector while stopping", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env, { pid: 97031, startTime: "st-old" });
+      const prior = findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")!;
+      const legacy = makeCfRecord({
+        pid: 97030,
+        startTime: "st-97030",
+        tunnelName: "parachute",
+        tunnelUuid: "legacy-uuid",
+        configPath: join(env.configDir, "legacy.yml"),
+        hostname: "vault.example.com",
+      });
+      const before = { version: 2 as const, tunnels: { parachute: legacy, "custom-tun": prior } };
+      writeCloudflaredState(before, env.statePath);
+      let routed = false;
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...t.up,
+        alive: (p) => p === 97031,
+        readStartTime: () => (routed ? "st-reused" : "st-old"),
+        resolveHost: async () => {
+          routed = true;
+          return ["104.16.0.1"];
+        },
+        kill: () => {
+          throw new Error("must not signal a reused PID");
+        },
+        connectorPids: (uuid) => (routed && uuid === "legacy-uuid" ? [97031] : []),
+        installService: () => {
+          throw new Error("must not install");
+        },
+        sleep: async () => {},
+      });
+      expect(code).toBe(1);
+      expect(t.out()).toContain("prior PID 97031 changed start time");
+      expect(readCloudflaredState(env.statePath)?.tunnels).toEqual(before.tunnels);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R4 Codex-N3: off keeps vault PARACHUTE_HUB_ORIGIN when expose-state.json cannot be deleted", async () => {
+    const env = makeCfEnv();
+    const roDir = join(env.configDir, "ro-expose");
+    try {
+      const vaultEnvDir = join(env.configDir, "vault");
+      mkdirSync(vaultEnvDir, { recursive: true });
+      const vaultEnvPath = join(vaultEnvDir, ".env");
+
+      // Case A: directory at expose-state.json prevents unlink.
+      const t1 = seedTunnel(env);
+      mkdirSync(env.exposeStatePath);
+      writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\nOTHER=1\n");
+      expect(await exposeCloudflareOff({ ...t1.off, alive: () => false })).toBe(1);
+      expect(readFileSync(vaultEnvPath, "utf8")).toContain(
+        "PARACHUTE_HUB_ORIGIN=https://vault.example.com",
+      );
+      // The tunnel record stays, so a re-run after the cause is fixed finishes the job.
+      expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(1);
+      rmSync(env.exposeStatePath, { recursive: true });
+      expect(await exposeCloudflareOff({ ...t1.off, alive: () => false })).toBe(0);
+      expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(0);
+      expect(readFileSync(vaultEnvPath, "utf8")).toBe("OTHER=1\n");
+
+      // Case B: readable Cloudflare expose-state.json inside a read-only parent directory (unlink EACCES).
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        const t2 = seedTunnel(env);
+        mkdirSync(roDir, { recursive: true });
+        const roExposePath = join(roDir, "expose-state.json");
+        writeFileSync(
+          roExposePath,
+          JSON.stringify({
+            version: 1,
+            layer: "public",
+            mode: "subdomain",
+            canonicalFqdn: "vault.example.com",
+            port: 1939,
+            funnel: false,
+            entries: [],
+            hubOrigin: "https://vault.example.com",
+          }),
+        );
+        chmodSync(roDir, 0o500);
+        writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\nOTHER=1\n");
+        expect(
+          await exposeCloudflareOff({
+            ...t2.off,
+            exposeStatePath: roExposePath,
+            alive: () => false,
+          }),
+        ).toBe(1);
+        expect(existsSync(roExposePath)).toBe(true);
+        expect(readFileSync(vaultEnvPath, "utf8")).toContain(
+          "PARACHUTE_HUB_ORIGIN=https://vault.example.com",
+        );
+      }
+    } finally {
+      if (existsSync(roDir)) chmodSync(roDir, 0o700);
+      env.cleanup();
+    }
+  });
+
+  test("R4 Claude-N1: up refuses when a forced legacy orphan PID changes start time and is reused by another legacy connector", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const legacy = makeCfRecord({
+        pid: 97020,
+        startTime: "st-97020",
+        tunnelName: "parachute",
+        tunnelUuid: "legacy-uuid",
+        configPath: join(env.configDir, "legacy.yml"),
+        hostname: "vault.example.com",
+      });
+      writeCloudflaredState({ version: 2, tunnels: { parachute: legacy } }, env.statePath);
+
+      let startReads = 0;
+      let spawned = 0;
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...t.up,
+        forcePid: 97021,
+        alive: (p) => p === 97021,
+        readStartTime: (p) => {
+          if (p !== 97021) return `st-${p}`;
+          // First read in preflight sees "st-old"; stop-phase check sees reused PID "st-reused".
+          return ++startReads === 1 ? "st-old" : "st-reused";
+        },
+        kill: () => {
+          throw new Error("must not signal a reused PID");
+        },
+        connectorPids: (uuid) => (uuid === "legacy-uuid" ? [97021] : []),
+        installService: () => ({ outcome: "fallback", messages: [] }),
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 97022;
+          },
+        },
+        sleep: async () => {},
+      });
+      expect(code).toBe(1);
+      expect(spawned).toBe(0);
+      expect(t.out()).toContain("changed start time");
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "parachute")).toEqual(legacy);
     } finally {
       env.cleanup();
     }

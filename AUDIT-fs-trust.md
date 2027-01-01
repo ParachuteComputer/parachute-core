@@ -357,3 +357,16 @@ Found while reviewing the fixes above, each with an `R3 review: …` test that w
   - `writePendingHostname` and `clearPendingHostname` (`packages/hub/src/cloudflare/state.ts`) rewrite the state without the lock, so the interactive flow can drop a record another `up` just wrote. Proposed: make both async and run them inside `withCloudflaredStateLock`.
   - `packages/hub/src/commands/migrate.ts` doesn't list `cloudflared-state.json.lock` among known files, so `parachute migrate` calls it unknown and leaves it alone.
   - `off` deletes an `expose-state.json` it can't read safely, as it did before, even if it describes a live Tailscale exposure. Proposed: keep it on a permission or read error, and exit 1.
+
+### Round 4 (Codex N1–N3, Claude N1–N2, and the review of the fixes): FIXED, two left open
+
+Each fix has a test named `R4 …` in `packages/hub/src/__tests__/fs-trust-highs.test.ts` that goes red without it.
+
+- **Codex N1 [high]** **FIXED** `packages/hub/src/cloudflare/config.ts:454`, `:511`: a new lock file is created with `O_CREAT | O_EXCL | O_NOFOLLOW` at 0600, and only that new file can be chmodded. An existing lock that isn't a regular file, has more than one link or isn't ours is refused and left as it was.
+- **Codex N2 [medium]** **FIXED** `packages/hub/src/cloudflare/config.ts:360`, `:528`, `:550`: the path must name the locked inode right after the lock is taken and again before it is released. If it changed while held, the command fails with `CloudflaredLockError`. This detects a second holder at the end; it can't undo what was already written.
+- **Codex N3 [medium]** **FIXED** `packages/hub/src/commands/expose-cloudflare.ts:2664`: `off` clears vault's `PARACHUTE_HUB_ORIGIN` only once `expose-state.json` is gone. The tunnel records are dropped last (`:2687`), so after a failed delete or a failed vault write, re-running `off` finishes the job instead of saying there is nothing to tear down.
+- **Claude N1 [low]** **FIXED** `packages/hub/src/commands/expose-cloudflare.ts:1859`: when a PID changes start time while `up` is stopping connectors, both the new and the legacy tunnel are searched for it. This now covers the forced orphan, the legacy record and the prior record.
+- **R4 review: lock lost or refused while `up` saves** **FIXED** `packages/hub/src/commands/expose-cloudflare.ts:2177`: if the state was saved, vault still gets the new origin before the command fails. If it wasn't, the message names the running connector's PID and the `--force-pid` command that recovers it.
+- **Left open:**
+  - **Claude N2 [low]** `packages/hub/src/commands/migrate.ts:88`: outside the expose and cloudflare paths. Same item as under Round 3.
+  - **R4 review, not reproduced [medium]** `packages/hub/src/commands/expose-cloudflare.ts:2002`: on macOS, re-exposing a service-managed tunnel might record the old connector while it drains, if `launchctl load -w` exits 0 without loading the new job. Present before Round 4. Proposed: on macOS, skip a candidate that matches the prior service PID and start time, and wait out its drain. Needs a check on a Mac.
