@@ -1,11 +1,18 @@
+import { FFIType, dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -2647,6 +2654,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(order).toEqual(["a-start", "a-end", "b-start", "b-end"]);
 
       // Symlinked lockfile is refused without modifying victim.
+      rmSync(`${env.statePath}.lock`, { force: true });
       const lockVictim = join(outside, "lock-victim");
       writeFileSync(lockVictim, "SAFE");
       symlinkSync(lockVictim, `${env.statePath}.lock`);
@@ -2999,24 +3007,32 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R2 review: a lock left by a crash is reclaimed; a live or unreadable one fails before anything stops", async () => {
+  test("R2 review: a lock left by a crash is reclaimed; a held or symlinked one fails before anything stops", async () => {
     const env = makeCfEnv();
-    const child = spawnSleeper();
+    const libName = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+    const flockLib = dlopen(libName, {
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    });
     try {
       const t = seedTunnel(env);
       const lock = `${env.statePath}.lock`;
       const quick = { allowedRoot: env.configDir, timeoutMs: 60, pollMs: 5 };
 
-      // Held by a live process: refused, and the lock survives.
-      writeFileSync(lock, JSON.stringify({ pid: child.pid, startTime: child.startTime }));
-      await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(
-        CloudflaredLockError,
-      );
-      // No readable holder: refused, naming the file to delete.
+      // Held via flock by another open fd: refused, naming the lock file, and the lock survives.
       writeFileSync(lock, "");
-      await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(
-        lock,
-      );
+      const heldFd = openSync(lock, "r+");
+      try {
+        expect(flockLib.symbols.flock(heldFd, 2 | 4)).toBe(0);
+        await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(
+          CloudflaredLockError,
+        );
+        await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(
+          lock,
+        );
+      } finally {
+        flockLib.symbols.flock(heldFd, 8);
+        closeSync(heldFd);
+      }
       expect(existsSync(lock)).toBe(true);
 
       // `up` and `off` hit an unusable lock before they change anything.
@@ -3037,14 +3053,12 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(t.calls.some((c) => c.includes("route"))).toBe(false);
       rmSync(lock);
 
-      // Reused PID (different start time), then a PID that is gone.
-      writeFileSync(lock, JSON.stringify({ pid: child.pid, startTime: "before-the-crash" }));
+      // Leftover unheld .lock file (empty or stale JSON from a crash) is immediately acquirable.
+      writeFileSync(lock, JSON.stringify({ pid: 999999, startTime: "before-the-crash" }));
       expect(await withCloudflaredStateLock(env.statePath, () => "ok", quick)).toBe("ok");
-      const gone = Bun.spawn(["true"]);
-      await gone.exited;
-      writeFileSync(lock, JSON.stringify({ pid: gone.pid, startTime: "1" }));
+      writeFileSync(lock, "");
       expect(await withCloudflaredStateLock(env.statePath, () => "ok", quick)).toBe("ok");
-      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
 
       // An error from inside the lock keeps its own type and message.
       await expect(
@@ -3057,12 +3071,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         ),
       ).rejects.toThrow(RangeError);
     } finally {
-      child.stop();
       env.cleanup();
     }
   });
 
-  test("R2 review: the argv matcher accepts the tunnel name and flags it does not know", () => {
+  test("R2 review: the argv matcher accepts the tunnel name, known value flags, and --flag=value forms", () => {
     const cfg = "/tmp/cfg/config.yml";
     const uuid = "12345678-1234-1234-1234-1234567890ab";
     const m = (...args: string[]) =>
@@ -3070,7 +3083,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     expect(m("tunnel", "--config", cfg, "run", "custom-tun")).toBe(true);
     expect(m("tunnel", "run", "custom-tun")).toBe(true);
     expect(m("--autoupdate-freq", "24h", "tunnel", "--config", cfg, "run")).toBe(true);
-    expect(m("tunnel", "--new-flag", "v", "--config", cfg, "run", "--other-new", "v")).toBe(true);
+    expect(m("tunnel", "--new-flag=v", "--config", cfg, "run", "--other-new=v")).toBe(true);
     expect(m("tunnel", "run", "--force", "custom-tun")).toBe(true);
     expect(m("tunnel", "run", "custom-tun-2")).toBe(false);
     expect(m("tunnel", "info", "custom-tun")).toBe(false);
@@ -3207,6 +3220,537 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       expect(Object.keys(readCloudflaredState(statePath)?.tunnels ?? {})).toEqual(["tun-b"]);
     } finally {
       h.cleanup();
+    }
+  });
+
+  test("R3 Codex-N1: state lock uses flock without unlinking, releases on crash, and serializes concurrent processes", async () => {
+    const env = makeCfEnv();
+    const stateModule = resolve(import.meta.dir, "..", "cloudflare", "state.ts");
+    const libName = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+    const flockLib = dlopen(libName, {
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    });
+    const LOCK_EX = 2;
+    const LOCK_NB = 4;
+    const LOCK_UN = 8;
+
+    try {
+      const lock = `${env.statePath}.lock`;
+      const quick = { allowedRoot: env.configDir, timeoutMs: 80, pollMs: 5 };
+
+      // Empty leftover .lock file (e.g. crash before write) must not deadlock, and its inode must stay put.
+      writeFileSync(lock, "");
+      const initialIno = statSync(lock).ino;
+      let probeBlocked = false;
+      await withCloudflaredStateLock(
+        env.statePath,
+        () => {
+          const probeFd = openSync(lock, "r+");
+          try {
+            const rc = flockLib.symbols.flock(probeFd, LOCK_EX | LOCK_NB);
+            probeBlocked = rc !== 0;
+            if (rc === 0) flockLib.symbols.flock(probeFd, LOCK_UN);
+          } finally {
+            closeSync(probeFd);
+          }
+        },
+        quick,
+      );
+      expect(probeBlocked).toBe(true);
+      expect(statSync(lock).ino).toBe(initialIno);
+
+      // A live child holding the lock blocks the parent; SIGKILL releases it automatically via kernel flock.
+      const childEnv = { ...process.env, HOME: env.root, PARACHUTE_HOME: env.configDir };
+      const holder = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          `import { withCloudflaredStateLock } from ${JSON.stringify(stateModule)};
+           await withCloudflaredStateLock(${JSON.stringify(env.statePath)}, async () => {
+             console.log("LOCKED");
+             await Bun.sleep(30000);
+           }, { allowedRoot: ${JSON.stringify(env.configDir)} });`,
+        ],
+        { stdout: "pipe", stderr: "pipe", env: childEnv },
+      );
+      try {
+        const reader = holder.stdout.getReader();
+        const chunk = await reader.read();
+        reader.releaseLock();
+        expect(new TextDecoder().decode(chunk.value)).toContain("LOCKED");
+
+        await expect(withCloudflaredStateLock(env.statePath, () => "no", quick)).rejects.toThrow(
+          CloudflaredLockError,
+        );
+        expect(statSync(lock).ino).toBe(initialIno);
+      } finally {
+        holder.kill("SIGKILL");
+        await holder.exited;
+      }
+
+      // Immediately acquirable after SIGKILL with no stale-lock unlink race.
+      expect(await withCloudflaredStateLock(env.statePath, () => "reclaimed", quick)).toBe(
+        "reclaimed",
+      );
+      expect(statSync(lock).ino).toBe(initialIno);
+
+      // Four concurrent processes racing over a leftover lock never overlap in the critical section.
+      const tracePath = join(env.root, "lock-trace.log");
+      writeFileSync(tracePath, "");
+      const workers = Array.from({ length: 4 }, (_, idx) =>
+        Bun.spawn(
+          [
+            process.execPath,
+            "-e",
+            `import { appendFileSync } from "node:fs";
+             import { withCloudflaredStateLock } from ${JSON.stringify(stateModule)};
+             await withCloudflaredStateLock(${JSON.stringify(env.statePath)}, async () => {
+               appendFileSync(${JSON.stringify(tracePath)}, "enter:${idx}\\n");
+               await Bun.sleep(25);
+               appendFileSync(${JSON.stringify(tracePath)}, "leave:${idx}\\n");
+             }, { allowedRoot: ${JSON.stringify(env.configDir)}, timeoutMs: 5000, pollMs: 5 });`,
+          ],
+          { stdout: "pipe", stderr: "pipe", env: childEnv },
+        ),
+      );
+      const codes = await Promise.all(workers.map((w) => w.exited));
+      expect(codes).toEqual([0, 0, 0, 0]);
+      const events = readFileSync(tracePath, "utf8").trim().split("\n");
+      expect(events).toHaveLength(8);
+      for (let i = 0; i < events.length; i += 2) {
+        const enterId = events[i]?.replace("enter:", "");
+        const leaveId = events[i + 1]?.replace("leave:", "");
+        expect(events[i]).toMatch(/^enter:\d+$/);
+        expect(events[i + 1]).toBe(`leave:${enterId}`);
+        expect(leaveId).toBe(enterId);
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R3 Codex-N2: failed launchd refresh still verifies the previously observed PID stopped before transient fallback", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env, { serviceManaged: true });
+      // Case A: bootout stops launchctl from reporting the job, but PID 97001 stays alive past drain.
+      let servicePid: number | undefined = 97001;
+      let spawned = 0;
+      const failCode = await exposeCloudflareUp("vault.example.com", {
+        ...t.up,
+        alive: (p) => p === 97001,
+        readServicePid: () => servicePid,
+        connectorServiceDeps: { platform: "darwin" } as ConnectorServiceDeps,
+        installService: () => {
+          servicePid = undefined;
+          return { outcome: "fallback", messages: [] };
+        },
+        removeService: () => ({ removed: false, messages: [] }),
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 97009;
+          },
+        },
+        sleep: async () => {},
+      });
+      expect(failCode).toBe(1);
+      expect(spawned).toBe(0);
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")).toEqual(t.rec);
+      expect(t.out()).toContain("97001");
+
+      // Case B: launchctl stops reporting the job immediately, and PID 97001 exits mid-drain → succeeds.
+      const t2 = seedTunnel(env, { serviceManaged: true });
+      let servicePid2: number | undefined = 97001;
+      let draining = false;
+      let drainPolls = 0;
+      let alive97001 = true;
+      let spawned2 = 0;
+      const okCode = await exposeCloudflareUp("vault.example.com", {
+        ...t2.up,
+        alive: (p) => p === 97001 && alive97001,
+        readServicePid: () => servicePid2,
+        connectorServiceDeps: { platform: "darwin" } as ConnectorServiceDeps,
+        installService: () => {
+          servicePid2 = undefined;
+          draining = true;
+          return { outcome: "fallback", messages: [] };
+        },
+        removeService: () => ({ removed: false, messages: [] }),
+        spawner: {
+          spawn: () => {
+            spawned2++;
+            return 97010;
+          },
+        },
+        sleep: async () => {
+          if (draining && ++drainPolls === 50) alive97001 = false;
+        },
+      });
+      expect(okCode).toBe(0);
+      expect(spawned2).toBe(1);
+      expect(drainPolls).toBeGreaterThanOrEqual(50);
+
+      // Case C: preflight saw no service PID, install fell back, and an unknown-PID connector still runs.
+      const t3 = seedTunnel(env, { serviceManaged: true });
+      let postInstall = false;
+      let spawned3 = 0;
+      const unknownPidCode = await exposeCloudflareUp("vault.example.com", {
+        ...t3.up,
+        alive: (p) => p === 97012,
+        readServicePid: () => undefined,
+        connectorPids: () => (postInstall ? [97012] : []),
+        connectorServiceDeps: { platform: "darwin" } as ConnectorServiceDeps,
+        installService: () => {
+          postInstall = true;
+          return { outcome: "fallback", messages: [] };
+        },
+        removeService: () => ({ removed: false, messages: [] }),
+        spawner: {
+          spawn: () => {
+            spawned3++;
+            return 97013;
+          },
+        },
+        sleep: async () => {},
+      });
+      expect(unknownPidCode).toBe(1);
+      expect(spawned3).toBe(0);
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")).toEqual(t3.rec);
+      expect(t3.out()).toContain("97012");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R3 Codex-N3: failed stop of an activating systemd unit with MainPID=0 keeps state in off and blocks transient fallback in up", async () => {
+    const env = makeCfEnv();
+    try {
+      const activatingFailingDeps: ConnectorServiceDeps = {
+        platform: "linux",
+        getuid: () => 1000,
+        homeDir: () => "/home/op",
+        userName: () => "op",
+        which: (b) => (b === "systemctl" || b === "cloudflared" ? `/usr/bin/${b}` : null),
+        run: (cmd) => {
+          if (cmd.includes("MainPID")) return { code: 0, stdout: "0\n", stderr: "" };
+          if (cmd.includes("ActiveState")) return { code: 0, stdout: "activating\n", stderr: "" };
+          if (cmd.includes("stop")) return { code: 1, stdout: "", stderr: "bus error" };
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        writeFile: () => {},
+        removeFile: () => {},
+        readFile: () => undefined,
+        exists: () => false,
+      };
+
+      // Case A: off must keep cloudflared-state.json and expose-state.json and exit 1.
+      const tOff = seedTunnel(env, { serviceManaged: true });
+      writeFileSync(env.exposeStatePath, '{"version":1}');
+      const offCode = await exposeCloudflareOff({
+        ...tOff.off,
+        alive: () => false,
+        connectorServiceDeps: activatingFailingDeps,
+        removeService: (args) => removeConnectorService({ ...args, deps: activatingFailingDeps }),
+        readServicePid: (args) => readConnectorServicePid({ ...args, deps: activatingFailingDeps }),
+        sleep: async () => {},
+      });
+      expect(offCode).toBe(1);
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")).toEqual(tOff.rec);
+      expect(existsSync(env.exposeStatePath)).toBe(true);
+      expect(tOff.out()).toContain("bus error");
+
+      // Case B: up failed-refresh fallback must not spawn a duplicate transient connector.
+      const tUp = seedTunnel(env, { serviceManaged: true });
+      let spawned = 0;
+      const upCode = await exposeCloudflareUp("vault.example.com", {
+        ...tUp.up,
+        alive: () => false,
+        connectorServiceDeps: activatingFailingDeps,
+        installService: () => ({ outcome: "fallback", messages: ["enable failed"] }),
+        removeService: (args) => removeConnectorService({ ...args, deps: activatingFailingDeps }),
+        readServicePid: (args) => readConnectorServicePid({ ...args, deps: activatingFailingDeps }),
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 97011;
+          },
+        },
+        sleep: async () => {},
+      });
+      expect(upCode).toBe(1);
+      expect(spawned).toBe(0);
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")).toEqual(tUp.rec);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R3 Codex-N4: argv matcher does not swallow another tunnel's positional name as an unknown flag value", () => {
+    const sharedCfg = "/tmp/shared.yml";
+    const uuid = "12345678-1234-1234-1234-1234567890ab";
+    const m = (...args: string[]) =>
+      matchesCloudflaredArgv(["cloudflared", ...args], uuid, sharedCfg, "custom-tun");
+
+    // Unknown or boolean flags must never swallow another tunnel's positional name.
+    expect(m("tunnel", "--config", sharedCfg, "run", "--force", "other-tun")).toBe(false);
+    expect(m("tunnel", "--config", sharedCfg, "run", "--unknown-flag", "other-tun")).toBe(false);
+    expect(m("tunnel", "--config", sharedCfg, "run", "--force", "custom-tun")).toBe(true);
+    // Known value flags and --flag=value forms still work.
+    expect(m("--autoupdate-freq", "24h", "tunnel", "--config", sharedCfg, "run")).toBe(true);
+    expect(m("tunnel", "--unknown=v", "--config", sharedCfg, "run", "--other=v")).toBe(true);
+  });
+
+  test("R3 Codex-N5: off reads expose-state.json with O_NOFOLLOW and a size cap so symlinks, FIFOs, and oversize files cannot hang or suppress cleanup", async () => {
+    const env = makeCfEnv();
+    try {
+      const outside = join(env.root, "outside");
+      mkdirSync(outside, { recursive: true });
+      const vaultEnvDir = join(env.configDir, "vault");
+      mkdirSync(vaultEnvDir, { recursive: true });
+      const vaultEnvPath = join(vaultEnvDir, ".env");
+
+      const validTailscaleState = JSON.stringify({
+        version: 1,
+        layer: "public",
+        mode: "path",
+        canonicalFqdn: "box.example.ts.net",
+        port: 1939,
+        funnel: true,
+        entries: [{ kind: "proxy", mount: "/", target: "http://127.0.0.1:1939", service: "hub" }],
+        hubOrigin: "https://box.example.ts.net",
+      });
+
+      // Case A: symlink at expose-state.json pointing to valid Tailscale state must NOT suppress cleanup.
+      const t1 = seedTunnel(env);
+      const outsideTsState = join(outside, "tailscale-expose-state.json");
+      writeFileSync(outsideTsState, validTailscaleState);
+      symlinkSync(outsideTsState, env.exposeStatePath);
+      writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\nOTHER=1\n");
+      expect(await exposeCloudflareOff({ ...t1.off, alive: () => false })).toBe(0);
+      expect(existsSync(env.statePath)).toBe(false);
+      expect(() => lstatSync(env.exposeStatePath)).toThrow();
+      expect(readFileSync(outsideTsState, "utf8")).toBe(validTailscaleState);
+      expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+
+      // Case B: oversize (>256 KiB) valid Tailscale JSON at expose-state.json is refused and cleared.
+      const t2 = seedTunnel(env);
+      writeFileSync(env.exposeStatePath, `${validTailscaleState}${" ".repeat(260 * 1024)}`);
+      writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
+      expect(await exposeCloudflareOff({ ...t2.off, alive: () => false })).toBe(0);
+      expect(existsSync(env.exposeStatePath)).toBe(false);
+      expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+
+      // Case C: symlink at expose-state.json pointing to a FIFO must not hang teardown.
+      const fifoPath = join(outside, "hang.fifo");
+      const mk = spawnSync("mkfifo", [fifoPath]);
+      if (mk.status === 0) {
+        const t3 = seedTunnel(env);
+        symlinkSync(fifoPath, env.exposeStatePath);
+        writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
+        expect(await exposeCloudflareOff({ ...t3.off, alive: () => false })).toBe(0);
+        expect(() => lstatSync(env.exposeStatePath)).toThrow();
+        expect(existsSync(fifoPath)).toBe(true);
+        expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+
+        // Case D: direct FIFO at expose-state.json must not hang teardown either.
+        const t4 = seedTunnel(env);
+        const mk2 = spawnSync("mkfifo", [env.exposeStatePath]);
+        if (mk2.status === 0) {
+          writeFileSync(vaultEnvPath, "PARACHUTE_HUB_ORIGIN=https://vault.example.com\n");
+          expect(await exposeCloudflareOff({ ...t4.off, alive: () => false })).toBe(0);
+          expect(() => lstatSync(env.exposeStatePath)).toThrow();
+          expect(readFileSync(vaultEnvPath, "utf8")).not.toContain("PARACHUTE_HUB_ORIGIN");
+        }
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R3 review: value flags outside the common ones, and single-dash flags, do not hide a connector", () => {
+    const cfg = "/tmp/cfg/config.yml";
+    const m = (...args: string[]) =>
+      matchesCloudflaredArgv(["cloudflared", ...args], "uuid", cfg, "custom-tun");
+    expect(m("tunnel", "--edge", "1.2.3.4:7844", "--config", cfg, "run")).toBe(true);
+    expect(m("tunnel", "--cacert", "/tmp/ca.pem", "run", "custom-tun")).toBe(true);
+    expect(m("tunnel", "-config", cfg, "run")).toBe(true);
+    expect(m("tunnel", `-config=${cfg}`, "run")).toBe(true);
+    expect(m("tunnel", "run", "-p", "quic", "custom-tun")).toBe(true);
+    expect(m("tunnel", "-config", "/tmp/other.yml", "run")).toBe(false);
+  });
+
+  test("R3 review: a launchd job that stays loaded and will not boot out is a failed removal", () => {
+    const remove = (printed: string, bootoutCode: number, hasFile: boolean) =>
+      removeConnectorService({
+        tunnelName: "custom-tun",
+        deps: {
+          platform: "darwin",
+          getuid: () => 501,
+          homeDir: () => "/Users/op",
+          userName: () => "op",
+          which: (b) => `/bin/${b}`,
+          run: (cmd) =>
+            cmd.includes("print")
+              ? { code: 0, stdout: printed, stderr: "" }
+              : { code: bootoutCode, stdout: "", stderr: "bootout said no" },
+          writeFile: () => {},
+          removeFile: () => {},
+          readFile: () => undefined,
+          exists: () => hasFile,
+        },
+      });
+    const waiting = "state = spawn scheduled\n";
+    const failed = remove(waiting, 5, true);
+    expect(failed.failed).toBe(true);
+    expect(failed.messages.join("\n")).toContain("bootout said no");
+    expect(remove(waiting, 0, true).failed).toBeUndefined();
+    expect(remove("\tpid = 97001\n", 5, true).failed).toBe(true);
+    // Still stopping: the caller waits for the PID instead.
+    expect(remove("\tpid = 97001\n", 36, true).failed).toBeUndefined();
+    expect(remove("\tpid = 97001\n", 36, false).failed).toBeUndefined();
+    expect(remove("\tpid = 97001\n", 5, false).failed).toBe(true);
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "R3 review: the state lock's descriptor is close-on-exec, so a connector can't inherit the lock",
+    async () => {
+      const env = makeCfEnv();
+      try {
+        const lock = `${env.statePath}.lock`;
+        const flags = await withCloudflaredStateLock(
+          env.statePath,
+          () => {
+            const ino = statSync(lock).ino;
+            for (const fd of readdirSync("/proc/self/fd")) {
+              const st = statSync(`/proc/self/fd/${fd}`, { throwIfNoEntry: false });
+              if (st?.ino !== ino) continue;
+              const info = readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
+              return Number.parseInt(/^flags:\s*(\d+)/m.exec(info)?.[1] ?? "0", 8);
+            }
+            return 0;
+          },
+          { allowedRoot: env.configDir },
+        );
+        expect(flags & 0x80000).toBe(0x80000);
+      } finally {
+        env.cleanup();
+      }
+    },
+  );
+
+  test("R3 review: a lock file created with a bad mode is repaired, not left to block every later run", async () => {
+    const env = makeCfEnv();
+    const old = process.umask(0o777);
+    try {
+      const opts = { allowedRoot: env.configDir };
+      expect(await withCloudflaredStateLock(env.statePath, () => "a", opts)).toBe("a");
+      process.umask(old);
+      expect(await withCloudflaredStateLock(env.statePath, () => "b", opts)).toBe("b");
+      expect(statSync(`${env.statePath}.lock`).mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(old);
+      env.cleanup();
+    }
+  });
+
+  test("R3 review: a stray connector beside a service-managed legacy tunnel stops up before DNS changes; --force-pid clears it", async () => {
+    const env = makeCfEnv();
+    try {
+      for (const forcePid of [undefined, 97021]) {
+        const t = seedTunnel(env);
+        const legacy = makeCfRecord({
+          pid: 97020,
+          startTime: "st-97020",
+          tunnelName: "parachute",
+          tunnelUuid: "legacy-uuid",
+          configPath: join(env.configDir, "legacy.yml"),
+          hostname: "vault.example.com",
+          serviceManaged: true,
+        });
+        writeCloudflaredState({ version: 2, tunnels: { parachute: legacy } }, env.statePath);
+        const live = new Set([97020, 97021]);
+        const removed: string[] = [];
+        const code = await exposeCloudflareUp("vault.example.com", {
+          ...t.up,
+          alive: (p) => live.has(p),
+          kill: (p) => live.delete(p),
+          readServicePid: (a) =>
+            a.tunnelName === "parachute" && live.has(97020) ? 97020 : undefined,
+          connectorPids: (uuid) => (uuid === "legacy-uuid" ? [...live] : []),
+          removeService: (a) => {
+            removed.push(a.tunnelName);
+            live.delete(97020);
+            return { removed: true, messages: [] };
+          },
+          installService: () => ({ outcome: "fallback", messages: [] }),
+          spawner: { spawn: () => 97022 },
+          sleep: async () => {},
+          ...(forcePid !== undefined ? { forcePid } : {}),
+        });
+        if (forcePid === undefined) {
+          expect(code).toBe(1);
+          expect(t.out()).toContain("--force-pid 97021");
+          expect(t.calls.some((c) => c.includes("route"))).toBe(false);
+          expect(removed).toEqual([]);
+        } else {
+          expect(t.out()).toContain("Stopped orphan cloudflared connector (pid 97021)");
+          expect(code).toBe(0);
+          expect(live.size).toBe(0);
+        }
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R3 review: a failed refresh waits for both the first and the later service PID to drain", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env, { serviceManaged: true });
+      const reports = [97001, 97030, 97030];
+      let installed = false;
+      let polls = 0;
+      let spawned = 0;
+      const live = (p: number) => p === 97001 && polls < 40;
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...t.up,
+        alive: live,
+        readServicePid: () => (installed ? reports.splice(1, 1)[0] : 97001),
+        connectorPids: () => (live(97001) ? [97001] : []),
+        connectorServiceDeps: { platform: "darwin" } as ConnectorServiceDeps,
+        installService: () => {
+          installed = true;
+          return { outcome: "fallback", messages: [] };
+        },
+        spawner: {
+          spawn: () => {
+            spawned++;
+            return 97031;
+          },
+        },
+        sleep: async () => {
+          if (installed) polls++;
+        },
+      });
+      expect(t.out()).not.toContain("still running");
+      expect(code).toBe(0);
+      expect(spawned).toBe(1);
+      expect(polls).toBeGreaterThanOrEqual(40);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R3 review: off says so and exits 1 when expose-state.json can't be deleted", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      mkdirSync(env.exposeStatePath);
+      expect(await exposeCloudflareOff({ ...t.off, alive: () => false })).toBe(1);
+      expect(t.out()).toContain(`Could not delete ${env.exposeStatePath}`);
+    } finally {
+      env.cleanup();
     }
   });
 });

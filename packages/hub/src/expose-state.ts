@@ -37,7 +37,8 @@ export class ExposeStateError extends Error {
   override name = "ExposeStateError";
 }
 
-function validate(raw: unknown, path: string): ExposeState {
+/** Check parsed `expose-state.json` content; throws `ExposeStateError` when it is malformed. */
+export function validateExposeState(raw: unknown, path: string): ExposeState {
   if (!raw || typeof raw !== "object") {
     throw new ExposeStateError(`${path}: root must be an object`);
   }
@@ -112,7 +113,7 @@ export function readExposeState(path: string = EXPOSE_STATE_PATH): ExposeState |
       `failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  return validate(raw, path);
+  return validateExposeState(raw, path);
 }
 
 export function writeExposeState(state: ExposeState, path: string = EXPOSE_STATE_PATH): void {

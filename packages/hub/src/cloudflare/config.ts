@@ -7,21 +7,26 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readSync,
   realpathSync,
-  writeSync,
 } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
-import { parsePidRecord, readProcessStartTime, writeFileAtomicNoFollow } from "../fs-trust.ts";
+import { writeFileAtomicNoFollow } from "../fs-trust.ts";
 
 interface CloudflareDirOps {
   openat: (dirfd: number, name: string, flags: number, mode?: number) => number;
   mkdirat: (dirfd: number, name: string, mode: number) => number;
-  unlinkat: (dirfd: number, name: string, flags: number) => number;
+  flock: (fd: number, operation: number) => number;
   errno: () => number | null;
 }
+
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const LOCK_UN = 8;
+// `node:fs` does not export O_CLOEXEC. Without it a connector spawned while the
+// lock is held could inherit the descriptor and keep the lock after we exit.
+const O_CLOEXEC = process.platform === "darwin" ? 0x1000000 : 0x80000;
 
 let cachedDirOps: CloudflareDirOps | null | undefined;
 
@@ -42,7 +47,7 @@ function getDirOps(): CloudflareDirOps | null {
     const lib = dlopen(libName, {
       openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.u32], returns: FFIType.i32 },
       mkdirat: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
-      unlinkat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
       [errnoSym]: { args: [], returns: FFIType.ptr },
     });
     const readErrno = (): number | null => {
@@ -62,10 +67,7 @@ function getDirOps(): CloudflareDirOps | null {
         const buf = Buffer.from(`${name}\0`, "utf8");
         return lib.symbols.mkdirat(dirfd, ptr(buf), mode);
       },
-      unlinkat: (dirfd, name, flags) => {
-        const buf = Buffer.from(`${name}\0`, "utf8");
-        return lib.symbols.unlinkat(dirfd, ptr(buf), flags);
-      },
+      flock: (fd, operation) => lib.symbols.flock(fd, operation),
       errno: readErrno,
     };
   } catch {
@@ -80,10 +82,14 @@ function errnoCodeFromNum(num: number | null, fallback = "EIO"): string {
   if (num === e.ENOENT) return "ENOENT";
   if (num === e.ELOOP) return "ELOOP";
   if (num === e.ENOTDIR) return "ENOTDIR";
+  if (num === e.EISDIR) return "EISDIR";
   if (num === e.EEXIST) return "EEXIST";
   if (num === e.EACCES) return "EACCES";
   if (num === e.EPERM) return "EPERM";
   if (num === e.ENXIO) return "ENXIO";
+  if (num === e.EAGAIN) return "EAGAIN";
+  if (num === e.EWOULDBLOCK) return "EWOULDBLOCK";
+  if (num === e.EINTR) return "EINTR";
   return fallback;
 }
 
@@ -341,54 +347,16 @@ export function openAppendNoFollowWithDirs(
   }
 }
 
-/** True only when the lock names a `(pid, startTime)` that is provably not running. */
-function lockHolderIsGone(fd: number): boolean {
-  const buf = Buffer.alloc(512);
-  const holder = parsePidRecord(buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0)));
-  if (holder?.startTime === undefined) return false;
-  const live = readProcessStartTime(holder.pid);
-  if (live !== undefined) return live !== holder.startTime;
-  try {
-    process.kill(holder.pid, 0);
-    return false;
-  } catch (err) {
-    return errCode(err) === "ESRCH";
-  }
-}
-
-function unlinkIfSameInode(
-  parent: { dirFd: number; baseName: string; ops: CloudflareDirOps },
-  ino: number,
-): boolean {
-  const { oNofollow, oRdonly, oNonblock } = requireDirOps();
-  let fd: number | undefined;
-  try {
-    const opened = parent.ops.openat(
-      parent.dirFd,
-      parent.baseName,
-      oRdonly | oNofollow | oNonblock,
-    );
-    if (opened < 0) return false;
-    fd = opened;
-    return fstatSync(fd).ino === ino && parent.ops.unlinkat(parent.dirFd, parent.baseName, 0) === 0;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {}
-    }
-  }
-}
-
 /**
- * Run `fn` while holding an exclusive lockfile created via
- * `openat(dirFd, baseName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`
+ * Run `fn` while holding an exclusive `flock(2)` on a regular lockfile opened
+ * via `openat(dirFd, baseName, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)`
  * inside a parent directory opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
- * A lock whose recorded `(pid, startTime)` is no longer running was left by a
- * crash and is reclaimed. Never unlinks a lockfile whose inode does not match
- * the one acquired or judged stale.
+ *
+ * The `.lock` file is intentionally left in place when unlocked: `flock` lives
+ * on the inode and is released automatically by the kernel on exit or crash,
+ * avoiding stale-lock reclaim and unlink races. After acquiring `flock`, we
+ * verify the locked descriptor still matches the current regular file at
+ * `baseName` so an external unlink/replace cannot split holders across inodes.
  */
 export async function withExclusiveLockNoFollow<T>(
   lockPath: string,
@@ -400,7 +368,7 @@ export async function withExclusiveLockNoFollow<T>(
     createParent?: boolean;
   } = {},
 ): Promise<T> {
-  const { oNofollow, oRdonly, oNonblock } = requireDirOps();
+  const { ops, oNofollow, oRdonly, oNonblock } = requireDirOps();
   const timeoutMs = opts.timeoutMs ?? 5_000;
   const pollMs = opts.pollMs ?? 20;
   const deadline = Date.now() + timeoutMs;
@@ -409,81 +377,95 @@ export async function withExclusiveLockNoFollow<T>(
     createMissing: opts.createParent ?? true,
   });
 
-  let acquiredIno: number | undefined;
+  let lockFd: number | undefined;
+  let locked = false;
+  const releaseLockFd = () => {
+    if (lockFd === undefined) return;
+    const fd = lockFd;
+    const wasLocked = locked;
+    lockFd = undefined;
+    locked = false;
+    if (wasLocked) {
+      try {
+        ops.flock(fd, LOCK_UN);
+      } catch {}
+    }
+    try {
+      closeSync(fd);
+    } catch {}
+  };
+
   try {
     while (true) {
-      const fd = parent.ops.openat(
+      const fd = ops.openat(
         parent.dirFd,
         parent.baseName,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | oNofollow,
+        fsConstants.O_RDWR | fsConstants.O_CREAT | oNofollow | oNonblock | O_CLOEXEC,
         0o600,
       );
-      if (fd >= 0) {
-        try {
-          acquiredIno = fstatSync(fd).ino;
-          fchmodSync(fd, 0o600);
-          const payload = Buffer.from(
-            `${JSON.stringify({ pid: process.pid, startTime: readProcessStartTime(process.pid) })}\n`,
-            "utf8",
-          );
-          let off = 0;
-          while (off < payload.length) {
-            off += writeSync(fd, payload, off, payload.length - off);
-          }
-        } finally {
-          try {
-            closeSync(fd);
-          } catch {}
-        }
-        break;
+      if (fd < 0) {
+        const code = errnoCodeFromNum(ops.errno(), "EIO");
+        const hint =
+          code === "EACCES"
+            ? ". Another user, such as root, may have created it. If no parachute expose is running, delete it and re-run."
+            : "";
+        throw makeErrnoError(code, `refusing to use lock ${lockPath} (${code})${hint}`);
       }
-      const code = errnoCodeFromNum(parent.ops.errno(), "EIO");
-      if (code !== "EEXIST") {
-        throw makeErrnoError(code, `failed to acquire lock ${lockPath} (${code})`);
-      }
-      // On POSIX, O_CREAT | O_EXCL returns EEXIST (not ELOOP) for an existing
-      // symlink. Probe with O_NOFOLLOW | O_NONBLOCK so symlinks and non-regular
-      // lock entries fail immediately instead of spinning until timeout.
-      const probeFd = parent.ops.openat(
-        parent.dirFd,
-        parent.baseName,
-        oRdonly | oNofollow | oNonblock,
-      );
-      if (probeFd < 0) {
-        const probeCode = errnoCodeFromNum(parent.ops.errno(), "EIO");
-        if (probeCode === "ENOENT") continue;
-        throw makeErrnoError(probeCode, `refusing to use lock ${lockPath} (${probeCode})`);
-      }
-      let isRegular = false;
-      let reclaimed = false;
-      try {
-        const st = fstatSync(probeFd);
-        isRegular = st.isFile();
-        if (isRegular && lockHolderIsGone(probeFd)) {
-          // While probeFd is open the inode number can't be reused by a new lock.
-          reclaimed = unlinkIfSameInode(parent, st.ino);
-        }
-      } finally {
-        try {
-          closeSync(probeFd);
-        } catch {}
-      }
-      if (!isRegular) {
+      lockFd = fd;
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        releaseLockFd();
         throw makeErrnoError("ENOTFILE", `refusing to use non-regular lock ${lockPath}`);
       }
-      if (reclaimed && Date.now() < deadline) continue;
-      if (Date.now() >= deadline) {
+      // Right after O_CREAT: on macOS arm64 `openat` doesn't get `mode` (see
+      // fs-trust.ts), and this file stays, so a bad mode would lock us out.
+      if ((st.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+      if (ops.flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+        const code = errnoCodeFromNum(ops.errno(), "EIO");
+        releaseLockFd();
+        if (code !== "EAGAIN" && code !== "EWOULDBLOCK" && code !== "EINTR") {
+          throw makeErrnoError(code, `failed to acquire lock ${lockPath} (${code})`);
+        }
+        if (Date.now() >= deadline) {
+          throw makeErrnoError(
+            "EAGAIN",
+            `timed out waiting for ${lockPath}. Another parachute expose command may be holding the lock.`,
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        continue;
+      }
+      locked = true;
+      const checkFd = ops.openat(parent.dirFd, parent.baseName, oRdonly | oNofollow | oNonblock);
+      if (checkFd < 0) {
+        const checkCode = errnoCodeFromNum(ops.errno(), "EIO");
+        releaseLockFd();
+        if (checkCode === "ENOENT" && Date.now() < deadline) continue;
+        throw makeErrnoError(checkCode, `refusing to use lock ${lockPath} (${checkCode})`);
+      }
+      let sameFile = false;
+      try {
+        const checkSt = fstatSync(checkFd);
+        sameFile = checkSt.isFile() && checkSt.ino === st.ino && checkSt.dev === st.dev;
+      } finally {
+        try {
+          closeSync(checkFd);
+        } catch {}
+      }
+      if (!sameFile) {
+        releaseLockFd();
+        if (Date.now() < deadline) continue;
         throw makeErrnoError(
           "EAGAIN",
-          `timed out waiting for ${lockPath}. If no other parachute expose is running, delete that .lock file and re-run.`,
+          `timed out waiting for ${lockPath}. Another parachute expose command may be holding the lock.`,
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      break;
     }
 
     return await fn();
   } finally {
-    if (acquiredIno !== undefined) unlinkIfSameInode(parent, acquiredIno);
+    releaseLockFd();
     try {
       closeSync(parent.dirFd);
     } catch {}
