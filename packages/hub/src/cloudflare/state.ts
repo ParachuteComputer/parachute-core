@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
 import {
   readRegularFileNoFollowResult,
+  sanitizeLogLine,
   unlinkNoFollow,
   writeFileAtomicNoFollow,
 } from "../fs-trust.ts";
@@ -11,6 +12,15 @@ import { withExclusiveLockNoFollow } from "./config.ts";
 export const CLOUDFLARED_STATE_PATH = join(CONFIG_DIR, "cloudflared-state.json");
 export const CLOUDFLARED_STATE_MAX_READ_BYTES = 1024 * 1024;
 export const CLOUDFLARED_STATE_MAX_WRITE_BYTES = 256 * 1024;
+export const CLOUDFLARED_STATE_MAX_TUNNEL_NAME_LENGTH = 64;
+export const CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH = 253;
+export const CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH = 128;
+export const CLOUDFLARED_STATE_MAX_STARTED_AT_LENGTH = 64;
+export const CLOUDFLARED_STATE_MAX_START_TIME_LENGTH = 128;
+export const CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH = 4096;
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejecting ASCII control characters in state strings
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 /**
  * Tunnel-name validation. Conservative shape matching Cloudflare tunnel
@@ -19,8 +29,20 @@ export const CLOUDFLARED_STATE_MAX_WRITE_BYTES = 256 * 1024;
  * and systemd/launchd identifiers.
  */
 export function isValidTunnelName(name: string): boolean {
-  if (name.length === 0 || name.length > 64) return false;
+  if (name.length === 0 || name.length > CLOUDFLARED_STATE_MAX_TUNNEL_NAME_LENGTH) return false;
   return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name);
+}
+
+/** A name from the file, safe and short enough to print. */
+function shortForLog(name: string): string {
+  return sanitizeLogLine(name.slice(0, CLOUDFLARED_STATE_MAX_TUNNEL_NAME_LENGTH));
+}
+
+/** True when `value` is a non-empty single-line string within `maxBytes` UTF-8 bytes. */
+export function isValidStateString(value: string, maxBytes: number): boolean {
+  return (
+    value.length > 0 && !CONTROL_CHAR_RE.test(value) && Buffer.byteLength(value, "utf8") <= maxBytes
+  );
 }
 
 /**
@@ -93,6 +115,28 @@ function requireString(r: Record<string, unknown>, key: string, path: string): s
   return v;
 }
 
+function requireBoundedString(
+  r: Record<string, unknown>,
+  key: string,
+  maxBytes: number,
+  recordPath: string,
+  filePath: string,
+): string {
+  const v = requireString(r, key, recordPath);
+  if (CONTROL_CHAR_RE.test(v)) {
+    throw new CloudflaredStateError(
+      `${recordPath}: ${key} must be a single-line string without control characters; repair or remove ${filePath} after stopping any running connectors`,
+    );
+  }
+  const bytes = Buffer.byteLength(v, "utf8");
+  if (bytes > maxBytes) {
+    throw new CloudflaredStateError(
+      `${recordPath}: ${key} is too large (${bytes} bytes, limit ${maxBytes}); repair or remove ${filePath} after stopping any running connectors`,
+    );
+  }
+  return v;
+}
+
 function requirePositiveInt(r: Record<string, unknown>, key: string, path: string): number {
   const v = r[key];
   if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0 || v > 0x7fffffff) {
@@ -101,32 +145,68 @@ function requirePositiveInt(r: Record<string, unknown>, key: string, path: strin
   return v;
 }
 
-function validateRecord(raw: unknown, path: string): CloudflaredTunnelRecord {
+function validateRecord(
+  raw: unknown,
+  recordPath: string,
+  filePath: string,
+): CloudflaredTunnelRecord {
   if (!raw || typeof raw !== "object") {
-    throw new CloudflaredStateError(`${path}: tunnel record must be an object`);
+    throw new CloudflaredStateError(`${recordPath}: tunnel record must be an object`);
   }
   const r = raw as Record<string, unknown>;
-  const tunnelName = requireString(r, "tunnelName", path);
+  const tunnelName = requireString(r, "tunnelName", recordPath);
   if (!isValidTunnelName(tunnelName)) {
     throw new CloudflaredStateError(
-      `${path}: tunnelName must be alphanumeric with -/_ (got "${tunnelName}")`,
+      `${recordPath}: tunnelName must be alphanumeric with -/_ (got "${shortForLog(tunnelName)}"); repair or remove ${filePath} after stopping any running connectors`,
     );
   }
   const record: CloudflaredTunnelRecord = {
-    pid: requirePositiveInt(r, "pid", path),
-    tunnelUuid: requireString(r, "tunnelUuid", path),
+    pid: requirePositiveInt(r, "pid", recordPath),
+    tunnelUuid: requireBoundedString(
+      r,
+      "tunnelUuid",
+      CLOUDFLARED_STATE_MAX_TUNNEL_UUID_LENGTH,
+      recordPath,
+      filePath,
+    ),
     tunnelName,
-    hostname: requireString(r, "hostname", path),
-    startedAt: requireString(r, "startedAt", path),
-    configPath: requireString(r, "configPath", path),
+    hostname: requireBoundedString(
+      r,
+      "hostname",
+      CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH,
+      recordPath,
+      filePath,
+    ),
+    startedAt: requireBoundedString(
+      r,
+      "startedAt",
+      CLOUDFLARED_STATE_MAX_STARTED_AT_LENGTH,
+      recordPath,
+      filePath,
+    ),
+    configPath: requireBoundedString(
+      r,
+      "configPath",
+      CLOUDFLARED_STATE_MAX_CONFIG_PATH_LENGTH,
+      recordPath,
+      filePath,
+    ),
   };
   if (r.startTime !== undefined) {
     if (
       typeof r.startTime !== "string" ||
       r.startTime.length === 0 ||
-      /[\0\r\n]/.test(r.startTime)
+      CONTROL_CHAR_RE.test(r.startTime)
     ) {
-      throw new CloudflaredStateError(`${path}: startTime must be a non-empty single-line string`);
+      throw new CloudflaredStateError(
+        `${recordPath}: startTime must be a non-empty single-line string`,
+      );
+    }
+    const bytes = Buffer.byteLength(r.startTime, "utf8");
+    if (bytes > CLOUDFLARED_STATE_MAX_START_TIME_LENGTH) {
+      throw new CloudflaredStateError(
+        `${recordPath}: startTime is too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_START_TIME_LENGTH}); repair or remove ${filePath} after stopping any running connectors`,
+      );
     }
     record.startTime = r.startTime;
   }
@@ -136,6 +216,15 @@ function validateRecord(raw: unknown, path: string): CloudflaredTunnelRecord {
   return record;
 }
 
+function assertWithinWriteLimit(state: CloudflaredState, path: string): void {
+  const bytes = Buffer.byteLength(`${JSON.stringify(state, null, 2)}\n`, "utf8");
+  if (bytes > CLOUDFLARED_STATE_MAX_WRITE_BYTES) {
+    throw new CloudflaredStateError(
+      `refusing to use ${path}: the saved state is too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES}); repair or remove ${path} after stopping any running connectors`,
+    );
+  }
+}
+
 function validate(raw: unknown, path: string): CloudflaredState {
   if (!raw || typeof raw !== "object") {
     throw new CloudflaredStateError(`${path}: root must be an object`);
@@ -143,19 +232,32 @@ function validate(raw: unknown, path: string): CloudflaredState {
   const r = raw as Record<string, unknown>;
   // hub#567: an optional top-level `pendingHostname` (a typed-but-not-yet-routed
   // hostname). Non-string / empty values read as absent so older state files
-  // keep validating.
-  const pendingHostname =
-    typeof r.pendingHostname === "string" && r.pendingHostname.length > 0
-      ? r.pendingHostname
-      : undefined;
+  // keep validating; oversized or control-char strings are refused up front.
+  let pendingHostname: string | undefined;
+  if (typeof r.pendingHostname === "string" && r.pendingHostname.length > 0) {
+    if (CONTROL_CHAR_RE.test(r.pendingHostname)) {
+      throw new CloudflaredStateError(
+        `${path}: pendingHostname must be a single-line string without control characters; repair or remove ${path} after stopping any running connectors`,
+      );
+    }
+    const bytes = Buffer.byteLength(r.pendingHostname, "utf8");
+    if (bytes > CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH) {
+      throw new CloudflaredStateError(
+        `${path}: pendingHostname is too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_HOSTNAME_LENGTH}); repair or remove ${path} after stopping any running connectors`,
+      );
+    }
+    pendingHostname = r.pendingHostname;
+  }
   const withPending = (state: CloudflaredState): CloudflaredState =>
     pendingHostname ? { ...state, pendingHostname } : state;
 
   if (r.version === 1) {
     // v1 — single record at top level. Migrate by wrapping it under its
     // tunnelName. Disk isn't rewritten until the next write.
-    const record = validateRecord(r, path);
-    return withPending({ version: 2, tunnels: { [record.tunnelName]: record } });
+    const record = validateRecord(r, path, path);
+    const state = withPending({ version: 2, tunnels: { [record.tunnelName]: record } });
+    assertWithinWriteLimit(state, path);
+    return state;
   }
   if (r.version !== 2) {
     throw new CloudflaredStateError(`${path}: unsupported version ${String(r.version)}`);
@@ -163,17 +265,20 @@ function validate(raw: unknown, path: string): CloudflaredState {
   if (!r.tunnels || typeof r.tunnels !== "object") {
     throw new CloudflaredStateError(`${path}: tunnels must be an object`);
   }
+  const entries = Object.entries(r.tunnels as Record<string, unknown>);
   const tunnels: Record<string, CloudflaredTunnelRecord> = {};
-  for (const [key, val] of Object.entries(r.tunnels as Record<string, unknown>)) {
-    const record = validateRecord(val, `${path}.tunnels.${key}`);
+  for (const [key, val] of entries) {
+    const record = validateRecord(val, `${path}.tunnels.${shortForLog(key)}`, path);
     if (record.tunnelName !== key) {
       throw new CloudflaredStateError(
-        `${path}: tunnels.${key}.tunnelName must equal its key (got "${record.tunnelName}")`,
+        `${path}: tunnels.${shortForLog(key)}.tunnelName must equal its key (got "${record.tunnelName}")`,
       );
     }
     tunnels[key] = record;
   }
-  return withPending({ version: 2, tunnels });
+  const state = withPending({ version: 2, tunnels });
+  assertWithinWriteLimit(state, path);
+  return state;
 }
 
 export interface CloudflaredStateFsOpts {
@@ -252,7 +357,13 @@ export function readCloudflaredState(
     if (res.code === "ENOENT" || (res.code === "EOPENAT" && isMissingRegularPath(path))) {
       return undefined;
     }
-    throw new CloudflaredStateError(`refusing to read ${path}: ${res.message} (${res.code})`);
+    const repair =
+      res.code === "EFBIG"
+        ? `; file is too large — repair or remove ${path} after stopping any running connectors`
+        : "";
+    throw new CloudflaredStateError(
+      `refusing to read ${path}: ${res.message} (${res.code})${repair}`,
+    );
   }
   let raw: unknown;
   try {
@@ -265,15 +376,16 @@ export function readCloudflaredState(
   return validate(raw, path);
 }
 
-/** The file's text; throws when it is over the 256 KiB write limit. */
+/** The file's text; validates every field bound and refuses anything over the 256 KiB write limit. */
 export function serializeCloudflaredState(state: CloudflaredState, path: string): string {
   const content = `${JSON.stringify(state, null, 2)}\n`;
   const bytes = Buffer.byteLength(content, "utf8");
   if (bytes > CLOUDFLARED_STATE_MAX_WRITE_BYTES) {
     throw new CloudflaredStateError(
-      `refusing to update ${path}: the saved state would be too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES})`,
+      `refusing to update ${path}: the saved state would be too large (${bytes} bytes, limit ${CLOUDFLARED_STATE_MAX_WRITE_BYTES}); repair or remove ${path} after stopping any running connectors`,
     );
   }
+  validate(JSON.parse(content), path);
   return content;
 }
 
@@ -307,7 +419,7 @@ export function findTunnelRecord(
   state: CloudflaredState | undefined,
   tunnelName: string,
 ): CloudflaredTunnelRecord | undefined {
-  return state?.tunnels[tunnelName];
+  return state && Object.hasOwn(state.tunnels, tunnelName) ? state.tunnels[tunnelName] : undefined;
 }
 
 /** Pure: insert/replace the record in state under its tunnelName. */
