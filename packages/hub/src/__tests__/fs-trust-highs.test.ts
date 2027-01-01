@@ -3573,6 +3573,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     const m = (...args: string[]) =>
       matchesCloudflaredArgv(["cloudflared", ...args], "uuid", cfg, "custom-tun");
     expect(m("tunnel", "--edge", "1.2.3.4:7844", "--config", cfg, "run")).toBe(true);
+    expect(m("tunnel", "--config", cfg, "run", "--proxy-connection-timeout", "90s")).toBe(true);
     expect(m("tunnel", "--cacert", "/tmp/ca.pem", "run", "custom-tun")).toBe(true);
     expect(m("tunnel", "-config", cfg, "run")).toBe(true);
     expect(m("tunnel", `-config=${cfg}`, "run")).toBe(true);
@@ -3581,7 +3582,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
   });
 
   test("R3 review: a launchd job that stays loaded and will not boot out is a failed removal", () => {
-    const remove = (printed: string, bootoutCode: number, hasFile: boolean) =>
+    const remove = (printed: string, bootoutCode: number, hasFile: boolean, printCode = 0) =>
       removeConnectorService({
         tunnelName: "custom-tun",
         deps: {
@@ -3592,7 +3593,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           which: (b) => `/bin/${b}`,
           run: (cmd) =>
             cmd.includes("print")
-              ? { code: 0, stdout: printed, stderr: "" }
+              ? { code: printCode, stdout: printed, stderr: "" }
               : { code: bootoutCode, stdout: "", stderr: "bootout said no" },
           writeFile: () => {},
           removeFile: () => {},
@@ -3606,6 +3607,9 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     expect(failed.messages.join("\n")).toContain("bootout said no");
     expect(remove(waiting, 0, true).failed).toBeUndefined();
     expect(remove("\tpid = 97001\n", 5, true).failed).toBe(true);
+    // Gone, then a check that could not be made.
+    expect(remove("", 0, true, 113).failed).toBeUndefined();
+    expect(remove("", 0, true, 125).failed).toBe(true);
     // Still stopping: the caller waits for the PID instead.
     expect(remove("\tpid = 97001\n", 36, true).failed).toBeUndefined();
     expect(remove("\tpid = 97001\n", 36, false).failed).toBeUndefined();
@@ -3654,10 +3658,14 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R3 review: a stray connector beside a service-managed legacy tunnel stops up before DNS changes; --force-pid clears it", async () => {
+  test("R3 review: a stray connector beside the legacy tunnel stops up before DNS changes; --force-pid clears it", async () => {
     const env = makeCfEnv();
     try {
-      for (const forcePid of [undefined, 97021]) {
+      for (const [forcePid, serviceManaged] of [
+        [undefined, true],
+        [undefined, false],
+        [97021, true],
+      ] as const) {
         const t = seedTunnel(env);
         const legacy = makeCfRecord({
           pid: 97020,
@@ -3666,10 +3674,11 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           tunnelUuid: "legacy-uuid",
           configPath: join(env.configDir, "legacy.yml"),
           hostname: "vault.example.com",
-          serviceManaged: true,
+          ...(serviceManaged ? { serviceManaged } : {}),
         });
         writeCloudflaredState({ version: 2, tunnels: { parachute: legacy } }, env.statePath);
-        const live = new Set([97020, 97021]);
+        // Without a service, the recorded connector has already exited.
+        const live = new Set(serviceManaged ? [97020, 97021] : [97021]);
         const removed: string[] = [];
         const code = await exposeCloudflareUp("vault.example.com", {
           ...t.up,

@@ -247,6 +247,9 @@ const CLOUDFLARED_VALUE_FLAGS = new Set([
   "origin-ca-pool",
   "http-host-header",
   "proxy-connect-timeout",
+  "proxy-connection-timeout",
+  "proxy-expect-continue-timeout",
+  "allowed-mail",
   "proxy-tls-timeout",
   "proxy-tcp-keepalive",
   "proxy-keepalive-connections",
@@ -1654,14 +1657,10 @@ export async function exposeCloudflareUp(
   if (!sweepRes.ok) return 1;
   const detectedOrphans = new Set<number>(sweepRes.pids);
 
-  // A stale or service-managed legacy record under a different UUID/config path
-  // may have another connector running. Find it now: after the legacy service is
+  // A legacy record under a different UUID/config path may have another
+  // connector running. Find it now: after the legacy service is
   // removed it would stop us with DNS already re-routed.
-  if (
-    legacy &&
-    (legacyCheck?.kind === "stale" || legacyCheck?.kind === "service-managed") &&
-    (legacy.tunnelUuid !== sweepUuid || legacy.configPath !== r.configPath)
-  ) {
+  if (legacy && (legacy.tunnelUuid !== sweepUuid || legacy.configPath !== r.configPath)) {
     const legacySweep = safeConnectorPids(
       r,
       legacy.tunnelUuid,
@@ -2029,12 +2028,12 @@ export async function exposeCloudflareUp(
         const lingering = r.readServicePid({ tunnelName: r.tunnelName });
         if (rollback.failed) {
           r.log(
-            `⚠ Could not stop or remove the newly enabled connector service for "${r.tunnelName}". No state was saved, so \`off\` can't find it. Stop it with:`,
+            `⚠ Could not stop or remove the newly enabled connector service for "${r.tunnelName}". Stop it with:`,
           );
           r.log(
             r.platform === "darwin"
               ? `    launchctl bootout gui/$(id -u)/${launchdLabel(r.tunnelName)}`
-              : `    systemctl ${process.getuid?.() === 0 ? "" : "--user "}disable --now ${systemdUnitName(r.tunnelName)}`,
+              : `    systemctl ${process.getuid?.() === 0 ? "" : "--user "}stop ${systemdUnitName(r.tunnelName)}`,
           );
         } else if (isValidPid(lingering)) {
           r.log(

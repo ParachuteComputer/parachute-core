@@ -410,6 +410,18 @@ export function removeConnectorService(opts: {
       // `removeManagedUnit` ignores `bootout` exit codes too. A job that is still
       // loaded is either stopping (36) or was never booted out and would restart.
       const check = deps.run(["launchctl", "print", target]);
+      const gone =
+        check.code === 113 || /could not find service/i.test(`${check.stderr}${check.stdout}`);
+      if (check.code !== 0 && !gone) {
+        return {
+          ...result,
+          failed: true,
+          messages: [
+            ...result.messages,
+            `Could not confirm ${label} stopped: ${check.stderr.trim() || `exit ${check.code}`}`,
+          ],
+        };
+      }
       if (check.code === 0) {
         const stopped = deps.run(["launchctl", "bootout", target]);
         if (bootoutFailed(stopped.code)) {
