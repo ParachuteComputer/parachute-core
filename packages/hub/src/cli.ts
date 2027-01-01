@@ -1330,8 +1330,13 @@ async function run(argv: string[]): Promise<number> {
     if (err instanceof CloudflaredStateError) {
       console.error(`Could not use cloudflared-state.json: ${err.message}`);
       console.error(
-        "It may name connectors that are still running and public. If you're stuck: disable Parachute's connector services (systemctl or launchctl, names containing \"cloudflared\"), stop any of its cloudflared processes still running, then delete ~/.parachute/cloudflared-state.json.",
+        "It may name connectors that are still running and public. If you're stuck, stop them before you delete the file:",
       );
+      console.error(
+        "  1. Stop their services. Linux: systemctl --user disable --now 'parachute-cloudflared-<tunnel>.service' (no --user as root). macOS: launchctl bootout gui/$(id -u)/computer.parachute.cloudflared.<tunnel>",
+      );
+      console.error("  2. Stop any of their cloudflared processes still running.");
+      console.error("  3. Delete ~/.parachute/cloudflared-state.json.");
       return 1;
     }
     if (err instanceof TailscaleError) {
