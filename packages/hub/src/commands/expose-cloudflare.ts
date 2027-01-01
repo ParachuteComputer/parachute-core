@@ -1229,10 +1229,15 @@ function findPidOwner(
   );
   if (failed) return failed.record;
   let savedOwner: CloudflaredTunnelRecord | undefined;
+  // One that can't answer may take seconds, and the caller may hold the state lock: ask once.
+  let managerUnreachable = false;
   for (const rec of listTunnelRecords(state)) {
     if (opts.ignoreTunnelName !== undefined && rec.tunnelName === opts.ignoreTunnelName) continue;
     if (rec.serviceManaged && !isIn(rec, opts.servicesStoppedFirst)) {
-      const live = r.readServicePid({ tunnelName: rec.tunnelName });
+      const live: ServicePid = managerUnreachable
+        ? "unknown"
+        : r.readServicePid({ tunnelName: rec.tunnelName });
+      managerUnreachable = live === "unknown";
       if (live === pid || (live === "unknown" && isConnectorFor(r, pid, [rec]))) return rec;
     }
     if (

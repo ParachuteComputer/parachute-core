@@ -6575,5 +6575,57 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
     } finally {
       env.cleanup();
     }
+  }, 15_000);
+
+  test("R11 review: with several services, an unreachable service manager is asked only once under the state lock", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const service = (tunnelName: string) => ({
+        ...t.rec,
+        tunnelName,
+        pid: 97009,
+        configPath: join(env.configDir, `${tunnelName}.yml`),
+        serviceManaged: true,
+      });
+      writeCloudflaredState(
+        {
+          version: 2,
+          tunnels: {
+            "custom-tun": t.rec,
+            "tun-b": service("tun-b"),
+            "tun-c": service("tun-c"),
+            "tun-d": service("tun-d"),
+          },
+        },
+        env.statePath,
+      );
+      let running = true;
+      let reads = 0;
+      const code = await exposeCloudflareOff({
+        ...t.off,
+        tunnelName: "custom-tun",
+        alive: (p) => p === 97001 && running,
+        readServicePid: () => {
+          reads++;
+          return "unknown";
+        },
+        readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+        // The last step before the lock is taken.
+        removeService: () => {
+          reads = 0;
+          return { removed: false, messages: [] };
+        },
+        kill: () => {
+          running = false;
+        },
+        sleep: async () => {},
+      });
+      expect(code).toBe(0);
+      expect(running).toBe(false);
+      expect(reads).toBe(1);
+    } finally {
+      env.cleanup();
+    }
   });
 });
