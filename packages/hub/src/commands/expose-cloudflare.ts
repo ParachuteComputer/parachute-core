@@ -583,7 +583,8 @@ export interface ExposeCloudflareOpts {
    * Find every running cloudflared connector PID serving this tunnel (by UUID
    * or config-path match). Used to sweep orphan connectors before spawning a
    * fresh one (hub#487). Tests inject a stub; production uses
-   * `defaultConnectorPids` (a filtered `pgrep -fl cloudflared`).
+   * `defaultConnectorPids` (`pgrep -af cloudflared` + `/proc/<pid>/cmdline` on
+   * Linux, `LC_ALL=C TZ=UTC ps -axo pid=,command=` on macOS).
    */
   connectorPids?: ConnectorPidsFn;
   /**
@@ -1024,6 +1025,7 @@ function safeCommand(r: Resolved, pid: number): string {
   const firstToken = cleaned.split(/\s+/)[0] ?? "";
   if (
     !firstToken ||
+    firstToken.startsWith("-") ||
     firstToken.includes("=") ||
     firstToken.includes("://") ||
     firstToken.includes("@")
@@ -1230,7 +1232,7 @@ async function verifyServiceStopped(
   if (beforeServicePid === undefined) {
     return { status: "stopped" };
   }
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < STOP_WAIT_POLLS; attempt++) {
     const status = probeAlive(r, beforeServicePid);
     if (status === "dead") return { status: "stopped" };
     if (status === "eperm") {
@@ -1256,7 +1258,7 @@ async function verifyServiceStopped(
         return { status: "stopped" };
       }
     }
-    if (attempt < 4) await r.sleep(100);
+    if (attempt < STOP_WAIT_POLLS - 1) await r.sleep(STOP_POLL_MS);
   }
   r.log(
     `✗ Connector service process (pid ${beforeServicePid}) for tunnel "${record.tunnelName}" is still running after service removal; keeping state.`,
@@ -1810,9 +1812,16 @@ export async function exposeCloudflareUp(
         `✗ The connector service for "${r.tunnelName}" is installed, but restarting it failed. Check ${r.logPath} and retry.`,
       );
       if (!prior?.serviceManaged) {
-        r.log(
-          `  To remove the unit if unwanted: parachute expose public --cloudflare off --tunnel-name ${r.tunnelName}`,
-        );
+        if (prior) {
+          r.log(
+            `  To remove the unit if unwanted: parachute expose public --cloudflare off --tunnel-name ${r.tunnelName}`,
+          );
+        } else {
+          const target = installResult.servicePath ?? `the connector service for "${r.tunnelName}"`;
+          r.log(
+            `  No state record was written; if unwanted, disable/remove ${target} via systemctl/launchctl.`,
+          );
+        }
       }
       return 1;
     }
@@ -1894,24 +1903,6 @@ export async function exposeCloudflareUp(
     // common (transient-fallback) case; absent reads as unmanaged.
     ...(serviceManaged ? { serviceManaged: true } : {}),
   };
-  // Re-read the latest state under lock immediately before writing so
-  // concurrent `up`/`off` calls never clobber one another (Codex N4 / R2 N5).
-  await withCloudflaredStateLock(
-    r.statePath,
-    () => {
-      let latestState = readCloudflaredState(r.statePath, fsOpts);
-      if (
-        legacyHandled &&
-        legacy &&
-        sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)
-      ) {
-        latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
-      }
-      writeCloudflaredState(withTunnelRecord(latestState, record), r.statePath, fsOpts);
-    },
-    fsOpts,
-  );
-
   // Persist the shared cross-provider expose record. Without this, the
   // Tailscale path was the only one writing expose-state.json — so after a
   // Cloudflare bring-up `readExposeState()` returned undefined and downstream
@@ -1942,7 +1933,26 @@ export async function exposeCloudflareUp(
     ],
     hubOrigin,
   };
-  writeExposeState(exposeState, r.exposeStatePath);
+  // Re-read the latest state under lock immediately before writing so
+  // concurrent `up`/`off` calls never clobber one another (Codex N4 / R2 N5).
+  // Update expose-state.json under the same lock so concurrent `off` never
+  // observes the new tunnel record without its shared expose record.
+  await withCloudflaredStateLock(
+    r.statePath,
+    () => {
+      let latestState = readCloudflaredState(r.statePath, fsOpts);
+      if (
+        legacyHandled &&
+        legacy &&
+        sameTunnelRecord(findTunnelRecord(latestState, DEFAULT_TUNNEL_NAME), legacy)
+      ) {
+        latestState = withoutTunnelRecord(latestState, DEFAULT_TUNNEL_NAME);
+      }
+      writeCloudflaredState(withTunnelRecord(latestState, record), r.statePath, fsOpts);
+      writeExposeState(exposeState, r.exposeStatePath);
+    },
+    fsOpts,
+  );
 
   // Persist the public hub origin into vault's `.env` and restart vault — the
   // durable half of the OAuth issuer-mismatch fix on Cloudflare deploys.
@@ -2322,41 +2332,47 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
 
   let anyReplaced = false;
   let clearedAll = false;
-  await withCloudflaredStateLock(
-    r.statePath,
-    () => {
-      let state: CloudflaredState | undefined = readCloudflaredState(r.statePath, fsOpts);
-      let droppedAny = false;
-      for (const plan of removedPlans) {
-        const current = findTunnelRecord(state, plan.record.tunnelName);
-        if (!current) continue;
-        if (sameTunnelRecord(current, plan.record)) {
-          state = withoutTunnelRecord(state, plan.record.tunnelName);
-          droppedAny = true;
-        } else {
-          anyReplaced = true;
-          r.log(
-            `⚠ Tunnel "${plan.record.tunnelName}" was replaced concurrently during teardown; preserved the new state record.`,
-          );
+  if (removedPlans.length > 0) {
+    await withCloudflaredStateLock(
+      r.statePath,
+      () => {
+        let state: CloudflaredState | undefined = readCloudflaredState(r.statePath, fsOpts);
+        let droppedAny = false;
+        for (const plan of removedPlans) {
+          const current = findTunnelRecord(state, plan.record.tunnelName);
+          if (!current) continue;
+          if (sameTunnelRecord(current, plan.record)) {
+            state = withoutTunnelRecord(state, plan.record.tunnelName);
+            droppedAny = true;
+          } else {
+            anyReplaced = true;
+            r.log(
+              `⚠ Tunnel "${plan.record.tunnelName}" was replaced concurrently during teardown; preserved the new state record.`,
+            );
+          }
         }
-      }
-      if (droppedAny) {
-        if (state) {
-          writeCloudflaredState(state, r.statePath, fsOpts);
-        } else {
-          clearCloudflaredState(r.statePath, fsOpts);
+        if (droppedAny) {
+          if (state) {
+            writeCloudflaredState(state, r.statePath, fsOpts);
+          } else {
+            clearCloudflaredState(r.statePath, fsOpts);
+          }
         }
-      }
-      // Clear the shared expose-state.json only when no Cloudflare tunnels
-      // remain and no record was replaced concurrently, under the same lock so
-      // a concurrent `up` never loses its expose-state.json.
-      if (!state && !anyReplaced) {
-        clearedAll = true;
-        clearExposeState(r.exposeStatePath);
-      }
-    },
-    { ...fsOpts, createParent: false },
-  );
+        // Clear the shared expose-state.json only when no Cloudflare tunnels
+        // remain, no record was replaced concurrently, and no teardown failed,
+        // under the same lock so a concurrent `up` never loses its expose-state.json.
+        //
+        // TODO(multi-tunnel) #588: with TWO CF tunnels up, tearing down the
+        // last-written-up one while the other survives leaves vault/.env carrying
+        // the dead tunnel's origin; retention remains the only safe choice here.
+        if (!state && !anyReplaced && !failed) {
+          clearedAll = true;
+          clearExposeState(r.exposeStatePath);
+        }
+      },
+      { ...fsOpts, createParent: false },
+    );
+  }
   if (anyReplaced) failed = true;
   // Drop the persisted PARACHUTE_HUB_ORIGIN from vault's `.env` (#503). With
   // the last Cloudflare tunnel gone, the hub is loopback-only and mints

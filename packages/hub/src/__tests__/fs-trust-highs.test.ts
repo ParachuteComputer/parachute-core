@@ -33,6 +33,7 @@ import {
   exposeCloudflareUp,
   findConnectorPids,
   matchesCloudflaredArgv,
+  readProcessName,
 } from "../commands/expose-cloudflare.ts";
 import { exposePublicInteractive } from "../commands/expose-interactive.ts";
 import { exposePublicAutoPick } from "../commands/expose-public-auto.ts";
@@ -2520,6 +2521,127 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         withCloudflaredStateLock(env.statePath, () => "nope", { allowedRoot: env.configDir }),
       ).rejects.toThrow(CloudflaredStateError);
       expect(readFileSync(lockVictim, "utf8")).toBe("SAFE");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R2 polish: readProcessName macOS env/basename, safeCommand rejects leading '-', failed off preserves expose-state, and fresh restartFailed hint avoids no-op off", async () => {
+    const macCalls: Array<{ cmd: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const name = readProcessName(4242, {
+      platform: "darwin",
+      env: { LC_ALL: "fr_FR.UTF-8", TZ: "America/Denver" },
+      spawnSyncImpl: ((cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        macCalls.push({ cmd, args, env: opts.env });
+        return { status: 0, stdout: "/usr/local/bin/cloudflared\n", stderr: "" };
+      }) as unknown as typeof import("node:child_process").spawnSync,
+    });
+    expect(macCalls[0]?.cmd).toBe("ps");
+    expect(macCalls[0]?.args).toEqual(["-o", "comm=", "-p", "4242"]);
+    expect(macCalls[0]?.env?.LC_ALL).toBe("C");
+    expect(macCalls[0]?.env?.TZ).toBe("UTC");
+    expect(name).toBe("cloudflared");
+
+    const env = makeCfEnv();
+    try {
+      const secret = "SECRET_FLAG_VAL_12345";
+      const rec = makeCfRecord({
+        pid: 96001,
+        startTime: "st-96001",
+        tunnelName: "custom-tun",
+        configPath: env.configPath,
+      });
+      writeCloudflaredState({ version: 2, tunnels: { "custom-tun": rec } }, env.statePath);
+      const dashLogs: string[] = [];
+      const dashCode = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        alive: (p) => p === 96099,
+        readStartTime: () => "st-live",
+        readCommand: () => `--token ${secret}`,
+        connectorPids: () => [96099],
+        removeService: () => ({ removed: false, messages: [] }),
+        log: (l) => dashLogs.push(l),
+      });
+      expect(dashCode).toBe(1);
+      expect(dashLogs.join("\n")).not.toContain("--token");
+      expect(dashLogs.join("\n")).not.toContain(secret);
+      expect(dashLogs.join("\n")).toContain("command unavailable");
+
+      // Failed off must preserve expose-state.json even if cloudflared-state.json vanished mid-teardown.
+      writeFileSync(
+        env.exposeStatePath,
+        JSON.stringify({
+          version: 1,
+          layer: "public",
+          mode: "subdomain",
+          canonicalFqdn: "vault.example.com",
+          port: 1939,
+          funnel: false,
+          entries: [],
+          hubOrigin: "https://vault.example.com",
+        }),
+      );
+      const failLogs: string[] = [];
+      const failCode = await exposeCloudflareOff({
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configDir: env.configDir,
+        alive: (p) => p === 96001,
+        readStartTime: () => "st-96001",
+        kill: () => {
+          rmSync(env.statePath, { force: true });
+          const err = new Error("Operation not permitted") as NodeJS.ErrnoException;
+          err.code = "EPERM";
+          throw err;
+        },
+        connectorPids: () => [],
+        removeService: () => ({ removed: false, messages: [] }),
+        sleep: async () => {},
+        log: (l) => failLogs.push(l),
+      });
+      expect(failCode).toBe(1);
+      expect(existsSync(env.exposeStatePath)).toBe(true);
+
+      // Fresh up (no prior record) with restartFailed must not suggest `expose public --cloudflare off`.
+      const uuid = "dddddddd-eeee-ffff-0000-111111111111";
+      writeFileSync(join(env.cloudflaredHome, `${uuid}.json`), "{}");
+      const { runner } = makeCfRunner([
+        { code: 0, stdout: "cloudflared 2024.1.0\n", stderr: "" },
+        { code: 0, stdout: JSON.stringify([{ id: uuid, name: "custom-tun" }]), stderr: "" },
+        { code: 0, stdout: "", stderr: "" },
+      ]);
+      const rfLogs: string[] = [];
+      const rfCode = await exposeCloudflareUp("vault.example.com", {
+        runner,
+        spawner: { spawn: () => 96100 },
+        alive: () => false,
+        kill: () => {},
+        connectorPids: () => [],
+        installService: () => ({
+          outcome: "installed",
+          kind: "systemd-user",
+          servicePath: "/tmp/parachute-cloudflared-custom-tun.service",
+          restartFailed: true,
+          messages: [],
+        }),
+        resolveHost: async () => ["104.16.0.1"],
+        sleep: async () => {},
+        log: (l) => rfLogs.push(l),
+        manifestPath: env.manifestPath,
+        statePath: env.statePath,
+        exposeStatePath: env.exposeStatePath,
+        configPath: env.configPath,
+        logPath: env.logPath,
+        cloudflaredHome: env.cloudflaredHome,
+        configDir: env.configDir,
+        skipHub: true,
+        tunnelName: "custom-tun",
+      });
+      expect(rfCode).toBe(1);
+      expect(rfLogs.join("\n")).not.toContain("expose public --cloudflare off");
+      expect(rfLogs.join("\n")).toContain("/tmp/parachute-cloudflared-custom-tun.service");
     } finally {
       env.cleanup();
     }
