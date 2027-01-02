@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withCloudflaredStateLock } from "../cloudflare/state.ts";
 import {
   KNOWN_ARCHIVABLE_DIRS,
   listRunningServices,
@@ -65,6 +66,7 @@ describe("safelistEntries", () => {
     expect(s.has("services.json")).toBe(true);
     expect(s.has("expose-state.json")).toBe(true);
     expect(s.has("cloudflared-state.json")).toBe(true);
+    expect(s.has("cloudflared-state.json.lock")).toBe(true);
     expect(s.has("well-known")).toBe(true);
     // hub.db family — the trigger for the 2026-05-27 redesign was hub.db
     // not being recognized; the allowlist now defaults to "leave unknown
@@ -189,6 +191,34 @@ describe("planArchive — allowlist behavior", () => {
 
       const plan = planArchive(h.configDir, APRIL_19);
       expect(plan.items).toEqual([]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("cloudflare state lock and atomic-write temp sidecars are safelisted", async () => {
+    const h = makeHarness();
+    try {
+      seedSafelist(h.configDir);
+      touch(join(h.configDir, "cloudflared-state.json"), "{}");
+      await withCloudflaredStateLock(join(h.configDir, "cloudflared-state.json"), () => {}, {
+        allowedRoot: h.configDir,
+      });
+      touch(join(h.configDir, "cloudflared-state.json.0123456789abcdef01234567.tmp"), "{}");
+      touch(join(h.configDir, "expose-state.json.tmp-12345-1700000000000"), "{}");
+
+      const plan = planArchive(h.configDir, APRIL_19);
+      expect(plan.items).toEqual([]);
+
+      // Near-miss names must still show up as unknown rather than matching broadly.
+      touch(join(h.configDir, "cloudflared-state.json.nothex.tmp"), "");
+      touch(join(h.configDir, "expose-state.json.tmp-notpids"), "");
+      const withNearMisses = planArchive(h.configDir, APRIL_19);
+      expect(withNearMisses.items.map((i) => i.name)).toEqual([
+        "cloudflared-state.json.nothex.tmp",
+        "expose-state.json.tmp-notpids",
+      ]);
+      expect(withNearMisses.items.every((i) => !i.archive && i.risk === "unknown")).toBe(true);
     } finally {
       h.cleanup();
     }
@@ -930,6 +960,24 @@ describe("migrateNotice", () => {
       // Even with unknowns at the root, no notice — unknowns aren't candidates.
       touch(join(h.configDir, "operator-owned.md"), "hi");
       expect(migrateNotice(h.configDir, APRIL_19)).toBeUndefined();
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("undefined and empty plan when root has cloudflared state lock and temp sidecars", async () => {
+    const h = makeHarness();
+    try {
+      seedSafelist(h.configDir);
+      touch(join(h.configDir, "cloudflared-state.json"), "{}");
+      await withCloudflaredStateLock(join(h.configDir, "cloudflared-state.json"), () => {}, {
+        allowedRoot: h.configDir,
+      });
+      touch(join(h.configDir, "cloudflared-state.json.0123456789abcdef01234567.tmp"), "{}");
+      touch(join(h.configDir, "expose-state.json.tmp-12345-1700000000000"), "{}");
+
+      expect(migrateNotice(h.configDir, APRIL_19)).toBeUndefined();
+      expect(planArchive(h.configDir, APRIL_19).items).toEqual([]);
     } finally {
       h.cleanup();
     }
