@@ -457,8 +457,8 @@ Usage:
   parachute expose tailnet [off]
   parachute expose public  [off]
   parachute expose public  --tailnet
-  parachute expose public  --cloudflare --domain <hostname>
-  parachute expose public  off --cloudflare
+  parachute expose public  --cloudflare --domain <hostname> [--force-pid <pid>]
+  parachute expose public  off --cloudflare [--force-pid <pid>]
   parachute expose cloudflare --domain <hostname>           # alias for the above
 
 Status:
@@ -509,6 +509,11 @@ Flags:
                           across machines collides their connectors. You don't
                           need to create the tunnel yourself; expose does it.
                           Override only to pin a specific name.
+  --force-pid <pid>       Stop this exact cloudflared PID when it serves the
+                          tunnel but isn't in Parachute's records. Cloudflare
+                          only. Refused if its start time can't be read, or if
+                          it is a recorded PID that can't be proven: stop that
+                          one yourself, then re-run the command.
   --skip-provider-check   bypass non-TTY auto-detect, default to Tailscale
                           Funnel as before. Intended for CI / scripts whose
                           environment is already pre-flighted.

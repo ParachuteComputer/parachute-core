@@ -13,6 +13,7 @@ import {
   renderManagedSystemdUnit,
   systemdUnitPathForName,
 } from "../managed-unit.ts";
+import { isValidTunnelName } from "./state.ts";
 
 /**
  * Reboot-persistent cloudflared connector.
@@ -173,6 +174,12 @@ export interface InstallResult {
   kind?: "launchd" | "systemd-user" | "systemd-system" | "unsupported";
   /** Path of the written service file (when outcome === "installed"). */
   servicePath?: string;
+  /**
+   * True when an existing Linux systemd unit was rewritten and `daemon-reload`
+   * + `enable --now` succeeded, but `systemctl restart` failed. Callers must
+   * NOT spawn a duplicate transient connector or adopt the old MainPID.
+   */
+  restartFailed?: boolean;
   /** Human-readable lines for the CLI to print (warnings, hints). */
   messages: string[];
 }
@@ -222,6 +229,14 @@ function connectorMessages(): ManagedUnitMessages {
  */
 export function installConnectorService(opts: ConnectorServiceOpts): InstallResult {
   const deps = opts.deps ?? defaultServiceDeps;
+  if (!isValidTunnelName(opts.tunnelName)) {
+    return {
+      outcome: "fallback",
+      messages: [
+        `Invalid tunnel name "${opts.tunnelName}"; refusing to install connector service.`,
+      ],
+    };
+  }
   const cloudflaredPath = deps.which("cloudflared");
   if (!cloudflaredPath) {
     return {
@@ -238,6 +253,13 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
     };
   }
 
+  const isLinuxSystemd = deps.platform === "linux" && deps.which("systemctl") !== null;
+  const root = (deps.getuid() ?? 1000) === 0;
+  const unitName = systemdUnitName(opts.tunnelName);
+  const scope = root ? [] : ["--user"];
+  const existedBefore =
+    isLinuxSystemd && deps.exists(systemdUnitPath(opts.tunnelName, deps.homeDir(), root));
+
   const result: ManagedUnitInstallResult = installManagedUnit({
     unit: connectorUnit({
       tunnelName: opts.tunnelName,
@@ -249,20 +271,138 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
     messages: connectorMessages(),
     // start: true (default) — the connector's behavior is unchanged.
   });
+  // `systemctl enable --now` is a no-op on an already-active unit, so on
+  // re-expose an existing unit keeps running the old config unless restarted.
+  if (result.outcome === "installed" && isLinuxSystemd && existedBefore) {
+    const restarted = deps.run(["systemctl", ...scope, "restart", unitName]);
+    if (restarted.code !== 0) {
+      return {
+        ...result,
+        restartFailed: true,
+        messages: [
+          ...result.messages,
+          `systemctl restart ${unitName} failed (${restarted.stderr.trim() || "unknown error"}).`,
+        ],
+      };
+    }
+  }
   return result;
+}
+
+/**
+ * What the service manager says about a connector: its main PID, `undefined`
+ * when it is not running (or this platform has no service manager we use), or
+ * `"unknown"` when the manager could not be asked, its tool is missing, the query
+ * failed or timed out, or the answer isn't clear. `"unknown"` is never "stopped",
+ * and says nothing about any other connector.
+ */
+export type ServicePid = number | "unknown" | undefined;
+
+/**
+ * The most time one query may take, and all the queries of one ownership check
+ * together. Less than the 5 s other commands wait for the state lock: `up` and `off`
+ * ask while they hold it. A query that runs out of time reads as "unknown".
+ */
+export const SERVICE_QUERY_TIMEOUT_MS = 4000;
+
+function runServiceQuery(cmd: readonly string[], maxMs: number): ServiceCommandResult {
+  // At least 1: Bun reads a timeout of 0 as no timeout.
+  const timeout = Math.max(1, Math.ceil(Math.min(SERVICE_QUERY_TIMEOUT_MS, maxMs)));
+  // SIGKILL: `spawnSync` waits for the child, and one that ignores SIGTERM would outlast the limit.
+  const proc = Bun.spawnSync([...cmd], { env: process.env, timeout, killSignal: "SIGKILL" });
+  // Cut short, so its output and exit code aren't an answer. The caller reads a throw as "unknown".
+  if (proc.exitedDueToTimeout || proc.signalCode) {
+    throw new Error(`${cmd[0]} ${proc.exitedDueToTimeout ? "timed out" : "was killed"}`);
+  }
+  return {
+    code: proc.exitCode ?? 1,
+    stdout: proc.stdout?.toString() ?? "",
+    stderr: proc.stderr?.toString() ?? "",
+  };
+}
+
+/** What `launchctl print` calls a loaded job that has no process. Any other state is "unknown". */
+const LAUNCHD_STOPPED_STATES: ReadonlySet<string> = new Set([
+  "not running",
+  "waiting",
+  "spawn scheduled",
+  "spawn failed",
+  "exited",
+]);
+
+function pidOrUnknown(pid: number): number | "unknown" {
+  return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : "unknown";
+}
+
+/** Read the live main PID owned by the installed connector service (read-only). */
+export function readConnectorServicePid(opts: {
+  tunnelName: string;
+  /** Stop waiting for the answer after this long, if that is less than the usual limit. */
+  timeoutMs?: number;
+  deps?: ConnectorServiceDeps;
+}): ServicePid {
+  if (!isValidTunnelName(opts.tunnelName)) return undefined;
+  const deps = opts.deps ?? {
+    ...defaultServiceDeps,
+    run: (cmd) => runServiceQuery(cmd, opts.timeoutMs ?? SERVICE_QUERY_TIMEOUT_MS),
+  };
+  try {
+    if (deps.platform === "linux") {
+      if (deps.which("systemctl") === null) return "unknown";
+      const root = (deps.getuid() ?? 1000) === 0;
+      const scope = root ? [] : ["--user"];
+      // Exits 0 with MainPID=0 for a stopped or missing unit, so a non-zero
+      // exit means the question wasn't answered.
+      const res = deps.run([
+        "systemctl",
+        ...scope,
+        "show",
+        "-p",
+        "MainPID",
+        "--value",
+        systemdUnitName(opts.tunnelName),
+      ]);
+      if (res.code !== 0) return "unknown";
+      const trimmed = res.stdout.trim();
+      if (!/^\d+$/.test(trimmed)) return "unknown";
+      const pid = Number(trimmed);
+      return pid === 0 ? undefined : pidOrUnknown(pid);
+    }
+    if (deps.platform === "darwin") {
+      if (deps.which("launchctl") === null) return "unknown";
+      const uid = deps.getuid() ?? 0;
+      const res = deps.run(["launchctl", "print", `gui/${uid}/${launchdLabel(opts.tunnelName)}`]);
+      if (res.code !== 0) {
+        // 113 / "Could not find service": the job is not loaded.
+        return res.code === 113 || /could not find service/i.test(`${res.stderr}${res.stdout}`)
+          ? undefined
+          : "unknown";
+      }
+      // Only an absent PID field leaves it to the state. One that isn't a PID is unclear.
+      const field = /^[ \t]*pid[ \t]*=(.*)$/m.exec(res.stdout)?.[1]?.trim();
+      if (field !== undefined) return /^\d+$/.test(field) ? pidOrUnknown(Number(field)) : "unknown";
+      const state = /^\s*state\s*=\s*(\S.*?)\s*$/m.exec(res.stdout)?.[1];
+      return state !== undefined && LAUNCHD_STOPPED_STATES.has(state) ? undefined : "unknown";
+    }
+  } catch {
+    return "unknown";
+  }
+  return undefined;
 }
 
 export interface RemoveResult {
   /** True when a service file was found + removed (best-effort tool teardown ran). */
   removed: boolean;
+  /** True when the service manager failed to check or stop a loaded service. */
+  failed?: boolean;
   messages: string[];
 }
 
 /**
  * Stop + remove the reboot-persistent connector service for one tunnel.
  * Idempotent + best-effort: a missing service file is a no-op; tool failures
- * never throw (the expose-off path must always succeed at clearing state even
- * if the OS service tool hiccups). Mirrors `installConnectorService`'s seam.
+ * never throw (callers inspect `failed` to keep state when a loaded service
+ * could not be stopped). Mirrors `installConnectorService`'s seam.
  *
  * Called by `exposeCloudflareOff` (and the legacy-tunnel sweep) so tearing down
  * a tunnel also tears down its boot service — otherwise the service would
@@ -272,13 +412,137 @@ export function removeConnectorService(opts: {
   tunnelName: string;
   deps?: ConnectorServiceDeps;
 }): RemoveResult {
+  if (!isValidTunnelName(opts.tunnelName)) {
+    return {
+      removed: false,
+      failed: true,
+      messages: [`Invalid tunnel name "${opts.tunnelName}"; refusing to remove connector service.`],
+    };
+  }
   const deps = opts.deps ?? defaultServiceDeps;
+  const unitName = systemdUnitName(opts.tunnelName);
+  const label = launchdLabel(opts.tunnelName);
+  const uid = deps.getuid();
+  const darwin = deps.platform === "darwin";
+  const tool = darwin ? "launchctl" : "systemctl";
+  if ((darwin || deps.platform === "linux") && deps.which(tool) === null) {
+    // No tool to stop it with. Delete the file so it can't start at boot; a
+    // connector that is still running shows up in the caller's process sweep.
+    const file = darwin
+      ? launchdPlistPath(opts.tunnelName, deps.homeDir())
+      : systemdUnitPath(opts.tunnelName, deps.homeDir(), uid === 0);
+    if (!deps.exists(file)) return { removed: false, messages: [] };
+    deps.removeFile(file);
+    return { removed: true, messages: [`${tool} not found; deleted ${file}.`] };
+  }
   const result: ManagedUnitRemoveResult = removeManagedUnit({
-    launchdLabel: launchdLabel(opts.tunnelName),
-    systemdUnitName: systemdUnitName(opts.tunnelName),
+    launchdLabel: label,
+    systemdUnitName: unitName,
     deps,
-    removedLaunchdMessage: (label) => `Removed launchd LaunchAgent ${label}.`,
-    removedSystemdMessage: (unitName) => `Removed systemd unit ${unitName}.`,
+    removedLaunchdMessage: (l) => `Removed launchd LaunchAgent ${l}.`,
+    removedSystemdMessage: (u) => `Removed systemd unit ${u}.`,
   });
-  return result;
+  if (!(darwin || deps.platform === "linux")) return result;
+
+  const scope = uid === 0 ? [] : ["--user"];
+  const target = `gui/${uid ?? 0}/${label}`;
+  // 3 / 113: the job is already gone. 36 / 37: launchd is still stopping it, and the
+  // caller waits for its PID.
+  const bootoutFailed = (code: number) => ![0, 3, 36, 37, 113].includes(code);
+  if (result.removed) {
+    if (darwin) {
+      // `removeManagedUnit` ignores `bootout` exit codes too. A job that is still
+      // loaded is either stopping (36) or was never booted out and would restart.
+      const check = deps.run(["launchctl", "print", target]);
+      const gone =
+        check.code === 113 || /could not find service/i.test(`${check.stderr}${check.stdout}`);
+      if (check.code !== 0 && !gone) {
+        return {
+          ...result,
+          failed: true,
+          messages: [
+            ...result.messages,
+            `Could not confirm ${label} stopped: ${check.stderr.trim() || `exit ${check.code}`}`,
+          ],
+        };
+      }
+      if (check.code === 0) {
+        const stopped = deps.run(["launchctl", "bootout", target]);
+        if (bootoutFailed(stopped.code)) {
+          return {
+            ...result,
+            failed: true,
+            messages: [
+              ...result.messages,
+              `Could not stop ${label}: ${stopped.stderr.trim() || `exit ${stopped.code}`}`,
+            ],
+          };
+        }
+      }
+    } else {
+      // `removeManagedUnit` ignores `systemctl disable --now` exit codes. Confirm
+      // the unit is not still active/activating (e.g. crash-looping with MainPID=0).
+      const check = deps.run([
+        "systemctl",
+        ...scope,
+        "show",
+        "-p",
+        "ActiveState",
+        "--value",
+        unitName,
+      ]);
+      if (check.code !== 0) {
+        return {
+          ...result,
+          failed: true,
+          messages: [
+            ...result.messages,
+            `Could not confirm ${unitName} stopped: ${check.stderr.trim() || `exit ${check.code}`}`,
+          ],
+        };
+      }
+      if (/^(active|activating|reloading|deactivating)$/.test(check.stdout.trim())) {
+        const stopped = deps.run(["systemctl", ...scope, "stop", unitName]);
+        if (stopped.code !== 0) {
+          return {
+            ...result,
+            failed: true,
+            messages: [
+              ...result.messages,
+              `Could not stop ${unitName}: ${stopped.stderr.trim() || `exit ${stopped.code}`}`,
+            ],
+          };
+        }
+      }
+    }
+    return result;
+  }
+
+  // No service file, but a failed refresh deletes the file and leaves the old
+  // service loaded. Stop it by name, even if it is between restarts (no PID).
+  // When no service file exists and the manager is unreachable (e.g. a
+  // transient connector on headless Linux with no systemd user bus), leave
+  // `failed` unset; service-managed records already fail closed via
+  // `readConnectorServicePid` returning `"unknown"`.
+  const asked = deps.run(
+    darwin
+      ? ["launchctl", "print", target]
+      : ["systemctl", ...scope, "show", "-p", "ActiveState", "--value", unitName],
+  );
+  const loaded =
+    asked.code === 0 &&
+    (darwin || /^(active|activating|reloading|deactivating)$/.test(asked.stdout.trim()));
+  if (!loaded) return result;
+  const stopped = deps.run(
+    darwin ? ["launchctl", "bootout", target] : ["systemctl", ...scope, "stop", unitName],
+  );
+  return stopped.code === 0 || (darwin && !bootoutFailed(stopped.code))
+    ? { removed: true, messages: ["Stopped a connector service that had no service file."] }
+    : {
+        removed: false,
+        failed: true,
+        messages: [
+          `Could not stop ${darwin ? label : unitName}: ${stopped.stderr.trim() || `exit ${stopped.code}`}`,
+        ],
+      };
 }

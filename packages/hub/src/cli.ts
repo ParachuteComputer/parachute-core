@@ -9,7 +9,11 @@
 import { MissingDependencyError } from "@openparachute/depcheck";
 import pkg from "../package.json" with { type: "json" };
 import { validateHubOrigin } from "./api-settings-hub-origin.ts";
-import { CloudflaredStateError } from "./cloudflare/state.ts";
+import {
+  CLOUDFLARED_STATE_PATH,
+  CloudflaredLockError,
+  CloudflaredStateError,
+} from "./cloudflare/state.ts";
 // Command-implementation modules are loaded LAZILY inside their switch arms (see
 // `loadCommand` + each `case`), so a module that throws at eval-time is isolated
 // to its own command instead of aborting the whole CLI at top-level import. The
@@ -163,6 +167,8 @@ function extractNamedFlag(
  *   --domain=<host>           hostname for the Cloudflare path
  *   --tunnel-name=<name>      named tunnel override (#32); defaults to a
  *                                       per-hostname dedicated name (#491)
+ *   --force-pid=<pid>         authorize signalling an unrecorded cloudflared
+ *                                       with this exact PID (Cloudflare only)
  *
  * Returns the stripped argv so the layer/action parser sees `[layer, action?]`
  * regardless of flag placement. `--tailnet` + `--cloudflare` together is
@@ -175,6 +181,7 @@ function extractExposeProviderFlags(args: string[]): {
   skipProviderCheck: boolean;
   domain?: string;
   tunnelName?: string;
+  forcePid?: number;
   rest: string[];
   error?: string;
 } {
@@ -184,6 +191,7 @@ function extractExposeProviderFlags(args: string[]): {
   let skipProviderCheck = false;
   let domain: string | undefined;
   let tunnelName: string | undefined;
+  let forcePid: number | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--cloudflare") {
@@ -196,6 +204,31 @@ function extractExposeProviderFlags(args: string[]): {
     }
     if (a === "--skip-provider-check") {
       skipProviderCheck = true;
+      continue;
+    }
+    if (a === "--force-pid" || a?.startsWith("--force-pid=")) {
+      const raw = a === "--force-pid" ? args[i + 1] : a.slice("--force-pid=".length);
+      const parsed = raw !== undefined ? parseForcePid(raw) : undefined;
+      if (parsed === undefined) {
+        return {
+          cloudflare,
+          tailnet,
+          skipProviderCheck,
+          rest,
+          error: "--force-pid requires an integer PID > 1",
+        };
+      }
+      if (forcePid !== undefined) {
+        return {
+          cloudflare,
+          tailnet,
+          skipProviderCheck,
+          rest,
+          error: "--force-pid given twice",
+        };
+      }
+      forcePid = parsed;
+      if (a === "--force-pid") i++;
       continue;
     }
     if (a === "--domain") {
@@ -262,6 +295,7 @@ function extractExposeProviderFlags(args: string[]): {
     skipProviderCheck: boolean;
     domain?: string;
     tunnelName?: string;
+    forcePid?: number;
     rest: string[];
   } = {
     cloudflare,
@@ -271,6 +305,7 @@ function extractExposeProviderFlags(args: string[]): {
   };
   if (domain !== undefined) out.domain = domain;
   if (tunnelName !== undefined) out.tunnelName = tunnelName;
+  if (forcePid !== undefined) out.forcePid = forcePid;
   return out;
 }
 
@@ -662,6 +697,16 @@ async function main(argv: string[]): Promise<number> {
         return 1;
       }
 
+      if (
+        flagExtract.forcePid !== undefined &&
+        (layer !== "public" ||
+          flagExtract.tailnet ||
+          (action === "up" && !flagExtract.cloudflare && flagExtract.skipProviderCheck))
+      ) {
+        console.error("parachute expose: --force-pid only applies to Cloudflare exposure.");
+        return 1;
+      }
+
       // Cloudflare mode is a separate execution path — different detector,
       // different state file, different process model (it spawns cloudflared
       // rather than driving tailscale serve/funnel). Route to it early.
@@ -682,6 +727,7 @@ async function main(argv: string[]): Promise<number> {
         const cfOpts = {
           supervisor: {},
           ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
+          ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
         };
         if (action === "off") {
           return await exposeCloudflareOff(cfOpts);
@@ -694,13 +740,12 @@ async function main(argv: string[]): Promise<number> {
           // doesn't block on an invisible prompt.
           if (isTtyInteractive()) {
             const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
-            // Thread `supervisor: {}` into BOTH provider opts so the interactive
-            // path takes the Phase 4 unit-arm on a unit-managed box regardless of
-            // which provider the operator picks (design §4.3).
+            // Thread `supervisor: {}` into BOTH provider opts and preserve
+            // `--tunnel-name` / `--force-pid` on the Cloudflare branch.
             return await exposePublicInteractive({
               preselect: "cloudflare",
               exposeOpts: { supervisor: {} },
-              cloudflareOpts: { supervisor: {} },
+              cloudflareOpts: cfOpts,
             });
           }
           console.error("parachute expose public --cloudflare: --domain <hostname> is required.");
@@ -726,6 +771,15 @@ async function main(argv: string[]): Promise<number> {
         supervisor: {},
         ...(hubExtract.hubOrigin ? { hubOrigin: hubExtract.hubOrigin } : {}),
       };
+      const cfForwardOpts = {
+        supervisor: {},
+        ...(flagExtract.forcePid !== undefined ? { forcePid: flagExtract.forcePid } : {}),
+      };
+      // The picker and `off` honour `--tunnel-name`; auto-pick drops it (see below).
+      const cfNamedOpts = {
+        ...cfForwardOpts,
+        ...(flagExtract.tunnelName ? { tunnelName: flagExtract.tunnelName } : {}),
+      };
 
       // Lazy-load the Tailscale-Funnel entry points the same way the Cloudflare /
       // interactive / auto-pick paths above load theirs. Reaching here means we're
@@ -748,9 +802,9 @@ async function main(argv: string[]): Promise<number> {
       // hands back to the flag-driven entry points.
       if (layer === "public" && action === "up" && isTtyInteractive()) {
         const { exposePublicInteractive } = await import("./commands/expose-interactive.ts");
-        // `exposeOpts` already carries `supervisor: {}`; thread it into the
-        // Cloudflare branch too so the unit-arm applies regardless of pick.
-        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: { supervisor: {} } });
+        // `exposeOpts` already carries `supervisor: {}`; thread it (and any
+        // `--force-pid`) into the Cloudflare branch too.
+        return await exposePublicInteractive({ exposeOpts, cloudflareOpts: cfNamedOpts });
       }
 
       // Non-TTY auto-pick: detect which provider is configured and run it.
@@ -769,11 +823,11 @@ async function main(argv: string[]): Promise<number> {
       // guessing intent.
       if (layer === "public" && action === "up" && !flagExtract.skipProviderCheck) {
         const { exposePublicAutoPick } = await import("./commands/expose-public-auto.ts");
-        // `tailscaleOpts` carries `supervisor: {}`; thread it into the Cloudflare
-        // branch too so the Phase 4 unit-arm applies regardless of auto-pick.
+        // `tailscaleOpts` carries `supervisor: {}`; thread it (and any
+        // `--force-pid`) into the Cloudflare branch too.
         return await exposePublicAutoPick({
           tailscaleOpts: exposeOpts,
-          cloudflareOpts: { supervisor: {} },
+          cloudflareOpts: cfForwardOpts,
         });
       }
 
@@ -783,15 +837,11 @@ async function main(argv: string[]): Promise<number> {
       // remember which provider they brought up last.
       if (layer === "public" && action === "off") {
         const { runExposePublicOffAutoDetect } = await import("./commands/expose-off-auto.ts");
-        // `tailscaleOffOpts` carries `supervisor: {}`; thread it into the
-        // Cloudflare teardown leg too so the Phase 4 supervisor resolution is
-        // consistent across both providers on the auto-detect path (matching
-        // the explicit `--cloudflare off` branch above). Harmless today
-        // (exposeCloudflareOff has no stopHub call) but keeps `supervisor: {}`
-        // threaded everywhere.
+        // `tailscaleOffOpts` carries `supervisor: {}`; thread it (and any
+        // `--force-pid`) into the Cloudflare teardown leg too.
         return await runExposePublicOffAutoDetect({
           tailscaleOffOpts: exposeOpts,
-          cloudflareOffOpts: { supervisor: {} },
+          cloudflareOffOpts: cfNamedOpts,
         });
       }
 
@@ -1026,19 +1076,26 @@ async function main(argv: string[]): Promise<number> {
       let parentPid: number | undefined;
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i]!;
-        const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+        const [flag, inline] =
+          arg.startsWith("--") && arg.includes("=")
+            ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
+            : [arg, undefined];
         const value = inline ?? rest[i + 1];
         if (flag === "--listen") {
           listen = mod.parseListen(value);
           if (!listen) {
-            console.error(`parachute serve: --listen needs <host>:<port>, got ${JSON.stringify(value ?? "")}`);
+            console.error(
+              `parachute serve: --listen needs <host>:<port>, got ${JSON.stringify(value ?? "")}`,
+            );
             console.error(usage);
             return 2;
           }
         } else if (flag === "--parent-pid") {
           parentPid = /^\d+$/.test(value ?? "") ? Number(value) : undefined;
           if (!parentPid) {
-            console.error(`parachute serve: --parent-pid needs a process id, got ${JSON.stringify(value ?? "")}`);
+            console.error(
+              `parachute serve: --parent-pid needs a process id, got ${JSON.stringify(value ?? "")}`,
+            );
             console.error(usage);
             return 2;
           }
@@ -1055,7 +1112,9 @@ async function main(argv: string[]): Promise<number> {
       // Container supervisor (tini, Render, Docker) reaps us once the event
       // loop drains.
       const { stop: stopServer } = await mod.serve(
-        listen ? { port: listen.port, ...(listen.host !== undefined ? { hostname: listen.host } : {}) } : {},
+        listen
+          ? { port: listen.port, ...(listen.host !== undefined ? { hostname: listen.host } : {}) }
+          : {},
       );
       await new Promise<void>((resolve) => {
         let stopping = false;
@@ -1207,11 +1266,7 @@ function damerauDistance(a: string, b: string): number {
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let best = Math.min(
-        d[i - 1]![j]! + 1,
-        d[i]![j - 1]! + 1,
-        d[i - 1]![j - 1]! + cost,
-      );
+      let best = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + cost);
       if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
         best = Math.min(best, d[i - 2]![j - 2]! + 1);
       }
@@ -1272,9 +1327,22 @@ async function run(argv: string[]): Promise<number> {
       console.error("If you're stuck, delete ~/.parachute/expose-state.json and re-run.");
       return 1;
     }
+    if (err instanceof CloudflaredLockError) {
+      console.error(`Could not lock the Cloudflare state: ${err.message}`);
+      return 1;
+    }
     if (err instanceof CloudflaredStateError) {
-      console.error(`cloudflared-state.json is malformed: ${err.message}`);
-      console.error("If you're stuck, delete ~/.parachute/cloudflared-state.json and re-run.");
+      console.error(`Could not use cloudflared-state.json: ${err.message}`);
+      console.error(
+        "It may name connectors that are still running and public. If you're stuck, stop them before you delete the file:",
+      );
+      console.error(
+        process.platform === "darwin"
+          ? "  1. For each ~/Library/LaunchAgents/computer.parachute.cloudflared.*.plist: launchctl bootout gui/$(id -u) <plist>, then delete the plist."
+          : "  1. List their services with: systemctl --user list-unit-files 'parachute-cloudflared-*' (no --user as root). For each: systemctl --user disable --now <unit>",
+      );
+      console.error("  2. Stop any of their cloudflared processes still running.");
+      console.error(`  3. Delete ${CLOUDFLARED_STATE_PATH}, then re-run this command.`);
       return 1;
     }
     if (err instanceof TailscaleError) {

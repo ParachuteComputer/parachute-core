@@ -509,6 +509,15 @@ export async function exposePublicInteractive(opts: ExposeInteractiveOpts = {}):
   }
 
   if (provider === "tailscale") {
+    if (r.cloudflareOpts.forcePid !== undefined) {
+      r.log(
+        "parachute expose public: --force-pid only applies to Cloudflare exposure (not Tailscale Funnel).",
+      );
+      return 1;
+    }
+    if (r.cloudflareOpts.tunnelName !== undefined) {
+      r.log("Note: --tunnel-name only applies to Cloudflare; ignoring it for Tailscale Funnel.");
+    }
     if (!tsReady) {
       printTailscaleSetupGuidance(r, readiness);
       return 1;

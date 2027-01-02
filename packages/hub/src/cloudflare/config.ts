@@ -1,6 +1,572 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { FFIType, dlopen, read as ffiRead, ptr } from "bun:ffi";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  constants as fsConstants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+} from "node:fs";
+import { constants as osConstants } from "node:os";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { CONFIG_DIR } from "../config.ts";
+import { writeFileAtomicNoFollow } from "../fs-trust.ts";
+
+interface CloudflareDirOps {
+  openat: (dirfd: number, name: string, flags: number, mode?: number) => number;
+  mkdirat: (dirfd: number, name: string, mode: number) => number;
+  flock: (fd: number, operation: number) => number;
+  errno: () => number | null;
+}
+
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const LOCK_UN = 8;
+// `node:fs` does not export O_CLOEXEC. Without it a connector spawned while the
+// lock is held could inherit the descriptor and keep the lock after we exit.
+const O_CLOEXEC = process.platform === "darwin" ? 0x1000000 : 0x80000;
+
+let cachedDirOps: CloudflareDirOps | null | undefined;
+
+function getDirOps(): CloudflareDirOps | null {
+  if (cachedDirOps !== undefined) return cachedDirOps;
+  const libName =
+    process.platform === "darwin"
+      ? "libSystem.B.dylib"
+      : process.platform === "linux"
+        ? "libc.so.6"
+        : null;
+  if (!libName) {
+    cachedDirOps = null;
+    return null;
+  }
+  const errnoSym = process.platform === "darwin" ? "__error" : "__errno_location";
+  try {
+    const lib = dlopen(libName, {
+      openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.u32], returns: FFIType.i32 },
+      mkdirat: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      [errnoSym]: { args: [], returns: FFIType.ptr },
+    });
+    const readErrno = (): number | null => {
+      try {
+        const p = (lib.symbols[errnoSym] as () => ReturnType<typeof ptr>)();
+        return p ? ffiRead.i32(p, 0) : null;
+      } catch {
+        return null;
+      }
+    };
+    cachedDirOps = {
+      openat: (dirfd, name, flags, mode = 0) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.openat(dirfd, ptr(buf), flags, mode);
+      },
+      mkdirat: (dirfd, name, mode) => {
+        const buf = Buffer.from(`${name}\0`, "utf8");
+        return lib.symbols.mkdirat(dirfd, ptr(buf), mode);
+      },
+      flock: (fd, operation) => lib.symbols.flock(fd, operation),
+      errno: readErrno,
+    };
+  } catch {
+    cachedDirOps = null;
+  }
+  return cachedDirOps;
+}
+
+function errnoCodeFromNum(num: number | null, fallback = "EIO"): string {
+  if (num === null) return fallback;
+  const e = osConstants.errno;
+  if (num === e.ENOENT) return "ENOENT";
+  if (num === e.ELOOP) return "ELOOP";
+  if (num === e.ENOTDIR) return "ENOTDIR";
+  if (num === e.EISDIR) return "EISDIR";
+  if (num === e.EEXIST) return "EEXIST";
+  if (num === e.EACCES) return "EACCES";
+  if (num === e.EPERM) return "EPERM";
+  if (num === e.ENXIO) return "ENXIO";
+  if (num === e.EAGAIN) return "EAGAIN";
+  if (num === e.EWOULDBLOCK) return "EWOULDBLOCK";
+  if (num === e.EINTR) return "EINTR";
+  if (num === e.ENOSPC) return "ENOSPC";
+  if (num === e.EROFS) return "EROFS";
+  if (num === e.EMFILE) return "EMFILE";
+  if (num === e.ENFILE) return "ENFILE";
+  return fallback;
+}
+
+function makeErrnoError(code: string, message: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
+
+function errCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && code.length > 0 ? code : "EIO";
+}
+
+function splitRawAbsolute(p: string): string[] | null {
+  if (!p || p.includes("\0")) return null;
+  const abs = isAbsolute(p) ? p : `${process.cwd()}${sep}${p}`;
+  return abs.split(sep).filter(Boolean);
+}
+
+function suffixAfterPrefix(parts: string[], prefixParts: string[]): string[] | null {
+  if (parts.length <= prefixParts.length) return null;
+  for (let i = 0; i < prefixParts.length; i++) {
+    if (parts[i] !== prefixParts[i]) return null;
+  }
+  return parts.slice(prefixParts.length);
+}
+
+function relativeSegments(
+  path: string,
+  allowedRoot: string,
+): { root: string; segments: string[] } | null {
+  if (!path || path.includes("\0") || path.endsWith(sep)) return null;
+  if (!allowedRoot || allowedRoot.includes("\0")) return null;
+  const pathParts = splitRawAbsolute(path);
+  const rawRootParts = splitRawAbsolute(allowedRoot);
+  if (!pathParts || pathParts.length === 0 || !rawRootParts) return null;
+
+  const realRoot = realpathSync.native(allowedRoot);
+  const realRootParts = splitRawAbsolute(realRoot);
+  if (!realRootParts) return null;
+
+  let segments =
+    suffixAfterPrefix(pathParts, rawRootParts) ?? suffixAfterPrefix(pathParts, realRootParts);
+  if (!segments) {
+    for (let len = 1; len < pathParts.length; len++) {
+      const seg = pathParts[len - 1]!;
+      if (seg === "." || seg === "..") return null;
+      const prefix = `${sep}${pathParts.slice(0, len).join(sep)}`;
+      if (realpathSync.native(prefix) === realRoot) {
+        segments = pathParts.slice(len);
+        break;
+      }
+    }
+  }
+  if (!segments || segments.length === 0) return null;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.includes("\0")) return null;
+  }
+  return { root: realRoot, segments };
+}
+
+function requireDirOps(): {
+  ops: CloudflareDirOps;
+  oNofollow: number;
+  oDirectory: number;
+  oRdonly: number;
+  oNonblock: number;
+} {
+  const ops = getDirOps();
+  const oNofollow = fsConstants.O_NOFOLLOW;
+  const oDirectory = fsConstants.O_DIRECTORY;
+  if (!ops || !oNofollow || !oDirectory) {
+    throw makeErrnoError(
+      "ENOSYS",
+      "O_NOFOLLOW/O_DIRECTORY/openat are unavailable on this platform",
+    );
+  }
+  return {
+    ops,
+    oNofollow,
+    oDirectory,
+    oRdonly: fsConstants.O_RDONLY,
+    oNonblock: fsConstants.O_NONBLOCK ?? 0,
+  };
+}
+
+/**
+ * Open the parent directory of `path` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+ * When `allowedRoot` is set, every directory segment below `realpath(allowedRoot)`
+ * is walked via `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` so intermediate
+ * symlinks are also refused. Missing directories are created only when
+ * `createMissing` is true and only on `ENOENT` (never following symlinks).
+ */
+function openParentDirFdNoFollow(
+  path: string,
+  opts: { allowedRoot?: string; createMissing: boolean },
+): { dirFd: number; baseName: string; ops: CloudflareDirOps } {
+  const { ops, oNofollow, oDirectory, oRdonly } = requireDirOps();
+  if (!path || path.includes("\0") || path.endsWith(sep)) {
+    throw makeErrnoError("EINVAL", `invalid target path: ${path}`);
+  }
+  let dirFd: number | undefined;
+  try {
+    if (opts.allowedRoot !== undefined) {
+      if (opts.createMissing && !existsSync(opts.allowedRoot)) {
+        mkdirSync(opts.allowedRoot, { recursive: true, mode: 0o700 });
+      }
+      const target = relativeSegments(path, opts.allowedRoot);
+      if (!target) {
+        throw makeErrnoError("EINVAL", `path ${path} is outside ${opts.allowedRoot}`);
+      }
+      dirFd = openSync(target.root, oRdonly | oDirectory | oNofollow);
+      for (let i = 0; i < target.segments.length - 1; i++) {
+        const seg = target.segments[i]!;
+        let nextFd = ops.openat(dirFd, seg, oRdonly | oDirectory | oNofollow);
+        if (nextFd < 0) {
+          const code = errnoCodeFromNum(ops.errno(), "ELOOP");
+          if (code !== "ENOENT" || !opts.createMissing) {
+            throw makeErrnoError(code, `refusing to traverse ${path} (${code})`);
+          }
+          const mk = ops.mkdirat(dirFd, seg, 0o700);
+          if (mk < 0) {
+            const mkCode = errnoCodeFromNum(ops.errno(), "EIO");
+            if (mkCode !== "EEXIST") {
+              throw makeErrnoError(mkCode, `failed to create directory segment ${seg} for ${path}`);
+            }
+          }
+          nextFd = ops.openat(dirFd, seg, oRdonly | oDirectory | oNofollow);
+          if (nextFd < 0) {
+            const retryCode = errnoCodeFromNum(ops.errno(), "ELOOP");
+            throw makeErrnoError(retryCode, `refusing to traverse ${path} (${retryCode})`);
+          }
+        }
+        const prev = dirFd;
+        dirFd = nextFd;
+        try {
+          closeSync(prev);
+        } catch {}
+      }
+      const opened = dirFd;
+      dirFd = undefined;
+      return { dirFd: opened, baseName: target.segments[target.segments.length - 1]!, ops };
+    }
+
+    const parent = dirname(path);
+    const baseName = basename(path);
+    if (!baseName || baseName === "." || baseName === ".." || baseName.includes("\0")) {
+      throw makeErrnoError("EINVAL", `invalid filename for ${path}`);
+    }
+    try {
+      dirFd = openSync(parent, oRdonly | oDirectory | oNofollow);
+    } catch (err) {
+      if (errCode(err) !== "ENOENT" || !opts.createMissing) throw err;
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      dirFd = openSync(parent, oRdonly | oDirectory | oNofollow);
+    }
+    const opened = dirFd;
+    dirFd = undefined;
+    return { dirFd: opened, baseName, ops };
+  } finally {
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Verify that `path` either does not exist yet (or a parent segment does not
+ * exist yet) or is a regular non-symlink file inside non-symlink parent
+ * directories opened with `O_NOFOLLOW | O_DIRECTORY`. Throws on symlinks,
+ * FIFOs, directories at the leaf, or intermediate symlink directories.
+ */
+export function assertRegularOrMissingNoFollow(
+  path: string,
+  opts: { allowedRoot?: string } = {},
+): void {
+  const { oNofollow, oRdonly, oNonblock } = requireDirOps();
+  let dirFd: number | undefined;
+  let fileFd: number | undefined;
+  try {
+    const parent = openParentDirFdNoFollow(path, { ...opts, createMissing: false });
+    dirFd = parent.dirFd;
+    const opened = parent.ops.openat(dirFd, parent.baseName, oRdonly | oNofollow | oNonblock);
+    if (opened < 0) {
+      const code = errnoCodeFromNum(parent.ops.errno(), "EIO");
+      if (code === "ENOENT") return;
+      throw makeErrnoError(code, `refusing to use ${path} (${code})`);
+    }
+    fileFd = opened;
+    if (!fstatSync(fileFd).isFile()) {
+      throw makeErrnoError("ENOTFILE", `${path} is not a regular file`);
+    }
+  } catch (err) {
+    if (errCode(err) === "ENOENT") return;
+    throw err;
+  } finally {
+    if (fileFd !== undefined) {
+      try {
+        closeSync(fileFd);
+      } catch {}
+    }
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Open a regular file for appending while opening its parent directory (and
+ * every segment below `allowedRoot` when provided) with
+ * `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, and opening the leaf via
+ * `openat(..., O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, mode)`.
+ */
+export function openAppendNoFollowWithDirs(
+  path: string,
+  mode = 0o600,
+  opts: { allowedRoot?: string } = {},
+): number {
+  const { oNofollow, oNonblock } = requireDirOps();
+  const parent = openParentDirFdNoFollow(path, { ...opts, createMissing: true });
+  let fd: number | undefined;
+  try {
+    const opened = parent.ops.openat(
+      parent.dirFd,
+      parent.baseName,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | oNofollow | oNonblock,
+      mode,
+    );
+    if (opened < 0) {
+      const code = errnoCodeFromNum(parent.ops.errno(), "EIO");
+      throw makeErrnoError(code, `refusing to open ${path} for append (${code})`);
+    }
+    fd = opened;
+    if (!fstatSync(fd).isFile()) {
+      throw makeErrnoError("ENOTFILE", `${path} is not a regular file`);
+    }
+    fchmodSync(fd, mode);
+    const out = fd;
+    fd = undefined;
+    return out;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+    try {
+      closeSync(parent.dirFd);
+    } catch {}
+  }
+}
+
+type LockInodeCheck =
+  | { ok: true }
+  | { ok: false; reason: "missing"; code: "ENOENT" }
+  | { ok: false; reason: "replaced"; code: "ESTALE" }
+  | { ok: false; reason: "invalid"; code: string };
+
+function verifyLockInode(
+  ops: CloudflareDirOps,
+  dirFd: number,
+  baseName: string,
+  expected: { dev: number; ino: number },
+  flags: number,
+): LockInodeCheck {
+  const checkFd = ops.openat(dirFd, baseName, flags);
+  if (checkFd < 0) {
+    const code = errnoCodeFromNum(ops.errno(), "EIO");
+    return code === "ENOENT"
+      ? { ok: false, reason: "missing", code: "ENOENT" }
+      : { ok: false, reason: "invalid", code };
+  }
+  try {
+    const checkSt = fstatSync(checkFd);
+    if (!checkSt.isFile()) return { ok: false, reason: "invalid", code: "ENOTFILE" };
+    if (checkSt.ino !== expected.ino || checkSt.dev !== expected.dev) {
+      return { ok: false, reason: "replaced", code: "ESTALE" };
+    }
+    if (checkSt.nlink === 0) return { ok: false, reason: "missing", code: "ENOENT" };
+    if (checkSt.nlink > 1) return { ok: false, reason: "invalid", code: "EMLINK" };
+    return { ok: true };
+  } finally {
+    try {
+      closeSync(checkFd);
+    } catch {}
+  }
+}
+
+/**
+ * Run `fn` while holding an exclusive `flock(2)` on a regular lockfile inside a
+ * parent directory opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+ *
+ * New lockfiles are created with `O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0o600`
+ * (and mode-repaired via `fchmodSync` only when we just created them). Existing
+ * lockfiles are opened without `O_CREAT` and never chmodded; any non-regular,
+ * multiply-linked (`nlink !== 1`), or foreign-owned lockfile is refused.
+ *
+ * The `.lock` file is intentionally left in place when unlocked: `flock` lives
+ * on the inode and is released automatically by the kernel on exit or crash,
+ * avoiding stale-lock reclaim and unlink races. Both right after acquiring
+ * `flock` and again before releasing it, we verify the path still names the
+ * same regular inode so an external unlink or replacement aborts the critical
+ * section instead of allowing concurrent holders across inodes.
+ */
+export async function withExclusiveLockNoFollow<T>(
+  lockPath: string,
+  fn: (lock: { assertHeld: () => void }) => T | Promise<T>,
+  opts: {
+    allowedRoot?: string;
+    timeoutMs?: number;
+    pollMs?: number;
+    createParent?: boolean;
+  } = {},
+): Promise<T> {
+  const { ops, oNofollow, oRdonly, oNonblock } = requireDirOps();
+  const timeoutMs = opts.timeoutMs ?? 5_000;
+  const pollMs = opts.pollMs ?? 20;
+  const deadline = Date.now() + timeoutMs;
+  const parent = openParentDirFdNoFollow(lockPath, {
+    ...(opts.allowedRoot !== undefined ? { allowedRoot: opts.allowedRoot } : {}),
+    createMissing: opts.createParent ?? true,
+  });
+
+  let lockFd: number | undefined;
+  let locked = false;
+  const releaseLockFd = () => {
+    if (lockFd === undefined) return;
+    const fd = lockFd;
+    const wasLocked = locked;
+    lockFd = undefined;
+    locked = false;
+    if (wasLocked) {
+      try {
+        ops.flock(fd, LOCK_UN);
+      } catch {}
+    }
+    try {
+      closeSync(fd);
+    } catch {}
+  };
+
+  const checkFlags = oRdonly | oNofollow | oNonblock | O_CLOEXEC;
+
+  try {
+    let lockedStat: { dev: number; ino: number };
+    while (true) {
+      let created = false;
+      let fd = ops.openat(
+        parent.dirFd,
+        parent.baseName,
+        fsConstants.O_RDWR |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          oNofollow |
+          oNonblock |
+          O_CLOEXEC,
+        0o600,
+      );
+      if (fd >= 0) {
+        created = true;
+      } else {
+        const createCode = errnoCodeFromNum(ops.errno(), "EIO");
+        if (createCode !== "EEXIST") {
+          throw makeErrnoError(createCode, `could not create lock ${lockPath} (${createCode})`);
+        }
+        fd = ops.openat(
+          parent.dirFd,
+          parent.baseName,
+          fsConstants.O_RDWR | oNofollow | oNonblock | O_CLOEXEC,
+        );
+        if (fd < 0) {
+          const openCode = errnoCodeFromNum(ops.errno(), "EIO");
+          if (openCode === "ENOENT" && Date.now() < deadline) continue;
+          const hint =
+            openCode === "EACCES"
+              ? ". Another user, such as root, may have created it. If no parachute expose is running, delete it and re-run."
+              : "";
+          throw makeErrnoError(openCode, `refusing to use lock ${lockPath} (${openCode})${hint}`);
+        }
+      }
+      lockFd = fd;
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        releaseLockFd();
+        throw makeErrnoError("ENOTFILE", `refusing to use non-regular lock ${lockPath}`);
+      }
+      if (st.nlink === 0) {
+        releaseLockFd();
+        if (Date.now() < deadline) continue;
+        throw makeErrnoError("ENOENT", `refusing to use unlinked lock ${lockPath} (ENOENT)`);
+      }
+      if (st.nlink > 1) {
+        releaseLockFd();
+        throw makeErrnoError(
+          "EMLINK",
+          `refusing to use multiply-linked lock ${lockPath} (nlink=${st.nlink}). If no parachute expose is running, delete it and re-run.`,
+        );
+      }
+      const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      if (uid !== undefined && st.uid !== uid) {
+        releaseLockFd();
+        throw makeErrnoError(
+          "EACCES",
+          `refusing to use lock ${lockPath} owned by uid ${st.uid}. Another user, such as root, may have created it. If no parachute expose is running, delete it and re-run.`,
+        );
+      }
+      // Only repair permissions on a lock file we just created via O_CREAT|O_EXCL:
+      // on macOS arm64 `openat` doesn't get `mode` (see fs-trust.ts), and a
+      // restrictive umask could otherwise lock us out. Never chmod an existing file.
+      if (created && (st.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+      if (ops.flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+        const code = errnoCodeFromNum(ops.errno(), "EIO");
+        releaseLockFd();
+        if (code !== "EAGAIN" && code !== "EWOULDBLOCK" && code !== "EINTR") {
+          throw makeErrnoError(code, `failed to acquire lock ${lockPath} (${code})`);
+        }
+        if (Date.now() >= deadline) {
+          throw makeErrnoError(
+            "EAGAIN",
+            `timed out waiting for ${lockPath}. Another parachute expose command may be holding the lock.`,
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        continue;
+      }
+      locked = true;
+      const beforeCheck = verifyLockInode(ops, parent.dirFd, parent.baseName, st, checkFlags);
+      if (!beforeCheck.ok) {
+        releaseLockFd();
+        if (beforeCheck.reason === "missing" || beforeCheck.reason === "replaced") {
+          if (Date.now() < deadline) continue;
+          if (beforeCheck.reason === "replaced") {
+            throw makeErrnoError(
+              "EAGAIN",
+              `timed out waiting for ${lockPath}. Another parachute expose command may be holding the lock.`,
+            );
+          }
+        }
+        throw makeErrnoError(
+          beforeCheck.code,
+          `refusing to use lock ${lockPath} (${beforeCheck.code})`,
+        );
+      }
+      lockedStat = { dev: st.dev, ino: st.ino };
+      break;
+    }
+
+    const assertHeld = () => {
+      const check = verifyLockInode(ops, parent.dirFd, parent.baseName, lockedStat, checkFlags);
+      if (!check.ok) {
+        const what = { missing: "removed", replaced: "replaced", invalid: "changed" };
+        throw makeErrnoError(
+          check.code,
+          `lock ${lockPath} was ${what[check.reason]} while held (${check.code}), so another parachute expose may have run at the same time. Check the exposure, then re-run.`,
+        );
+      }
+    };
+
+    const result = await fn({ assertHeld });
+    assertHeld();
+    return result;
+  } finally {
+    releaseLockFd();
+    try {
+      closeSync(parent.dirFd);
+    } catch {}
+  }
+}
 
 /**
  * The legacy shared tunnel name. Pre-#491, every machine defaulted its
@@ -100,6 +666,9 @@ export function cloudflaredPathsFor(
   };
 }
 
+/** C0 and C1 control characters, and the Unicode line separators. */
+export const CONTROL_CHAR_RE = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+
 export interface TunnelConfigOpts {
   tunnelUuid: string;
   /** Absolute path to the per-tunnel credentials JSON (`~/.cloudflared/<uuid>.json`). */
@@ -123,9 +692,13 @@ export interface TunnelConfigOpts {
  * Double-quote `credentials-file` so a `$HOME` with a space (e.g. macOS
  * "John Doe") doesn't break YAML parsing. Tunnel UUIDs and `http://localhost`
  * URLs don't need quoting by the YAML spec, so only this one path gets it.
- * Backslashes and double-quotes inside the path are escaped.
+ * Backslashes and double-quotes inside the path are escaped. YAML would fold a
+ * line break into a space, naming another file, so control characters are refused.
  */
 function yamlQuote(s: string): string {
+  if (CONTROL_CHAR_RE.test(s)) {
+    throw new Error("refusing to write a path with a control character to the cloudflared config");
+  }
   return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
@@ -142,8 +715,12 @@ ingress:
 `;
 }
 
-export function writeConfig(opts: TunnelConfigOpts, configPath: string): string {
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, renderConfig(opts));
+export function writeConfig(
+  opts: TunnelConfigOpts,
+  configPath: string,
+  fsOpts: { allowedRoot?: string } = {},
+): string {
+  assertRegularOrMissingNoFollow(configPath, fsOpts);
+  writeFileAtomicNoFollow(configPath, renderConfig(opts), 0o644, fsOpts);
   return configPath;
 }
