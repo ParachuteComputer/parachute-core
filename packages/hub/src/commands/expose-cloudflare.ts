@@ -1202,8 +1202,8 @@ interface SeenService {
  * before a SIGTERM goes through here. A record owns the PID it saved (same
  * `startTime`, or none saved; a different one means the PID was reused), and a
  * service-managed record also owns the PID its service manager reports now,
- * which changes when the service restarts. If the manager can't be asked, it
- * owns any process not proven to run something else.
+ * which changes when the service restarts. If the manager can't be asked or its
+ * answer is unclear, it owns any process not proven to run something else.
  */
 function findPidOwner(
   r: Resolved,
@@ -1235,10 +1235,10 @@ function findPidOwner(
     if (opts.ignoreTunnelName !== undefined && rec.tunnelName === opts.ignoreTunnelName) continue;
     if (rec.serviceManaged && !isIn(rec, opts.servicesStoppedFirst)) {
       const live: ServicePid = managerUnreachable
-        ? "unknown"
+        ? "unreachable"
         : r.readServicePid({ tunnelName: rec.tunnelName });
-      managerUnreachable = live === "unknown";
-      if (live === pid || (live === "unknown" && matchConnector(r, pid, [rec]) !== "no"))
+      managerUnreachable = live === "unreachable";
+      if (live === pid || (typeof live === "string" && matchConnector(r, pid, [rec]) !== "no"))
         return rec;
     }
     if (
@@ -1302,7 +1302,7 @@ type RecordCheck =
 
 function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {
   const rawPid = r.readServicePid({ tunnelName: record.tunnelName });
-  if (rawPid === "unknown") {
+  if (typeof rawPid === "string") {
     return {
       kind: "service-unknown",
       pid: record.pid,
@@ -1474,6 +1474,11 @@ async function stopVerifiedProcess(
   const startTimeStillMatches = (): boolean => {
     const liveStart = r.readStartTime(pid);
     if (typeof liveStart !== "string" || liveStart.length === 0) {
+      // It may have exited since the last probe, which also leaves no start time to read.
+      if (probeAlive(r, pid) === "dead") {
+        ended = { status: "stopped", signalled: false };
+        return false;
+      }
       r.log(
         `✗ Refusing to signal PID ${pid} (${safeCommand(r, pid)}): its start time could not be read. ${UNPROVEN_PID_ADVICE}`,
       );
@@ -1532,7 +1537,6 @@ async function stopVerifiedProcess(
         }
         // The service queries above can take seconds, long enough for the PID to be
         // reused. The start time is read last, so it vouches for the command line too.
-        lock.assertHeld();
         const match = matchConnector(r, pid, opts.tunnels);
         if (probeAlive(r, pid) === "dead") {
           ended = { status: "stopped", signalled: false };
@@ -1544,6 +1548,9 @@ async function stopVerifiedProcess(
           ended = { status: "failed" };
           return;
         }
+        // Those reads can take seconds too. Without the lock, another command may have
+        // recorded this PID since, so nothing may come between this check and the signal.
+        lock.assertHeld();
         sent = true;
         try {
           r.kill(pid, "SIGTERM");
@@ -1624,7 +1631,7 @@ async function verifyServiceStopped(
   for (let attempt = 0; ; attempt++) {
     const afterServicePid = r.readServicePid({ tunnelName: record.tunnelName });
     if (afterServicePid === undefined) break;
-    if (afterServicePid === "unknown") {
+    if (typeof afterServicePid === "string") {
       r.log(
         `✗ Could not confirm with the service manager that the connector for tunnel "${record.tunnelName}" stopped; keeping state.`,
       );
@@ -2416,7 +2423,7 @@ export async function exposeCloudflareUp(
           r.log(
             `⚠ Rolled back install, but the service still reports PID ${lingering}; stop it via your service manager.`,
           );
-        } else if (lingering === "unknown") {
+        } else if (typeof lingering === "string") {
           r.log("⚠ Rolled back install, but could not confirm with the service manager.");
         } else if (rollback.removed) {
           r.log("  Rolled back the newly enabled connector service.");
@@ -2455,7 +2462,7 @@ export async function exposeCloudflareUp(
       }
       if (servicePid !== undefined) {
         r.log(
-          servicePid === "unknown"
+          typeof servicePid === "string"
             ? "✗ Could not refresh the connector service or ask whether the existing one is running. Did not start a duplicate transient connector."
             : `✗ Could not refresh the connector service, and the existing service is still running (pid ${servicePid}). Did not start a duplicate transient connector.`,
         );
