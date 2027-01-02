@@ -291,21 +291,24 @@ export function installConnectorService(opts: ConnectorServiceOpts): InstallResu
 
 /**
  * What the service manager says about a connector: its main PID, `undefined`
- * when it is not running (or this platform has no service manager we use),
- * `"unknown"` when its answer about this connector isn't clear, or `"unreachable"`
- * when the manager could not be asked or its tool is missing, so asking about
- * another connector won't help. Neither string may be read as stopped.
+ * when it is not running (or this platform has no service manager we use), or
+ * `"unknown"` when the manager could not be asked, its tool is missing, the query
+ * failed or timed out, or the answer isn't clear. `"unknown"` is never "stopped",
+ * and says nothing about any other connector.
  */
-export type ServicePid = number | "unknown" | "unreachable" | undefined;
+export type ServicePid = number | "unknown" | undefined;
 
 /**
- * Less than the 5 s other commands wait for the state lock: `up` and `off` ask for
- * the PID while they hold it. A query that runs out of time reads as "unreachable".
+ * The most time one query may take, and all the queries of one ownership check
+ * together. Less than the 5 s other commands wait for the state lock: `up` and `off`
+ * ask while they hold it. A query that runs out of time reads as "unknown".
  */
-const SERVICE_QUERY_TIMEOUT_MS = 4000;
+export const SERVICE_QUERY_TIMEOUT_MS = 4000;
 
-function runServiceQuery(cmd: readonly string[]): ServiceCommandResult {
-  const proc = Bun.spawnSync([...cmd], { env: process.env, timeout: SERVICE_QUERY_TIMEOUT_MS });
+function runServiceQuery(cmd: readonly string[], maxMs: number): ServiceCommandResult {
+  // At least 1: Bun reads a timeout of 0 as no timeout.
+  const timeout = Math.max(1, Math.ceil(Math.min(SERVICE_QUERY_TIMEOUT_MS, maxMs)));
+  const proc = Bun.spawnSync([...cmd], { env: process.env, timeout });
   return {
     code: proc.exitCode ?? 1,
     stdout: proc.stdout?.toString() ?? "",
@@ -329,17 +332,22 @@ function pidOrUnknown(pid: number): number | "unknown" {
 /** Read the live main PID owned by the installed connector service (read-only). */
 export function readConnectorServicePid(opts: {
   tunnelName: string;
+  /** Stop waiting for the answer after this long, if that is less than the usual limit. */
+  timeoutMs?: number;
   deps?: ConnectorServiceDeps;
 }): ServicePid {
   if (!isValidTunnelName(opts.tunnelName)) return undefined;
-  const deps = opts.deps ?? { ...defaultServiceDeps, run: runServiceQuery };
+  const deps = opts.deps ?? {
+    ...defaultServiceDeps,
+    run: (cmd) => runServiceQuery(cmd, opts.timeoutMs ?? SERVICE_QUERY_TIMEOUT_MS),
+  };
   try {
     if (deps.platform === "linux") {
-      if (deps.which("systemctl") === null) return "unreachable";
+      if (deps.which("systemctl") === null) return "unknown";
       const root = (deps.getuid() ?? 1000) === 0;
       const scope = root ? [] : ["--user"];
       // Exits 0 with MainPID=0 for a stopped or missing unit, so a non-zero
-      // exit means the manager itself was unreachable.
+      // exit means the question wasn't answered.
       const res = deps.run([
         "systemctl",
         ...scope,
@@ -349,21 +357,21 @@ export function readConnectorServicePid(opts: {
         "--value",
         systemdUnitName(opts.tunnelName),
       ]);
-      if (res.code !== 0) return "unreachable";
+      if (res.code !== 0) return "unknown";
       const trimmed = res.stdout.trim();
       if (!/^\d+$/.test(trimmed)) return "unknown";
       const pid = Number(trimmed);
       return pid === 0 ? undefined : pidOrUnknown(pid);
     }
     if (deps.platform === "darwin") {
-      if (deps.which("launchctl") === null) return "unreachable";
+      if (deps.which("launchctl") === null) return "unknown";
       const uid = deps.getuid() ?? 0;
       const res = deps.run(["launchctl", "print", `gui/${uid}/${launchdLabel(opts.tunnelName)}`]);
       if (res.code !== 0) {
         // 113 / "Could not find service": the job is not loaded.
         return res.code === 113 || /could not find service/i.test(`${res.stderr}${res.stdout}`)
           ? undefined
-          : "unreachable";
+          : "unknown";
       }
       // Only an absent PID field leaves it to the state. One that isn't a PID is unclear.
       const field = /^[ \t]*pid[ \t]*=(.*)$/m.exec(res.stdout)?.[1]?.trim();
@@ -372,7 +380,7 @@ export function readConnectorServicePid(opts: {
       return state !== undefined && LAUNCHD_STOPPED_STATES.has(state) ? undefined : "unknown";
     }
   } catch {
-    return "unreachable";
+    return "unknown";
   }
   return undefined;
 }
@@ -510,7 +518,7 @@ export function removeConnectorService(opts: {
   // When no service file exists and the manager is unreachable (e.g. a
   // transient connector on headless Linux with no systemd user bus), leave
   // `failed` unset; service-managed records already fail closed via
-  // `readConnectorServicePid` returning `"unreachable"`.
+  // `readConnectorServicePid` returning `"unknown"`.
   const asked = deps.run(
     darwin
       ? ["launchctl", "print", target]

@@ -14,6 +14,7 @@ import {
   type ConnectorServiceDeps,
   type InstallResult,
   type RemoveResult,
+  SERVICE_QUERY_TIMEOUT_MS,
   type ServicePid,
   installConnectorService,
   launchdLabel,
@@ -705,9 +706,9 @@ export interface ExposeCloudflareOpts {
    * Read the live main PID of the installed connector service (read-only).
    * Defaults to `readConnectorServicePid` in production; inert `() => undefined`
    * when a test injects a fake `spawner` without `connectorServiceDeps`.
-   * `"unknown"` means the service manager could not be asked.
+   * `"unknown"` means the service manager could not be asked or gave no clear answer.
    */
-  readServicePid?: (args: { tunnelName: string }) => ServicePid;
+  readServicePid?: (args: { tunnelName: string; timeoutMs?: number }) => ServicePid;
   /**
    * Live start-time reader for exact `(pid, startTime)` verification before any
    * signal and for recording start times (defaults to `readProcessStartTime`).
@@ -861,7 +862,7 @@ interface Resolved {
     logPath: string;
   }) => InstallResult;
   removeService: (args: { tunnelName: string }) => RemoveResult;
-  readServicePid: (args: { tunnelName: string }) => ServicePid;
+  readServicePid: (args: { tunnelName: string; timeoutMs?: number }) => ServicePid;
   readStartTime: ReadStartTimeFn;
   readCommand: (pid: number) => string | undefined;
   readArgv: (pid: number, configPath: string) => string[] | undefined;
@@ -1197,13 +1198,22 @@ interface SeenService {
   startTime: string | undefined;
 }
 
+/** `unclear`: the service manager didn't say what this record's service runs. */
+interface PidOwner {
+  record: CloudflaredTunnelRecord;
+  unclear: boolean;
+}
+
 /**
  * Find any tunnel record in `state` that may own `(pid, liveStart)`. Every check
- * before a SIGTERM goes through here. A record owns the PID it saved (same
- * `startTime`, or none saved; a different one means the PID was reused), and a
- * service-managed record also owns the PID its service manager reports now,
- * which changes when the service restarts. If the manager can't be asked or its
- * answer is unclear, it owns any process not proven to run something else.
+ * before a SIGTERM goes through here, and any answer but `undefined` must refuse.
+ * A record owns the PID it saved (same `startTime`, or none saved; a different one
+ * means the PID was reused), and a service-managed record also owns the PID its
+ * service manager reports now, which changes when the service restarts. Every such
+ * service is asked, until the time for all of them runs out; the rest count as giving
+ * no clear answer. If one gives no clear answer and none reports this PID, nobody
+ * can say whose it is: the process's command line may have drifted from the record,
+ * so it can't clear a service.
  */
 function findPidOwner(
   r: Resolved,
@@ -1219,7 +1229,7 @@ function findPidOwner(
     /** Services this run failed to stop: what they ran may still be draining. */
     failedServices?: readonly SeenService[];
   } = {},
-): CloudflaredTunnelRecord | undefined {
+): PidOwner | undefined {
   const isIn = (
     rec: CloudflaredTunnelRecord,
     list: readonly (CloudflaredTunnelRecord | undefined)[] | undefined,
@@ -1227,19 +1237,18 @@ function findPidOwner(
   const failed = opts.failedServices?.find(
     (s) => s.pid === pid && (s.startTime === undefined || s.startTime === liveStart),
   );
-  if (failed) return failed.record;
+  if (failed) return { record: failed.record, unclear: false };
   let savedOwner: CloudflaredTunnelRecord | undefined;
-  // One that can't answer may take seconds, and the caller may hold the state lock: ask once.
-  let managerUnreachable = false;
+  let unclear: CloudflaredTunnelRecord | undefined;
+  const deadline = performance.now() + SERVICE_QUERY_TIMEOUT_MS;
   for (const rec of listTunnelRecords(state)) {
     if (opts.ignoreTunnelName !== undefined && rec.tunnelName === opts.ignoreTunnelName) continue;
     if (rec.serviceManaged && !isIn(rec, opts.servicesStoppedFirst)) {
-      const live: ServicePid = managerUnreachable
-        ? "unreachable"
-        : r.readServicePid({ tunnelName: rec.tunnelName });
-      managerUnreachable = live === "unreachable";
-      if (live === pid || (typeof live === "string" && matchConnector(r, pid, [rec]) !== "no"))
-        return rec;
+      const timeoutMs = deadline - performance.now();
+      const live: ServicePid =
+        timeoutMs > 0 ? r.readServicePid({ tunnelName: rec.tunnelName, timeoutMs }) : "unknown";
+      if (live === pid) return { record: rec, unclear: false };
+      if (live === "unknown") unclear ??= rec;
     }
     if (
       rec.pid === pid &&
@@ -1249,7 +1258,8 @@ function findPidOwner(
       savedOwner ??= rec;
     }
   }
-  return savedOwner;
+  if (unclear) return { record: unclear, unclear: true };
+  return savedOwner && { record: savedOwner, unclear: false };
 }
 
 function probeAlive(r: Resolved, pid: number): AliveProbeResult {
@@ -1300,13 +1310,17 @@ type RecordCheck =
       serviceStartTime: string | undefined;
     };
 
+function serviceManagerAdvice(r: Resolved): string {
+  return `Re-run where systemctl/launchctl is installed and works, such as a normal login session. If this machine no longer has one, or it still gives no clear answer, stop that connector and its service yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`;
+}
+
 function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {
   const rawPid = r.readServicePid({ tunnelName: record.tunnelName });
   if (typeof rawPid === "string") {
     return {
       kind: "service-unknown",
       pid: record.pid,
-      message: `Could not ask the service manager about the connector for tunnel "${record.tunnelName}", so it may still be running. Re-run where systemctl/launchctl is installed and works, such as a normal login session. If this machine no longer has one, stop that connector yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`,
+      message: `Could not ask the service manager about the connector for tunnel "${record.tunnelName}", so it may still be running. ${serviceManagerAdvice(r)}`,
     };
   }
   const servicePid = isValidPid(rawPid) ? rawPid : undefined;
@@ -1380,6 +1394,8 @@ function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): Reco
   }
   const liveStart = r.readStartTime(record.pid);
   if (typeof liveStart !== "string" || liveStart.length === 0) {
+    // It may have exited since the probe above, which also leaves no start time to read.
+    if (probeAlive(r, record.pid) === "dead") return { kind: "dead" };
     return {
       kind: "unreadable-start-time",
       pid: record.pid,
@@ -1407,12 +1423,18 @@ function checkRecordIdentity(r: Resolved, record: CloudflaredTunnelRecord): Reco
   return { kind: "verified", pid: record.pid, startTime: record.startTime };
 }
 
+/** A PID left alone because the service manager didn't say what `record`'s service runs. */
+function formatUnclearOwner(r: Resolved, pid: number, record: CloudflaredTunnelRecord): string {
+  return `Refusing to signal PID ${pid}: the service manager gave no clear answer about the connector for tunnel "${record.tunnelName}", which may be running as that PID. ${serviceManagerAdvice(r)}`;
+}
+
 function formatSharedPid(
   r: Resolved,
   pid: number,
   tunnelName: string,
-  owner: CloudflaredTunnelRecord,
+  { record: owner, unclear }: PidOwner,
 ): string {
+  if (unclear) return formatUnclearOwner(r, pid, owner);
   // A bare `off` refuses a live PID whose record has no start time or names a
   // tunnel the process doesn't serve, so don't send anyone there.
   const wayOut =
@@ -1530,7 +1552,9 @@ async function stopVerifiedProcess(
           r.log(
             opts.expectedRecord
               ? `✗ ${formatSharedPid(r, pid, opts.expectedRecord.tunnelName, owner)}`
-              : `✗ Did not signal PID ${pid}: another invocation recorded it for tunnel "${owner.tunnelName}"; keeping that record. Re-run without --force-pid to act on the recorded tunnel.`,
+              : owner.unclear
+                ? `✗ ${formatUnclearOwner(r, pid, owner.record)}`
+                : `✗ Did not signal PID ${pid}: another invocation recorded it for tunnel "${owner.record.tunnelName}"; keeping that record. Re-run without --force-pid to act on the recorded tunnel.`,
           );
           ended = { status: "failed" };
           return;
@@ -2070,6 +2094,7 @@ export async function exposeCloudflareUp(
     }
     const st = r.readStartTime(orphanPid);
     if (st === undefined) {
+      if (probeAlive(r, orphanPid) === "dead") continue;
       refusedOrphanPids.add(orphanPid);
       orphanBlockers.push({
         kind: "refused",
@@ -2088,7 +2113,9 @@ export async function exposeCloudflareUp(
         orphanBlockers.push({
           kind: "refused",
           pid: orphanPid,
-          message: `Refusing to signal PID ${orphanPid} as an orphan: it is recorded for tunnel "${recordedOwner.tunnelName}". Tear that tunnel down first with \`parachute expose public --cloudflare off --tunnel-name ${recordedOwner.tunnelName}\`, or stop every tunnel with \`parachute expose public --cloudflare off\`.`,
+          message: recordedOwner.unclear
+            ? formatUnclearOwner(r, orphanPid, recordedOwner.record)
+            : `Refusing to signal PID ${orphanPid} as an orphan: it is recorded for tunnel "${recordedOwner.record.tunnelName}". Tear that tunnel down first with \`parachute expose public --cloudflare off --tunnel-name ${recordedOwner.record.tunnelName}\`, or stop every tunnel with \`parachute expose public --cloudflare off\`.`,
         });
       } else if (r.forcePid !== undefined && r.forcePid === orphanPid && isValidPid(orphanPid)) {
         orphanTargets.set(orphanPid, st);
@@ -2997,14 +3024,18 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       }
       const st = r.readStartTime(orphanPid);
       if (st === undefined) {
+        if (probeAlive(r, orphanPid) === "dead") continue;
         blockers.push(
           `Refusing to signal orphan cloudflared PID ${orphanPid} (${safeCommand(r, orphanPid)}): its start time could not be read. Stop it yourself, then re-run this command.`,
         );
       } else {
-        const recordedOwner = findPidOwner(r, stateBefore, orphanPid, st, {
+        const found = findPidOwner(r, stateBefore, orphanPid, st, {
           ignoreTunnelName: record.tunnelName,
         });
-        if (recordedOwner) {
+        if (found?.unclear) {
+          blockers.push(formatUnclearOwner(r, orphanPid, found.record));
+        } else if (found) {
+          const recordedOwner = found.record;
           // That tunnel's own teardown, in this same run, stops or refuses it. A
           // service-managed one stops only the PID its service manager reports.
           if (
@@ -3062,8 +3093,8 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
         : undefined;
     if (owner && probeAlive(r, record.pid) !== "dead") {
       r.log(
-        targets.includes(owner)
-          ? `✗ Did not signal PID ${record.pid} (tunnel "${record.tunnelName}"): it is also recorded for tunnel "${owner.tunnelName}", which could not be stopped. Fix the error above, then re-run this command.`
+        !owner.unclear && targets.includes(owner.record)
+          ? `✗ Did not signal PID ${record.pid} (tunnel "${record.tunnelName}"): it is also recorded for tunnel "${owner.record.tunnelName}", which could not be stopped. Fix the error above, then re-run this command.`
           : `✗ ${formatSharedPid(r, record.pid, record.tunnelName, owner)}`,
       );
       failed = true;

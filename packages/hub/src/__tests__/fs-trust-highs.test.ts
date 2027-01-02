@@ -1,5 +1,5 @@
 import { FFIType, dlopen } from "bun:ffi";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -2915,7 +2915,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R2 review: an unreachable service manager or an unclear answer is never read as stopped", async () => {
+  test("R2 review: a service manager that fails to answer is never read as stopped", async () => {
     const base = {
       getuid: () => 1000,
       homeDir: () => "/home/op",
@@ -2931,10 +2931,10 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
         tunnelName: "custom-tun",
         deps: { ...base, platform, run: () => ({ code, stdout, stderr }) },
       });
-    expect(ask("linux", 1, "", "Failed to connect to bus: No medium found")).toBe("unreachable");
+    expect(ask("linux", 1, "", "Failed to connect to bus: No medium found")).toBe("unknown");
     expect(ask("linux", 0, "0\n", "")).toBeUndefined();
     expect(ask("darwin", 113, "", 'Could not find service "x" in domain')).toBeUndefined();
-    expect(ask("darwin", 125, "", "Domain does not support specified action")).toBe("unreachable");
+    expect(ask("darwin", 125, "", "Domain does not support specified action")).toBe("unknown");
     expect(
       readConnectorServicePid({
         tunnelName: "custom-tun",
@@ -2947,57 +2947,55 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           },
         },
       }),
-    ).toBe("unreachable");
+    ).toBe("unknown");
 
-    for (const answer of ["unknown", "unreachable"] as const) {
-      const env = makeCfEnv();
-      try {
-        // Unknown before anything happens: up and off refuse and change nothing.
-        const t = seedTunnel(env, { serviceManaged: true });
-        let removed = 0;
-        const seams = {
-          alive: () => false,
-          readServicePid: () => answer,
+    const env = makeCfEnv();
+    try {
+      // Unknown before anything happens: up and off refuse and change nothing.
+      const t = seedTunnel(env, { serviceManaged: true });
+      let removed = 0;
+      const seams = {
+        alive: () => false,
+        readServicePid: () => "unknown" as const,
+        removeService: () => {
+          removed++;
+          return { removed: true, messages: [] };
+        },
+        sleep: async () => {},
+      };
+      expect(await exposeCloudflareOff({ ...t.off, ...seams })).toBe(1);
+      expect(
+        await exposeCloudflareUp("vault.example.com", {
+          ...t.up,
+          ...seams,
+          spawner: {
+            spawn: () => {
+              throw new Error("must not spawn");
+            },
+          },
+        }),
+      ).toBe(1);
+      expect(removed).toBe(0);
+      expect(t.calls.some((c) => c.includes("route"))).toBe(false);
+      expect(t.out()).toContain("Could not ask the service manager");
+
+      // Unknown only after removal: still not "stopped".
+      let gone = false;
+      expect(
+        await exposeCloudflareOff({
+          ...t.off,
+          ...seams,
+          readServicePid: () => (gone ? "unknown" : undefined),
           removeService: () => {
-            removed++;
+            gone = true;
             return { removed: true, messages: [] };
           },
-          sleep: async () => {},
-        };
-        expect(await exposeCloudflareOff({ ...t.off, ...seams })).toBe(1);
-        expect(
-          await exposeCloudflareUp("vault.example.com", {
-            ...t.up,
-            ...seams,
-            spawner: {
-              spawn: () => {
-                throw new Error("must not spawn");
-              },
-            },
-          }),
-        ).toBe(1);
-        expect(removed).toBe(0);
-        expect(t.calls.some((c) => c.includes("route"))).toBe(false);
-        expect(t.out()).toContain("Could not ask the service manager");
-
-        // Unknown only after removal: still not "stopped".
-        let gone = false;
-        expect(
-          await exposeCloudflareOff({
-            ...t.off,
-            ...seams,
-            readServicePid: () => (gone ? answer : undefined),
-            removeService: () => {
-              gone = true;
-              return { removed: true, messages: [] };
-            },
-          }),
-        ).toBe(1);
-        expect(t.out()).toContain("Could not confirm with the service manager");
-        expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")).toEqual(t.rec);
-      } finally {
-        env.cleanup();
-      }
+        }),
+      ).toBe(1);
+      expect(t.out()).toContain("Could not confirm with the service manager");
+      expect(findTunnelRecord(readCloudflaredState(env.statePath), "custom-tun")).toEqual(t.rec);
+    } finally {
+      env.cleanup();
     }
   });
 
@@ -6391,7 +6389,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     // The read that first sees the restart: the check before the run, the one before this
     // tunnel's teardown, or the one under the lock.
     for (const firstSeen of [1, 2, 3]) {
-      for (const live of [97005, "unknown", "unreachable"] as const) {
+      for (const live of [97005, "unknown"] as const) {
         const env = makeCfEnv();
         try {
           const t = seedRestarted(env);
@@ -6417,35 +6415,14 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
           expect(removed, label).toEqual(firstSeen < 3 ? [] : ["tun-a"]);
           expect(readFileSync(env.statePath, "utf8"), label).toBe(before);
           expect(t.out(), label).toContain(
-            'recorded for tunnel "tun-b". Stop every tunnel together',
+            live === 97005
+              ? 'recorded for tunnel "tun-b". Stop every tunnel together'
+              : 'no clear answer about the connector for tunnel "tun-b"',
           );
         } finally {
           env.cleanup();
         }
       }
-    }
-  });
-
-  test("R11: an unreachable service manager doesn't block off for a tunnel its service can't be running", async () => {
-    const env = makeCfEnv();
-    try {
-      const t = seedRestarted(env, { configPath: join(env.configDir, "b.yml") });
-      let running = true;
-      const code = await exposeCloudflareOff({
-        ...t.off,
-        tunnelName: "tun-a",
-        alive: (p) => p === 97005 && running,
-        readServicePid: () => "unknown",
-        readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
-        kill: () => {
-          running = false;
-        },
-        sleep: async () => {},
-      });
-      expect(code).toBe(0);
-      expect(running).toBe(false);
-    } finally {
-      env.cleanup();
     }
   });
 
@@ -6559,7 +6536,7 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
     }
   });
 
-  test("R11 review: a stuck service manager reads as unreachable before other commands give up on the state lock", () => {
+  test("R11 review: a stuck service manager reads as unknown before other commands give up on the state lock", () => {
     const env = makeCfEnv();
     try {
       const bin = join(env.root, "bin");
@@ -6571,70 +6548,23 @@ describe("AUDIT-fs-trust deferred Cloudflare findings (#5, #11, R6/R7)", () => {
       const code = `import { readConnectorServicePid } from ${JSON.stringify(mod)};
 const t = performance.now();
 const pid = readConnectorServicePid({ tunnelName: "custom-tun" });
-console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
+const ms = performance.now() - t;
+const short = readConnectorServicePid({ tunnelName: "custom-tun", timeoutMs: 200.5 });
+console.log(JSON.stringify({ pid, ms, short, shortMs: performance.now() - t - ms }));`;
       const res = spawnSync(process.execPath, ["-e", code], {
         encoding: "utf8",
         env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
       });
       const out = JSON.parse(res.stdout);
-      expect(out.pid).toBe("unreachable");
+      expect(out.pid).toBe("unknown");
       expect(out.ms).toBeLessThan(5000);
+      // Less time left in the ownership check's budget: it waits only that long.
+      expect(out.short).toBe("unknown");
+      expect(out.shortMs).toBeLessThan(3000);
     } finally {
       env.cleanup();
     }
   }, 15_000);
-
-  test("R11 review: with several services, an unreachable service manager is asked only once under the state lock", async () => {
-    const env = makeCfEnv();
-    try {
-      const t = seedTunnel(env);
-      const service = (tunnelName: string) => ({
-        ...t.rec,
-        tunnelName,
-        pid: 97009,
-        configPath: join(env.configDir, `${tunnelName}.yml`),
-        serviceManaged: true,
-      });
-      writeCloudflaredState(
-        {
-          version: 2,
-          tunnels: {
-            "custom-tun": t.rec,
-            "tun-b": service("tun-b"),
-            "tun-c": service("tun-c"),
-            "tun-d": service("tun-d"),
-          },
-        },
-        env.statePath,
-      );
-      let running = true;
-      let reads = 0;
-      const code = await exposeCloudflareOff({
-        ...t.off,
-        tunnelName: "custom-tun",
-        alive: (p) => p === 97001 && running,
-        readServicePid: () => {
-          reads++;
-          return "unreachable";
-        },
-        readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
-        // The last step before the lock is taken.
-        removeService: () => {
-          reads = 0;
-          return { removed: false, messages: [] };
-        },
-        kill: () => {
-          running = false;
-        },
-        sleep: async () => {},
-      });
-      expect(code).toBe(0);
-      expect(running).toBe(false);
-      expect(reads).toBe(1);
-    } finally {
-      env.cleanup();
-    }
-  });
 
   test("R12: before a signal, anything unknown, unreadable, timed out or missing refuses", async () => {
     type Seams = Parameters<typeof exposeCloudflareOff>[0] & object;
@@ -6658,22 +6588,13 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
     type Phase = { locked: boolean; asked: boolean };
     const cases: Record<
       string,
-      (
-        at: Phase,
-        ours: string[],
-        path: string,
-      ) => { seams: Seams; says: string; sharesConfig?: true }
+      (at: Phase, ours: string[]) => { seams: Seams; says: string; sharesConfig?: true }
     > = {
-      "service manager unreachable, command line unreadable during the ownership check": (
-        _at,
-        ours,
-        path,
-      ) => ({
+      "service manager gives no clear answer, and the command line isn't its tunnel's": () => ({
         seams: {
           readServicePid: () => "unknown",
-          readArgv: (_pid, configPath) => (configPath === path ? ours : undefined),
         },
-        says: 'recorded for tunnel "tun-b"',
+        says: 'no clear answer about the connector for tunnel "tun-b"',
       }),
       ...Object.fromEntries(
         (["linux", "darwin"] as const).flatMap((platform) =>
@@ -6684,7 +6605,7 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
                 readServicePid: (a: { tunnelName: string }) =>
                   readConnectorServicePid({ ...a, deps: serviceDeps(platform, missing, noRun) }),
               },
-              says: 'recorded for tunnel "tun-b"',
+              says: 'no clear answer about the connector for tunnel "tun-b"',
               sharesConfig: true as const,
             }),
           ]),
@@ -6720,7 +6641,7 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
       try {
         const at: Phase = { locked: false, asked: false };
         const ours = ["cloudflared", "tunnel", "--config", env.configPath, "run"];
-        const { seams, says, sharesConfig } = make(at, ours, env.configPath);
+        const { seams, says, sharesConfig } = make(at, ours);
         const t = seedRestarted(
           env,
           sharesConfig ? {} : { configPath: join(env.configDir, "b.yml") },
@@ -6800,7 +6721,7 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
       const t = seedTunnel(env, { serviceManaged: true });
       writeFileSync(env.exposeStatePath, "{}");
       const before = readFileSync(env.statePath, "utf8");
-      const seams = { ...t.off, alive: () => false, readServicePid: () => "unreachable" as const };
+      const seams = { ...t.off, alive: () => false, readServicePid: () => "unknown" as const };
       const code = await exposeCloudflareOff({
         ...seams,
         removeService: () => {
@@ -6928,73 +6849,308 @@ console.log(JSON.stringify({ pid, ms: performance.now() - t }));`;
     }
   });
 
-  test("R13 Gemini-N2: one service's unclear answer doesn't stand in for the services after it", async () => {
-    for (const c of ["stopped", "runs the PID"] as const) {
+  /** tun-a, a transient connector at PID 97001, and a service-managed record for each other name. */
+  function seedServices(env: ReturnType<typeof makeCfEnv>, names: readonly string[]) {
+    const t = seedTunnel(env);
+    const services = names.map((tunnelName) => ({
+      ...t.rec,
+      tunnelName,
+      pid: 97009,
+      // Not the config the process runs, so its command line fits only tun-a.
+      configPath: join(env.configDir, `${tunnelName}.yml`),
+      serviceManaged: true,
+    }));
+    const records = [{ ...t.rec, tunnelName: "tun-a" }, ...services];
+    writeCloudflaredState(
+      { version: 2, tunnels: Object.fromEntries(records.map((rec) => [rec.tunnelName, rec])) },
+      env.statePath,
+    );
+    return t;
+  }
+
+  test("R14 N1: one service query that fails never hides which service runs the PID", async () => {
+    type Answer = { code: number; stdout: string; stderr?: string } | "throws";
+    const answers: Record<"linux" | "darwin", Record<string, Answer>> = {
+      linux: {
+        "times out": { code: 1, stdout: "" },
+        "fails for this unit": { code: 1, stdout: "", stderr: "Unit is masked." },
+        "is unclear": { code: 0, stdout: "MainPID" },
+        "can't run": "throws",
+      },
+      darwin: {
+        "times out": { code: 1, stdout: "" },
+        "is unclear": { code: 0, stdout: "\tstate = SIGTERMed\n" },
+      },
+    };
+    for (const platform of ["linux", "darwin"] as const) {
+      for (const [how, answer] of Object.entries(answers[platform])) {
+        for (const tunC of ["runs the PID", "stopped"] as const) {
+          // The failure is there from the start, or only once the state lock is held.
+          for (const from of ["the start", "the lock"] as const) {
+            const env = makeCfEnv();
+            try {
+              const label = `${platform}: tun-b ${how} from ${from}, tun-c ${tunC}`;
+              const t = seedServices(env, ["tun-b", "tun-c"]);
+              const before = readFileSync(env.statePath, "utf8");
+              let locked = false;
+              const stopped = platform === "linux" ? "0\n" : "\tstate = not running\n";
+              const runs = platform === "linux" ? "97001\n" : "\tstate = running\n\tpid = 97001\n";
+              const code = await exposeCloudflareOff({
+                ...t.off,
+                tunnelName: "tun-a",
+                alive: (p) => p === 97001,
+                readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+                readServicePid: ({ tunnelName }) =>
+                  readConnectorServicePid({
+                    tunnelName,
+                    deps: {
+                      platform,
+                      getuid: () => 501,
+                      homeDir: () => "/home/op",
+                      userName: () => "op",
+                      which: (b) => `/usr/bin/${b}`,
+                      run: (cmd) => {
+                        const failing = from === "the start" || locked;
+                        if (cmd.some((a) => a.includes("tun-b"))) {
+                          if (!failing) return { code: 0, stdout: stopped, stderr: "" };
+                          if (answer === "throws") throw new Error("spawn failed");
+                          return { stderr: "", ...answer };
+                        }
+                        const live = tunC === "runs the PID" && failing;
+                        return { code: 0, stdout: live ? runs : stopped, stderr: "" };
+                      },
+                      writeFile: () => {},
+                      removeFile: () => {},
+                      readFile: () => undefined,
+                      exists: () => false,
+                    },
+                  }),
+                // The last step before the lock is taken.
+                removeService: () => {
+                  locked = true;
+                  return { removed: false, messages: [] };
+                },
+                kill: () => {
+                  throw new Error("must not signal");
+                },
+                sleep: async () => {},
+              });
+              expect(code, label).toBe(1);
+              expect(locked, label).toBe(from === "the lock");
+              expect(t.out(), label).not.toContain("must not signal");
+              expect(t.out(), label).toContain(
+                tunC === "stopped"
+                  ? 'no clear answer about the connector for tunnel "tun-b"'
+                  : 'recorded for tunnel "tun-c"',
+              );
+              expect(readFileSync(env.statePath, "utf8"), label).toBe(before);
+            } finally {
+              env.cleanup();
+            }
+          }
+        }
+      }
+    }
+  });
+
+  test("R14: an unclear service also refuses a --force-pid orphan, in up and off", async () => {
+    for (const verb of ["up", "off", "off, unclear only under the lock"] as const) {
       const env = makeCfEnv();
       try {
-        const t = seedTunnel(env);
-        const service = (tunnelName: string, configPath: string) => ({
+        const t = seedTunnel(env, { pid: 97009, startTime: "97009" });
+        const b = {
           ...t.rec,
-          tunnelName,
-          pid: 97009,
-          configPath,
+          tunnelName: "tun-b",
+          configPath: join(env.configDir, "b.yml"),
           serviceManaged: true,
-        });
+        };
         writeCloudflaredState(
-          {
-            version: 2,
-            tunnels: {
-              "tun-a": { ...t.rec, tunnelName: "tun-a" },
-              "tun-b": service("tun-b", join(env.configDir, "b.yml")),
-              // Stopped, its record fits the process; running it, its record has drifted.
-              "tun-c": service(
-                "tun-c",
-                c === "stopped" ? env.configPath : join(env.configDir, "c.yml"),
-              ),
-            },
-          },
+          { version: 2, tunnels: { "custom-tun": t.rec, "tun-b": b } },
           env.statePath,
         );
+        const run = seedRunner(t);
+        let unclear = !verb.includes("under the lock");
+        const seams = {
+          alive: (p: number) => p === 97005,
+          connectorPids: () => [97005],
+          readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+          readServicePid: ({ tunnelName }: { tunnelName: string }) =>
+            tunnelName === "tun-b" && unclear ? ("unknown" as const) : undefined,
+          removeService: () => {
+            unclear = true;
+            return { removed: false, messages: [] };
+          },
+          kill: () => {
+            throw new Error("must not signal");
+          },
+          forcePid: 97005,
+          sleep: async () => {},
+        };
+        const code =
+          verb === "up"
+            ? await exposeCloudflareUp("vault.example.com", { ...run, ...seams })
+            : await exposeCloudflareOff({ ...t.off, ...seams, tunnelName: "custom-tun" });
+        expect(code, verb).toBe(1);
+        expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+        expect(t.out(), verb).toContain('no clear answer about the connector for tunnel "tun-b"');
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R14: up refuses a recorded connector before DNS when another service is unclear", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const b = {
+        ...t.rec,
+        tunnelName: "tun-b",
+        pid: 97009,
+        configPath: join(env.configDir, "b.yml"),
+        serviceManaged: true,
+      };
+      writeCloudflaredState(
+        { version: 2, tunnels: { "custom-tun": t.rec, "tun-b": b } },
+        env.statePath,
+      );
+      const run = seedRunner(t);
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...run,
+        alive: (p) => p === 97001,
+        readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+        readServicePid: ({ tunnelName }) => (tunnelName === "tun-b" ? "unknown" : undefined),
+        kill: () => {
+          throw new Error("must not signal");
+        },
+        sleep: async () => {},
+      });
+      expect(code).toBe(1);
+      expect(run.calls.some((c) => c.includes("route"))).toBe(false);
+      expect(t.out()).toContain('no clear answer about the connector for tunnel "tun-b"');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R14: a bare off refuses to signal once a service it stopped has no clear answer any more", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedServices(env, ["tun-b"]);
+      let removed = false;
+      let readsAfter = 0;
+      const code = await exposeCloudflareOff({
+        ...t.off,
+        alive: (p) => p === 97001,
+        readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+        // Confirms the stop once, then stops answering.
+        readServicePid: () => (removed && ++readsAfter > 1 ? "unknown" : undefined),
+        removeService: () => {
+          removed = true;
+          return { removed: true, messages: [] };
+        },
+        kill: () => {
+          throw new Error("must not signal");
+        },
+        sleep: async () => {},
+      });
+      expect(code).toBe(1);
+      expect(t.out()).toContain('no clear answer about the connector for tunnel "tun-b"');
+      expect(
+        listTunnelRecords(readCloudflaredState(env.statePath)).map((rec) => rec.tunnelName),
+      ).toEqual(["tun-a"]);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R14: one ownership check asks about services for 4 s at most, less than others wait for the lock", async () => {
+    // Each answers "stopped", so only the time they take can refuse.
+    for (const [each, wantAsked, wantCode] of [
+      [1500, ["tun-b", "tun-c", "tun-d"], 1],
+      [700, ["tun-b", "tun-c", "tun-d", "tun-e", "tun-f"], 0],
+    ] as const) {
+      const env = makeCfEnv();
+      let now = 1000;
+      const clock = spyOn(performance, "now").mockImplementation(() => now);
+      try {
+        const t = seedServices(env, ["tun-b", "tun-c", "tun-d", "tun-e", "tun-f"]);
+        let locked = false;
         let running = true;
+        const asked: string[] = [];
+        const allowed: (number | undefined)[] = [];
         const code = await exposeCloudflareOff({
           ...t.off,
           tunnelName: "tun-a",
           alive: (p) => p === 97001 && running,
           readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
-          readServicePid: ({ tunnelName }) =>
-            readConnectorServicePid({
-              tunnelName,
-              deps: {
-                platform: "darwin",
-                getuid: () => 501,
-                homeDir: () => "/home/op",
-                userName: () => "op",
-                which: (b) => `/usr/bin/${b}`,
-                run: (cmd) => ({
-                  code: 0,
-                  stdout: cmd.some((a) => a.includes("tun-b"))
-                    ? "\tstate = SIGTERMed\n"
-                    : c === "stopped"
-                      ? "\tstate = not running\n"
-                      : "\tstate = running\n\tpid = 97001\n",
-                  stderr: "",
-                }),
-                writeFile: () => {},
-                removeFile: () => {},
-                readFile: () => undefined,
-                exists: () => false,
-              },
-            }),
+          readServicePid: ({ tunnelName, timeoutMs }) => {
+            if (!locked) return undefined;
+            asked.push(tunnelName);
+            allowed.push(timeoutMs);
+            now += each;
+            return undefined;
+          },
+          removeService: () => {
+            locked = true;
+            return { removed: false, messages: [] };
+          },
           kill: () => {
             running = false;
           },
           sleep: async () => {},
         });
-        expect(running, c).toBe(c !== "stopped");
-        expect(code, c).toBe(c === "stopped" ? 0 : 1);
-        if (c !== "stopped") expect(t.out()).toContain('recorded for tunnel "tun-c"');
+        expect(asked).toEqual([...wantAsked]);
+        expect(allowed).toEqual(wantAsked.map((_, i) => 4000 - i * each));
+        expect(code).toBe(wantCode);
+        expect(running).toBe(wantCode === 1);
+        if (wantCode === 1) {
+          expect(t.out()).toContain('no clear answer about the connector for tunnel "tun-e"');
+        }
       } finally {
+        clock.mockRestore();
         env.cleanup();
+      }
+    }
+  });
+
+  test("R14 Gemini-N1: a connector that exits just before its start time is read counts as stopped, before anything changes", async () => {
+    for (const verb of ["up", "off"] as const) {
+      for (const which of ["recorded", "orphan"] as const) {
+        const env = makeCfEnv();
+        try {
+          const label = `${verb}, ${which}`;
+          const t = seedTunnel(env);
+          const run = seedRunner(t);
+          const pid = which === "recorded" ? t.rec.pid : 97005;
+          let exited = false;
+          const seams = {
+            alive: (p: number) => (p === pid && !exited) || (verb === "up" && p === 97002),
+            connectorPids: () => (which === "orphan" && !exited ? [pid] : []),
+            readStartTime: (p: number) => {
+              if (p !== pid) return String(p);
+              exited = true;
+              return undefined;
+            },
+            kill: () => {
+              throw new Error("must not signal an exited connector");
+            },
+            sleep: async () => {},
+          };
+          const code =
+            verb === "up"
+              ? await exposeCloudflareUp("vault.example.com", {
+                  ...run,
+                  ...seams,
+                  spawner: { spawn: () => fakeConnector(97002) },
+                })
+              : await exposeCloudflareOff({ ...t.off, ...seams });
+          expect(exited, label).toBe(true);
+          expect(t.out(), label).not.toContain("start time could not be read");
+          expect(code, label).toBe(0);
+        } finally {
+          env.cleanup();
+        }
       }
     }
   });
