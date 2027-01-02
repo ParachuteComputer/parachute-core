@@ -1311,7 +1311,7 @@ type RecordCheck =
     };
 
 function serviceManagerAdvice(r: Resolved): string {
-  return `Re-run where systemctl/launchctl is installed and works, such as a normal login session. If this machine no longer has one, or it still gives no clear answer, stop that connector and its service yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`;
+  return `Re-run where systemctl/launchctl is installed and works, such as a normal login session. If it still gives no clear answer, check that service with systemctl/launchctl. If this machine no longer has one, stop that connector yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`;
 }
 
 function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {
@@ -1471,6 +1471,8 @@ async function stopVerifiedProcess(
      * recorded PID is known stale. The PID a service runs now always blocks it.
      */
     ignoreExactRecords?: readonly (CloudflaredTunnelRecord | undefined)[];
+    /** Records, still saved unchanged, whose service this run has proven stopped. */
+    servicesStoppedFirst?: readonly (CloudflaredTunnelRecord | undefined)[];
   },
 ): Promise<StopOutcome> {
   const liveness = probeAlive(r, pid);
@@ -1547,6 +1549,7 @@ async function stopVerifiedProcess(
         const owner = findPidOwner(r, latestState, pid, expectedStartTime, {
           ignoreTunnelName: opts.expectedRecord?.tunnelName,
           ignoreExactRecords: opts.ignoreExactRecords,
+          servicesStoppedFirst: opts.servicesStoppedFirst,
         });
         if (owner) {
           r.log(
@@ -2360,6 +2363,7 @@ export async function exposeCloudflareUp(
       signalledPids,
       expectedRecord: prior,
       ignoreExactRecords: stoppedByThisRun,
+      servicesStoppedFirst: [legacy],
     });
     if (stopRes.status === "failed") return 1;
     if (stopRes.status === "stale") {
@@ -2792,6 +2796,8 @@ async function teardownOne(
   plan: PlannedTeardown,
   /** Records this run is stopping, without those it already failed to stop. */
   stoppable: readonly CloudflaredTunnelRecord[],
+  /** Records whose service this run has proven stopped. */
+  stoppedServices: readonly CloudflaredTunnelRecord[],
 ): Promise<{ removed: boolean; code: number }> {
   const { record, check, orphanTargets, sharedPids } = plan;
   // Remove the reboot-persistent connector service FIRST (when one owns this
@@ -2829,6 +2835,7 @@ async function teardownOne(
       tunnels: [record],
       expectedRecord: record,
       ignoreExactRecords: stoppable,
+      servicesStoppedFirst: stoppedServices,
     });
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
@@ -2859,6 +2866,8 @@ async function teardownOne(
     const stopRes = await stopVerifiedProcess(r, orphanPid, expectedStart, {
       tunnels: [record],
       ignoreExactRecords: ignoreServiceRecord,
+      // This tunnel's own service was proven stopped above.
+      servicesStoppedFirst: [...stoppedServices, record],
     });
     if (stopRes.status === "failed") {
       return { removed: false, code: 1 };
@@ -3081,6 +3090,8 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
   ];
   let stoppable: readonly CloudflaredTunnelRecord[] = targets;
   const failedServices: SeenService[] = [];
+  // Not asked about again: a slow answer would refuse with the teardown half done.
+  const stoppedServices: CloudflaredTunnelRecord[] = [];
   for (const plan of ordered) {
     const { record, check } = plan;
     // A tunnel that couldn't be stopped keeps its PID, whoever else names it.
@@ -3088,6 +3099,7 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       check.kind === "verified"
         ? findPidOwner(r, stateBefore, record.pid, check.startTime, {
             ignoreExactRecords: stoppable,
+            servicesStoppedFirst: stoppedServices,
             failedServices,
           })
         : undefined;
@@ -3101,8 +3113,11 @@ export async function exposeCloudflareOff(opts: ExposeCloudflareOpts = {}): Prom
       stoppable = stoppable.filter((t) => t !== record);
       continue;
     }
-    const result = await teardownOne(r, plan, stoppable);
-    if (result.removed) stoppedPlans.push(plan);
+    const result = await teardownOne(r, plan, stoppable, stoppedServices);
+    if (result.removed) {
+      stoppedPlans.push(plan);
+      if (check.kind === "service-managed") stoppedServices.push(record);
+    }
     if (result.code !== 0) {
       failed = true;
       if (check.kind === "service-managed") {

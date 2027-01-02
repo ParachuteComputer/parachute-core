@@ -7033,32 +7033,117 @@ console.log(JSON.stringify({ pid, ms, short, shortMs: performance.now() - t - ms
     }
   });
 
-  test("R14: a bare off refuses to signal once a service it stopped has no clear answer any more", async () => {
+  test("R14: a bare off asks about a service until it has stopped it, and never after", async () => {
+    for (const removal of ["works", "fails"] as const) {
+      const env = makeCfEnv();
+      try {
+        const t = seedServices(env, ["tun-b"]);
+        let removed = false;
+        let readsAfter = 0;
+        let running = true;
+        const code = await exposeCloudflareOff({
+          ...t.off,
+          alive: (p) => p === 97001 && running,
+          readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
+          // After the removal it confirms the stop once, if it worked, then gives no answer.
+          readServicePid: () => {
+            if (!removed) return undefined;
+            return removal === "works" && ++readsAfter === 1 ? undefined : "unknown";
+          },
+          removeService: ({ tunnelName }) => {
+            if (tunnelName !== "tun-b") return { removed: false, messages: [] };
+            removed = true;
+            return removal === "works"
+              ? { removed: true, messages: [] }
+              : { removed: false, failed: true, messages: [] };
+          },
+          kill: () => {
+            running = false;
+          },
+          sleep: async () => {},
+        });
+        expect(running, removal).toBe(removal === "fails");
+        expect(code, removal).toBe(removal === "works" ? 0 : 1);
+        if (removal === "works") {
+          expect(existsSync(env.statePath)).toBe(false);
+        } else {
+          expect(t.out()).toContain('no clear answer about the connector for tunnel "tun-b"');
+          expect(listTunnelRecords(readCloudflaredState(env.statePath))).toHaveLength(2);
+        }
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  test("R14: off --force-pid doesn't ask about the tunnel's own service again once it has stopped it", async () => {
     const env = makeCfEnv();
     try {
-      const t = seedServices(env, ["tun-b"]);
+      const t = seedTunnel(env, { serviceManaged: true, pid: 97009 });
+      let running = true;
       let removed = false;
       let readsAfter = 0;
       const code = await exposeCloudflareOff({
         ...t.off,
-        alive: (p) => p === 97001,
+        forcePid: 97005,
+        alive: (p) => p === 97005 && running,
+        connectorPids: () => (running ? [97005] : []),
         readArgv: () => ["cloudflared", "tunnel", "--config", env.configPath, "run"],
-        // Confirms the stop once, then stops answering.
         readServicePid: () => (removed && ++readsAfter > 1 ? "unknown" : undefined),
         removeService: () => {
           removed = true;
           return { removed: true, messages: [] };
         },
         kill: () => {
-          throw new Error("must not signal");
+          running = false;
         },
         sleep: async () => {},
       });
-      expect(code).toBe(1);
-      expect(t.out()).toContain('no clear answer about the connector for tunnel "tun-b"');
-      expect(
-        listTunnelRecords(readCloudflaredState(env.statePath)).map((rec) => rec.tunnelName),
-      ).toEqual(["tun-a"]);
+      expect(running).toBe(false);
+      expect(code).toBe(0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("R14: up doesn't ask about the legacy service again once it has stopped it", async () => {
+    const env = makeCfEnv();
+    try {
+      const t = seedTunnel(env);
+      const legacy = {
+        ...t.rec,
+        tunnelName: "parachute",
+        pid: 97009,
+        configPath: join(env.configDir, "legacy.yml"),
+        serviceManaged: true,
+      };
+      writeCloudflaredState(
+        { version: 2, tunnels: { "custom-tun": t.rec, parachute: legacy } },
+        env.statePath,
+      );
+      const run = seedRunner(t);
+      let running = true;
+      let removed = false;
+      let readsAfter = 0;
+      const code = await exposeCloudflareUp("vault.example.com", {
+        ...run,
+        alive: (p) => (p === 97001 && running) || p === 97002,
+        readArgv: (_pid, configPath) => ["cloudflared", "tunnel", "--config", configPath, "run"],
+        readServicePid: ({ tunnelName }) =>
+          tunnelName === "parachute" && removed && ++readsAfter > 1 ? "unknown" : undefined,
+        removeService: () => {
+          removed = true;
+          return { removed: true, messages: [] };
+        },
+        kill: () => {
+          running = false;
+        },
+        spawner: { spawn: () => fakeConnector(97002) },
+        sleep: async () => {},
+      });
+      expect(t.out()).not.toContain("no clear answer");
+      expect(running).toBe(false);
+      expect(code).toBe(0);
     } finally {
       env.cleanup();
     }
