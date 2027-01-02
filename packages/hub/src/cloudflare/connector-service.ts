@@ -308,7 +308,12 @@ export const SERVICE_QUERY_TIMEOUT_MS = 4000;
 function runServiceQuery(cmd: readonly string[], maxMs: number): ServiceCommandResult {
   // At least 1: Bun reads a timeout of 0 as no timeout.
   const timeout = Math.max(1, Math.ceil(Math.min(SERVICE_QUERY_TIMEOUT_MS, maxMs)));
-  const proc = Bun.spawnSync([...cmd], { env: process.env, timeout });
+  // SIGKILL: `spawnSync` waits for the child, and one that ignores SIGTERM would outlast the limit.
+  const proc = Bun.spawnSync([...cmd], { env: process.env, timeout, killSignal: "SIGKILL" });
+  // Cut short, so its output and exit code aren't an answer. The caller reads a throw as "unknown".
+  if (proc.exitedDueToTimeout || proc.signalCode) {
+    throw new Error(`${cmd[0]} ${proc.exitedDueToTimeout ? "timed out" : "was killed"}`);
+  }
   return {
     code: proc.exitCode ?? 1,
     stdout: proc.stdout?.toString() ?? "",

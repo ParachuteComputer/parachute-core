@@ -6868,6 +6868,64 @@ console.log(JSON.stringify({ pid, ms, short, shortMs: performance.now() - t - ms
     return t;
   }
 
+  /** Ask the real `readConnectorServicePid`, in its own process, with `script` as the service tool. */
+  function askServiceTool(platform: "linux" | "darwin", script: string, timeoutMs: number) {
+    const env = makeCfEnv();
+    try {
+      const bin = join(env.root, "bin");
+      mkdirSync(bin);
+      const tool = platform === "linux" ? "systemctl" : "launchctl";
+      writeFileSync(join(bin, tool), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      const mod = resolve(import.meta.dir, "../cloudflare/connector-service.ts");
+      const code = `import { defaultServiceDeps, readConnectorServicePid } from ${JSON.stringify(mod)};
+defaultServiceDeps.platform = ${JSON.stringify(platform)};
+const t = performance.now();
+const pid = readConnectorServicePid({ tunnelName: "custom-tun", timeoutMs: ${timeoutMs} });
+console.log(JSON.stringify({ pid: pid ?? "stopped", ms: performance.now() - t }));`;
+      const res = spawnSync(process.execPath, ["-e", code], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      return JSON.parse(res.stdout) as { pid: number | string; ms: number };
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  test("R15 N1: a service query that timed out or was killed is unknown, whatever it printed or returned", () => {
+    // The stub answers and exits, but a child keeps its output open until the time limit.
+    const late = (answer: string, code: number) => `${answer}\nsleep 3 &\nexit ${code}`;
+    const notFound = "echo 'Could not find service' >&2";
+    const rows: Array<["linux" | "darwin", string, number, string | number]> = [
+      // Answers in time, to show that the stubs work.
+      ["linux", "echo 0", 4000, "stopped"],
+      ["darwin", `${notFound}; exit 113`, 4000, "stopped"],
+      // The reported case: prints "0", then exits 0 when it is told to stop.
+      ["linux", "trap 'exit 0' TERM\necho 0\nwhile :; do sleep 0.05; done", 500, "unknown"],
+      ["linux", late("echo 0", 0), 500, "unknown"],
+      ["linux", late("echo 97001", 0), 500, "unknown"],
+      ["darwin", late("echo 'state = not running'", 0), 500, "unknown"],
+      ["darwin", late(notFound, 113), 500, "unknown"],
+      // Killed by a signal before the time limit.
+      ["darwin", `${notFound}; kill -KILL $$`, 4000, "unknown"],
+      ["linux", "echo 0; kill -TERM $$", 4000, "unknown"],
+    ];
+    for (const [platform, script, timeoutMs, want] of rows) {
+      const label = `${platform}: ${script}`;
+      expect({ label, pid: askServiceTool(platform, script, timeoutMs).pid }).toEqual({
+        label,
+        pid: want,
+      });
+    }
+  }, 30_000);
+
+  test("R15 N2: a service query that ignores SIGTERM still ends at its time limit", () => {
+    const out = askServiceTool("linux", "trap '' TERM\necho 0\nexec sleep 6", 300);
+    expect(out.pid).toBe("unknown");
+    expect(out.ms).toBeGreaterThanOrEqual(290);
+    expect(out.ms).toBeLessThan(3000);
+  }, 30_000);
+
   test("R14 N1: one service query that fails never hides which service runs the PID", async () => {
     type Answer = { code: number; stdout: string; stderr?: string } | "throws";
     const answers: Record<"linux" | "darwin", Record<string, Answer>> = {
