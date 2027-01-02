@@ -355,7 +355,7 @@ Found while reviewing the fixes above, each with an `R3 review: …` test that w
 - **Left open:**
   - If a first expose fails, its rollback also fails, and the next install falls back while that unit is between restarts, a transient connector can start beside it. Proposed: in the fallback, remove the service and check its PID even when no earlier record was service-managed.
   - `writePendingHostname` and `clearPendingHostname` (`packages/hub/src/cloudflare/state.ts`) rewrite the state without the lock, so the interactive flow can drop a record another `up` just wrote. Proposed: make both async and run them inside `withCloudflaredStateLock`.
-  - `packages/hub/src/commands/migrate.ts` doesn't list `cloudflared-state.json.lock` among known files, so `parachute migrate` calls it unknown and leaves it alone.
+  - `packages/hub/src/commands/migrate.ts` doesn't list `cloudflared-state.json.lock` among known files, so `parachute migrate` calls it unknown and leaves it alone. **Fixed (follow-up):** `migrate.ts` now safelists the lock file and the atomic-write temp names; the later "still open" mentions of `migrate.ts:88` are closed by that change.
   - `off` deletes an `expose-state.json` it can't read safely, as it did before, even if it describes a live Tailscale exposure. Proposed: keep it on a permission or read error, and exit 1.
 
 ### Round 4 (Codex N1–N3, Claude N1–N2, and the review of the fixes): FIXED, five left open

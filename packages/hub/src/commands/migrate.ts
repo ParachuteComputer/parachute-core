@@ -86,12 +86,31 @@ export function safelistEntries(): Set<string> {
     "services.json",
     "expose-state.json",
     "cloudflared-state.json",
+    "cloudflared-state.json.lock",
     "hub.db",
     "hub.db-wal",
     "hub.db-shm",
     "well-known",
     "cloudflared",
   ]);
+}
+
+/**
+ * Dynamic sidecar names left behind by atomic state writes if a process dies
+ * between temp-file creation and rename. Kept tight so near-miss names still
+ * surface as `[unknown — skipping]`.
+ */
+const SAFELIST_PATTERNS: readonly RegExp[] = [
+  // `writeCloudflaredState` → `writeFileAtomicNoFollow` (`fs-trust.ts`):
+  // `<baseName>.<12 random bytes hex>.tmp`.
+  /^cloudflared-state\.json\.[0-9a-f]{24}\.tmp$/,
+  // `writeExposeState` (`expose-state.ts`, called by `expose-cloudflare.ts`):
+  // `<path>.tmp-<pid>-<timestamp>`.
+  /^expose-state\.json\.tmp-\d+-\d+$/,
+];
+
+function isSafelisted(name: string, safelist: ReadonlySet<string>): boolean {
+  return safelist.has(name) || SAFELIST_PATTERNS.some((re) => re.test(name));
 }
 
 /**
@@ -243,7 +262,7 @@ export function planArchive(configDir: string, now: Date): ArchivePlan {
   const collected: PlanItem[] = [];
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
-    if (safelist.has(entry.name)) continue;
+    if (isSafelisted(entry.name, safelist)) continue;
     const abs = join(configDir, entry.name);
     const cls = classify(entry.name);
     // Dirent.isDirectory() follows symlinks on macOS/Linux — so a link
