@@ -1210,7 +1210,7 @@ interface PidOwner {
  * A record owns the PID it saved (same `startTime`, or none saved; a different one
  * means the PID was reused), and a service-managed record also owns the PID its
  * service manager reports now, which changes when the service restarts. Every such
- * service is asked, until the time for all of them runs out; the rest count as giving
+ * service not in `servicesStoppedFirst` is asked, until the time for all runs out; the rest count as giving
  * no clear answer. If one gives no clear answer and none reports this PID, nobody
  * can say whose it is: the process's command line may have drifted from the record,
  * so it can't clear a service.
@@ -1224,7 +1224,7 @@ function findPidOwner(
     ignoreTunnelName?: string;
     /** Records whose saved PID doesn't count. The PID their service runs now still does. */
     ignoreExactRecords?: readonly (CloudflaredTunnelRecord | undefined)[];
-    /** Records whose service this run stops, and proves stopped, before it signals anything. */
+    /** Records whose service this run has proven stopped, or will before it signals this PID. */
     servicesStoppedFirst?: readonly (CloudflaredTunnelRecord | undefined)[];
     /** Services this run failed to stop: what they ran may still be draining. */
     failedServices?: readonly SeenService[];
@@ -1311,7 +1311,7 @@ type RecordCheck =
     };
 
 function serviceManagerAdvice(r: Resolved): string {
-  return `Re-run where systemctl/launchctl is installed and works, such as a normal login session. If it still gives no clear answer, check that service with systemctl/launchctl. If this machine no longer has one, stop that connector yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`;
+  return `Re-run where systemctl/launchctl is installed and works, such as a normal login session. If that isn't possible, or the answer stays unclear, stop that connector and its service yourself, set the tunnel's "serviceManaged" to false in ${r.statePath}, then re-run this command.`;
 }
 
 function checkServiceManagedRecord(r: Resolved, record: CloudflaredTunnelRecord): RecordCheck {

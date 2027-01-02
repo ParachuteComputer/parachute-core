@@ -7033,8 +7033,8 @@ console.log(JSON.stringify({ pid, ms, short, shortMs: performance.now() - t - ms
     }
   });
 
-  test("R14: a bare off asks about a service until it has stopped it, and never after", async () => {
-    for (const removal of ["works", "fails"] as const) {
+  test("R14: a bare off asks about a service until it has stopped it, and after that only if its record changed", async () => {
+    for (const removal of ["works", "works, then recorded anew", "fails"] as const) {
       const env = makeCfEnv();
       try {
         const t = seedServices(env, ["tun-b"]);
@@ -7048,21 +7048,29 @@ console.log(JSON.stringify({ pid, ms, short, shortMs: performance.now() - t - ms
           // After the removal it confirms the stop once, if it worked, then gives no answer.
           readServicePid: () => {
             if (!removed) return undefined;
-            return removal === "works" && ++readsAfter === 1 ? undefined : "unknown";
+            if (removal === "fails" || ++readsAfter > 1) return "unknown";
+            if (removal !== "works") {
+              const state = readCloudflaredState(env.statePath);
+              const b = findTunnelRecord(state, "tun-b");
+              if (!state || !b) throw new Error("tun-b is not recorded");
+              const tunnels = { ...state.tunnels, "tun-b": { ...b, pid: 97010 } };
+              writeCloudflaredState({ ...state, tunnels }, env.statePath);
+            }
+            return undefined;
           },
           removeService: ({ tunnelName }) => {
             if (tunnelName !== "tun-b") return { removed: false, messages: [] };
             removed = true;
-            return removal === "works"
-              ? { removed: true, messages: [] }
-              : { removed: false, failed: true, messages: [] };
+            return removal === "fails"
+              ? { removed: false, failed: true, messages: [] }
+              : { removed: true, messages: [] };
           },
           kill: () => {
             running = false;
           },
           sleep: async () => {},
         });
-        expect(running, removal).toBe(removal === "fails");
+        expect(running, removal).toBe(removal !== "works");
         expect(code, removal).toBe(removal === "works" ? 0 : 1);
         if (removal === "works") {
           expect(existsSync(env.statePath)).toBe(false);
